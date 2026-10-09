@@ -113,6 +113,11 @@ async fn post_chat_completions_inner(
         .unwrap_or_default();
     maybe_dump_request(&body);
     if body.stream {
+        if let Some(refused) =
+            crate::heatguard::refuse_unloaded_model(&state, body.model.as_deref()).await
+        {
+            return refused;
+        }
         stream_chat(state, body, owner, accounting)
             .await
             .into_response()
@@ -535,6 +540,21 @@ pub(crate) async fn ensure_model_loaded(
         )
     };
 
+    // heatguard reports host memory LOW: a model that is not resident (or must
+    // grow its context) would add memory, so refuse it here -- a 503 with
+    // Retry-After -- before planning, which may ask the daemon.
+    let resident = state
+        .loaded_models
+        .lock()
+        .await
+        .get(&model_str)
+        .is_some_and(|loaded| loaded.max_seq >= params.max_seq);
+    if !resident {
+        if let Some(why) = state.heatguard.load_refusal(model_arg) {
+            return Err(why);
+        }
+    }
+
     let requested_worker_key_id = server_model_worker_key_id(&model_str);
     let residency_plan = plan_residency_for_load(state, &model_str, &requested_worker_key_id)
         .await
@@ -842,17 +862,7 @@ async fn resident_workers_for_planning(state: &SharedState) -> Vec<ResidentWorke
             None => None,
         }
     };
-    // Workers the batch runner has a cycle or parked requests on.
-    let busy: std::collections::HashSet<String> = state
-        .worker_gauges
-        .lock()
-        .map(|g| {
-            g.iter()
-                .filter(|(_, g)| g.active > 0 || g.parked > 0)
-                .map(|(worker, _)| worker.clone())
-                .collect()
-        })
-        .unwrap_or_default();
+    let busy = busy_workers(state);
     daemon_status
         .as_ref()
         .and_then(|status| {
@@ -861,7 +871,21 @@ async fn resident_workers_for_planning(state: &SharedState) -> Vec<ResidentWorke
         .unwrap_or_else(|| resident_workers_from_loaded_models(&loaded_models, &busy))
 }
 
-fn resident_workers_from_loaded_models(
+/// Workers the batch runner has a cycle or parked requests on.
+pub(crate) fn busy_workers(state: &SharedState) -> std::collections::HashSet<String> {
+    state
+        .worker_gauges
+        .lock()
+        .map(|g| {
+            g.iter()
+                .filter(|(_, g)| g.active > 0 || g.parked > 0)
+                .map(|(worker, _)| worker.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub(crate) fn resident_workers_from_loaded_models(
     loaded_models: &HashMap<String, LoadedModelState>,
     busy: &std::collections::HashSet<String>,
 ) -> Vec<ResidentWorkerLedgerEntry> {

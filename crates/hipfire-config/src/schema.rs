@@ -503,6 +503,23 @@ pub static CONFIG_FIELDS: &[ConfigField] = &[
         "VRAM headroom preserved by residency admission. 0 disables the headroom guard."
     ),
     field!(
+        "heatguard",
+        ConfigType::Enum {
+            values: &["auto", "off"]
+        },
+        Requirement::Optional,
+        Some("auto"),
+        GLOBAL_RUNTIME,
+        ConfigMutability::Static,
+        "Cooperate with heatguard, the host's thermal and memory guard \
+         (/run/heatguard). `auto` follows it whenever it publishes: as host memory \
+         runs short the server drops prefix checkpoints, then unloads idle model \
+         workers and answers new model loads with 503 + Retry-After, instead of \
+         being killed; while the host runs hot it defers low-priority, training \
+         and image work. A missing or stale heatguard means no pressure. `off` \
+         ignores it. See docs/HEATGUARD.md."
+    ),
+    field!(
         "sampler_rng",
         ConfigType::Enum {
             values: &["fixed", "random"]

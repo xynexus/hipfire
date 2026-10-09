@@ -196,6 +196,7 @@ async fn assemble_health_json(state: &SharedState) -> Value {
         },
         "state_cache": server_state_cache_health_json(&scheduler_env),
         "deferred_jobs": crate::deferred_jobs::deferred_jobs_health_json(),
+        "heatguard": state.heatguard.health_json(),
         "runtime_workers": runtime_workers,
         "batches": batch_health_payload(state).await,
     })

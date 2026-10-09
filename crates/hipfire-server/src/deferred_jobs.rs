@@ -225,6 +225,10 @@ async fn run_deferred_jobs_pass(
 ) -> Result<DeferredStartupSummary, String> {
     let mut summary = DeferredStartupSummary::default();
     loop {
+        // Queued jobs wait while heatguard reports the host hot or short of memory.
+        if state.heatguard.defers_bulk() {
+            break;
+        }
         let Some(path) = next_queued_job(&root)? else {
             break;
         };

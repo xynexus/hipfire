@@ -111,6 +111,9 @@ fn default_sampler_rng() -> String {
 fn default_model_residency_mode() -> String {
     "auto".to_string()
 }
+fn default_heatguard() -> String {
+    "auto".to_string()
+}
 fn default_kv_cache() -> String {
     "auto".to_string()
 }
@@ -400,6 +403,9 @@ pub struct HipfireConfig {
     pub scheduler_vram_budget_bytes: u64,
     #[serde(default = "default_scheduler_memory_budget_bytes")]
     pub scheduler_vram_headroom_bytes: u64,
+    /// `auto` follows heatguard's memory and thermal levels; `off` ignores them.
+    #[serde(default = "default_heatguard")]
+    pub heatguard: String,
     #[serde(default = "default_model_residency_mode")]
     pub model_residency_mode: String,
     /// Sampler RNG seeding: `"fixed"` (reproducible) or `"random"` (per stream).
@@ -691,6 +697,7 @@ impl Default for HipfireConfig {
             scheduler_system_memory_headroom_bytes: default_scheduler_memory_budget_bytes(),
             scheduler_vram_budget_bytes: default_scheduler_memory_budget_bytes(),
             scheduler_vram_headroom_bytes: default_scheduler_memory_budget_bytes(),
+            heatguard: default_heatguard(),
             model_residency_mode: default_model_residency_mode(),
             kv_cache: default_kv_cache(),
             kv_adaptive: default_kv_adaptive(),

@@ -205,6 +205,11 @@ async fn post_responses_inner(
         .unwrap_or_default();
     let owner = ResponsesOwner::from_principal(principal);
     if body.stream {
+        if let Some(refused) =
+            crate::heatguard::refuse_unloaded_model(&state, body.model.as_deref()).await
+        {
+            return refused;
+        }
         return stream_responses(state, body, owner, scheduler_owner, accounting)
             .await
             .into_response();
@@ -266,10 +271,13 @@ pub(crate) fn fail_body(kind: crate::batch_runner::FailKind, message: &str) -> V
 
 /// The error body for a failed `ensure_model_loaded`: a model that does not
 /// exist is the caller's mistake (404); a load that failed -- the worker would not
-/// start, ran out of memory, died -- is worth retrying (503).
+/// start, ran out of memory, died -- or that heatguard's memory level refused is
+/// worth retrying (503).
 pub(crate) fn load_error_body(message: &str) -> Value {
     if message.starts_with("model not found") {
         json!({"error": {"message": message, "type": "invalid_request_error", "code": "model_not_found"}})
+    } else if message.starts_with("memory pressure") {
+        json!({"error": {"message": message, "type": "service_unavailable", "code": "memory_pressure"}})
     } else {
         json!({"error": {"message": message, "type": "service_unavailable", "code": "model_load_failed"}})
     }

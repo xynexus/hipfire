@@ -12,6 +12,7 @@ pub mod auth;
 pub mod batch_runner;
 pub mod bind;
 pub mod deferred_jobs;
+pub mod heatguard;
 pub mod model;
 pub mod routes;
 pub mod scheduler;
@@ -391,6 +392,9 @@ pub async fn serve_loaded(config: LoadedConfig) -> anyhow::Result<()> {
         batch_runner::spawn_batch_runner(state.clone());
         tracing::info!("continuous-batching runner enabled (HIPFIRE_SERVER_PREFILL_BATCH)");
     }
+
+    let heatguard_setting = state.config.lock().await.heatguard.clone();
+    heatguard::spawn(state.clone(), &heatguard_setting);
 
     let app = build_router(state.clone(), &cors_allowed_origins);
     let listener = tokio::net::TcpListener::bind(&addr).await?;

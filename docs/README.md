@@ -18,6 +18,7 @@ Do not add one-off experiments here unless they are accepted as canonical. Those
 - [API_ACCESS.md](./API_ACCESS.md) — API user bootstrap, scoped tokens, remote-bind rollout, limits, and privacy-safe usage.
 - [DEFERRED-JOBS.md](./DEFERRED-JOBS.md) — continuous durable queue for image generation, HTTP work, and training commands.
 - [continuous-orchestrator.md](./continuous-orchestrator.md) — shared scheduling, resource leases, and microbatch integration status.
+- [HEATGUARD.md](./HEATGUARD.md) — how `hipfire serve` releases memory and defers bulk work on heatguard's memory and thermal levels.
 - [QUANTIZE.md](./QUANTIZE.md) — canonical quantization names, MQ/OQ format semantics, and activation-path reuse.
 - [ARCHIVE-INDEX.md](./ARCHIVE-INDEX.md) — complete catalog of everything moved to `docs-old` with stable links.
 - [plans/ARCHITECTURE-PLAN.md](./plans/ARCHITECTURE-PLAN.md) — current architecture + modularization plan.

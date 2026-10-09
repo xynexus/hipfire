@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 use crate::batch_runner::{EmbedJob, ScheduledJob};
 use crate::routes::chat::ensure_model_loaded;
+use crate::routes::responses::{error_response, load_error_body};
 use crate::state::SharedState;
 
 fn now_ms() -> u64 {
@@ -88,7 +89,7 @@ pub async fn post_embeddings(
     }
     let loaded = match ensure_model_loaded(&state, &model, 0).await {
         Ok(loaded) => loaded,
-        Err(e) => return server_error(format!("load failed: {e}")),
+        Err(e) => return error_response(load_error_body(&e)),
     };
     let req = EmbedRequest {
         texts,
@@ -189,7 +190,7 @@ pub async fn post_rerank(
     }
     let loaded = match ensure_model_loaded(&state, &model, 0).await {
         Ok(loaded) => loaded,
-        Err(e) => return server_error(format!("load failed: {e}")),
+        Err(e) => return error_response(load_error_body(&e)),
     };
     let mut engine_guard = state.lock_engine().await;
     let Some(engine) = engine_guard.as_mut() else {

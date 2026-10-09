@@ -619,6 +619,26 @@ pub struct ContinuousWorkScheduler {
     /// Leases reclaimed because their holder never called `complete`. Non-zero
     /// is always a bug report about a caller, never normal operation.
     leases_reaped_total: u64,
+    /// Queued work left where it is for now; see [`Self::set_hold`].
+    hold: WorkHold,
+}
+
+/// Queued work [`ContinuousWorkScheduler::next_batch`] leaves alone until the
+/// hold is lifted. The server holds bulk work while the host is hot or short of
+/// memory (docs/HEATGUARD.md). Running leases are never touched.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct WorkHold {
+    /// Hold every workload at this priority or less urgent (a higher number).
+    pub from_priority: Option<u8>,
+    /// Hold every workload of these classes.
+    pub classes: Vec<WorkloadClass>,
+}
+
+impl WorkHold {
+    fn holds(&self, workload: &WorkloadSpec) -> bool {
+        self.from_priority.is_some_and(|p| workload.priority >= p)
+            || self.classes.contains(&workload.class)
+    }
 }
 
 impl ContinuousWorkScheduler {
@@ -634,7 +654,15 @@ impl ContinuousWorkScheduler {
             last_scheduled_owner: vec![None; 256],
             lease_timeout_ms: Some(DEFAULT_LEASE_TIMEOUT_MS),
             leases_reaped_total: 0,
+            hold: WorkHold::default(),
         }
+    }
+
+    /// Hold queued work: `next_batch` and `peek_next_priority` skip whatever
+    /// `hold` matches until a later call lifts it. It waits in the queue; it is
+    /// neither failed nor reordered.
+    pub fn set_hold(&mut self, hold: WorkHold) {
+        self.hold = hold;
     }
 
     /// Set the lease reclaim timeout; `None` disables reclaiming entirely.
@@ -935,7 +963,9 @@ impl ContinuousWorkScheduler {
             let mut oldest: Option<(u64, usize, usize)> = None;
             for (priority, bucket) in self.buckets.iter().enumerate() {
                 for (index, workload) in bucket.iter().enumerate() {
-                    if now_ms.saturating_sub(workload.enqueued_at_ms) < self.aging_ms {
+                    if self.hold.holds(workload)
+                        || now_ms.saturating_sub(workload.enqueued_at_ms) < self.aging_ms
+                    {
                         continue;
                     }
                     let candidate = (workload.enqueued_at_ms, priority, index);
@@ -952,10 +982,10 @@ impl ContinuousWorkScheduler {
             .iter()
             .enumerate()
             .find_map(|(priority, bucket)| {
-                if bucket.is_empty() {
+                let owners = distinct_owner_keys(bucket.iter().filter(|w| !self.hold.holds(w)));
+                if owners.is_empty() {
                     return None;
                 }
-                let owners = distinct_owner_keys(bucket);
                 let selected_index = self.last_scheduled_owner[priority]
                     .as_ref()
                     .and_then(|last| owners.iter().position(|owner| owner == last))
@@ -964,16 +994,17 @@ impl ContinuousWorkScheduler {
                 let selected = &owners[selected_index];
                 bucket
                     .iter()
-                    .position(|workload| workload.owner.fairness_key() == selected)
+                    .position(|workload| {
+                        !self.hold.holds(workload) && workload.owner.fairness_key() == selected
+                    })
                     .map(|index| (priority, index))
             })
     }
 }
 
-fn distinct_owner_keys(bucket: &[WorkloadSpec]) -> Vec<String> {
+fn distinct_owner_keys<'a>(bucket: impl Iterator<Item = &'a WorkloadSpec>) -> Vec<String> {
     let mut seen = HashSet::new();
     bucket
-        .iter()
         .filter_map(|workload| {
             let owner = workload.owner.fairness_key().to_string();
             seen.insert(owner.clone()).then_some(owner)
@@ -3173,6 +3204,43 @@ mod tests {
             Some(9_000)
         );
         assert_eq!(scheduler.longest_wait_ms(10_000, |w| w.priority == 0), None);
+    }
+
+    /// Held work waits -- even aged past the aging threshold -- while everything
+    /// else is served, and is served once the hold lifts.
+    #[test]
+    fn held_work_waits_until_the_hold_lifts() {
+        let mut scheduler = ContinuousWorkScheduler::new(continuous_capacity(), 32, 1_000);
+        scheduler.enqueue(token_workload("bulk", 200, 0)).unwrap();
+        scheduler
+            .enqueue(WorkloadSpec::singleton(
+                "train",
+                WorkloadClass::Training,
+                1,
+                0,
+                WorkloadResources::default(),
+            ))
+            .unwrap();
+        scheduler.enqueue(token_workload("chat", 64, 0)).unwrap();
+        scheduler.set_hold(WorkHold {
+            from_priority: Some(128),
+            classes: vec![WorkloadClass::Training],
+        });
+        // 10 s on: all three are aged, so only the hold keeps the first two back.
+        let lease = scheduler.next_batch(10_000).unwrap();
+        assert_eq!(lease.workloads[0].id, "chat");
+        scheduler.complete(lease.lease_id);
+        assert_eq!(scheduler.peek_next_priority(10_000), None);
+        assert!(scheduler.next_batch(10_000).is_none());
+
+        scheduler.set_hold(WorkHold::default());
+        let lease = scheduler.next_batch(10_001).unwrap();
+        assert_eq!(lease.workloads[0].id, "train");
+        scheduler.complete(lease.lease_id);
+        assert_eq!(
+            scheduler.next_batch(10_002).unwrap().workloads[0].id,
+            "bulk"
+        );
     }
 
     /// A holder that never calls `complete` must not wedge the scheduler

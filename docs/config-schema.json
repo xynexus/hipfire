@@ -407,6 +407,31 @@
     "env": []
   },
   {
+    "key": "heatguard",
+    "type": {
+      "kind": "enum",
+      "values": [
+        "auto",
+        "off"
+      ]
+    },
+    "requirement": {
+      "kind": "optional"
+    },
+    "default": "auto",
+    "scopes": [
+      "global",
+      "runtime"
+    ],
+    "mutability": "static",
+    "owner": "hipfire-config",
+    "description": "Cooperate with heatguard, the host's thermal and memory guard (/run/heatguard). `auto` follows it whenever it publishes: as host memory runs short the server drops prefix checkpoints, then unloads idle model workers and answers new model loads with 503 + Retry-After, instead of being killed; while the host runs hot it defers low-priority, training and image work. A missing or stale heatguard means no pressure. `off` ignores it. See docs/HEATGUARD.md.",
+    "validation": null,
+    "secret": false,
+    "restart_impact": "none",
+    "env": []
+  },
+  {
     "key": "host",
     "type": {
       "kind": "string"
