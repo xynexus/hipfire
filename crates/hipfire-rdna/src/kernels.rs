@@ -5452,3 +5452,8 @@ mod dispatch_tests {
 /// `pager_compact_split`): byte-for-byte ports of the host transforms the
 /// weight pager used to run per cold load. See the kernel header.
 pub const PAGER_REPACK_SRC: &str = include_str!("../../../kernels/src/pager_repack.hip");
+
+/// QSA (qwen4_exp sparse attention) slot gather from a KVarN cache: K from the
+/// block records / open-block window, V from Q8_0, into the f32 layout
+/// `qsa_gather_kv` produces. See the kernel header.
+pub const QSA_GATHER_KVARN_SRC: &str = include_str!("../../../kernels/src/qsa_gather_kvarn.hip");
