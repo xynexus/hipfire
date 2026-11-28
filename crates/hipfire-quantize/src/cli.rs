@@ -317,6 +317,24 @@ fn calibration_metadata_for_output(
 // dispatch so each tensor quantizes to its assigned format.
 static MIXED_PLAN: OnceLock<hipfire_quantize::mixed_precision::TierPlan> = OnceLock::new();
 
+// Per-EXPERT Oq4/Oq8 plan for routed experts (`--mix-target-bpw` + `--mix-calib`),
+// keyed by the split tensor name without `.weight`
+// (`...mlp.experts.17.gate_up_proj`). An expert not in it keeps the run's format.
+static EXPERT_PLAN: OnceLock<hipfire_quantize::mixed_precision::TierPlan> = OnceLock::new();
+
+/// The format a routed expert is written in: `fmt`, or 8-bit if the expert plan
+/// promoted it (Oq8 at K % 256 == 0, else Oq8G128 — `down` has K = 640).
+fn expert_plan_format(fmt: HfqInputFormat, expert_name: &str, inner_k: usize) -> HfqInputFormat {
+    let key = expert_name.strip_suffix(".weight").unwrap_or(expert_name);
+    match EXPERT_PLAN.get().and_then(|p| p.tiers.get(key)) {
+        Some(hipfire_quantize::mixed_precision::Tier::Oq8) if inner_k % 256 == 0 => {
+            HfqInputFormat::Oq8
+        }
+        Some(hipfire_quantize::mixed_precision::Tier::Oq8) => HfqInputFormat::Oq8G128,
+        _ => fmt,
+    }
+}
+
 fn calib_provenance(path: &Path) -> Option<serde_json::Value> {
     let file = File::open(path).ok()?;
     let mut reader = std::io::BufReader::with_capacity(4 * 1024 * 1024, file);
@@ -994,6 +1012,22 @@ impl SafetensorsFile {
 
     fn tensor_meta(&self, name: &str) -> Option<&TensorMeta> {
         self.tensors.get(name)
+    }
+
+    /// Bytes `[start, start + len)` of a tensor's payload, decoding only what
+    /// covers them (one expert of a stacked tensor, without the other 511).
+    fn tensor_slice(&self, name: &str, start: usize, len: usize) -> Option<Vec<u8>> {
+        let meta = self.tensors.get(name)?;
+        let lo = meta.data_offsets[0] + start;
+        match &self.backend {
+            ShardBackend::Mmap {
+                mmap, header_size, ..
+            } => Some(mmap[header_size + lo..header_size + lo + len].to_vec()),
+            ShardBackend::Archive { archive, rel } => archive
+                .read_blob_range(rel, lo as u64, (lo + len) as u64)
+                .map_err(|e| eprintln!("error: hfa: {rel}/{name} slice: {e}"))
+                .ok(),
+        }
     }
 
     fn tensor_data(&self, name: &str) -> Option<(&TensorMeta, Cow<'_, [u8]>)> {
@@ -10214,6 +10248,179 @@ pub fn main() {
     // iteration. When we encounter the `.weight` half we look up the
     // sibling and call `dequantize_e4m3_ue8m0_to_f32` to recover f32
     // before the existing MQ-family pipeline runs.
+    // ── Mixed-precision planning pre-pass (routed EXPERTS, oq4/oq8) ──────────
+    // `--mix-target-bpw <B> --mix-calib <calib.hfq>` on a stacked-expert MoE:
+    // each routed expert (per projection) is a candidate for 8 bits. Its gain is
+    // its expected output error PER TOKEN at 4 bits, freq_e · err_e, where
+    //   freq_e = tokens routed to e / tokens (`per_tensor_tokens`), and
+    //   err_e  ≈ c_stack · Σ imatrix_e: the imatrix-weighted 4-bit proxy
+    //            (`rtn4_sensitivity`) is linear in the imatrix, and c_stack — its
+    //            error per unit of input energy — is measured on a few
+    //            frequency-drawn experts of the stack, so only those are decoded.
+    // Promotion is greedy by gain per extra bit until the average hits B.
+    //
+    // The package is read HERE only — it does not populate IMATRIX, so every
+    // floor-format expert is quantized exactly as a run without the flag.
+    if let (Some(target_bpw), Some(calib_path)) = (
+        args.iter()
+            .position(|a| a == "--mix-target-bpw")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|v| v.parse::<f64>().ok()),
+        args.iter()
+            .position(|a| a == "--mix-calib")
+            .and_then(|i| args.get(i + 1))
+            .map(PathBuf::from),
+    ) {
+        use hipfire_quantize::mixed_precision::{
+            freq_weighted_sample, rtn4_sensitivity, Tier, TierPlan,
+        };
+        const DRAWS: usize = 16;
+        let sc = hessian_io::HessianSidecar::open(&calib_path).unwrap_or_else(|e| {
+            eprintln!("error: --mix-calib {}: {e:?}", calib_path.display());
+            std::process::exit(1);
+        });
+        let meta = sc.metadata();
+        let total = meta["tokens"].as_f64().unwrap_or(0.0);
+        let per_tok = meta["per_tensor_tokens"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        if total <= 0.0 || per_tok.is_empty() {
+            eprintln!(
+                "error: --mix-calib {} carries no tokens/per_tensor_tokens; routing frequency \
+                 is what ranks experts (re-run calibration)",
+                calib_path.display()
+            );
+            std::process::exit(1);
+        }
+        let imat_of = |key: &str| -> Option<Vec<f32>> {
+            sc.imatrix(key)
+                .or_else(|| sc.imatrix(&format!("{key}.weight")))
+                .map(|r| r.iter_f32().collect())
+        };
+        let empty_fp8: HashMap<String, (usize, String)> = HashMap::new();
+        // (key, gain, extra bits if promoted to 8)
+        let mut cands: Vec<(String, f64, f64)> = Vec::new();
+        let mut floor_bits = 0.0f64;
+        let mut total_numel = 0usize;
+        for st in &st_files {
+            for name in st.tensor_names() {
+                let Some(meta) = st.tensor_meta(name) else {
+                    continue;
+                };
+                let leaf = if name.ends_with("experts.gate_up_proj") {
+                    "gate_up_proj"
+                } else if name.ends_with("experts.down_proj") {
+                    "down_proj"
+                } else {
+                    continue;
+                };
+                if meta.shape.len() != 3 {
+                    continue;
+                }
+                let (n_exp, m, k) = (meta.shape[0], meta.shape[1], meta.shape[2]);
+                let elem = if meta.dtype == "F32" { 4 } else { 2 };
+                let parent = &name[..name.len() - leaf.len()];
+                let g = if k % 256 == 0 { 256 } else { 128 };
+                // ponytail: the floor costs its real rate (compact G128 `down`
+                // carries outliers); the Oq8 step is charged at the G256 rate
+                // (8.0625) though Oq8G128 is 8.125 — ~0.06 b/w understated on a
+                // promoted `down`.
+                let floor = if g == 256 {
+                    Tier::Oq4.bpw()
+                } else {
+                    oq_floor_bpw_for(name)
+                };
+                floor_bits += floor * (n_exp * m * k) as f64;
+                total_numel += n_exp * m * k;
+                let keys: Vec<String> = (0..n_exp).map(|e| format!("{parent}{e}.{leaf}")).collect();
+                let freq: Vec<f64> = keys
+                    .iter()
+                    .map(|key| {
+                        per_tok
+                            .get(&format!("{key}.weight"))
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.0)
+                            / total
+                    })
+                    .collect();
+                if freq.iter().sum::<f64>() == 0.0 {
+                    continue; // never routed in calibration (e.g. MTP): stays at floor
+                }
+                let energy: Vec<f64> = keys
+                    .iter()
+                    .map(|key| imat_of(key).map_or(0.0, |v| v.iter().map(|&x| x as f64).sum()))
+                    .collect();
+                let slice_meta = TensorMeta {
+                    dtype: meta.dtype.clone(),
+                    shape: vec![m, k],
+                    data_offsets: [0, m * k * elem],
+                };
+                let (mut err_sum, mut energy_sum) = (0.0f64, 0.0f64);
+                for e in freq_weighted_sample(&freq, DRAWS, name.len() as u64 * 2654435761) {
+                    let raw = st
+                        .tensor_slice(name, e * m * k * elem, m * k * elem)
+                        .unwrap_or_else(|| {
+                            eprintln!("error: cannot read expert {e} of {name}");
+                            std::process::exit(2);
+                        });
+                    let w = tensor_to_f32_with_optional_fp8_scale(
+                        name,
+                        &raw,
+                        &slice_meta,
+                        &empty_fp8,
+                        &st_files,
+                    );
+                    let imat = imat_of(&keys[e]).unwrap_or_else(|| vec![1.0; k]);
+                    err_sum += rtn4_sensitivity(&w, m, k, g, &imat);
+                    energy_sum += energy[e];
+                }
+                let c_stack = if energy_sum > 0.0 {
+                    err_sum / energy_sum
+                } else {
+                    0.0
+                };
+                let extra = (Tier::Oq8.bpw() - floor) * (m * k) as f64;
+                for (e, key) in keys.into_iter().enumerate() {
+                    if freq[e] > 0.0 {
+                        cands.push((key, freq[e] * c_stack * energy[e], extra));
+                    }
+                }
+            }
+        }
+        // One step per candidate (4 -> 8), so the greedy is a sort by density.
+        cands.sort_by(|a, b| {
+            (b.1 / b.2)
+                .partial_cmp(&(a.1 / a.2))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let budget = target_bpw * total_numel as f64 - floor_bits;
+        let (mut spent, mut gained, mut all_gain) = (0.0f64, 0.0f64, 0.0f64);
+        let mut plan = TierPlan {
+            floor: Tier::Oq4,
+            ..TierPlan::default()
+        };
+        for (key, gain, extra) in &cands {
+            all_gain += gain;
+            if spent + extra <= budget {
+                spent += extra;
+                gained += gain;
+                plan.tiers.insert(key.clone(), Tier::Oq8);
+            }
+        }
+        eprintln!(
+            "expert plan: {} of {} routed expert projections -> Oq8 ({:.1}%), target \
+             {target_bpw:.2} bpw, realized {:.3} bpw; covers {:.1}% of the estimated 4-bit \
+             error per token",
+            plan.tiers.len(),
+            cands.len(),
+            100.0 * plan.tiers.len() as f64 / cands.len().max(1) as f64,
+            (floor_bits + spent) / total_numel.max(1) as f64,
+            100.0 * gained / all_gain.max(f64::MIN_POSITIVE)
+        );
+        let _ = EXPERT_PLAN.set(plan);
+    }
+
     // ── Mixed-precision planning pre-pass (LFM2 oq2/oq8) ────────────────────
     // `--mix-target-bpw <B>` ranks dense-linear tensors by their oq2 quantization
     // sensitivity and keeps the most sensitive at oq8 under the target average
@@ -10225,6 +10432,7 @@ pub fn main() {
         .position(|a| a == "--mix-target-bpw")
         .and_then(|i| args.get(i + 1))
         .and_then(|v| v.parse::<f64>().ok())
+        .filter(|_| EXPERT_PLAN.get().is_none())
     {
         // Floor tier: `--mix-floor oq4` excludes oq2 entirely (tail = oq4), for
         // exploring the oq4/oq8 regime. Default oq2 (full 3-tier).
@@ -11998,7 +12206,10 @@ pub fn main() {
                         (slice.to_vec(), QuantType::BF16, 0u32)
                     } else if use_fp16 || use_bf16 {
                         (f32_slice_to_f16_bytes(&f32_slice), QuantType::F16, 0u32)
-                    } else if let Some(oq_format) = stacked_oq_format.filter(|_| opus_admits) {
+                    } else if let Some(oq_format) = stacked_oq_format
+                        .filter(|_| opus_admits)
+                        .map(|f| expert_plan_format(f, &expert_name, inner_k))
+                    {
                         // Opus-quant experts feed the indexed-MoE kernels; the loader
                         // repacks the on-disk Oq4G256/OqPlusCompact into the 132 B/260 B
                         // kernel block layout. oq4 → Oq4G256; oq8/oq8+ → OqPlusCompact
