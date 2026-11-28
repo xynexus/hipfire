@@ -177,13 +177,24 @@ fn main() {
         std::process::exit(2);
     }
 
-    let meta = serde_json::json!({
-        "producer": "calibrate_qwen4exp",
-        "arch_id": 26,
-        "tokens": n_use,
-        "imatrix_only": ["experts."],
-    })
-    .to_string();
+    // The canonical builder, not a hand-rolled JSON: it records each tensor's
+    // `per_tensor_tokens`. A routed expert's count is how many tokens were
+    // ROUTED to it, and the imatrix is divided by that count on write, so
+    // without it routing frequency is lost — and frequency is what decides
+    // which expert stacks earn 8 bits (heretic plan, H0).
+    let meta = hipfire_runtime::calibration::build_calibration_metadata(
+        &collector.tensor_descriptors(),
+        None,
+        &[
+            ("producer", serde_json::json!("calibrate_qwen4exp")),
+            ("arch_id", serde_json::json!(26)),
+            ("tokens", serde_json::json!(n_use)),
+            ("imatrix_only", serde_json::json!(["experts."])),
+        ],
+        &[],
+    )
+    .expect("calibration metadata")
+    .json;
     let t2 = Instant::now();
     // `write_streaming`'s return is NOT the package size — printing it as MB
     // reported "0.0 MB" for a 21 GB package, which reads as a failed write.
