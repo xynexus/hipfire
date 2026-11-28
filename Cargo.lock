@@ -1827,6 +1827,7 @@ dependencies = [
  "hipfire-quant-format",
  "hipfire-rdna",
  "hipfire-runtime",
+ "hipfire-state",
  "serde_json",
 ]
 

@@ -154,6 +154,12 @@ impl PleWeights {
 }
 
 impl PleScratch {
+    /// Copy `src`'s dilated tap history (a session fork); the rest is per-step.
+    pub fn copy_from(&self, gpu: &mut Gpu, src: &PleScratch) -> hipfire_rdna::HipResult<()> {
+        let n = self.conv_state.buf.size().min(src.conv_state.buf.size());
+        gpu.memcpy_dtod_auto(&self.conv_state.buf, &src.conv_state.buf, n)
+    }
+
     /// Clear the dilated tap history. The rest is written before it is read
     /// within a step; `conv_state` is the only thing that crosses positions.
     pub fn reset(&self, gpu: &mut Gpu) -> hipfire_rdna::HipResult<()> {

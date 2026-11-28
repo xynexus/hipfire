@@ -616,6 +616,61 @@ impl QsaWeights {
 }
 
 impl QsaCache {
+    /// Make this cache a copy of `src` (a session fork). Both must come from the
+    /// same `with_kv` geometry; only the buffers that persist across positions
+    /// are copied (KVarN's `tiles` is per-step scratch).
+    ///
+    /// ponytail: copies whole buffers, not just `0..len`; a fork of a short
+    /// session pays for the full `max_seq` capacity. Copy per head up to `len`
+    /// if fork latency ever shows up.
+    pub fn copy_from(&mut self, gpu: &mut Gpu, src: &QsaCache) -> HipResult<()> {
+        // Pool buffers can exceed their tensor; both hold the content.
+        let cp = |gpu: &mut Gpu, d: &GpuTensor, s: &GpuTensor| {
+            gpu.memcpy_dtod_auto(&d.buf, &s.buf, d.buf.size().min(s.buf.size()))
+        };
+        cp(gpu, &self.ix_keys, &src.ix_keys)?;
+        match (&self.kv, &src.kv) {
+            (QsaKv::F32 { k, v }, QsaKv::F32 { k: sk, v: sv }) => {
+                cp(gpu, k, sk)?;
+                cp(gpu, v, sv)?;
+            }
+            (
+                QsaKv::Kvarn {
+                    recs, window, v_q8, ..
+                },
+                QsaKv::Kvarn {
+                    recs: sr,
+                    window: sw,
+                    v_q8: sv,
+                    ..
+                },
+            ) => {
+                cp(gpu, recs, sr)?;
+                cp(gpu, window, sw)?;
+                cp(gpu, v_q8, sv)?;
+            }
+            _ => {
+                return Err(hipfire_rdna::HipError::new(
+                    0,
+                    "qwen4_exp: session fork across different KV modes",
+                ))
+            }
+        }
+        self.len = src.len;
+        Ok(())
+    }
+
+    /// Device bytes this cache holds across positions (K/V + indexer keys).
+    pub fn resident_bytes(&self) -> usize {
+        self.ix_keys.buf.size()
+            + match &self.kv {
+                QsaKv::F32 { k, v } => k.buf.size() + v.buf.size(),
+                QsaKv::Kvarn {
+                    recs, window, v_q8, ..
+                } => recs.buf.size() + window.buf.size() + v_q8.buf.size(),
+            }
+    }
+
     /// Rewind to an empty cache. Only `len` needs clearing — the K/V and indexer
     /// key buffers are written before they are read at every position < len, so
     /// stale bytes past the cursor are never visible.

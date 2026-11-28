@@ -306,6 +306,87 @@ fn main() {
     }
     println!("  reset:   same prompt reproduces argmax {am1} ({mx1:.4})");
 
+    // 5. Sessions (batching plan P1): each session owns its state, a swap
+    // restores it exactly, and a fork is a deep copy. Bit-exact throughout —
+    // the forward is deterministic, so any difference is state leaking.
+    {
+        use hipfire_runtime::arch::SessionServingBackend;
+        use hipfire_state::SequenceStateForkRequest;
+        let dl = |m: &Qwen4ExpBackend, gpu: &mut hipfire_rdna::Gpu| {
+            gpu.download_f32(m.logits())
+                .unwrap_or_else(|e| fail(format!("download: {e:?}")))
+        };
+        let same = |a: &[f32], b: &[f32], what: &str| {
+            if a != b {
+                fail(format!("sessions: {what} — logits differ"));
+            }
+        };
+        let ok = |r: Result<bool, String>| r.unwrap_or_else(|e| fail(format!("sessions: {e}")));
+        m.reset_session(&mut gpu, "serve_fixture")
+            .unwrap_or_else(|e| fail(format!("reset: {e}")));
+        m.prefill(&mut gpu, &prompt)
+            .unwrap_or_else(|e| fail(format!("prefill: {e}")));
+        let la = dl(&m, &mut gpu);
+        // A second session, with a different prompt.
+        if !ok(m.activate_session(&mut gpu, "s1")) {
+            fail("sessions: a new id must be reported as created".into());
+        }
+        let other: Vec<u32> = prompt.iter().rev().copied().collect();
+        m.prefill(&mut gpu, &other)
+            .unwrap_or_else(|e| fail(format!("prefill s1: {e}")));
+        let lb = dl(&m, &mut gpu);
+        // Swap back: restored exactly, and untouched by s1's prefill.
+        ok(m.activate_session(&mut gpu, hipfire_arch_qwen4exp::serving::DEFAULT_SESSION));
+        same(
+            &la,
+            &dl(&m, &mut gpu),
+            "default session's logits after a swap",
+        );
+        let pos = m.active_logical_position().unwrap_or_else(|e| fail(e));
+        assert_eq!(pos, prompt.len(), "position survives the swap");
+        let t = 7u32;
+        m.decode_step(&mut gpu, t, pos)
+            .unwrap_or_else(|e| fail(format!("decode: {e}")));
+        // Fork the default session, then take the SAME step on both copies.
+        m.save_active_session(&mut gpu)
+            .unwrap_or_else(|e| fail(format!("save: {e}")));
+        m.fork_session_state(
+            &mut gpu,
+            SequenceStateForkRequest {
+                source_session_id: hipfire_arch_qwen4exp::serving::DEFAULT_SESSION,
+                dest_session_id: "f1",
+                requested_prefix_hash: None,
+            },
+        )
+        .unwrap_or_else(|e| fail(format!("fork: {e}")));
+        ok(m.activate_session(&mut gpu, "f1"));
+        let u = 11u32;
+        m.decode_step(&mut gpu, u, pos + 1)
+            .unwrap_or_else(|e| fail(format!("decode f1: {e}")));
+        let lf = dl(&m, &mut gpu);
+        ok(m.activate_session(&mut gpu, hipfire_arch_qwen4exp::serving::DEFAULT_SESSION));
+        m.decode_step(&mut gpu, u, pos + 1)
+            .unwrap_or_else(|e| fail(format!("decode default: {e}")));
+        same(
+            &lf,
+            &dl(&m, &mut gpu),
+            "a fork and its source after the same step",
+        );
+        ok(m.activate_session(&mut gpu, "s1"));
+        same(&lb, &dl(&m, &mut gpu), "s1's logits after the others ran");
+        let n = m.request_session_count();
+        let freed = m
+            .release_sessions(&mut gpu, &["s1".to_string(), "f1".to_string()])
+            .unwrap_or_else(|e| fail(format!("release: {e}")));
+        if n != 3 || freed != 2 || m.request_session_count() != 1 {
+            fail(format!(
+                "sessions: count {n} -> released {freed} -> {} (want 3 -> 2 -> 1)",
+                m.request_session_count()
+            ));
+        }
+        println!("  sessions: swap exact, isolated, fork deep-copies, release frees (3 -> 1)");
+    }
+
     // Whether the experts came from the pager, and if so how hard it worked.
     // Printed HERE, after decoding — read at load time every counter is zero,
     // and "paged agrees with resident" is evidence only if the paged run paged.
