@@ -1450,7 +1450,12 @@ impl<'a> Qwen35PrefillBindings<'a> {
                 v_cache: &kv_cache.v_gpu[layer_idx],
                 k_scales: None,
                 v_scales: None,
-                pos_buf: &s.pos_buf,
+                // A 1-row chunk (a prompt of k*max_batch + 1 tokens) plans as a
+                // single-token step, whose KV write and attention read the position
+                // from `pos_buf`. Batched prefill never writes `s.pos_buf`, so that
+                // read was whatever the buffer last held: a garbage position and an
+                // out-of-bounds KV write. Row 0 of `positions` is `start_pos`.
+                pos_buf: &pbs.positions.buf,
                 pos: start_pos,
                 positions: Some(&pbs.positions),
                 n_heads: config.n_heads,
