@@ -338,6 +338,20 @@ pub struct RerankRequest {
     pub worker_key_id: Option<String>,
 }
 
+/// Score a closed set of single-token answers at the position after `prompt`.
+///
+/// `prompt` is the fully rendered text (chat template applied by the caller, exactly as
+/// it would be fed to generation). The reply is `choice_probs`: per choice, its
+/// log-probability under the full vocabulary and its probability renormalised over the
+/// choices. No token is sampled.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ChooseRequest {
+    pub prompt: String,
+    pub choices: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_key_id: Option<String>,
+}
+
 /// One embedding vector plus its position in the request batch.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct EmbeddingVector {
@@ -364,6 +378,7 @@ pub enum DaemonRequest {
     Generate(GenerateTextRequest),
     Embed(EmbedRequest),
     Rerank(RerankRequest),
+    Choose(ChooseRequest),
     Abort(RequestControl),
     ForceAnswer(RequestControl),
     Collect(CollectRequest),

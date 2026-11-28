@@ -188,6 +188,19 @@ pub fn rerank_yes_no(logits: &[f32], yes_token_id: usize, no_token_id: usize) ->
     ey / (ey + en)
 }
 
+/// Choice scoring at one position: each choice token's log-probability under the full
+/// vocabulary, and the probabilities renormalised over just the choices. Both from one
+/// log-sum-exp pass, so neither overflows on large logits.
+pub fn choice_logprobs(logits: &[f32], choice_ids: &[usize]) -> (Vec<f32>, Vec<f32>) {
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let log_z = max + logits.iter().map(|&l| (l - max).exp()).sum::<f32>().ln();
+    let logprobs: Vec<f32> = choice_ids.iter().map(|&i| logits[i] - log_z).collect();
+    let cmax = logprobs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let e: Vec<f32> = logprobs.iter().map(|&l| (l - cmax).exp()).collect();
+    let sum: f32 = e.iter().sum();
+    (logprobs, e.into_iter().map(|x| x / sum).collect())
+}
+
 /// Sort `(index, score)` pairs by descending score, stable on ties (lower index
 /// first) so equal-scoring documents keep input order.
 pub fn sort_desc(scored: &mut [(usize, f32)]) {
@@ -201,6 +214,23 @@ pub fn sort_desc(scored: &mut [(usize, f32)]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn choice_logprobs_full_vocab_and_renormalised() {
+        // vocab of 4, uniform over 4 → each logprob ln(1/4); choices {0,2} → 0.5 each.
+        let (lp, p) = choice_logprobs(&[1000.0, 1000.0, 1000.0, 1000.0], &[0, 2]);
+        assert!(
+            lp.iter().all(|&x| (x - 0.25f32.ln()).abs() < 1e-5),
+            "{lp:?}"
+        );
+        assert!(p.iter().all(|&x| (x - 0.5).abs() < 1e-6), "{p:?}");
+        // Renormalised over the choices, the off-choice mass does not leak in.
+        let (_, p) = choice_logprobs(&[0.0, 50.0, 2.0f32.ln(), 0.0], &[0, 2]);
+        assert!(
+            (p[0] - 1.0 / 3.0).abs() < 1e-6 && (p[1] - 2.0 / 3.0).abs() < 1e-6,
+            "{p:?}"
+        );
+    }
 
     #[test]
     fn truncate_renormalizes_to_unit_length() {

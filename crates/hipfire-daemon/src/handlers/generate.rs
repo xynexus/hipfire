@@ -9,20 +9,22 @@
 // root-level imports and arch aliases that the crate root sets up.
 use crate::*;
 
-pub(crate) fn embed(
+/// Switch to the model worker `msg` names, emitting the error and returning `false`
+/// when that cannot be done. The shared preamble of the single-shot model ops.
+fn activate_for(
     daemon_state: &mut DaemonState,
     msg: &serde_json::Value,
-    req: hipfire_daemon_protocol::EmbedRequest,
-) {
-    let id = msg.get("id").and_then(|v| v.as_str()).unwrap_or("");
-    let target_worker_id = message_worker_id(&msg);
+    id: &str,
+    op: &str,
+) -> bool {
+    let target_worker_id = message_worker_id(msg);
     if daemon_state.dummy_model.is_some() {
         emit_error_with_id(
             &mut daemon_state.out.sink,
             id,
-            "embed is not supported for the dummy model",
+            format!("{op} is not supported for the dummy model"),
         );
-        return;
+        return false;
     }
     match activate_model_worker(
         &target_worker_id,
@@ -31,14 +33,14 @@ pub(crate) fn embed(
         &mut daemon_state.gpu,
         &mut daemon_state.resident_models,
     ) {
-        Ok(true) => {}
+        Ok(true) => true,
         Ok(false) => {
             emit_error_with_id(
                 &mut daemon_state.out.sink,
                 id,
                 format!("unknown model worker {target_worker_id}"),
             );
-            return;
+            false
         }
         Err(e) => {
             emit_error_with_id(
@@ -46,8 +48,45 @@ pub(crate) fn embed(
                 id,
                 format!("worker switch failed: {e}"),
             );
-            return;
+            false
         }
+    }
+}
+
+/// Probabilities over single-token choices at the answer position (`choose`).
+pub(crate) fn choose(
+    daemon_state: &mut DaemonState,
+    msg: &serde_json::Value,
+    req: hipfire_daemon_protocol::ChooseRequest,
+) {
+    let id = msg.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    if !activate_for(daemon_state, msg, id, "choose") {
+        return;
+    }
+    let Some(m) = daemon_state.model.as_mut() else {
+        emit_error_with_id(&mut daemon_state.out.sink, id, "no model loaded");
+        return;
+    };
+    match choice_probs(&mut daemon_state.gpu, m, &req.prompt, &req.choices) {
+        Ok((logprobs, probs)) => daemon_state.out.emit(serde_json::json!({
+            "type": "choice_probs",
+            "id": id,
+            "choices": req.choices,
+            "logprobs": logprobs,
+            "probs": probs,
+        })),
+        Err(e) => emit_error_with_id(&mut daemon_state.out.sink, id, e),
+    }
+}
+
+pub(crate) fn embed(
+    daemon_state: &mut DaemonState,
+    msg: &serde_json::Value,
+    req: hipfire_daemon_protocol::EmbedRequest,
+) {
+    let id = msg.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    if !activate_for(daemon_state, msg, id, "embed") {
+        return;
     }
     let Some(m) = daemon_state.model.as_ref() else {
         emit_error_with_id(&mut daemon_state.out.sink, id, "no model loaded");
@@ -77,39 +116,8 @@ pub(crate) fn rerank(
     req: hipfire_daemon_protocol::RerankRequest,
 ) {
     let id = msg.get("id").and_then(|v| v.as_str()).unwrap_or("");
-    let target_worker_id = message_worker_id(&msg);
-    if daemon_state.dummy_model.is_some() {
-        emit_error_with_id(
-            &mut daemon_state.out.sink,
-            id,
-            "rerank is not supported for the dummy model",
-        );
+    if !activate_for(daemon_state, msg, id, "rerank") {
         return;
-    }
-    match activate_model_worker(
-        &target_worker_id,
-        &mut daemon_state.active_worker_id,
-        &mut daemon_state.model,
-        &mut daemon_state.gpu,
-        &mut daemon_state.resident_models,
-    ) {
-        Ok(true) => {}
-        Ok(false) => {
-            emit_error_with_id(
-                &mut daemon_state.out.sink,
-                id,
-                format!("unknown model worker {target_worker_id}"),
-            );
-            return;
-        }
-        Err(e) => {
-            emit_error_with_id(
-                &mut daemon_state.out.sink,
-                id,
-                format!("worker switch failed: {e}"),
-            );
-            return;
-        }
     }
     let Some(m) = daemon_state.model.as_ref() else {
         emit_error_with_id(&mut daemon_state.out.sink, id, "no model loaded");

@@ -280,6 +280,113 @@ fn qwen3_reranker_prompt(instruction: &str, query: &str, document: &str) -> Stri
     )
 }
 
+/// The loaded model as something that yields logits, whichever resident slot holds it.
+///
+/// Owned AR backends ride the blanket `SimpleAr` impl; loose-slot arches (qwen3.5,
+/// lfm2moe, deepseek4, minimax) go through their `*KldForward` adapter. KLD eval, the
+/// cross-encoder reranker and choice scoring all need the same answer, so they share
+/// this one probe instead of each checking the slots it happened to know about.
+pub(crate) fn logit_scorer(
+    m: &mut LoadedModel,
+) -> Option<Box<dyn hipfire_runtime::kld_eval::ChunkScoredForward + '_>> {
+    use hipfire_runtime::kld_eval::ChunkScoredForward;
+    // Probe order matches the resident slot layout; the labeled block keeps the
+    // lfm2moe `#[cfg]` arm clean.
+    'pick: {
+        if let Some(b) = m.zaya_backend.as_mut() {
+            break 'pick Some(Box::new(b as &mut dyn ChunkScoredForward));
+        }
+        if let Some(b) = m.gemma3_text.as_mut() {
+            break 'pick Some(Box::new(b as &mut dyn ChunkScoredForward));
+        }
+        if let Some(b) = m.gemma3_vl.as_mut() {
+            break 'pick Some(Box::new(b as &mut dyn ChunkScoredForward));
+        }
+        if let Some(loaded) = m.registered_backend.as_mut() {
+            if let Some(forward) = loaded.backend.kld_forward() {
+                break 'pick Some(Box::new(forward));
+            }
+        }
+        if let Some(b) = m.nemotron_backend.as_mut() {
+            break 'pick Some(Box::new(b as &mut dyn ChunkScoredForward));
+        }
+        if let Some(b) = m.llama_backend.as_mut() {
+            break 'pick Some(Box::new(b as &mut dyn ChunkScoredForward));
+        }
+        if let (Some(w), Some(c)) = (m.deepseek4_weights.as_ref(), m.deepseek4_config.as_ref()) {
+            break 'pick Some(Box::new(deepseek4::kld::DeepseekV4KldForward {
+                weights: w,
+                config: c,
+            }));
+        }
+        if let (Some(w), Some(c)) = (m.minimax_weights.as_ref(), m.minimax_config.as_ref()) {
+            break 'pick Some(Box::new(minimax::kld::MiniMaxKldForward {
+                weights: w,
+                config: c,
+            }));
+        }
+        #[cfg(feature = "arch-lfm2moe")]
+        if let (Some(w), Some(c)) = (m.lfm2moe_weights.as_ref(), m.lfm2moe_config.as_ref()) {
+            break 'pick Some(Box::new(lfm2moe::kld::Lfm2MoeKldForward {
+                weights: w,
+                config: c,
+            }));
+        }
+        if let (Some(w), Some(c)) = (m.q35_weights.as_ref(), m.q35_config.as_ref()) {
+            break 'pick Some(Box::new(qwen35::Qwen35KldForward {
+                weights: w,
+                config: c,
+            }));
+        }
+        None
+    }
+}
+
+/// Probability over a closed set of single-token answers at the position after `prompt`.
+///
+/// This is how a decision model answers a multiple-choice question: one prefill, then
+/// the full-vocabulary logits at the answer slot, read only at the choices' tokens. It
+/// returns each choice's log-probability under the FULL vocabulary (so a caller can see
+/// how much mass the model put outside the options) and the probabilities renormalised
+/// over the choices — the same numbers llama.cpp's `n_probs` + a letters-only grammar
+/// give, without sampling. `prompt` is already rendered (chat template applied); a
+/// choice must encode to exactly one token, since scoring multi-token answers needs
+/// the teacher-forced walk this deliberately avoids.
+fn choice_probs(
+    gpu: &mut hipfire_rdna::Gpu,
+    m: &mut LoadedModel,
+    prompt: &str,
+    choices: &[String],
+) -> Result<(Vec<f32>, Vec<f32>), String> {
+    if choices.is_empty() {
+        return Err("choose: no choices".to_string());
+    }
+    let tokenizer = m
+        .tokenizer
+        .as_ref()
+        .ok_or_else(|| "choose: loaded model has no tokenizer".to_string())?;
+    let ids = choices
+        .iter()
+        .map(|c| match tokenizer.encode(c).as_slice() {
+            [id] => Ok(*id as usize),
+            other => Err(format!(
+                "choose: choice {c:?} is {} tokens; each choice must be exactly one",
+                other.len()
+            )),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let tokens = tokenizer.encode(prompt);
+    if tokens.is_empty() {
+        return Err("choose: prompt tokenized to nothing".to_string());
+    }
+    let logits = logit_scorer(m)
+        .ok_or_else(|| "choose: loaded model has no logit-producing backend".to_string())?
+        .final_position_logits(gpu, &tokens)?;
+    Ok(hipfire_serving_core::pooling::choice_logprobs(
+        &logits, &ids,
+    ))
+}
+
 /// Yes/no-logit reranking through a causal-LM cross-encoder (Qwen3-Reranker).
 ///
 /// This is the `Score` half of the non-generative output heads planned in
@@ -307,35 +414,25 @@ fn causal_lm_yes_no_rerank(
     let tokenizer = m
         .tokenizer
         .as_ref()
-        .ok_or_else(|| "rerank: loaded model has no tokenizer".to_string())?
-        .clone();
-    // Two slots can hold a Qwen3/LLaMA model: the factory-assembled `registered_backend`
-    // and the older typed `llama_backend`. Which one is populated depends on the load
-    // path, not on the model, so both are accepted — checking only the first reports
-    // "no serving backend" for a model that is loaded and perfectly scorable.
-    let scorer: &mut dyn hipfire_runtime::kld_eval::ChunkScoredForward =
-        if let Some(b) = m.registered_backend.as_mut() {
-            b.backend
-                .kld_forward()
-                .ok_or_else(|| "rerank: this architecture cannot produce logits".to_string())?
-        } else if let Some(lb) = m.llama_backend.as_mut() {
-            // `LlamaBackend: SimpleAr`, so the blanket impl makes it scorable directly.
-            lb
-        } else {
-            return Err("rerank: loaded model has no logit-producing backend".to_string());
-        };
+        .ok_or_else(|| "rerank: loaded model has no tokenizer".to_string())?;
+    // Tokenize up front: the scorer borrows the whole model, tokenizer included.
+    let prompts: Vec<Vec<u32>> = documents
+        .iter()
+        .map(|d| tokenizer.encode(&qwen3_reranker_prompt(INSTRUCTION, query, d)))
+        .collect();
+    if prompts.iter().any(|t| t.is_empty()) {
+        return Err("rerank: prompt tokenized to nothing".to_string());
+    }
+    let mut scorer = logit_scorer(m)
+        .ok_or_else(|| "rerank: loaded model has no logit-producing backend".to_string())?;
 
     let mut out = Vec::with_capacity(documents.len());
-    for (index, document) in documents.iter().enumerate() {
-        let tokens = tokenizer.encode(&qwen3_reranker_prompt(INSTRUCTION, query, document));
-        if tokens.is_empty() {
-            return Err("rerank: prompt tokenized to nothing".to_string());
-        }
+    for (index, tokens) in prompts.iter().enumerate() {
         // One batched prefill, then the logits it leaves at the final position. The
         // earlier version drove `forward_chunk_scored`, whose teacher-forced walk costs a
         // decode step per prompt token — measured at ~1.9 s per pair on a 0.6B, against
         // the single forward this needs.
-        let logits = scorer.final_position_logits(gpu, &tokens)?;
+        let logits = scorer.final_position_logits(gpu, tokens)?;
         let relevance_score =
             hipfire_serving_core::pooling::rerank_yes_no(&logits, YES_TOKEN, NO_TOKEN);
         out.push(RerankResult {
@@ -2061,6 +2158,8 @@ pub fn main() {
             DaemonRequest::Embed(req) => handlers::generate::embed(&mut daemon_state, &msg, req),
 
             DaemonRequest::Rerank(req) => handlers::generate::rerank(&mut daemon_state, &msg, req),
+
+            DaemonRequest::Choose(req) => handlers::generate::choose(&mut daemon_state, &msg, req),
 
             DaemonRequest::GenerateBatchPrefill => {
                 handlers::batch::prefill(&mut daemon_state, &msg)
