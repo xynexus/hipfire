@@ -64,7 +64,8 @@ impl ExpertStack {
     pub fn dtype(&self) -> DType {
         match self {
             ExpertStack::Resident { dtype, .. } => *dtype,
-            ExpertStack::Paged(p) => p.dtype,
+            // Expert 0's, for diagnostics; per-expert calls use their own.
+            ExpertStack::Paged(p) => p.dtypes[0],
         }
     }
 
@@ -130,7 +131,7 @@ impl ExpertStack {
                     ExpertRole::Down => views.down_rel,
                 };
                 let len = views.buf.numel().saturating_sub(rel);
-                (views.buf.sub_offset(rel, len), p.dtype, p.rows, p.cols)
+                (views.buf.sub_offset(rel, len), p.dtypes[e], p.rows, p.cols)
             }
         };
         let mut buf = buf;
@@ -223,12 +224,12 @@ impl ExpertStack {
             let rest = views.buf.numel().saturating_sub(rel);
             let len = if own_len > 0 { own_len.min(rest) } else { rest };
             let mut buf = views.buf.sub_offset(rel, len);
-            if p.dtype == DType::F32 {
+            if p.dtypes[e] == DType::F32 {
                 buf.shape = vec![p.rows, p.cols];
             }
             WeightTensor {
                 buf,
-                gpu_dtype: p.dtype,
+                gpu_dtype: p.dtypes[e],
                 m: p.rows,
                 k: p.cols,
                 row_stride: 0,
@@ -277,7 +278,10 @@ pub struct PagedExperts {
     pub pager: ExpertPager,
     pub layer: u16,
     pub role: hipfire_runtime::weight_pager::ExpertRole,
-    pub dtype: DType,
+    /// Per EXPERT: a mixed-precision artifact may store hot experts at 8 bits and
+    /// the rest at 4 within one stack (heretic plan, H0). Each comes from that
+    /// expert's own module entry.
+    pub dtypes: Vec<DType>,
     pub rows: usize,
     pub cols: usize,
 }

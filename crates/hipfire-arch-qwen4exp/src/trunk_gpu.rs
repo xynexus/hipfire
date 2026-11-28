@@ -252,6 +252,28 @@ fn stack_experts(
             .filter(|p| p.has_expert_module(key))
             .and_then(|p| p.expert_module_role_desc(key, role));
         if let Some(d) = desc {
+            // Each expert's own dtype: a stack may mix precisions per expert.
+            // Every expert must have registered, with expert 0's shape.
+            let dtypes = {
+                let p = pg
+                    .lock()
+                    .map_err(|_| read_err(mp, "expert pager mutex poisoned".into()))?;
+                (0..n_exp)
+                    .map(|e| {
+                        let key = ExpertModuleKey {
+                            layer: layer as u16,
+                            expert: e as u16,
+                        };
+                        match p.expert_module_role_desc(key, role) {
+                            Some(de) if de.m == d.m && de.k == d.k => Ok(de.dtype),
+                            _ => Err(read_err(
+                                &format!("{mp}.experts.{e}.{which}"),
+                                "missing from the module table, or shaped unlike expert 0".into(),
+                            )),
+                        }
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+            };
             if d.m != rows || d.k != cols {
                 return Err(read_err(
                     &format!("{mp}.experts.*.{which}"),
@@ -266,7 +288,7 @@ fn stack_experts(
                     pager: std::sync::Arc::clone(pg),
                     layer: layer as u16,
                     role,
-                    dtype: d.dtype,
+                    dtypes,
                     rows,
                     cols,
                 },
