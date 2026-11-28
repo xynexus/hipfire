@@ -469,6 +469,19 @@ pub trait ServingBackend: Send {
         None
     }
 
+    /// The backend's own multi-session surface, when it owns its session
+    /// pages. The daemon's session ops try this before any per-arch registry,
+    /// so a family gets sessions by implementing the trait, not by adding an
+    /// `arch_id` arm to the daemon.
+    fn session_backend(&mut self) -> Option<&mut dyn SessionServingBackend> {
+        None
+    }
+
+    /// Read-only form of [`Self::session_backend`] (counts, descriptors).
+    fn session_backend_ref(&self) -> Option<&dyn SessionServingBackend> {
+        None
+    }
+
     /// Routed-expert pager counters, for per-request statistics; `None` when
     /// the model's experts are not paged.
     fn expert_pager_stats(&self) -> Option<crate::weight_pager::ModulePagerStats> {

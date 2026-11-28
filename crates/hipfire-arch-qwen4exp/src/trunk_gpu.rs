@@ -1150,6 +1150,59 @@ impl TrunkState {
         Ok(())
     }
 
+    /// Make this state a deep copy of `src` (a session fork). Both must have
+    /// been built by `with_kv` for the same config, `max_seq` and KV mode.
+    pub fn copy_from(&mut self, gpu: &mut Gpu, src: &TrunkState) -> HipResult<()> {
+        for (d, s) in self.gdn.iter().zip(&src.gdn) {
+            if let (Some(d), Some(s)) = (d, s) {
+                d.copy_from(gpu, s)?;
+            }
+        }
+        for (d, s) in self.qsa.iter_mut().zip(&src.qsa) {
+            if let (Some(d), Some(s)) = (d, s) {
+                d.copy_from(gpu, s)?;
+            }
+        }
+        for (d, s) in self.ple.iter().zip(&src.ple) {
+            if let (Some(d), Some(s)) = (d, s) {
+                d.copy_from(gpu, s)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `(sparse-attention KV + indexer keys, GDN + PLE recurrent)` device bytes.
+    pub fn resident_bytes(&self) -> (usize, usize) {
+        let kv = self.qsa.iter().flatten().map(|q| q.resident_bytes()).sum();
+        let gdn: usize = self
+            .gdn
+            .iter()
+            .flatten()
+            .map(|g| g.recurrent.buf.size() + g.conv.buf.size())
+            .sum();
+        let ple: usize = self
+            .ple
+            .iter()
+            .flatten()
+            .map(|p| p.conv_state.buf.size())
+            .sum();
+        (kv, gdn + ple)
+    }
+
+    /// A state with no layers: the parked slot while no session is active.
+    /// Forwarding through it is refused (`is_parked`), never indexed.
+    pub fn parked() -> Self {
+        Self {
+            gdn: Vec::new(),
+            qsa: Vec::new(),
+            ple: Vec::new(),
+        }
+    }
+
+    pub fn is_parked(&self) -> bool {
+        self.gdn.is_empty()
+    }
+
     pub fn free(self, gpu: &mut Gpu) {
         let Self { gdn, qsa, ple } = self;
         for g in gdn.into_iter().flatten() {

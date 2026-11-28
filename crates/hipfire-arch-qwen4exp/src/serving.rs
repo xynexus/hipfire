@@ -40,6 +40,7 @@ use crate::prefill_gpu::{prefill_chunk_into, BatchScratch};
 use crate::trunk_gpu::{decode_step_into, TensorReader, TrunkScratch, TrunkState, TrunkWeights};
 use hipfire_arch_api::ARCH_ID_QWEN4EXP;
 use hipfire_rdna::{Gpu, GpuTensor};
+use hipfire_runtime::arch::SessionServingBackend;
 use hipfire_runtime::arch::{
     run_simple_ar, ArchCaps, Architecture, FactoryLoadedBackend, GenerateCtx, ModelShapeProfile,
     OutputProtocol, PromptGenerationProfile, ServeOutcome, ServingBackend, ServingFactory,
@@ -47,6 +48,13 @@ use hipfire_runtime::arch::{
 };
 use hipfire_runtime::hfq::HfqFile;
 use hipfire_runtime::tokenizer::Tokenizer;
+use hipfire_state::{
+    validate_checkpoint_logical_position, validate_checkpoint_prefix_hash,
+    validate_checkpoint_source_resident, SequenceStateArenaBackend, SequenceStateCheckpointRequest,
+    SequenceStateForkRequest, SequenceStateHandle, SequenceStatePageDescriptor,
+    SequenceStatePageKind, SequenceStatePrefixHash,
+};
+use std::collections::HashMap;
 
 /// Above this, n-gram rows are STREAMED from the artifact instead of held.
 ///
@@ -111,6 +119,39 @@ pub struct Qwen4ExpBackend {
     mtp: Option<Box<MtpState>>,
     /// How every sparse-attention layer (and the MTP head's) stores K/V.
     kv_mode: QsaKvMode,
+    /// Every resident session. `state` / `history` / the scratch logits above are
+    /// the ACTIVE session's slot; the rest are parked here (batching plan, P1).
+    sessions: Sessions,
+}
+
+/// The session the single-session serving path runs in, and the one a slot falls
+/// back to when every other session is released. Never released itself.
+pub const DEFAULT_SESSION: &str = "__legacy_generate__";
+
+/// A session out of the slot: everything a later `activate` must restore.
+struct ParkedSession {
+    state: TrunkState,
+    history: Vec<u32>,
+    /// `[vocab]` — the slot's last-row logits when it was parked, so a request
+    /// that prefilled earlier can decode without re-running the forward.
+    logits: GpuTensor,
+    prefix_hash: Option<SequenceStatePrefixHash>,
+    epoch: u64,
+}
+
+#[derive(Default)]
+struct Sessions {
+    parked: HashMap<String, ParkedSession>,
+    /// The session in the slot, if any: `(id, prefix_hash, allocation epoch)`.
+    active: Option<(String, Option<SequenceStatePrefixHash>, u64)>,
+    next_epoch: u64,
+}
+
+impl Sessions {
+    fn epoch(&mut self) -> u64 {
+        self.next_epoch += 1;
+        self.next_epoch
+    }
 }
 
 /// Counters for MTP speculation. A `verify` is one 2-row trunk forward; each
@@ -391,6 +432,10 @@ impl Qwen4ExpBackend {
             max_seq,
             mtp: None,
             kv_mode,
+            sessions: Sessions {
+                active: Some((DEFAULT_SESSION.to_string(), None, 0)),
+                ..Sessions::default()
+            },
         })
     }
 
@@ -492,6 +537,7 @@ impl Qwen4ExpBackend {
             max_seq: _,
             mtp,
             kv_mode: _,
+            sessions: _,
         } = self;
         let resident;
         let streamed;
@@ -812,6 +858,7 @@ impl Qwen4ExpBackend {
         if tokens.is_empty() {
             return Err("qwen4_exp prefill: empty prompt".to_string());
         }
+        self.ensure_active(gpu)?;
         // Replay from scratch: the recurrent state is a function of the whole
         // prefix, so a prefill must start from a reset trunk, not from whatever
         // the previous request left behind.
@@ -851,6 +898,7 @@ impl SimpleAr for Qwen4ExpBackend {
     }
 
     fn decode_step(&mut self, gpu: &mut Gpu, token: u32, pos: usize) -> Result<(), String> {
+        self.ensure_active(gpu)?;
         // Speculate when a head is attached and the verify's second row fits.
         if self.mtp.is_some() && pos >= 1 && pos + 1 < self.max_seq {
             return self.spec_decode_step(gpu, token, pos);
@@ -933,6 +981,14 @@ impl ServingBackend for Qwen4ExpBackend {
         Some(unsafe { &mut *(self as *mut Self as *mut BatchedScorer) })
     }
 
+    fn session_backend(&mut self) -> Option<&mut dyn SessionServingBackend> {
+        Some(self)
+    }
+
+    fn session_backend_ref(&self) -> Option<&dyn SessionServingBackend> {
+        Some(self)
+    }
+
     fn reset_session(&mut self, gpu: &mut Gpu, _session_id: &str) -> Result<(), String> {
         self.history.clear();
         self.mtp_reset();
@@ -945,6 +1001,10 @@ impl ServingBackend for Qwen4ExpBackend {
         let m = *self;
         m.weights.free(gpu);
         m.state.free(gpu);
+        for (_, p) in m.sessions.parked {
+            p.state.free(gpu);
+            let _ = gpu.free_tensor(p.logits);
+        }
         m.scratch.free(gpu);
         if let Some(b) = m.batch {
             b.free(gpu);
@@ -1140,5 +1200,290 @@ mod tests {
         // A dotted-name model has no `--` boundary, so nothing is guessed.
         assert_eq!(mtp_sidecar(&dir.join("Flash-180B.oq4.hfq")), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+// ── Sessions (batching plan P1) ─────────────────────────────────────────────
+//
+// The slot (`state`, `history`, the scratch logits) holds the ACTIVE session;
+// every other resident session is a `ParkedSession`. Activating swaps buffers by
+// ownership — nothing is copied but the [vocab] logits row — so a swap costs
+// microseconds and each session keeps its own GPU allocation.
+//
+// `save_active_session` PARKS the active session and leaves the slot empty,
+// matching lfm2's semantics the daemon is written against (save, then fork or
+// release, then re-activate). A slot left empty is refilled with
+// `DEFAULT_SESSION` by the next prefill/decode rather than forwarded through.
+
+fn err<E: std::fmt::Debug>(what: &str) -> impl FnOnce(E) -> String + '_ {
+    move |e| format!("qwen4_exp {what}: {e:?}")
+}
+
+impl Qwen4ExpBackend {
+    fn new_state(&self, gpu: &mut Gpu) -> Result<TrunkState, String> {
+        TrunkState::with_kv(gpu, &self.cfg, self.max_seq, self.kv_mode).map_err(err("state"))
+    }
+
+    fn snapshot_logits(&self, gpu: &mut Gpu) -> Result<GpuTensor, String> {
+        let src = self.scratch.logits();
+        let t = gpu
+            .alloc_tensor(&[self.cfg.vocab], hipfire_rdna::DType::F32)
+            .map_err(err("logits snapshot"))?;
+        gpu.memcpy_dtod_auto(&t.buf, &src.buf, self.cfg.vocab * 4)
+            .map_err(err("logits snapshot"))?;
+        Ok(t)
+    }
+
+    /// Move the active session out of the slot into `parked`.
+    fn park_active(&mut self, gpu: &mut Gpu) -> Result<(), String> {
+        let Some((id, prefix_hash, epoch)) = self.sessions.active.take() else {
+            return Ok(());
+        };
+        let logits = self.snapshot_logits(gpu)?;
+        self.mtp_reset();
+        let parked = ParkedSession {
+            state: std::mem::replace(&mut self.state, TrunkState::parked()),
+            history: std::mem::take(&mut self.history),
+            logits,
+            prefix_hash,
+            epoch,
+        };
+        if let Some(old) = self.sessions.parked.insert(id, parked) {
+            old.state.free(gpu);
+            let _ = gpu.free_tensor(old.logits);
+        }
+        Ok(())
+    }
+
+    /// Fill an empty slot with `DEFAULT_SESSION` (the single-session path).
+    fn ensure_active(&mut self, gpu: &mut Gpu) -> Result<(), String> {
+        if self.sessions.active.is_none() {
+            self.activate_session(gpu, DEFAULT_SESSION)?;
+        }
+        Ok(())
+    }
+
+    fn free_parked(gpu: &mut Gpu, p: ParkedSession) {
+        p.state.free(gpu);
+        let _ = gpu.free_tensor(p.logits);
+    }
+
+    fn page_descriptors_for(
+        &self,
+        id: &str,
+        state: &TrunkState,
+        position: usize,
+        epoch: u64,
+        role: &str,
+    ) -> Vec<SequenceStatePageDescriptor> {
+        let (kv, recurrent) = state.resident_bytes();
+        let handle = SequenceStateHandle {
+            id: id.to_string(),
+            kind: "backend_owned_session".to_string(),
+            generation: epoch,
+        };
+        let page = |kind, label: &str, bytes| SequenceStatePageDescriptor {
+            session_id: id.to_string(),
+            handle: handle.clone(),
+            kind,
+            label: label.to_string(),
+            logical_position: position,
+            resident_bytes: bytes,
+            allocation_epoch: epoch,
+            owns_pages: true,
+            shape: vec![self.max_seq],
+            placement: format!("hip:arch{ARCH_ID_QWEN4EXP}:device0"),
+            role: role.to_string(),
+        };
+        vec![
+            page(SequenceStatePageKind::Kv, "qwen4_exp.qsa_kv", kv),
+            page(
+                SequenceStatePageKind::DeltaNet,
+                "qwen4_exp.gdn_ple",
+                recurrent,
+            ),
+            page(
+                SequenceStatePageKind::Logits,
+                "qwen4_exp.logits",
+                self.cfg.vocab * 4,
+            ),
+        ]
+    }
+}
+
+impl SessionServingBackend for Qwen4ExpBackend {
+    fn state_arena_backend(&self) -> SequenceStateArenaBackend {
+        SequenceStateArenaBackend::BackendOwned
+    }
+
+    fn state_page_descriptors(&self) -> Vec<SequenceStatePageDescriptor> {
+        let mut out = Vec::new();
+        if let Some((id, _, epoch)) = self.sessions.active.as_ref() {
+            out.extend(self.page_descriptors_for(
+                id,
+                &self.state,
+                self.history.len(),
+                *epoch,
+                "active",
+            ));
+        }
+        for (id, p) in &self.sessions.parked {
+            out.extend(self.page_descriptors_for(id, &p.state, p.history.len(), p.epoch, "parked"));
+        }
+        out
+    }
+
+    fn request_session_count(&self) -> usize {
+        self.sessions.parked.len() + usize::from(self.sessions.active.is_some())
+    }
+
+    fn active_logical_position(&self) -> Result<usize, String> {
+        match self.sessions.active {
+            Some(_) => Ok(self.history.len()),
+            None => Err("qwen4_exp: no active session".to_string()),
+        }
+    }
+
+    fn activate_session(&mut self, gpu: &mut Gpu, session_id: &str) -> Result<bool, String> {
+        if self
+            .sessions
+            .active
+            .as_ref()
+            .is_some_and(|a| a.0 == session_id)
+        {
+            return Ok(false);
+        }
+        self.park_active(gpu)?;
+        let (created, prefix_hash, epoch) = match self.sessions.parked.remove(session_id) {
+            Some(p) => {
+                self.state = p.state;
+                self.history = p.history;
+                let dst = self.scratch.logits();
+                gpu.memcpy_dtod_auto(&dst.buf, &p.logits.buf, self.cfg.vocab * 4)
+                    .map_err(err("logits restore"))?;
+                let _ = gpu.free_tensor(p.logits);
+                (false, p.prefix_hash, p.epoch)
+            }
+            None => {
+                self.state = self.new_state(gpu)?;
+                self.history.clear();
+                (true, None, self.sessions.epoch())
+            }
+        };
+        // The MTP head's prompt cache belongs to the parked sequence; verify is
+        // exact, so a cold head only costs acceptance until it refills.
+        self.mtp_reset();
+        self.sessions.active = Some((session_id.to_string(), prefix_hash, epoch));
+        Ok(created)
+    }
+
+    fn save_active_session(&mut self, gpu: &mut Gpu) -> Result<(), String> {
+        self.park_active(gpu)
+    }
+
+    fn reset_active_session(&mut self, gpu: &mut Gpu) -> Result<(), String> {
+        self.ensure_active(gpu)?;
+        self.history.clear();
+        self.mtp_reset();
+        if let Some(a) = self.sessions.active.as_mut() {
+            a.1 = None;
+        }
+        self.state.reset(gpu).map_err(err("reset"))
+    }
+
+    fn release_sessions(&mut self, gpu: &mut Gpu, session_ids: &[String]) -> Result<usize, String> {
+        let mut released = 0;
+        for id in session_ids {
+            if id == DEFAULT_SESSION {
+                continue;
+            }
+            if self.sessions.active.as_ref().is_some_and(|a| &a.0 == id) {
+                self.park_active(gpu)?;
+            }
+            if let Some(p) = self.sessions.parked.remove(id) {
+                Self::free_parked(gpu, p);
+                released += 1;
+            }
+        }
+        if self.sessions.active.is_none() && self.activate_session(gpu, DEFAULT_SESSION)? {
+            self.reset_active_session(gpu)?;
+        }
+        Ok(released)
+    }
+
+    fn fork_session_state(
+        &mut self,
+        gpu: &mut Gpu,
+        request: SequenceStateForkRequest<'_>,
+    ) -> Result<(), String> {
+        self.park_active(gpu)?;
+        let src_id = request.source_session_id;
+        validate_checkpoint_source_resident(src_id, self.sessions.parked.contains_key(src_id))?;
+        let src = &self.sessions.parked[src_id];
+        validate_checkpoint_prefix_hash(
+            src_id,
+            src.prefix_hash.as_ref(),
+            request.requested_prefix_hash,
+        )?;
+        if src_id == request.dest_session_id {
+            return Ok(());
+        }
+        let mut state = self.new_state(gpu)?;
+        let src = &self.sessions.parked[src_id];
+        state.copy_from(gpu, &src.state).map_err(err("fork"))?;
+        let logits = gpu
+            .alloc_tensor(&[self.cfg.vocab], hipfire_rdna::DType::F32)
+            .map_err(err("fork logits"))?;
+        gpu.memcpy_dtod_auto(&logits.buf, &src.logits.buf, self.cfg.vocab * 4)
+            .map_err(err("fork logits"))?;
+        let forked = ParkedSession {
+            state,
+            history: src.history.clone(),
+            logits,
+            prefix_hash: src.prefix_hash.clone(),
+            epoch: self.sessions.epoch(),
+        };
+        if let Some(old) = self
+            .sessions
+            .parked
+            .insert(request.dest_session_id.to_string(), forked)
+        {
+            Self::free_parked(gpu, old);
+        }
+        Ok(())
+    }
+
+    fn checkpoint_session_state(
+        &mut self,
+        gpu: &mut Gpu,
+        request: SequenceStateCheckpointRequest<'_>,
+    ) -> Result<(), String> {
+        if request.source_session_id == request.dest_session_id {
+            return Ok(());
+        }
+        self.park_active(gpu)?;
+        let src_id = request.source_session_id;
+        validate_checkpoint_source_resident(src_id, self.sessions.parked.contains_key(src_id))?;
+        let src = self
+            .sessions
+            .parked
+            .get_mut(src_id)
+            .expect("residency was validated");
+        validate_checkpoint_logical_position(
+            src_id,
+            request.expected_logical_position,
+            src.history.len(),
+        )?;
+        if let Some(h) = request.checkpoint_prefix_hash {
+            src.prefix_hash = Some(h.clone());
+        }
+        self.fork_session_state(
+            gpu,
+            SequenceStateForkRequest {
+                source_session_id: src_id,
+                dest_session_id: request.dest_session_id,
+                requested_prefix_hash: request.requested_prefix_hash,
+            },
+        )
     }
 }

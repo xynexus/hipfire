@@ -269,3 +269,34 @@ valuable on its own (single-stream memory) whether or not batching lands.
   `gdn.rs`, prefill in `prefill_gpu.rs`) dispatch to the f16 kernel by dtype,
   and MTP rollback must refuse (the per-token snapshot kernel is f32-only).
   `examples/greedy_qwen4exp` is the decode-cadence A/B tool.
+
+- 2026-11-28 **P1 core: backend-owned sessions.** `Qwen4ExpBackend` keeps a
+  session map. The slot (`state`, `history`, scratch logits) is the active
+  session; every other session is parked with its own `TrunkState`, history,
+  a `[vocab]` logits snapshot, prefix hash and allocation epoch.
+  - **Activate** swaps by ownership (only the logits row is copied).
+  - **Fork** deep-copies every persistent buffer (GDN recurrence and conv,
+    QSA KV and indexer keys, PLE ring).
+  - **Save** PARKS, matching the lfm2 semantics the daemon is written against.
+    An empty slot is refilled with `DEFAULT_SESSION` by the next prefill or
+    decode.
+  - The backend implements `SessionServingBackend` and is reached through the
+    new `ServingBackend::session_backend()` hook. `LoadedModel`'s session ops,
+    the `sequence_state_arena_*` wrappers and the arena-backend/operations
+    choice all ask that hook FIRST, so arch 26 adds no `arch_id` arm.
+  - Gated in `serve_fixture` (run by `qwen4exp-gate.sh`), all bit-exact: a
+    swap restores a session, a second session's prefill doesn't disturb the
+    first, a fork and its source agree after the same step, and release frees.
+
+  **Not yet reachable from a request.** Production plain generate sends no
+  `session_id`, and the daemon rejects one for arch 26
+  (`supports_generate_session`, handlers/generate.rs:298). Today every
+  Flash-Next request re-prefills the whole conversation; prefix reuse arrives
+  with P2 (the batch prefill path plus the server's prefix cache). Also P2:
+  - a continuing prefill (append from the session's position, not reset);
+  - over-limit FIFO eviction through `eviction_victims`, along with its caller;
+  - the reset handler releasing every session.
+
+  Gotcha: a pool buffer can be larger than its tensor, and two tensors of one
+  shape can get different capacities, so a copy between them uses
+  `min(dst, src)` capacity. Copying `src.buf.size()` overran the destination.

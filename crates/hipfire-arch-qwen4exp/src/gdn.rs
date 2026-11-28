@@ -247,6 +247,16 @@ impl GdnWeights {
 }
 
 impl GdnState {
+    /// Make this state a copy of `src` (a session fork).
+    pub fn copy_from(&self, gpu: &mut Gpu, src: &GdnState) -> hipfire_rdna::HipResult<()> {
+        for (d, s) in [(&self.recurrent, &src.recurrent), (&self.conv, &src.conv)] {
+            // Pool buffers can be larger than their tensor, and differ between
+            // two tensors of one shape; both hold the content, so copy the min.
+            gpu.memcpy_dtod_auto(&d.buf, &s.buf, d.buf.size().min(s.buf.size()))?;
+        }
+        Ok(())
+    }
+
     /// Zero the recurrent state and the conv ring. A new sequence must not
     /// inherit the previous one's history — this is the whole state a GDN layer
     /// carries between tokens.
