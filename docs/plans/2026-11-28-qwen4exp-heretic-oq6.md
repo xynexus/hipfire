@@ -42,22 +42,52 @@ measures badly.
 
 ## Phases
 
-### H0: mixed Oq4/Oq8 routed experts
-`hipfire-quantize --mix-target-bpw 6 --mix-floor oq4` already exists: a greedy
-best-gain-per-bit promotion to Oq8 with imatrix-weighted sensitivity. Today it
-is wired only for LFM2 dense linears (`is_lfm2_dense_linear_shape`). Extend
-its candidates to Flash-Next's routed-expert STACKS:
-- one candidate per (layer, gate_up | down);
-- 96 groups of 512 experts each;
-- sensitivity is the expert-calibration imatrix, weighted by each expert's
-  routing frequency (moe_trace data exists on halo).
+### H0: mixed Oq4/Oq8 routed experts, chosen PER EXPERT
+Routing is skewed. Across 23 served requests (3,369 positions, `moe_trace`):
 
-Granularity is per stack because the stack's dtype is uniform. Per-expert
-mixing, with hot experts at 8 bits, is the follow-up; it needs a per-expert
-dtype in `ExpertStack` and in the prefill expert grouping.
+| share of experts | share of routed traffic |
+|---|---|
+| top 5% | 30% |
+| top 10% | 47% |
+| top 20% | 67% |
+| top 30% | 80% |
+| top 50% | 94% |
 
-Everything else stays as today: the dense trunk Oq8, the embed and head
-unchanged, text only.
+About 71 of each layer's 512 experts were never routed. So 8 bits should go
+to the hot EXPERTS, not to whole stacks. The original per-stack plan was
+replaced the same day (operator decision).
+
+- **Planner** (`--mix-target-bpw 6 --mix-calib <calib.hfq>`): one candidate per
+  routed expert projection. Its gain is freq_e · err_e, with
+  err_e ≈ c_stack · Σ imatrix_e (c_stack is measured on 16 frequency-drawn
+  experts of the stack). It is filled greedily by gain per bit. On the
+  fixture: 5.979 bpw, covering 81.5% of the estimated 4-bit error, vs 5.73
+  bpw per-stack.
+- **Runtime:** `PagedExperts` carries a dtype PER EXPERT, read from each
+  expert's own module entry, so decode and batched prefill (both per-expert
+  calls) take mixed stacks. Resident (unpaged) stacks still require one
+  dtype, otherwise the whole projection falls back to f32; the 180B artifact
+  is always paged.
+
+**Hotness is request-dependent:** a top-20% set chosen on the first half of
+the requests carried only 45% of the second half's traffic (67% in-sample;
+the sample is small, ~66 routed tokens per expert). The 131K-token
+calibration counts are the static ranking.
+
+### H0b (follow-up): DYNAMIC precision in the pager
+Store both forms (the 4-bit artifact plus an 8-bit-experts sidecar, ~121 GB)
+and let the pager decide per expert at runtime:
+- decayed usage counters;
+- promote hot experts to 8-bit and demote cooling ones within a byte budget;
+- evict never-used experts;
+- shrink the budget as session KV grows.
+
+The runtime half (a per-expert dtype) is already done for H0. Costs:
+- outputs depend on cache state, i.e. on other requests' traffic, so evals
+  and H3's trials need a pinned mode (all-4 / all-8 / frozen snapshot);
+- promotions spend NVMe bandwidth while decode is page-in bound, so they
+  must be background and rate-limited;
+- the heretic model needs BOTH forms baked (two quantize runs, ~290 GB).
 
 Seams, code-verified 2026-11-28 (`hipfire-quantize/src/cli.rs`):
 - Experts are STACKED in the source (`...mlp.experts.gate_up_proj [E,2mi,h]`,
