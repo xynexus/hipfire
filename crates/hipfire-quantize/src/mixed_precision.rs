@@ -291,6 +291,64 @@ pub fn oq4_sensitivity(
         .sum()
 }
 
+/// imatrix-weighted symmetric 4-bit RTN error of a `[m, k]` weight at group
+/// `g` along K: `Σ_c imatrix[c] · Σ_rows (w − Q4(w))²`.
+///
+/// A RANKING proxy for expert stacks, not the Opus codec's error: it ignores the
+/// FWHT rotation and the compact form's outliers. It is computed the same way
+/// for every candidate (each at its own group: 256 for `gate_up`, 128 for the
+/// K=640 `down`), and ranking is all `assign_tiers` needs from it.
+pub fn rtn4_sensitivity(w: &[f32], m: usize, k: usize, g: usize, imatrix: &[f32]) -> f64 {
+    debug_assert_eq!(w.len(), m * k);
+    let mut per_col = vec![0.0f64; k];
+    for row in w.chunks_exact(k) {
+        for (gi, grp) in row.chunks(g).enumerate() {
+            let amax = grp.iter().fold(0.0f32, |a, x| a.max(x.abs()));
+            if amax == 0.0 {
+                continue;
+            }
+            let scale = amax / 7.0;
+            for (j, &x) in grp.iter().enumerate() {
+                let q = (x / scale).round().clamp(-8.0, 7.0) * scale;
+                let d = (x - q) as f64;
+                per_col[gi * g + j] += d * d;
+            }
+        }
+    }
+    per_col
+        .iter()
+        .enumerate()
+        .map(|(c, e)| e * imatrix.get(c).copied().unwrap_or(1.0) as f64)
+        .sum()
+}
+
+/// `n` expert indices drawn with probability ∝ `freq` (with replacement, from a
+/// fixed-seed LCG so a plan is reproducible). Paired with
+/// `Σ freq · mean(err of the draws)`, this estimates a stack's expected error
+/// per token, `Σ_e freq_e · err_e`, without reading every expert.
+pub fn freq_weighted_sample(freq: &[f64], n: usize, seed: u64) -> Vec<usize> {
+    let total: f64 = freq.iter().sum();
+    if total <= 0.0 || freq.is_empty() {
+        return Vec::new();
+    }
+    let mut state = seed | 1;
+    (0..n)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let mut r = (state >> 11) as f64 / (1u64 << 53) as f64 * total;
+            for (i, &f) in freq.iter().enumerate() {
+                if r < f {
+                    return i;
+                }
+                r -= f;
+            }
+            freq.len() - 1
+        })
+        .collect()
+}
+
 /// A dense-linear tensor with its output error at oq2 and oq4 (oq8 error is
 /// taken as ≈0, near-lossless). The two errors define the quality gained by
 /// each upgrade step.
@@ -435,6 +493,30 @@ pub fn assign_tiers(candidates: &[TierCandidate], target_bpw: f64, floor: Tier) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rtn4_sensitivity_is_zero_on_the_grid_and_weighted_by_imatrix() {
+        // Values exactly representable (multiples of amax/7) quantize losslessly.
+        // amax 7 makes the grid step exactly 1, so integers are on it.
+        let w = [-7.0f32, -3.0, 0.0, 1.0, 2.0, 5.0, 7.0, -1.0];
+        assert_eq!(rtn4_sensitivity(&w, 1, 8, 8, &[1.0; 8]), 0.0);
+        let w = [0.3f32, 7.0, 0.0, 0.0];
+        let e1 = rtn4_sensitivity(&w, 1, 4, 4, &[1.0; 4]);
+        let e2 = rtn4_sensitivity(&w, 1, 4, 4, &[2.0; 4]);
+        assert!(e1 > 0.0 && (e2 - 2.0 * e1).abs() < 1e-12);
+    }
+
+    #[test]
+    fn freq_weighted_sample_follows_frequency() {
+        let s = freq_weighted_sample(&[0.0, 9.0, 1.0], 1000, 7);
+        assert!(!s.contains(&0), "a never-routed expert is never drawn");
+        let ones = s.iter().filter(|&&i| i == 1).count();
+        assert!(
+            (850..950).contains(&ones),
+            "drew expert 1 {ones} / 1000 times"
+        );
+        assert!(freq_weighted_sample(&[0.0, 0.0], 4, 1).is_empty());
+    }
 
     fn cand(name: &str, numel: usize, sensitivity: f64) -> TensorCandidate {
         TensorCandidate {
