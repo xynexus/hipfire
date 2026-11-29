@@ -31,6 +31,14 @@ pub const OQ4_ARCH_PACKED_QT: u8 = QuantType::Oq4G256ArchPacked.code();
 
 /// Byte length of the OQ4 arch combined device layout for an `[m, k]` matrix:
 /// `[split nibbles m*(k/2)] [split f32 scales m*ng] [interleaved m*ng*132]`.
+/// Bytes of the SPLIT prefix of the arch combined layout: `[nibbles m*(k/2)]`
+/// `[f32 scales m*ng]`. Everything `weight_gemv` / `weight_gemm` read for an
+/// Oq4G256 tensor lives here; the interleaved tail after it is read only by the
+/// `hipfire-dispatch` fused-decode pipeline (`pipeline/steps.rs`).
+pub fn oq4_arch_split_len(m: usize, k: usize) -> usize {
+    m * (k / 2) + m * (k / 256) * 4
+}
+
 pub fn oq4_arch_combined_len(m: usize, k: usize) -> usize {
     let ng = k / 256;
     m * (k / 2) + m * ng * 4 + m * ng * (4 + 128)

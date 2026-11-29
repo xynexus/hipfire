@@ -56,6 +56,28 @@ use hipfire_runtime::tokenizer::Tokenizer;
 /// produce identical rows.
 const NGRAM_HOST_BUDGET_BYTES: u64 = 8 << 30;
 
+const GIB: f64 = (1u64 << 30) as f64;
+
+/// Memory the expert cache leaves for the rest of a load: the dense trunk
+/// (~10 GB at oq4), KV and scratch at max_seq, and the host page cache the
+/// on-drive n-gram reads go through.
+const EXPERT_CACHE_RESERVE_BYTES: u64 = 24 << 30;
+
+/// Expert-cache budget: the whole module table when it fits in `free` minus
+/// [`EXPERT_CACHE_RESERVE_BYTES`], else as much of it as does, never below the
+/// pager's 8 GiB LRU default. An LRU that holds the table never evicts.
+///
+/// The old fixed 8 GiB assumed "~160 GB of experts on a 124 GB box". At oq4
+/// the table is 58 GiB, and with the fragment allocator off it costs about
+/// that — so the default held ~14% of the experts and missed ~25% of accesses
+/// forever, where holding all of them decays to ~2% (pager profile, 2026-09).
+fn fit_expert_budget(need: u64, free: u64) -> u64 {
+    let floor = hipfire_runtime::weight_pager::ResidencyPolicy::DEFAULT_EXPERT_LRU_BYTES;
+    free.saturating_sub(EXPERT_CACHE_RESERVE_BYTES)
+        .min(need)
+        .max(floor)
+}
+
 /// How this backend gets n-gram embedding rows.
 ///
 /// The choice is made by SIZE, not by configuration: a fixture's table is a few
@@ -250,7 +272,10 @@ impl Qwen4ExpBackend {
     /// `moe_forward` calls `weight_gemv` once per routed expert with a
     /// `WeightTensor`, so it needs each expert in the layout that dispatch reads
     /// — not the block-interleaved form the indexed kernels want.
-    fn build_expert_pager(hfq: &HfqFile) -> Result<Option<crate::moe_gpu::ExpertPager>, String> {
+    fn build_expert_pager(
+        gpu: &Gpu,
+        hfq: &HfqFile,
+    ) -> Result<Option<crate::moe_gpu::ExpertPager>, String> {
         use hipfire_runtime::weight_pager::{
             ExpertResidentLayout, PagerConfig, ResidencyPolicy, WeightPager,
         };
@@ -269,15 +294,30 @@ impl Qwen4ExpBackend {
         ) {
             return Ok(None);
         }
-        // LRU eviction by default: the routed experts outsize host memory, so
-        // pinning on first touch OOMs mid-conversation. The env var is a debug
-        // override of the budget.
-        let residency = ResidencyPolicy::expert_lru(
+        // The env var is a debug override of the budget; otherwise hold every
+        // routed expert when they fit (`fit_expert_budget`).
+        let residency = ResidencyPolicy::expert_lru(Some(
             std::env::var("HIPFIRE_QWEN4EXP_EXPERT_CACHE_BYTES")
                 .ok()
                 .and_then(|v| v.parse::<u64>().ok())
-                .filter(|b| *b > 0),
-        );
+                .filter(|b| *b > 0)
+                .unwrap_or_else(|| {
+                    let need = hipfire_runtime::weight_pager::module_table_resident_bytes(
+                        hfq,
+                        ExpertResidentLayout::PerExpertNative,
+                    );
+                    let free = hipfire_rdna::pool::admissible_free(&gpu.hip, gpu.integrated)
+                        .map_or(0, |f| f as u64);
+                    let b = fit_expert_budget(need, free);
+                    eprintln!(
+                        "qwen4_exp: expert cache {:.1} GiB (table {:.1} GiB, admissible {:.1} GiB)",
+                        b as f64 / GIB,
+                        need as f64 / GIB,
+                        free as f64 / GIB
+                    );
+                    b
+                }),
+        ));
         let mut pager = WeightPager::with_env_transport(
             hfq.path(),
             PagerConfig {
@@ -333,7 +373,7 @@ impl Qwen4ExpBackend {
         // of this trunk, so an artifact that carries the table was repacked in
         // order to be paged, and one that does not cannot be. There is nothing
         // for a flag to choose between.
-        let pager = Self::build_expert_pager(hfq)?;
+        let pager = Self::build_expert_pager(gpu, hfq)?;
         let weights = {
             let reader = HfqTensorReader { hfq };
             TrunkWeights::upload_paged(gpu, &cfg, &reader, pager.as_ref())
@@ -1118,6 +1158,17 @@ hipfire_runtime::register_serving_factory!(QWEN4EXP_SERVING_FACTORY);
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn expert_budget_holds_the_table_when_it_fits_else_what_fits() {
+        const G: u64 = 1 << 30;
+        // oq4 on halo: 58 GiB table, ~105 GiB admissible -> all of it.
+        assert_eq!(super::fit_expert_budget(58 * G, 105 * G), 58 * G);
+        // A table bigger than free-minus-reserve gets what fits.
+        assert_eq!(super::fit_expert_budget(95 * G, 105 * G), 81 * G);
+        // Never below the 8 GiB LRU default, even with nothing reported free.
+        assert_eq!(super::fit_expert_budget(58 * G, 0), 8 * G);
+    }
+
     use super::mtp_sidecar;
 
     #[test]
