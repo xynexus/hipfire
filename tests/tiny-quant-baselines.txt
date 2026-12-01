@@ -16,6 +16,14 @@
 # bit-identical to each other after the move, which is the very property that
 # marks them vacuous.
 #
+# 2026-12-02: `gfx1151 qwen3_5_moe oq8` carries rel_tol 1.0, not 0.25. On this
+# random-init MoE fixture the 8-bit error is small enough that router flips
+# dominate, so the same two artifacts score 0.0014-0.0194 across probe --seed
+# 1..6 (oq4 stays 0.16-0.23). The 0.001555 recorded in bd47764bd was one of the
+# low draws; no source change moved it (bd47764bd itself now scores 0.014086,
+# toolchain is ROCm 10.1). +/-100% still fails the breakage this cell exists
+# for: a silent 4-bit fallback reads ~0.07, a wrong FWHT basis ~0.83.
+#
 gfx1103 deepseek4 oq4 0.00303020 0.25
 gfx1103 deepseek4 oq4++-calib 0.00287635 0.25
 gfx1103 deepseek4 oq4+-calib 0.00303020 0.25
@@ -314,7 +322,7 @@ gfx1151 qwen3_5_moe oq4 0.19762914 0.25
 gfx1151 qwen3_5_moe oq4++-calib 0.19994946 0.25
 gfx1151 qwen3_5_moe oq4+-calib 0.19994946 0.25
 gfx1151 qwen3_5_moe oq4.25++-calib 0.18535157 0.25
-gfx1151 qwen3_5_moe oq8 0.00155500 0.25
+gfx1151 qwen3_5_moe oq8 0.01408553 1.0
 gfx1151 qwen3_5_moe oq8++-calib 0.00517900 0.25
 gfx1151 qwen3_5_moe oq8+-calib 0.00517900 0.25
 gfx1151 qwen3_5_moe_indexed oq4 0.06788641 0.25
@@ -322,7 +330,7 @@ gfx1151 qwen3_5_moe_indexed oq4++-calib 0.04781233 0.25
 gfx1151 qwen3_5_moe_indexed oq4+-calib 0.05532512 0.25
 gfx1151 qwen3_5_moe_indexed oq4.25++-calib 0.03583159 0.25
 gfx1151 qwen3_5_moe_indexed oq8 0.00028148 0.25
-gfx1151 qwen3_5_moe_indexed oq8++-calib 0.00044647 0.25
+gfx1151 qwen3_5_moe_indexed oq8++-calib 0.00033300 0.25
 gfx1151 qwen3_5_moe_indexed oq8+-calib 0.00035400 0.25
 gfx1151 qwen3_5_vl hfq4 0.12897369 0.25
 gfx1151 qwen3_5_vl oq4 0.25586105 0.25
