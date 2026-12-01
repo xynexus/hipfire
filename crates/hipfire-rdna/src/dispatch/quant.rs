@@ -835,6 +835,42 @@ impl Gpu {
             // already have the waves and lose with it (27B gate/up 17408x5120
             // B=4 95 -> 74), as does every 8-column shape but wo's.
             let r1 = (batch_size <= 4 && m <= 8192) || (batch_size <= 8 && m <= 2048);
+            // SPLIT-K (`oqcmw_body_split`): short-and-wide matrices at 8 columns
+            // (the 27B's out-projections, M=5120, K=6144/4096) give each 3-row wave
+            // only 4-6 rounds and the GPU ~1700 waves; two K-slices per row-set
+            // lift them 72 -> 81% / 47 -> 67% of 233 GB/s. Taller or longer-K
+            // shapes already have the work and lose to the extra LDS tiles.
+            let split: u32 =
+                if !r1 && batch_size == 8 && m <= 5120 && k <= 8192 && (k / 256) % 4 == 0 {
+                    2
+                } else {
+                    1
+                };
+            if split > 1 {
+                let entry = format!("gemv_oq_compact_multicol_w{batch_size}_s{split}");
+                self.ensure_kernel(
+                    "gemv_oq_compact_multicol_wide",
+                    kernels::GEMV_OQ_COMPACT_MULTICOL_WIDE_SRC,
+                    &entry,
+                )?;
+                let (wp, xp, xsp, yp) = (
+                    w_blocks.buf.as_ptr(),
+                    x_i8.buf.as_ptr(),
+                    x_scales.buf.as_ptr(),
+                    y_f32.buf.as_ptr(),
+                );
+                let (mi, ki, bi, bs) = (m as i32, k as i32, batch_size as i32, block_stride as i32);
+                // Mirrors `oqcmw_body_split`: 8/S row-sets of RW=3 rows per workgroup.
+                let rows_per_wg = (8 / split) * 3;
+                let grid = ((m as u32).div_ceil(rows_per_wg)).clamp(1, 2048);
+                return self.launch_kernargs(
+                    &entry,
+                    [grid, 1, 1],
+                    [256, 1, 1],
+                    0,
+                    &kernargs![ptr wp, ptr xp, ptr xsp, ptr yp, i32 mi, i32 ki, i32 bi, i32 bs],
+                );
+            }
             let r1_entry;
             let entry: &str = if r1 {
                 r1_entry = format!("gemv_oq_compact_multicol_w{batch_size}_r1");

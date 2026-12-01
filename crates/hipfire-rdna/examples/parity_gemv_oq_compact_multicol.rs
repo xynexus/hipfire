@@ -66,6 +66,13 @@ fn main() {
         (2048, 4096, 8, 3),
         // Wide, three rows per wave, pipelined (B <= 4 past M = 8192).
         (8200, 2048, 3, 3),
+        // Wide SPLIT-K (B = 8, 2048 < M <= 5120, K <= 8192): even slices, uneven
+        // slices (K=5120 is 5 rounds), M not a multiple of the 12-row workgroup,
+        // and an overlay past 8 entries (the per-lane second pass).
+        (5120, 6144, 8, 3),
+        (3000, 5120, 8, 3),
+        (5000, 4096, 8, 3),
+        (5120, 4096, 8, 11),
     ] {
         let ng = k / GROUP;
         let stride = 2 + GROUP / 2 + 2 * n_out;

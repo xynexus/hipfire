@@ -64,7 +64,25 @@ fn main() {
             })
             .collect();
     }
-    let a3b_on = std::env::var("BENCH_A3B").as_deref() == Ok("1")
+    // BENCH_VERIFY=1: the shapes a Qwen3.8-27B DFlash verify actually runs, at
+    // B=8 and 16 (out-proj K=6144 / 4096, down K=17408, gate/up, DN qkv/z).
+    if std::env::var("BENCH_VERIFY").as_deref() == Ok("1") {
+        a3b = [8usize, 16]
+            .iter()
+            .flat_map(|&b| {
+                [
+                    ("v out K6144", 5120usize, 6144usize, b),
+                    ("v out K4096", 5120, 4096, b),
+                    ("v down", 5120, 17408, b),
+                    ("v gate/up", 17408, 5120, b),
+                    ("v dn qkv", 10240, 5120, b),
+                    ("v dn z", 6144, 5120, b),
+                ]
+            })
+            .collect();
+    }
+    let a3b_on = std::env::var("BENCH_VERIFY").as_deref() == Ok("1")
+        || std::env::var("BENCH_A3B").as_deref() == Ok("1")
         || std::env::var("BENCH_27B").as_deref() == Ok("1");
     for &(name, m, k, b) in if a3b_on {
         &a3b[..]

@@ -271,6 +271,195 @@ static __device__ __forceinline__ void oqcmw_body(
     }
 }
 
+// SPLIT-K. For short-and-wide matrices (M = 5120: the out-projections and down at
+// K = 4096..17408) a 3-row wave gives the GPU ~1700 waves, each walking a long
+// serial chain of groups: the call is bound by how few waves are waiting on
+// memory, the same limit `gemv_oq_compact_grouped_v3_splitk` lifts for decode.
+// Here the S waves of a row-set each take a contiguous ng/S slice of the
+// groups; the workgroup stages S activation tiles per round (one per slice) so
+// the LDS sharing of the unsplit body survives; the slices are summed low-to-high
+// through LDS at the end. Inner arithmetic is the unsplit body's; only the group
+// association differs (as decode's split-K). Slices are whole 4-group rounds,
+// ceil(rounds / S) each, so the last slice may be one round short (it idles
+// through that round's barriers): ng % 4 == 0 is the only shape constraint.
+template <int BC, int RW, int S>
+static __device__ __forceinline__ void oqcmw_body_split(
+    const uint8_t* __restrict__ W,
+    const int8_t*  __restrict__ Xq,
+    const float*   __restrict__ Xs,
+    float*         __restrict__ Y,
+    int M, int K, int block_stride
+) {
+    constexpr int WPB = 8;               // waves per workgroup (256 threads)
+    constexpr int SETS = WPB / S;        // row-sets per workgroup
+    constexpr int TILE = 4 * BC * 256;   // one slice's staged activations
+    constexpr int XCH = (TILE * S + 256 * 16 - 1) / (256 * 16);
+    const int lane = threadIdx.x & 31;
+    const int wig  = threadIdx.x >> 5;
+    const int set  = wig / S;
+    const int sl   = wig % S;
+    const int ng   = K / 256;
+    const int rounds = ng >> 2;          // 4 groups per round
+    const int rps  = (rounds + S - 1) / S;  // rounds per slice (last may be short)
+    const int n_ov = (block_stride - 130) >> 1;
+    const int side_stride = block_stride - 128;
+    const long long side_base = (long long)M * ng * 128LL;
+    const int gir = lane >> 3;
+    const int lig = lane & 7;
+    const int elt = lig * 32;
+
+    __shared__ int8_t lds_x[S * TILE];
+    __shared__ float part[WPB][RW * BC];
+
+    const int rows_per_wg = SETS * RW;
+    const int total_wg = (M + rows_per_wg - 1) / rows_per_wg;
+    const int trips = (total_wg + gridDim.x - 1) / gridDim.x;
+
+    for (int t = 0; t < trips; ++t) {
+        const int row0 = (blockIdx.x + t * gridDim.x) * rows_per_wg + set * RW;
+        const bool row_active = row0 < M;
+        const uint8_t* n_row[RW];
+        const uint8_t* s_row[RW];
+        #pragma unroll
+        for (int r = 0; r < RW; ++r) {
+            const int row = (row_active && row0 + r < M) ? (row0 + r) : (M - 1);
+            n_row[r] = W + (long long)row * ng * 128LL;
+            s_row[r] = W + side_base + (long long)row * ng * (long long)side_stride;
+        }
+        float facc[RW][BC];
+        #pragma unroll
+        for (int r = 0; r < RW; ++r)
+            #pragma unroll
+            for (int b = 0; b < BC; ++b) facc[r][b] = 0.0f;
+
+        for (int rr = 0; rr < rps; ++rr) {
+            // Activation tiles for all S slices, staged cooperatively.
+            oqcmw_v4u xt[XCH];
+            #pragma unroll
+            for (int c = 0; c < XCH; ++c) {
+                const int off = (threadIdx.x + c * 256) * 16;
+                if (off < S * TILE) {
+                    const int ts = off / TILE;
+                    const int rem0 = off - ts * TILE;
+                    const int gl = rem0 / (BC * 256);
+                    const int rem = rem0 - gl * (BC * 256);
+                    const int b = rem >> 8;
+                    const int byte = rem & 255;
+                    const int tr = ts * rps + rr;
+                    const int gsrc = (tr < rounds ? tr : 0) * 4 + gl;
+                    xt[c] = *reinterpret_cast<const oqcmw_v4u*>(
+                        Xq + (long long)b * K + (long long)gsrc * 256 + byte);
+                }
+            }
+            const int my_round = sl * rps + rr;
+            const bool live = my_round < rounds;   // wave-uniform
+            const int gi = (live ? my_round : 0) * 4 + gir;
+            uint32_t wv[RW][4];
+            float sw[RW];
+            const uint8_t* table[RW];
+            int oidx[RW], oval[RW];
+            #pragma unroll
+            for (int r = 0; r < RW; ++r)
+                __builtin_memcpy(wv[r], n_row[r] + (long long)gi * 128 + lig * 16, 16);
+            const bool has_ov = lig < n_ov;
+            #pragma unroll
+            for (int r = 0; r < RW; ++r) {
+                const uint8_t* sb = s_row[r] + (long long)gi * side_stride;
+                table[r] = sb + 2;
+                sw[r] = (float)(*(const _Float16*)sb);
+                const int oe = has_ov ? lig : 0;
+                oidx[r] = (int)table[r][2 * oe];
+                oval[r] = has_ov ? (int)(int8_t)table[r][2 * oe + 1] : 0;
+            }
+            float sx[BC];
+            #pragma unroll
+            for (int b = 0; b < BC; ++b) sx[b] = Xs[(long long)b * ng + gi];
+
+            asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+            #pragma unroll
+            for (int c = 0; c < XCH; ++c) {
+                const int off = (threadIdx.x + c * 256) * 16;
+                if (off < S * TILE) *reinterpret_cast<oqcmw_v4u*>(&lds_x[off]) = xt[c];
+            }
+            asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+
+            if (!live) continue;   // after both barriers: no divergence across them
+            uint32_t p[RW][8];
+            #pragma unroll
+            for (int r = 0; r < RW; ++r)
+                #pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    oqcmw_decode(wv[r][j], &p[r][2 * j], &p[r][2 * j + 1]);
+            #pragma unroll
+            for (int b = 0; b < BC; ++b) {
+                const int8_t* xq = &lds_x[sl * TILE + ((gir * BC) + b) * 256];
+                uint32_t xv[8];
+                __builtin_memcpy(&xv[0], xq + elt, 16);
+                __builtin_memcpy(&xv[4], xq + elt + 16, 16);
+                #pragma unroll
+                for (int r = 0; r < RW; ++r) {
+                    int acc = 0;
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j)
+                        acc = oqcmw_dot4_i8((int)p[r][j], (int)xv[j], acc);
+                    acc += oval[r] * (int)xq[oidx[r]];
+                    for (int e = lig + 8; e < n_ov; e += 8)
+                        acc += (int)(int8_t)table[r][2 * e + 1] * (int)xq[(int)table[r][2 * e]];
+                    facc[r][b] += (float)acc * sw[r] * sx[b];
+                }
+            }
+        }
+
+        #pragma unroll
+        for (int r = 0; r < RW; ++r)
+            #pragma unroll
+            for (int b = 0; b < BC; ++b) {
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1)
+                    facc[r][b] += __shfl_xor(facc[r][b], off);
+            }
+        if (lane == 0) {
+            #pragma unroll
+            for (int r = 0; r < RW; ++r)
+                #pragma unroll
+                for (int b = 0; b < BC; ++b) part[wig][r * BC + b] = facc[r][b];
+        }
+        __syncthreads();
+        // Slice 0's wave folds the S partials low-to-high, one (row, column) per lane.
+        if (sl == 0 && row_active) {
+            for (int i = lane; i < RW * BC; i += 32) {
+                const int r = i / BC;
+                const int b = i - r * BC;
+                if (row0 + r < M) {
+                    float v = 0.0f;
+                    #pragma unroll
+                    for (int s2 = 0; s2 < S; ++s2) v += part[set * S + s2][i];
+                    Y[(long long)b * M + row0 + r] = v;
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+#define OQCMW_ENTRY_SPLIT(N, S)                                                \
+    __launch_bounds__(256) extern "C" __global__                               \
+    void gemv_oq_compact_multicol_w##N##_s##S(                                 \
+        const uint8_t* __restrict__ W, const int8_t* __restrict__ Xq,          \
+        const float* __restrict__ Xs, float* __restrict__ Y,                   \
+        int M, int K, int B, int block_stride                                  \
+    ) { (void)B; oqcmw_body_split<N, 3, S>(W, Xq, Xs, Y, M, K, block_stride); }
+
+// Only the measured winner ships. gfx1151, cold weights, n_out 3, B=8, % of
+// 233 GB/s, split 1 / 2 / 4:
+//     out-proj 5120x6144    72 / 81 / 61      (FA o_proj, DeltaNet out_proj)
+//     out-proj 5120x4096    47 / 67 / 63
+//     down     5120x17408   86 / 88 / 86      (17 rounds: already enough work)
+//     gate/up 17408x5120    94 / 91 / 46      (tall: the extra LDS tiles cost)
+// B=16 gains nothing at any split (every shape 44-69%: a different limit), and
+// B<=4 at these M takes the one-row-per-wave entry instead.
+OQCMW_ENTRY_SPLIT(8, 2)
+
 #define OQCMW_ENTRY(N)                                                         \
     __launch_bounds__(256) extern "C" __global__                               \
     void gemv_oq_compact_multicol_w##N(                                        \
