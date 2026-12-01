@@ -3101,7 +3101,7 @@ impl<'a> Qwen35PrefillDnBindings<'a> {
                 k_dim,
                 v_dim,
                 n,
-                // Same bounds rule as dn_s_snapshots above.
+                // Same bounds rule as dn_ckpt_tape below.
                 if n <= pbs.max_batch {
                     pbs.dn_conv_snapshots.get(delta_layer_idx)
                 } else {
@@ -3281,7 +3281,11 @@ impl<'a> Qwen35PrefillDnBindings<'a> {
                 // presents as an acceptance collapse, not as a crash. Verify
                 // always has n <= max_batch; prefill does not.
                 {
-                    let ok = n <= pbs.max_batch && !pbs.dn_s_snapshots.is_empty();
+                    // The f64 oracle kernel ignores the tape pointer: never
+                    // claim a write it did not make.
+                    let ok = n <= pbs.max_batch
+                        && !pbs.dn_ckpt_tape.is_empty()
+                        && !Gpu::gdn_f64_oracle();
                     if ok {
                         // Record that THIS path wrote n slots; the restore in
                         // speculative.rs refuses to read otherwise.
@@ -3289,7 +3293,7 @@ impl<'a> Qwen35PrefillDnBindings<'a> {
                             .store(n, std::sync::atomic::Ordering::Relaxed);
                     }
                     if ok {
-                        pbs.dn_s_snapshots.get(delta_layer_idx)
+                        pbs.dn_ckpt_tape.get(delta_layer_idx)
                     } else {
                         None
                     }

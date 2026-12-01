@@ -5767,7 +5767,7 @@ impl VerifyScratch {
             // Snapshots follow the DeltaNet state precision, and for FP16 that
             // means NOT ALLOCATING THEM AT ALL.
             //
-            // Only the FP32 kernels take a `state_snapshots` pointer —
+            // Only the FP32 kernels take a checkpoint (`ckpt_tape`) pointer —
             // `gated_delta_net_f16{,_routed_batch_seq,_tree}.hip` have no such
             // parameter, so under FP16 nothing ever writes these slots. The
             // restore already refuses to read them (it gates on
@@ -5786,7 +5786,7 @@ impl VerifyScratch {
                     // Up front, not on demand: the verify forward can run inside
                     // a captured graph and hipMalloc is not permitted under
                     // stream capture.
-                    pbs.alloc_dn_s_snapshots(gpu, config)?;
+                    pbs.alloc_dn_checkpoints(gpu, config)?;
                 }
                 other => {
                     eprintln!(
@@ -6553,8 +6553,11 @@ pub struct DflashVerifyOutput {
 /// unlike the GDN-tape path it has no parity question. Engages only under FP32
 /// DeltaNet state on the serial FP32 GDN arm, and only after that arm marked
 /// this block size written (`dn_snapshots_written`); everything else falls back
-/// to full-prefill replay. Costs the snapshot slots: ~768 MB on Qwen3.8-27B,
-/// ~832 MB on Qwen3.5-35B-A3B (16 slots).
+/// to full-prefill replay. State is rebuilt from a per-token DELTA TAPE (the
+/// rank-1 factors of each update, ~38 MB on Qwen3.8-27B) replayed from the
+/// pre-verify snapshot; it replaced whole per-token states (~768 MB, 1.15 GB of
+/// writes per cycle), +8.2% decode on the 27B (46.07 -> 49.83 tok/s, 9 tasks,
+/// token streams identical).
 ///
 /// Measured 2026-12-01 on gfx1151 (Strix Halo), greedy, 256 tokens, through
 /// `hipfire-daemon`:
@@ -8589,7 +8592,7 @@ pub fn spec_step_dflash(
             // not. Restoring from unwritten slots copies ZEROS over live
             // DeltaNet state — measured tau 1.595 -> 0.056 through the daemon.
             // Require the writer to have marked exactly this block size.
-            !p.dn_s_snapshots.is_empty()
+            !p.dn_ckpt_tape.is_empty()
                 && !p.dn_conv_snapshots.is_empty()
                 && p.dn_snapshots_written
                     .load(std::sync::atomic::Ordering::Relaxed)
@@ -8608,21 +8611,26 @@ pub fn spec_step_dflash(
             );
         }
         let pbs = verify_scratch.prefill_batch.as_ref().unwrap();
-        // Slot stride is the TENSOR's byte size, never `buf.size()`: the pool
-        // rounds buffers up to a size bucket (35B conv state: 98304 B in a
-        // 131072 B bucket), and the kernels pack slots at the tensor size. A
-        // bucket-sized stride copies the wrong token's state after any
-        // rejection -- the tau 1.595 -> 0.056 collapse recorded above.
+        // S: replay the first accept_len+1 rank-1 updates from the pre-verify
+        // snapshot (`target_snap`, saved above for every b > 1) using verify's
+        // own tape. Exact: same factors, same expression, same fp contraction.
+        let n_heads = target.config.linear_num_value_heads;
+        let head_dim = target.config.linear_key_head_dim;
         for (layer_idx, s_dst) in target.dn_state.s_matrices.iter().enumerate() {
-            let per_slot = s_dst.byte_size();
-            gpu.hip.memcpy_dtod_at(
-                &s_dst.buf,
-                0,
-                &pbs.dn_s_snapshots[layer_idx].buf,
-                accept_len * per_slot,
-                per_slot,
+            gpu.gated_delta_net_f32_ckpt_restore(
+                &target_snap.s_matrix_bufs[layer_idx],
+                s_dst,
+                &pbs.dn_ckpt_tape[layer_idx],
+                b,
+                n_heads,
+                head_dim,
+                accept_len + 1,
             )?;
         }
+        // Conv rings: copy slot accept_len. Slot stride is the TENSOR's byte
+        // size, never `buf.size()`: the pool rounds buffers up to a size bucket
+        // (35B conv state: 98304 B in a 131072 B bucket) while the kernel packs
+        // slots at the tensor size.
         for (layer_idx, c_dst) in target.dn_state.conv_states.iter().enumerate() {
             let per_slot = c_dst.byte_size();
             gpu.hip.memcpy_dtod_at(
