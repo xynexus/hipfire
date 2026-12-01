@@ -274,6 +274,15 @@ __device__ __forceinline__ void decode_kvarn_body(
                 for (int e = 0; e < 4; e++)
                     pv[u][e] = (uint32_t)base[1 + v_hh * 8 + 2 * e]
                              | ((uint32_t)base[2 + v_hh * 8 + 2 * e] << 16);
+            } else {
+                // Dead token: ZERO the registers. Staging computes 0 * q from
+                // them, and an uninitialised q is undef to the compiler, which
+                // may fold `0 * undef` to whatever the VGPR holds -- stale bits
+                // stored into the V tile, a non-deterministic O (measured: 1-ulp
+                // flips on a window-only context, run to run).
+                pv_s[u] = 0;
+#pragma unroll
+                for (int e = 0; e < 4; e++) pv[u][e] = 0;
             }
         }
     };
