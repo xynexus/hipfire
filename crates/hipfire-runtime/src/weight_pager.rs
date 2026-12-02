@@ -1872,7 +1872,7 @@ pub struct WeightPager {
     /// Resident routed expert modules. Separate from `resident` so module LRU
     /// frees whole expert slabs instead of individual tensor slices.
     resident_modules: HashMap<ExpertModuleKey, ResidentModule>,
-    module_lru: VecDeque<ExpertModuleKey>,
+    module_lru: ModuleLru,
     module_stats: ModulePagerStats,
     /// Device expert-pointer tables, registered once per layer at load and then
     /// maintained by the pager itself on every residency transition (push model).
@@ -1991,7 +1991,7 @@ impl WeightPager {
             module_catalog: HashMap::new(),
             resident_modules: HashMap::new(),
             expert_ptr_tables: HashMap::new(),
-            module_lru: VecDeque::new(),
+            module_lru: ModuleLru::default(),
             module_stats: ModulePagerStats::default(),
             transport,
             config,
@@ -2756,10 +2756,7 @@ impl WeightPager {
     }
 
     pub fn touch_module_lru(&mut self, key: ExpertModuleKey) {
-        if let Some(pos) = self.module_lru.iter().position(|x| *x == key) {
-            self.module_lru.remove(pos);
-            self.module_lru.push_back(key);
-        }
+        self.module_lru.touch(key);
     }
 
     /// Bytes currently held resident. Cheap (cached, not a sum).
@@ -3707,5 +3704,75 @@ mod gtt_cost_tests {
     #[test]
     fn zero_is_free() {
         assert_eq!(gtt_alloc_cost_fragmented(0), 0);
+    }
+}
+
+/// Least-recently-used order over resident expert modules, O(log n) per touch.
+///
+/// It was a `VecDeque` searched with `position()` on every hit: once a model's
+/// whole expert table is resident (Flash-Next: 24,576 modules) that scan ran
+/// 480 times per decode token and was the single largest CPU stall between the
+/// MoE layers. Each key carries the stamp of its last use; the map orders
+/// stamps, so the front is the least recently used key, exactly as before.
+#[derive(Default)]
+struct ModuleLru {
+    by_stamp: std::collections::BTreeMap<u64, ExpertModuleKey>,
+    stamp: HashMap<ExpertModuleKey, u64>,
+    clock: u64,
+}
+
+impl ModuleLru {
+    fn push_back(&mut self, key: ExpertModuleKey) {
+        self.clock += 1;
+        if let Some(old) = self.stamp.insert(key, self.clock) {
+            self.by_stamp.remove(&old);
+        }
+        self.by_stamp.insert(self.clock, key);
+    }
+
+    /// Move `key` to the back if present (a hit); absent keys are ignored.
+    fn touch(&mut self, key: ExpertModuleKey) {
+        if self.stamp.contains_key(&key) {
+            self.push_back(key);
+        }
+    }
+
+    fn pop_front(&mut self) -> Option<ExpertModuleKey> {
+        let (_, key) = self.by_stamp.pop_first()?;
+        self.stamp.remove(&key);
+        Some(key)
+    }
+
+    fn clear(&mut self) {
+        self.by_stamp.clear();
+        self.stamp.clear();
+    }
+}
+
+#[cfg(test)]
+mod module_lru_tests {
+    use super::{ExpertModuleKey, ModuleLru};
+
+    fn k(e: u16) -> ExpertModuleKey {
+        ExpertModuleKey {
+            layer: 0,
+            expert: e,
+        }
+    }
+
+    #[test]
+    fn evicts_least_recently_used_first() {
+        let mut lru = ModuleLru::default();
+        for e in 0..4 {
+            lru.push_back(k(e));
+        }
+        lru.touch(k(0)); // 1 2 3 0
+        lru.touch(k(9)); // absent: no-op
+        lru.touch(k(2)); // 1 3 0 2
+        let order: Vec<u16> = std::iter::from_fn(|| lru.pop_front())
+            .map(|x| x.expert)
+            .collect();
+        assert_eq!(order, vec![1, 3, 0, 2]);
+        assert!(lru.pop_front().is_none());
     }
 }
