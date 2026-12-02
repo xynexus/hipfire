@@ -464,6 +464,12 @@ pub struct GenerateBatchPrefillSession {
     /// boundary it shares with a sibling, so the siblings can attach it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checkpoint_at: Vec<usize>,
+    /// Absolute prompt position this call stops prefilling at (sliced prefill);
+    /// `None` prefills the whole prompt. A prompt session that is already
+    /// resident at `logical_position > 0` with this set continues its prompt
+    /// from there: the server prefills a long prompt one slice per decode step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill_until: Option<usize>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
@@ -940,12 +946,18 @@ pub fn validate_generate_batch_prefill(
                     .collect()
             })
             .unwrap_or_default();
+        let prefill_until = session
+            .get("params")
+            .and_then(|p| p.get("prefill_until"))
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize);
 
         parsed_sessions.push(GenerateBatchPrefillSession {
             id: session_id.to_string(),
             raw,
             max_tokens,
             checkpoint_at,
+            prefill_until,
             prompt: session
                 .get("prompt")
                 .and_then(|v| v.as_str())
@@ -1740,6 +1752,7 @@ mod tests {
             raw: None,
             max_tokens: None,
             checkpoint_at: Vec::new(),
+            prefill_until: None,
             prompt: Some("hello".to_string()),
             suffix_tokens: None,
             system_prompt: None,
