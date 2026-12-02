@@ -5467,3 +5467,7 @@ pub const PAGER_REPACK_SRC: &str = include_str!("../../../kernels/src/pager_repa
 /// block records / open-block window, V from Q8_0, into the f32 layout
 /// `qsa_gather_kv` produces. See the kernel header.
 pub const QSA_GATHER_KVARN_SRC: &str = include_str!("../../../kernels/src/qsa_gather_kvarn.hip");
+
+/// Routed-expert decode GEMVs for all of a token's experts in one launch
+/// (`Gpu::gemv_oq4_grouped_slots` / `gemv_oq_compact_grouped_slots`).
+pub const GEMV_MOE_SLOTS_SRC: &str = include_str!("../../../kernels/src/gemv_moe_slots.hip");

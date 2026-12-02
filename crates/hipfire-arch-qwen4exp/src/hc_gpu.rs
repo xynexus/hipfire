@@ -90,7 +90,13 @@ pub fn hc_read(
     gpu.hc_input_map_perchannel(&s.mix, &s.normed, mixed_out, cfg.hidden as i32, hc as i32)?;
 
     if let Some(bi) = w.block_inject.as_ref() {
-        weight_gemv(gpu, bi, &s.normed, &s.inject)?;
+        // F16 [hc, hc*hidden]: a handful of very long rows, which the generic F16
+        // route runs as a 16-row WMMA tile at ~35 us; the wide GEMV is a few us.
+        if bi.gpu_dtype == hipfire_rdna::DType::F16 && bi.m <= 16 && gpu.active_capture.is_none() {
+            gpu.gemv_f16_xf32_wide(&bi.buf, &s.normed, &s.inject, bi.m, bi.k)?;
+        } else {
+            weight_gemv(gpu, bi, &s.normed, &s.inject)?;
+        }
         gpu.hc_inject_gate(&s.inject, &s.inject, hc as i32, inv)?;
     }
     Ok(())

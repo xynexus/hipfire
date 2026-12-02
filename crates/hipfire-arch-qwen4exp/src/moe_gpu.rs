@@ -314,6 +314,12 @@ pub struct MoeScratch {
     sinter: GpuTensor,
     sout: GpuTensor,
     sgate: GpuTensor,
+    // Expert-slot decode (`moe_forward_slots`): every routed expert at once.
+    x_rot: GpuTensor,
+    slot_gu: GpuTensor,
+    slot_inter: GpuTensor,
+    slot_rot: GpuTensor,
+    slot_out: GpuTensor,
 }
 
 impl MoeScratch {
@@ -334,6 +340,11 @@ impl MoeScratch {
             sinter: z(gpu, m.shared_intermediate)?,
             sout: z(gpu, cfg.hidden)?,
             sgate: z(gpu, 1)?,
+            x_rot: z(gpu, cfg.hidden)?,
+            slot_gu: z(gpu, m.experts_per_tok * 2 * m.intermediate)?,
+            slot_inter: z(gpu, m.experts_per_tok * m.intermediate)?,
+            slot_rot: z(gpu, m.experts_per_tok * m.intermediate)?,
+            slot_out: z(gpu, m.experts_per_tok * cfg.hidden)?,
         })
     }
 }
@@ -402,7 +413,7 @@ pub fn moe_forward(
     layer: Option<usize>,
 ) -> HipResult<()> {
     let m = &cfg.moe;
-    let (hidden, mi) = (cfg.hidden, m.intermediate);
+    let hidden = cfg.hidden;
 
     weight_gemv(gpu, &w.router, x, &s.logits)?;
     gpu.moe_softmax_topk_renorm(
@@ -430,6 +441,112 @@ pub fn moe_forward(
         t.ids.extend(idx.iter().map(|&e| e as u16));
         t.logits.extend(gpu.download_f32(&s.logits)?);
     }
+    if !moe_forward_slots(gpu, cfg, w, s, x, out, &idx)? {
+        moe_forward_per_expert(gpu, cfg, w, s, x, out, &idx, layer)?;
+    }
+
+    // The shared expert is always on, gated by a scalar sigmoid.
+    weight_gemv(gpu, &w.shared_gate, x, &s.sg)?;
+    weight_gemv(gpu, &w.shared_up, x, &s.su)?;
+    gpu.silu_mul_f32(&s.sg, &s.su, &s.sinter)?;
+    weight_gemv(gpu, &w.shared_down, &s.sinter, &s.sout)?;
+    weight_gemv(gpu, &w.shared_expert_gate, x, &s.sgate)?;
+    gpu.moe_shared_gate(&s.sout, &s.sgate, &s.sout, hidden as i32)?;
+    let r = gpu.add_inplace_f32(out, &s.sout);
+    // One "admission" per layer, matching qwen35's cadence, so the shared dump
+    // threshold means the same thing on both paths.
+    hipfire_runtime::weight_pager::page_timing::admission(idx.len());
+    r
+}
+
+/// `HIPFIRE_QWEN4EXP_MOE_SLOTS=0` forces the one-expert-at-a-time decode loop.
+fn moe_slots_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("HIPFIRE_QWEN4EXP_MOE_SLOTS").ok().as_deref() != Some("0"))
+}
+
+/// Every routed expert of this token in five launches: one gate_up rotation
+/// (the input is shared), gate_up for all slots, SwiGLU, one rotation of all
+/// slots' hidden rows, down for all slots, and the weighted combine. Each
+/// expert's arithmetic is the single-expert kernels' (bit-identical output).
+/// Returns false, having launched nothing, when the experts are not the shapes
+/// it covers (Oq4G256 gate_up + compact G128 down, no AWQ sidecar) or a
+/// calibration capture needs per-expert taps.
+fn moe_forward_slots(
+    gpu: &mut Gpu,
+    cfg: &Qwen4ExpConfig,
+    w: &MoeWeights,
+    s: &mut MoeScratch,
+    x: &GpuTensor,
+    out: &GpuTensor,
+    idx: &[i32],
+) -> HipResult<bool> {
+    let m = &cfg.moe;
+    let (hidden, mi, n) = (cfg.hidden, m.intermediate, idx.len());
+    if !moe_slots_enabled() || gpu.active_capture.is_some() || n == 0 || n > 16 {
+        return Ok(false);
+    }
+    let mut pairs = Vec::with_capacity(n);
+    for &e in idx {
+        pairs.push(ExpertStack::expert_pair(
+            &w.gate_up,
+            &w.down,
+            gpu,
+            e.max(0) as usize,
+        )?);
+    }
+    const G_DOWN: usize = 128;
+    let stride = |t: &WeightTensor| {
+        let blocks = t.m * (t.k / G_DOWN);
+        (blocks > 0 && t.buf.byte_size() % blocks == 0).then(|| t.buf.byte_size() / blocks)
+    };
+    let bs = stride(&pairs[0].1);
+    let fits = bs.is_some()
+        && pairs.iter().all(|(gu, dn)| {
+            gu.gpu_dtype == DType::Oq4G256
+                && gu.awq_scale.is_none()
+                && (gu.m, gu.k) == (2 * mi, hidden)
+                && dn.gpu_dtype == DType::OqCompactG128
+                && dn.awq_scale.is_none()
+                && (dn.m, dn.k) == (hidden, mi)
+                && stride(dn) == bs
+        });
+    if !fits {
+        return Ok(false);
+    }
+    gpu.ensure_mq_signs()?;
+    gpu.ensure_mq_signs_128()?;
+    let gus: Vec<&GpuTensor> = pairs.iter().map(|(gu, _)| &gu.buf).collect();
+    let dns: Vec<&GpuTensor> = pairs.iter().map(|(_, dn)| &dn.buf).collect();
+    gpu.rotate_x_mq(x, &s.x_rot, hidden)?;
+    let gu_out = s.slot_gu.sub_offset(0, n * 2 * mi);
+    gpu.gemv_oq4_grouped_slots(&gus, &s.x_rot, 0, &gu_out, 2 * mi, hidden, 256)?;
+    let inter = s.slot_inter.sub_offset(0, n * mi);
+    gpu.zaya_silu_mul_gate_up_f32(&inter, &gu_out, mi, n * mi)?;
+    // FWHT-128 signs index within each 128-group and mi % 128 == 0, so one
+    // rotation over all slots equals one per slot.
+    let rot = s.slot_rot.sub_offset(0, n * mi);
+    gpu.rotate_x_mq_128(&inter, &rot, n * mi)?;
+    let eo = s.slot_out.sub_offset(0, n * hidden);
+    gpu.gemv_oq_compact_grouped_slots(&dns, &rot, mi, &eo, hidden, mi, G_DOWN, bs.unwrap())?;
+    gpu.moe_combine_slots(out, &eo, &s.topk_w, hidden, n)?;
+    Ok(true)
+}
+
+/// The one-expert-at-a-time decode loop (any dtype, AWQ, calibration taps).
+#[allow(clippy::too_many_arguments)]
+fn moe_forward_per_expert(
+    gpu: &mut Gpu,
+    cfg: &Qwen4ExpConfig,
+    w: &MoeWeights,
+    s: &mut MoeScratch,
+    x: &GpuTensor,
+    out: &GpuTensor,
+    idx: &[i32],
+    layer: Option<usize>,
+) -> HipResult<()> {
+    let m = &cfg.moe;
+    let (hidden, mi) = (cfg.hidden, m.intermediate);
     for (slot, &e) in idx.iter().enumerate() {
         let e = e.max(0) as usize;
         // `weight_gemv` dispatches on the stack's dtype, so a quantised expert
@@ -460,19 +577,7 @@ pub fn moe_forward(
             slot > 0,
         )?;
     }
-
-    // The shared expert is always on, gated by a scalar sigmoid.
-    weight_gemv(gpu, &w.shared_gate, x, &s.sg)?;
-    weight_gemv(gpu, &w.shared_up, x, &s.su)?;
-    gpu.silu_mul_f32(&s.sg, &s.su, &s.sinter)?;
-    weight_gemv(gpu, &w.shared_down, &s.sinter, &s.sout)?;
-    weight_gemv(gpu, &w.shared_expert_gate, x, &s.sgate)?;
-    gpu.moe_shared_gate(&s.sout, &s.sgate, &s.sout, hidden as i32)?;
-    let r = gpu.add_inplace_f32(out, &s.sout);
-    // One "admission" per layer, matching qwen35's cadence, so the shared dump
-    // threshold means the same thing on both paths.
-    hipfire_runtime::weight_pager::page_timing::admission(idx.len());
-    r
+    Ok(())
 }
 
 // ── GPU teardown ────────────────────────────────────────────────────────────
@@ -522,9 +627,15 @@ impl MoeScratch {
             sinter,
             sout,
             sgate,
+            x_rot,
+            slot_gu,
+            slot_inter,
+            slot_rot,
+            slot_out,
         } = self;
         for t in [
-            logits, topk_idx, topk_w, gu, inter, expert_out, sg, su, sinter, sout, sgate,
+            logits, topk_idx, topk_w, gu, inter, expert_out, sg, su, sinter, sout, sgate, x_rot,
+            slot_gu, slot_inter, slot_rot, slot_out,
         ] {
             let _ = gpu.free_tensor(t);
         }
