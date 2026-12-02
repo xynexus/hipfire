@@ -103,6 +103,20 @@ impl Gpu {
             && self.hipblaslt_ready()
     }
 
+    /// [`Self::oq_compact_bf16_route`] for the Opus dense (Oq4/Oq8 G256) and
+    /// DFlash drafter plain-block GEMMs, at a quarter of the row floor: their
+    /// fallbacks (int8 WMMA, A16 nibble WMMA, W4A8 dp4a) run far below
+    /// hipBLASLt, so the route pays from a few hundred rows. Flash-Next,
+    /// 743-token prefill: 2.08 -> 1.45 s. The compact route keeps the full floor
+    /// (its W4A8 kernels are even with hipBLASLt at ~700 rows on the 27B).
+    pub fn opus_dense_bf16_route(&mut self, n: usize, k: usize) -> bool {
+        n >= route_min_rows() / 4
+            && k % 256 == 0
+            && self.arch_caps.has_wmma_w32()
+            && route_enabled()
+            && self.hipblaslt_ready()
+    }
+
     /// A loader put compact dense-FFN weights on this GPU: when the route runs
     /// here, widen qwen35's default prefill chunk to [`WIDE_PREFILL_CHUNK`].
     pub fn note_compact_dense_ffn(&mut self) {

@@ -86,7 +86,7 @@ impl Gpu {
         // hipBLASLt instead of the W4A8 dp4a GEMM (~19 ms a call at 4.5K).
         if aligned
             && matches!(dtype, DType::DflashOq4Plain | DType::DflashOq8Plain)
-            && self.oq_compact_bf16_route(batch_size, k)
+            && self.opus_dense_bf16_route(batch_size, k)
         {
             return self.gemm_dflash_plain_bf16_hipblaslt(
                 w_blocks,

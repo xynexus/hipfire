@@ -1722,7 +1722,7 @@ pub fn weight_gemm_oq4_act(
                         gpu.gemm_oq4_residual_mmq(&w.buf, &x_rot, y, w.m, w.k, batch_size, false)
                     }
                     // A16 at prefill widths: bf16 hipBLASLt (the route's 1024-row floor).
-                    Some("16") if gpu.oq_compact_bf16_route(batch_size, w.k) => {
+                    Some("16") if gpu.opus_dense_bf16_route(batch_size, w.k) => {
                         gpu.gemm_oq4_bf16_hipblaslt(&w.buf, &x_rot, y, w.m, w.k, batch_size)
                     }
                     Some("16") => gpu
@@ -1748,7 +1748,7 @@ pub fn weight_gemm_oq4_act(
                 rotate_x_mq_batched_for(gpu, w, x, &x_rot, w.k, batch_size)?;
                 // Prefill widths: expand to bf16 and run hipBLASLt (~40 TFLOPS on
                 // gfx1151) instead of the int8 WMMA GEMM (~9 TOPS at these shapes).
-                if gpu.oq_compact_bf16_route(batch_size, w.k) {
+                if gpu.opus_dense_bf16_route(batch_size, w.k) {
                     return gpu.gemm_oq8_bf16_hipblaslt(&w.buf, &x_rot, y, w.m, w.k, batch_size);
                 }
                 gpu.quantize_act_oq8(&x_rot, &xq, &xs, batch_size, w.k, GROUP)?;
