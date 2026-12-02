@@ -30,6 +30,10 @@ name = "parity_gated_delta_net_f64acc"
 required-features = ["deltanet"]
 
 [[example]]
+name = "test_gdn_ckpt_tape"
+required-features = ["deltanet"]
+
+[[example]]
 name = "parity_gated_delta_net_f64acc_routed"
 required-features = ["deltanet"]
 

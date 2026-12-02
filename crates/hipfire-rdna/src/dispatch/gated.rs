@@ -232,6 +232,20 @@ impl Gpu {
         )
     }
 
+    /// `HIPFIRE_DN_STATE_F64_ORACLE`: the single-session f32 GDN launch swaps in
+    /// the f64-accumulating oracle kernel, which IGNORES the checkpoint-tape
+    /// pointer. Callers that record "checkpoints written" must ask this first,
+    /// or a rollback restores from memory nothing wrote.
+    pub fn gdn_f64_oracle() -> bool {
+        static F64_ORACLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *F64_ORACLE.get_or_init(|| {
+            matches!(
+                std::env::var("HIPFIRE_DN_STATE_F64_ORACLE").ok().as_deref(),
+                Some("1") | Some("on") | Some("true") | Some("yes")
+            )
+        })
+    }
+
     #[cfg(feature = "deltanet")]
     #[allow(clippy::too_many_arguments)]
     fn gated_delta_net_f32_batch_seq_inner(
@@ -254,13 +268,7 @@ impl Gpu {
         // mapping, `double` tile and arithmetic. Single-session decode takes
         // THIS kernel while batched decode takes the routed one, so both need
         // the swap or an oracle run silently measures nothing.
-        static F64_ORACLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let f64_oracle = *F64_ORACLE.get_or_init(|| {
-            matches!(
-                std::env::var("HIPFIRE_DN_STATE_F64_ORACLE").ok().as_deref(),
-                Some("1") | Some("on") | Some("true") | Some("yes")
-            )
-        });
+        let f64_oracle = Self::gdn_f64_oracle();
         let (cache_key, src, entry) = if f64_oracle {
             (
                 "gated_delta_net_f64acc",
@@ -316,6 +324,45 @@ impl Gpu {
         }
         result
     }
+    /// Rebuild a DeltaNet layer's state after `steps` tokens of a checkpointed
+    /// `gated_delta_net_f32_batch_seq_opts` call of `n_tokens` tokens, from the
+    /// pre-call state `s0` and that call's tape. Bit-identical to the state the
+    /// call reached after token `steps - 1`.
+    #[cfg(feature = "deltanet")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn gated_delta_net_f32_ckpt_restore(
+        &mut self,
+        s0: &hip_bridge::DeviceBuffer,
+        state: &GpuTensor,
+        tape: &GpuTensor,
+        n_tokens: usize,
+        n_heads: usize,
+        head_dim: usize,
+        steps: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        Self::ensure_gdn_hd128(head_dim)?;
+        assert!(
+            steps >= 1 && steps <= n_tokens,
+            "ckpt restore: steps {steps} of {n_tokens}"
+        );
+        self.ensure_kernel(
+            "gated_delta_net",
+            kernels::GATED_DELTA_NET_SRC,
+            "gated_delta_net_f32_ckpt_restore",
+        )?;
+        let (s0p, sp, tp) = (s0.as_ptr(), state.buf.as_ptr(), tape.buf.as_ptr());
+        let (nt, nh, st) = (n_tokens as i32, n_heads as i32, steps as i32);
+        let grid = ((n_heads * head_dim * head_dim) as u32).div_ceil(256);
+        self.launch_kernargs(
+            "gated_delta_net_f32_ckpt_restore",
+            [grid, 1, 1],
+            [256, 1, 1],
+            0,
+            &kernargs![ptr s0p, ptr sp, ptr tp, i32 nt, i32 nh, i32 st],
+        )
+    }
+
     /// Chunkwise-parallel gated DeltaNet.
     ///
     /// Drop-in for [`Self::gated_delta_net_f32_batch_seq`] — same inputs, same

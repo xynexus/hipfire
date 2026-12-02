@@ -21,18 +21,22 @@ use hipfire_runtime::moe::grouped as grouped_moe;
 pub struct PrefillBatchScratch {
     pub max_batch: usize,
 
-    /// Per-token S checkpoints for DFlash rollback, one entry per DeltaNet
-    /// layer, each `max_batch * n_v_heads * head_dim^2` F32 (the state after
-    /// token t at slot t).
+    /// Per-token DeltaNet CHECKPOINT TAPE for DFlash rollback, one entry per
+    /// DeltaNet layer, each `max_batch * n_v_heads * (2*head_dim + 1)` F32: the
+    /// delta, k and alpha of every token's rank-1 state update (layout in
+    /// `gated_delta_net.hip`). `gated_delta_net_f32_ckpt_restore` rebuilds the
+    /// state after any token from the pre-verify snapshot, bit-exactly.
     ///
-    /// EMPTY unless `alloc_dn_s_snapshots` was called. It is not cheap —
-    /// 2 MB/layer x 26 layers x 16 slots = ~832 MB on Qwen3.5-35B-A3B
-    /// (~768 MB on Qwen3.8-27B: 48 DeltaNet layers x 16 slots x 1 MB) — and
-    /// `PrefillBatchScratch::new` has many callers (regular prefill, MTP,
-    /// calibration, EP bands) that must not pay it.
+    /// Replaced whole per-token states (2026-12-01): those cost ~768 MB here
+    /// on Qwen3.8-27B and 1.15 GB of writes per DFlash cycle; the tape is
+    /// ~38 MB and ~19 MB per cycle.
+    ///
+    /// EMPTY unless `alloc_dn_checkpoints` was called. `PrefillBatchScratch::new`
+    /// has many callers (regular prefill, MTP, calibration, EP bands) that must
+    /// not pay it.
     ///
     /// ⚠️ FP32 DeltaNet state ONLY. Only the FP32 kernels take a
-    /// `state_snapshots` pointer; `gated_delta_net_f16{,_routed_batch_seq,
+    /// `ckpt_tape` pointer; `gated_delta_net_f16{,_routed_batch_seq,
     /// _tree}.hip` have no such parameter, so under FP16 nothing fills these
     /// slots. The caller in `speculative.rs` therefore skips the allocation
     /// entirely (and says so) rather than reserving buffers the kernels cannot
@@ -41,13 +45,13 @@ pub struct PrefillBatchScratch {
     /// Allocated UP FRONT rather than on demand: the verify forward can run
     /// inside a captured graph, and hipMalloc is not permitted under stream
     /// capture.
-    pub dn_s_snapshots: Vec<GpuTensor>,
+    pub dn_ckpt_tape: Vec<GpuTensor>,
 
     /// Per-token conv-ring checkpoints for DFlash rollback, one entry per
     /// DeltaNet layer, each `max_batch * n_channels * 3` F32 (the ring after
     /// token t at slot t, same [c*3 + {0,1,2}] layout as `conv_states`).
     ///
-    /// Small next to `dn_s_snapshots` (~40 MB vs ~832 MB) but not optional:
+    /// ~40 MB on Qwen3.5-35B-A3B, and not optional:
     /// the ring holds the last three conv INPUTS, and that input buffer is
     /// per-layer scratch the next layer overwrites, so it cannot be
     /// reconstructed once the forward has finished.
@@ -59,7 +63,7 @@ pub struct PrefillBatchScratch {
     /// `prefill_lowered.rs` (`gated_delta_net_f32_batch_seq_opts`, which writes
     /// snapshots) and `prefill_batch.rs` (`gated_delta_net_f32_routed_batch_seq`,
     /// which does not). DFlash verify in SERVING takes the routed one, so a
-    /// restore that trusted `!dn_s_snapshots.is_empty()` copied ZEROS over live
+    /// restore that trusted the slots being allocated copied ZEROS over live
     /// DeltaNet state: measured tau 1.595 -> 0.056 through the daemon, an
     /// acceptance collapse that looks like a model bug rather than a crash.
     ///
@@ -5265,21 +5269,20 @@ fn forward_prefill_grouped_moe_session_batch_impl_inner(
 }
 
 impl PrefillBatchScratch {
-    /// Allocate the per-token S checkpoint slots (see `dn_s_snapshots`).
+    /// Allocate the per-token DeltaNet checkpoints (see `dn_ckpt_tape`,
+    /// `dn_conv_snapshots`).
     ///
-    /// Idempotent. Only the DFlash verify scratch should call this — every
-    /// other `PrefillBatchScratch` user would pay ~832 MB for buffers it never
-    /// reads.
-    pub fn alloc_dn_s_snapshots(&mut self, gpu: &mut Gpu, config: &Qwen35Config) -> HipResult<()> {
-        if !self.dn_s_snapshots.is_empty() {
+    /// Idempotent. Only the DFlash verify scratch should call this.
+    pub fn alloc_dn_checkpoints(&mut self, gpu: &mut Gpu, config: &Qwen35Config) -> HipResult<()> {
+        if !self.dn_ckpt_tape.is_empty() {
             return Ok(());
         }
-        // Sizes MUST match DeltaNetState::new_with_quant's `s_size` exactly —
-        // note it squares linear_key_head_dim and counts linear_num_value_heads
-        // heads, which is not the pairing the field names suggest.
+        // Per token: delta and k per (value head, HD) plus one alpha per head,
+        // with HD = linear_key_head_dim (the kernel's square state side) and
+        // linear_num_value_heads heads, as DeltaNetState sizes S.
         let s_dim = config.linear_key_head_dim;
         let n_heads = config.linear_num_value_heads;
-        let per_slot = n_heads * s_dim * s_dim;
+        let per_token = n_heads * (2 * s_dim + 1);
         let n_dn_layers = config
             .layer_types
             .iter()
@@ -5289,8 +5292,8 @@ impl PrefillBatchScratch {
         let conv_channels = config.linear_num_key_heads * config.linear_key_head_dim * 2
             + config.linear_num_value_heads * config.linear_value_head_dim;
         for _ in 0..n_dn_layers {
-            self.dn_s_snapshots
-                .push(gpu.alloc_tensor(&[self.max_batch * per_slot], DType::F32)?);
+            self.dn_ckpt_tape
+                .push(gpu.alloc_tensor(&[self.max_batch * per_token], DType::F32)?);
             self.dn_conv_snapshots
                 .push(gpu.alloc_tensor(&[self.max_batch * conv_channels * 3], DType::F32)?);
         }
@@ -5331,7 +5334,7 @@ impl PrefillBatchScratch {
 
         Ok(Self {
             max_batch,
-            dn_s_snapshots: Vec::new(),
+            dn_ckpt_tape: Vec::new(),
             dn_conv_snapshots: Vec::new(),
             dn_snapshots_written: std::sync::atomic::AtomicUsize::new(0),
             x_batch: gpu.alloc_tensor(&[max_batch * dim], DType::F32)?,

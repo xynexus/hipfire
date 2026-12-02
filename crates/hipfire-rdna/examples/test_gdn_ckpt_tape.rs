@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: Apache-2.0
+// hipfire — see LICENSE and NOTICE in the project root.
+//! DeltaNet checkpoint tape: `gated_delta_net_f32_ckpt_restore` must rebuild,
+//! BIT-EXACTLY, the state a plain `gated_delta_net_f32` run of the same first
+//! `steps` tokens reaches. DFlash rollback relies on it: an inexact restore
+//! commits a state AR decode never reaches and acceptance collapses.
+//!
+//!   cargo run --release -p hipfire-rdna --features deltanet --example test_gdn_ckpt_tape
+
+#[cfg(not(feature = "deltanet"))]
+fn main() {
+    eprintln!("test_gdn_ckpt_tape requires --features deltanet");
+    std::process::exit(2);
+}
+
+#[cfg(feature = "deltanet")]
+fn main() {
+    use hipfire_rdna::{DType, Gpu};
+    const HD: usize = 128;
+    const NH: usize = 6;
+    const NT: usize = 8;
+    let mut gpu = Gpu::init().expect("GPU init");
+    let det =
+        |i: usize, s: usize| ((i * 2654435761usize.wrapping_add(s)) % 2001) as f32 / 1000.0 - 1.0;
+    let n_el = NT * NH * HD;
+    let q: Vec<f32> = (0..n_el).map(|i| det(i, 3) * 0.1).collect();
+    // L2-normalised-ish keys keep the recurrence in a realistic range.
+    let k: Vec<f32> = (0..n_el).map(|i| det(i, 5) * 0.09).collect();
+    let v: Vec<f32> = (0..n_el).map(|i| det(i, 7)).collect();
+    let gate: Vec<f32> = (0..NT * NH)
+        .map(|i| -0.05 - 0.2 * det(i, 11).abs())
+        .collect();
+    let beta: Vec<f32> = (0..NT * NH).map(|i| 0.3 + 0.5 * det(i, 13).abs()).collect();
+    let s0: Vec<f32> = (0..NH * HD * HD).map(|i| det(i, 17) * 0.5).collect();
+
+    let up = |gpu: &mut Gpu, x: &[f32]| gpu.upload_f32(x, &[x.len()]).unwrap();
+    let (qd, kd, vd, gd, bd) = (
+        up(&mut gpu, &q),
+        up(&mut gpu, &k),
+        up(&mut gpu, &v),
+        up(&mut gpu, &gate),
+        up(&mut gpu, &beta),
+    );
+    let out = gpu.alloc_tensor(&[n_el], DType::F32).unwrap();
+    let s0d = up(&mut gpu, &s0);
+    let sfull = up(&mut gpu, &s0);
+    let tape = gpu
+        .alloc_tensor(&[NT * NH * (2 * HD + 1)], DType::F32)
+        .unwrap();
+    gpu.gated_delta_net_f32_batch_seq_opts(
+        &qd,
+        &kd,
+        &vd,
+        &gd,
+        &bd,
+        &sfull,
+        &out,
+        NT,
+        NH,
+        HD,
+        Some(&tape),
+    )
+    .unwrap();
+
+    let mut ok = true;
+    for steps in 1..=NT {
+        let sref = up(&mut gpu, &s0);
+        gpu.gated_delta_net_f32_batch_seq(&qd, &kd, &vd, &gd, &bd, &sref, &out, steps, NH, HD)
+            .unwrap();
+        let srest = gpu.alloc_tensor(&[NH * HD * HD], DType::F32).unwrap();
+        gpu.gated_delta_net_f32_ckpt_restore(&s0d.buf, &srest, &tape, NT, NH, HD, steps)
+            .unwrap();
+        let (a, b) = (
+            gpu.download_f32(&sref).unwrap(),
+            gpu.download_f32(&srest).unwrap(),
+        );
+        let diff = a
+            .iter()
+            .zip(&b)
+            .filter(|(x, y)| x.to_bits() != y.to_bits())
+            .count();
+        let maxabs = a.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
+        println!(
+            "  steps {steps}: {diff}/{} elements differ (|S| max {maxabs:.3})",
+            a.len()
+        );
+        ok &= diff == 0;
+    }
+    if !ok {
+        println!("test_gdn_ckpt_tape: FAIL");
+        std::process::exit(1);
+    }
+    println!("test_gdn_ckpt_tape: PASS (bit-exact)");
+}
