@@ -44,19 +44,46 @@ Switches: `HIPFIRE_QWEN4EXP_MOE_SLOTS=0`, `HIPFIRE_QWEN4EXP_MOE_GROUPED=0`,
 `HIPFIRE_QWEN4EXP_QSA_DENSE=0`, `HIPFIRE_QWEN4EXP_QSA_BATCHED_WRITE=0`,
 `HIPFIRE_QWEN4EXP_PREFILL_CHUNK=<rows>`.
 
+## Second pass (same night): what the profile showed once launches were gone
+
+| change | where | effect (4,585-token prompt unless noted) |
+|---|---|---|
+| QSA prefill attention: `attention_qsa_prefill_wmma`, 64 rows x 1 head per 4-wave workgroup, Q in LDS, K/V f16 staged once per 16-key tile, causal + selection mask, tile skip | `attention_qsa_prefill_wmma.hip` | attention 6.73 -> 0.49 s |
+| dense Oq8G256 / Oq4G256 (A16) prefill GEMMs: expand to bf16, hipBLASLt | `weights.rs`, `hipblaslt.rs` | dense 8-bit 4.43 -> ~1.2 s |
+| chunked WMMA DeltaNet (the 27B kernel; same 48/16-head d=128 geometry) | `prefill_gpu.rs` | GDN 0.5 -> ~0.07 s |
+| n-gram PLE rows: `POSIX_FADV_WILLNEED` for every row before the preads | `ngram_rows.rs`, `hfq.rs` | 1.58 s of GPU-idle host time per prefill gone (rows came off NVMe one blocking pread at a time) |
+| grouped MoE GEMMs: 8 waves (128 weight rows) per workgroup share the token tile through LDS | `gemm_moe_tiles_f16_wmma.hip` | gate_up 2.18 -> 1.13 s, down 1.33 -> 0.95 s |
+| Opus dense + DFlash drafter routes from 256 rows (compact route keeps 1024) | `hipblaslt.rs` | 743-token prefill 2.08 -> 1.45 s |
+| decode slot GEMVs: global (not flat) loads, every row's loads before any math, overlay patched by integer mask from registers (was a load inside a divergent branch) | `gemv_moe_slots.hip` | down 91 -> 49 us/layer, gate_up 87 -> 81 us |
+| one FWHT rotation for projections sharing an input (`weight_gemv_shared_x`) | `weights.rs` | 495 -> 339 rotations/token |
+| QSA decode `pos`/visible list from a device iota (two uploads per layer gone); GDN a/b straight into alpha/beta; inject gate folded into the residual inject; top-k ids + weights in one buffer | `attn_gpu.rs`, `gdn.rs`, `hc_gpu.rs`, `moe_gpu.rs` | ~170 fewer launches/token |
+| register-resident one-token DeltaNet step (also Qwen3.5/3.8 dense) | `gated_delta_net.hip` | bit-identical; 27B AR decode 14.6 -> 14.9 tok/s |
+| cold experts of a prefill layer hinted (`WILLNEED`) before the page-in loop | `weight_pager.rs` | cold prefill ~1-2 s faster |
+
 ## Results
 
-| | before | after |
-|---|---|---|
-| decode, 64 tokens after a 743-token prompt | 13.9 tok/s | 17.5 tok/s |
-| prefill, 743 tokens, warm | 8.19 s (91 tok/s) | 2.74 s (272 tok/s) |
-| prefill, 4,585 tokens (real text), warm | 46.3 s (99 tok/s) | 21.9 s (210 tok/s) |
-| prefill, 4,585 tokens, cold (experts paging in from NVMe) | 73.9 s | 45.2 s |
-| 8K held-out PPL scoring wall | 144 s | 86 s |
+Warm = second request after the experts paged in; decode greedy.
 
-Quality, held-out wikitext (`perplexity_qwen4exp`, kvarn8): 2K 4.1814 vs 4.1787
-with the per-row QSA path, 4K 3.5078 vs 3.5176 (all old paths), 8K 3.7418 vs
-3.7358 (per-row QSA). Decode greedy tokens identical to the per-expert loop.
+| | start of night | after first pass | now |
+|---|---|---|---|
+| prefill, 4,585 tokens, warm | 46.3 s (99 tok/s) | 21.9 s (210 tok/s) | 7.8 s (589 tok/s) |
+| prefill, 4,585 tokens, cold | 73.9 s | 45.2 s | 30.3 s |
+| prefill, 743 tokens, warm | 8.19 s | 2.74 s | 1.45 s (513 tok/s) |
+| decode at 4.5K context | | 21.0 tok/s | 25.3 tok/s |
+| decode, 64 tokens after a 743-token prompt | 13.9 tok/s | 17.5 tok/s | 24.3 tok/s |
+| 8K held-out PPL scoring wall | 144 s | 86 s | 51 s |
+
+Quality, held-out wikitext (`perplexity_qwen4exp`, kvarn8): 2K 4.1700, 8K 3.7284
+(first pass 4.1814 / 3.7418; the per-row QSA reference 4.1787 / 3.7358). Every
+decode-only change above is greedy-token identical; the LDS MoE kernels reproduce
+the PPL exactly.
+
+Qwen3.8-27B (`--oq4.25++`, kvarn4) from the shared changes: AR decode at 4.5K
+14.6 -> 14.9 tok/s (DeltaNet step); DFlash2 decode at 4.5K context 30.1 -> 36.2
+tok/s and at ~700-token prompts 32.5 -> 36.7 tok/s (the drafter's pass over the
+prompt ran on a W4A8 dp4a GEMM at ~19 ms a call, ~1.3 s per 4.5K request billed
+to decode). 27B prefill (9.0 s at 4.5K) is ~60% hipBLASLt at ~45 TFLOPS and its
+AR decode GEMVs run at ~238 GB/s: neither has a cheap lever left.
 
 ## Things that went wrong on the way (kept so nobody repeats them)
 
@@ -74,6 +101,31 @@ with the per-row QSA path, 4K 3.5078 vs 3.5176 (all old paths), 8K 3.7418 vs
 - The first compact-down specialisation assumed 3 overlay entries per group; the
   model has 1 (68-byte blocks), so it never engaged. Measure the layout.
 
+- Two attempts to cut the grouped gate_up's L2 traffic with more work per
+  WAVE were slower: 4 weight-row tiles per wave (2.57 vs 2.18 s, 214 VGPRs) and
+  2 token tiles per wave (2.31 s). Sharing across WAVES through LDS was the fix.
+  Token-tile reuse inside one wave did pay for the compact down (1.63 -> 1.29 s),
+  whose dequant costs more.
+- Rows-per-wave alone did nothing for the decode down GEMV (91 us either way):
+  the ISA showed FLAT loads (the weight pointer comes out of the device table)
+  and a load of x[idx] inside a divergent branch, a full memory wait per
+  row x group. Read the ISA before restructuring.
+- Fusing the HC read (scaled silu -> Q8_0 mix_up GEMV -> sigmoid -> collapse)
+  into one kernel saved 4 launches per read and lost: ~40 us per call against
+  ~25 us for the plain GEMV, decode 24.2 vs 24.7 tok/s.
+- A short-K (K = 320) Q8_0 GEMV with all loads issued up front was +1% decode
+  but not bit-identical (FMA contraction differs). Dropped rather than buy a
+  decode quality check for 1%.
+- Removing the per-QSA-layer download of the selected-slot count (gather and
+  split-K attention sized by a host bound, clamped to the device count) gave
+  identical tokens and no measurable speed. Dropped.
+- The DFlash drafter route changes drafter numerics: the 27B's 256-token
+  output flips one near-tie (tau and cycle count unchanged). DFlash output was
+  already not AR-exact (both diverge from AR greedy at char 353).
+- The fused-HC and drafter experiments each needed a same-binary A/B: a
+  baseline taken before an unrelated numeric change (the 256-row route floor)
+  showed a "difference" that was not theirs.
+
 ## Not fixed (pre-existing on deploy/halo)
 
 - `tests/qwen4exp-gate.sh` MTP `all-miss` fixture fails (`step 2 argmax 1770 !=
@@ -87,8 +139,13 @@ with the per-row QSA path, 4K 3.5078 vs 3.5176 (all old paths), 8K 3.7418 vs
 
 ## Next
 
-- Decode: the per-layer top-k download is still a host sync (~4 ms/token). With
-  the whole expert table resident, a device pointer table would let the slot
-  GEMVs read the expert ids on the GPU.
-- Prefill: dense 8-bit GEMMs (0.82 s at 743 tokens) and the grouped MoE (1.3 s)
-  are now the bulk; the down kernel spends VALU on per-k-tile overlay patching.
+- Decode (~40 ms/token at 4.5K): ~6 ms is inter-kernel gaps across ~2,000
+  launches; the dense 8-bit GEMVs read at ~222 GB/s (12.2 ms), routed experts at
+  ~170-210 GB/s. HC mix_up (Q8_0, K = 320) is the worst GEMV at ~136 GB/s.
+- Prefill: rotation + bf16 conversion run once per projection even where
+  projections share an input (GDN qkv/z/a/b, QSA q/k/v/indexer): ~0.2 s.
+- Cold start: ~22 s of a cold 4.5K prefill is expert page-in (synchronous
+  per-module read + host repack + upload). A post-load background warm of the
+  whole table (it fits) would take it off the first requests.
+- 27B DFlash: `attention_dflash_wmma_f32` falls back to the scalar kernel on
+  gfx1151 ("not launch-stable on RDNA3.5"); ~6 ms of a ~133 ms cycle at 4.5K.
