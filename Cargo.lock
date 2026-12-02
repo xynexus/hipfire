@@ -2025,6 +2025,7 @@ dependencies = [
  "hipfire-daemon-adapter",
  "hipfire-hash",
  "hipfire-hub",
+ "hipfire-kld",
  "hipfire-lock",
  "hipfire-lora-hfq",
  "hipfire-model",

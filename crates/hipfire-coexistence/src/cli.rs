@@ -57,6 +57,10 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         (Some("artifact"), Some("moe-router-profile")) => {
             hipfire_coexistence::router_profile::run_cli(&args[2..])
         }
+        (Some("artifact"), Some("import-kldref")) => {
+            hipfire_coexistence::kldref_import::run_cli(&args[2..]);
+            Ok(())
+        }
         (Some("artifact"), Some("compare-residuals")) => {
             hipfire_coexistence::residual_compare::run_cli(&args[2..])
         }
@@ -112,6 +116,7 @@ fn usage() {
          [--max-reports N] [--allow-unproven-provenance]\n\
          artifact compare-calibration-stability --reference <higher-cap.calib.hfq> \
          --candidate <lower-cap.calib.hfq>\n\
+         artifact import-kldref --input <legacy.kldref> --output <ref.hfkref> --arch-id <N> [--base-model-id <id>] [--source-sha256 <hex>]\n\
          artifact compare-residuals --reference <resident.residuals.hfq> \
          --candidate <streamed.residuals.hfq> [--atol F] [--rtol F] \
          [--max-reports N]\n\
@@ -133,11 +138,6 @@ fn usage() {
          \x20            --raw fetches a HuggingFace cache tree instead. --jobs (default 4)\n\
          \x20            opens that many connections: whole files in raw mode, ranged\n\
          \x20            windows within each file in archive mode.\n\
-         
-         [--only <glob>]\n\
-         
-         [--only <glob>]\n\
-         \x20            --only restricts the sweep; both read every byte they cover.\n\
          repack --input <hf_dir> --output <archive.hfa>   (lossless, no arch needed)\n\
          repack --input <archive.hfa> --output <hf_dir>   (restore, byte-identical)\n\
          repack --input <archive.hfa> --check             (verify stored checksums)\n\
@@ -615,26 +615,6 @@ fn lora_convert(args: &[String]) -> Result<(), Box<dyn Error>> {
         adapter.deltas.len()
     );
     Ok(())
-}
-
-/// The flat archive name for a repo, matching the store's directory naming so
-/// `models--Qwen--Qwen3.5-0.8B/` and `models--Qwen--Qwen3.5-0.8B.hfa` sit side
-/// by side and sort together.
-fn archive_name(repo: &str) -> String {
-    format!("models--{}.hfa", repo.replace('/', "--"))
-}
-
-/// Default root for archives: `~/.hipfire/models`, derived from `$HOME` the way
-/// every other crate in the tree locates `~/.hipfire`. Deliberately not an env
-/// var — no crate reads one for this, and `--dest` already overrides it.
-///
-/// Raw fetches keep defaulting to the HuggingFace cache root instead, since
-/// producing that layout is the whole point of them.
-fn archive_root() -> PathBuf {
-    match std::env::var("HOME") {
-        Ok(home) => PathBuf::from(home).join(".hipfire").join("models"),
-        Err(_) => PathBuf::from(".hipfire/models"),
-    }
 }
 
 /// `download <org/name> [flags]`. Offline tooling — the runtime never links this.
