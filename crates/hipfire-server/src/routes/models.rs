@@ -1,17 +1,19 @@
 use axum::{extract::State, response::Json};
-#[cfg(test)]
 use hipfire_model::model_display_name;
-use hipfire_model::LlmModelRegistryEntry;
 use serde_json::Value;
-#[cfg(test)]
 use std::path::Path;
 
 use crate::model::discovery::local_llm_registry;
 use crate::state::SharedState;
 
+/// Ids only, so no registry build: that reads every model's full metadata
+/// and tensor index, which made this endpoint take 5.5 s. A header check keeps
+/// non-HFQ files out, as the registry's failed parse used to.
 pub async fn get_models(State(state): State<SharedState>) -> Json<Value> {
-    let registry = local_llm_registry(&state.models_dir);
-    Json(model_registry_openai_json(registry.models.iter()))
+    let models = hipfire_model::list_local_models_in(&state.models_dir)
+        .into_iter()
+        .filter(|p| hipfire_model::read_hfq_arch_id(p).is_some());
+    Json(bun_model_list_json(models))
 }
 
 pub async fn get_model_registry(State(state): State<SharedState>) -> Json<Value> {
@@ -27,7 +29,6 @@ pub async fn get_model_registry(State(state): State<SharedState>) -> Json<Value>
     )
 }
 
-#[cfg(test)]
 fn bun_model_list_json<I, P>(models: I) -> Value
 where
     I: IntoIterator<Item = P>,
@@ -38,22 +39,6 @@ where
         .map(|path| {
             serde_json::json!({
                 "id": model_display_name(path.as_ref()),
-            })
-        })
-        .collect();
-
-    serde_json::json!({ "data": data })
-}
-
-fn model_registry_openai_json<'a, I>(models: I) -> Value
-where
-    I: IntoIterator<Item = &'a LlmModelRegistryEntry>,
-{
-    let data: Vec<Value> = models
-        .into_iter()
-        .map(|model| {
-            serde_json::json!({
-                "id": model.id,
             })
         })
         .collect();
@@ -79,36 +64,6 @@ mod tests {
                 "data": [
                     { "id": "qwen3.5-9b-mq4" },
                     { "id": "qwen3.5-9b-q8" }
-                ]
-            })
-        );
-    }
-
-    #[test]
-    fn registry_model_list_preserves_openai_compatible_shape() {
-        let models = [LlmModelRegistryEntry {
-            id: "qwen3.5-9b-mq4".to_string(),
-            file: "qwen3.5-9b-mq4.hfq".to_string(),
-            path: "/models/qwen3.5-9b-mq4.hfq".to_string(),
-            bytes: 4,
-            model: "qwen3.5".to_string(),
-            size: Some("9b".to_string()),
-            parameter_counts: None,
-            tags: Vec::new(),
-            features: Vec::new(),
-            quant: "mq4".to_string(),
-            arch: None,
-            hfq_arch_id: None,
-            triattn: Vec::new(),
-            drafts: Vec::new(),
-            chat_templates: Vec::new(),
-        }];
-
-        assert_eq!(
-            model_registry_openai_json(models.iter()),
-            serde_json::json!({
-                "data": [
-                    { "id": "qwen3.5-9b-mq4" }
                 ]
             })
         );

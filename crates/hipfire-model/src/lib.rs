@@ -1636,13 +1636,20 @@ pub fn list_local_models_in(models_dir: &Path) -> Vec<PathBuf> {
             // feature-bearing primary by filename alone. Their dedicated HFQ
             // arch ids are authoritative; composed primaries retain the base
             // arch id and therefore remain listable.
-            !read_hfq_inventory(p)
-                .ok()
-                .is_some_and(|(metadata, _)| matches!(metadata.arch_id, 20..=22))
+            !read_hfq_arch_id(p).is_some_and(|arch_id| matches!(arch_id, 20..=22))
         })
         .collect();
     out.sort();
     out
+}
+
+/// The arch id from the 32-byte HFQ header alone. Listing needs nothing more,
+/// and the full inventory read it replaced parsed every model's metadata span
+/// and tensor index (104 MB over 50 models on halo): `/v1/models` took 5.5 s.
+pub fn read_hfq_arch_id(path: &Path) -> Option<u32> {
+    let mut header = [0u8; 12];
+    File::open(path).ok()?.read_exact(&mut header).ok()?;
+    (&header[0..4] == b"HFQM").then(|| u32::from_le_bytes(header[8..12].try_into().unwrap()))
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
