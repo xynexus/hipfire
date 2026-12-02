@@ -6420,6 +6420,31 @@ impl Gpu {
         // v2 is G256-ONLY — it hard-requires `group == 256` for its 128-bit load
         // shape, so a G128 weight must take v1 even when K % 512 == 0.
         if group == 256 && k % 512 == 0 {
+            // Waves per row, measured from DRAM on gfx1151: 2560 x 6144 98 -> 69 us
+            // at 4 (16+ groups); K = 2560 rows ~3% faster at 2, slower at 4.
+            static SK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let sk = *SK.get_or_init(|| std::env::var("HIPFIRE_OQ8_GEMV_SK").as_deref() != Ok("0"));
+            let ng = k / 256;
+            let split: usize = match ng {
+                _ if !sk => 1,
+                16.. => 4,
+                8..=15 => 2,
+                _ => 1,
+            };
+            if split > 1 {
+                self.ensure_kernel(
+                    "gemv_oq8_grouped_v2",
+                    kernels::GEMV_OQ8_GROUPED_V2_SRC,
+                    "gemv_oq8_grouped_v2_sk",
+                )?;
+                return self.launch_kernargs(
+                    "gemv_oq8_grouped_v2_sk",
+                    [m.div_ceil(8 / split) as u32, 1, 1],
+                    [256, 1, 1],
+                    0,
+                    &kernargs![ptr wp, ptr wsp, ptr xp, ptr yp, i32 mi, i32 ki, i32 split as i32],
+                );
+            }
             self.ensure_kernel(
                 "gemv_oq8_grouped_v2",
                 kernels::GEMV_OQ8_GROUPED_V2_SRC,
