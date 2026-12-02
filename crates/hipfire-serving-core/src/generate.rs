@@ -1127,7 +1127,16 @@ pub fn generate_dflash(
             // Removing it costs the controller nothing: whatever the spine's
             // length, `b` is still its own block, so `drafted.len()` and hence
             // `observe`'s `n_proposed` are unchanged.
-            ngram_spine = ngram.as_mut().and_then(|n| n.draft().map(|sp| sp.to_vec()));
+            //
+            // Drafter-free only, as the `ngram_spec` schema says: with a DFlash
+            // drafter loaded, an n-gram hit pre-empted it and LOST on every task
+            // measured (Qwen3.8-27B + DFlash2, 9 tasks: -0..29%; n-gram spines
+            // accept ~14% vs the drafter's ~50%). The store still observes.
+            ngram_spine = if df.draft_weights.is_some() {
+                None
+            } else {
+                ngram.as_mut().and_then(|n| n.draft().map(|sp| sp.to_vec()))
+            };
             // Read out before the call: `df` is mutably borrowed by the scratch
             // and tape arguments below, so the controller cannot be borrowed there.
             let controller_block = df.block_controller.as_ref().map(|c| c.block());

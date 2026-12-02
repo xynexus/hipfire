@@ -837,7 +837,7 @@ pub static CONFIG_FIELDS: &[ConfigField] = &[
         Some("false"),
         GLOBAL_MODEL_RUNTIME,
         ConfigMutability::LoadTime,
-        "Opt-in drafter-free n-gram speculative decode."
+        "Opt-in drafter-free n-gram speculative decode; ignored while a DFlash drafter is loaded."
     ),
     field!(
         "ngram_spec_store_root",
