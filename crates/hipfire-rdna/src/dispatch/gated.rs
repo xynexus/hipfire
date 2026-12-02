@@ -363,6 +363,94 @@ impl Gpu {
         )
     }
 
+    /// Whether [`Self::gated_delta_net_f32_chunk_wmma`] can run here: RDNA3
+    /// (gfx11 WMMA layout), not disabled by `HIPFIRE_GDN_WMMA=0`, and not in the
+    /// f64-accumulation oracle mode.
+    #[cfg(feature = "deltanet")]
+    pub fn gdn_chunk_wmma_available(&self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        self.arch_caps.has_wmma_w32()
+            && !Self::gdn_f64_oracle()
+            && *ON.get_or_init(|| std::env::var("HIPFIRE_GDN_WMMA").ok().as_deref() != Some("0"))
+    }
+
+    /// Batched-prefill DeltaNet on RDNA3 WMMA (`gated_delta_net_chunk_wmma.hip`).
+    /// Same recurrence as `gated_delta_net_f32`, chunked; NOT bit-identical to it
+    /// (f16 operands, f32 accumulation and state). `q`/`k` may be the raw conv
+    /// output with `qk_heads` heads: with `normalize` the kernel applies the L2
+    /// norm and `q_scale` itself. Returns false (nothing launched) off RDNA3.
+    #[cfg(feature = "deltanet")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn gated_delta_net_f32_chunk_wmma(
+        &mut self,
+        q: &GpuTensor,
+        k: &GpuTensor,
+        v: &GpuTensor,
+        gate: &GpuTensor,
+        beta: &GpuTensor,
+        state: &GpuTensor,
+        output: &GpuTensor,
+        n_tokens: usize,
+        n_heads: usize,
+        qk_heads: usize,
+        normalize: bool,
+        q_scale: f32,
+        eps: f32,
+        gated_norm: Option<(&GpuTensor, &GpuTensor, f32, &GpuTensor)>,
+    ) -> HipResult<bool> {
+        if !self.gdn_chunk_wmma_available() || n_tokens == 0 || n_heads % qk_heads != 0 {
+            return Ok(false);
+        }
+        self.bind_thread()?;
+        // Debug knob for the tile sweep; the default is the measured best.
+        static VARIANT: std::sync::OnceLock<(&'static str, u32)> = std::sync::OnceLock::new();
+        let (func, slices) = *VARIANT.get_or_init(|| {
+            match std::env::var("HIPFIRE_GDN_WMMA_VARIANT").ok().as_deref() {
+                Some("c16_w4") => ("gdn_chunk_wmma_c16_w4", 2),
+                _ => ("gdn_chunk_wmma_c16_w8", 1),
+            }
+        });
+        self.ensure_kernel(
+            "gated_delta_net_chunk_wmma",
+            kernels::GATED_DELTA_NET_CHUNK_WMMA_SRC,
+            func,
+        )?;
+        let (qp, kp, vp) = (q.buf.as_ptr(), k.buf.as_ptr(), v.buf.as_ptr());
+        let (gp, bp) = (gate.buf.as_ptr(), beta.buf.as_ptr());
+        let (sp, op) = (state.buf.as_ptr(), output.buf.as_ptr());
+        let (nt, nh, qh) = (n_tokens as i32, n_heads as i32, qk_heads as i32);
+        let (ratio, norm) = ((n_heads / qk_heads) as i32, normalize as i32);
+        let (qs, ep) = (q_scale, eps);
+        // Fused gated norm (z, weight, eps, normed out) needs one workgroup per
+        // head; the split variants run gated_norm_f32 after the recurrence.
+        let fused = gated_norm.filter(|_| slices == 1);
+        let null = std::ptr::null_mut::<c_void>();
+        let (zp, nwp, nep, nop) = match fused {
+            Some((z, w, e, o)) => (z.buf.as_ptr(), w.buf.as_ptr(), e, o.buf.as_ptr()),
+            None => (null, null, 0.0f32, null),
+        };
+        let bytes = crate::profile::gated_delta_net_f32_bytes(n_tokens, n_heads, 128);
+        let timer = crate::profile::begin_timer(&self.hip, "deltanet", func, bytes);
+        let block = 32 * 8 / slices; // 16 value rows per wave
+        let result = self.launch_kernargs(
+            func,
+            [n_heads as u32 * slices, 1, 1],
+            [block, 1, 1],
+            0,
+            &kernargs![ptr qp, ptr kp, ptr vp, ptr gp, ptr bp, ptr sp, ptr op,
+                       i32 nt, i32 nh, i32 qh, i32 ratio, i32 norm, f32 qs, f32 ep,
+                       ptr zp, ptr nwp, f32 nep, ptr nop],
+        );
+        if let Some(t) = timer {
+            t.finish(&self.hip);
+        }
+        result?;
+        if let (Some((z, w, e, o)), None) = (gated_norm, fused) {
+            self.gated_norm_f32_batched(output, z, w, o, n_heads, 128, e, n_tokens)?;
+        }
+        Ok(true)
+    }
+
     /// Chunkwise-parallel gated DeltaNet.
     ///
     /// Drop-in for [`Self::gated_delta_net_f32_batch_seq`] — same inputs, same

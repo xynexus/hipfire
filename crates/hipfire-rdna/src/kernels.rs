@@ -3285,6 +3285,11 @@ pub const GATED_DELTA_NET_SRC: &str = include_str!("../../../kernels/src/gated_d
 pub const GATED_DELTA_NET_CHUNK_SRC: &str =
     include_str!("../../../kernels/src/gated_delta_net_chunk.hip");
 
+/// Chunked gated DeltaNet on RDNA3 WMMA for batched prefill
+/// (`Gpu::gated_delta_net_f32_chunk_wmma`).
+pub const GATED_DELTA_NET_CHUNK_WMMA_SRC: &str =
+    include_str!("../../../kernels/src/gated_delta_net_chunk_wmma.hip");
+
 pub const GATED_DELTA_NET_F64ACC_SRC: &str =
     include_str!("../../../kernels/src/gated_delta_net_f64acc.hip");
 

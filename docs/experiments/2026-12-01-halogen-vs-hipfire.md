@@ -353,3 +353,53 @@ Evidence, gfx1151:
 What would still close halogen's gap is not the GEMM library: it is the
 overlay (which halogen's Hadamard-rotated `ht4` checkpoint does not have),
 KVarN attention re-unpacking K/V per query block, and the serial DeltaNet.
+
+### Chunked WMMA DeltaNet (2026-12-02)
+
+`kernels/src/gated_delta_net_chunk_wmma.hip`, `Gpu::gated_delta_net_f32_chunk_wmma`.
+The serial `gated_delta_net_f32` was 2.34 s of the 14.4K prefill (chunk 2048);
+halogen's `k_dn_fused16` is 0.30 s. Its disassembly showed what it does: one
+256-thread workgroup per value head for the whole prompt, a 16-token chunk
+loop, 37 `v_wmma_f32_16x16x16_f16` per chunk, conv taps and the gated norm
+fused.
+
+Ours, after two wrong turns:
+
+- **v1** (C=32, state round-tripped through LDS each chunk, value dim split
+  over 4 workgroups, 5 barriers per chunk): correct, but 6 ms per 2048 tokens,
+  no faster than serial. Register spills (fixed by hiding the lane id from LICM
+  with an empty `asm volatile`) were not the cause: the loop is latency-bound,
+  so the extra workgroups just queued (LDS allowed 2 per WGP, ~5 rounds).
+- **v2** (kept): each wave owns 16 value rows and keeps its slice of S^T in
+  WMMA accumulators for the whole call. An accumulator tile becomes the next
+  product's B operand in registers (one `permlanex16` swap of row halves), so
+  X = K S^T, Y = Q S^T, U = T B, O = e^L Y + P U and the state update are all
+  wave-local: no LDS for S, no barrier. The S-independent per-head work
+  (q/k staging with the L2 norm folded in, KK^T, QK^T, the 16x16 triangular
+  solve) runs one chunk ahead in double-buffered LDS; two barriers per chunk.
+  The gated RMSNorm is fused into the output (one LDS reduction across the 8
+  waves of the head).
+
+Microbench (27B shapes, 48/16 heads, 2048 tokens): serial 6.4 ms, v2 0.90 ms;
+output rel-L2 4.6e-4, state 3.6e-4 against the serial kernel
+(`examples/parity_gdn_chunk_wmma`, now in the serving-shape gate).
+
+27B prefill, defaults (route on, chunk 2048), seconds:
+
+| | 3.6K | 14.4K | 4.5K real |
+|---|---|---|---|
+| serial DeltaNet | 7.94 | 33.66 | 10.01 |
+| chunked WMMA | 7.40 | 31.76 | 9.45 |
+| + fused gated norm | 7.32 | 31.24 | 9.29 |
+
+Profile at 14.4K: recurrence 2.34 s -> 0.32 s, the q/k L2-norm pass (0.23 s)
+and `gated_norm_f32` (0.24 s) gone. Greedy tokens identical on all three
+prompts. 9B KLD (32 x 2048): 0.0373 / PPL 7.4738 / top-1 91.38%, against
+0.0372 / 7.4748 / 91.32% with the serial kernel. 27B + DFlash2: prefill
+10.45 -> 9.80 s and 8.19 -> 7.69 s, decode unchanged, coherent.
+
+The route takes FP32-state linear batches of >= 64 tokens with no tree verify,
+no DFlash GDN tape and no checkpoint tape, so spec-decode verify stays on the
+serial kernel decode matches bit for bit. RDNA3 only (gfx11 WMMA layout);
+`HIPFIRE_GDN_WMMA=0` restores the serial kernel. C=32 does not fit
+double-buffered (70 KB LDS).

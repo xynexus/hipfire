@@ -2463,9 +2463,32 @@ pub(crate) struct Qwen35PrefillDnBindings<'a> {
     pub(crate) n: usize,
     pub(crate) tape_offset: usize,
     pub(crate) delta_layer_idx: usize,
+    /// Set by `recur_gdn` when the recurrence kernel also wrote
+    /// `dn_normed_batch`; `norm_gated` then has nothing to do.
+    pub(crate) norm_fused: bool,
 }
 
 impl<'a> Qwen35PrefillDnBindings<'a> {
+    /// Whether this batch's recurrence runs on the chunked WMMA kernel: FP32
+    /// state, a plain linear batch (no tree verify, no DFlash GDN tape, no
+    /// per-token checkpoint tape) and at least `GDN_WMMA_MIN_TOKENS` tokens, so
+    /// short spec-decode verifies stay on the serial kernel that decode matches
+    /// bit for bit. Decided once: `attend_dn_prep` skips the q/k L2-norm pass,
+    /// which the kernel folds in.
+    fn gdn_wmma_route(&self, gpu: &Gpu) -> bool {
+        const GDN_WMMA_MIN_TOKENS: usize = 64;
+        self.n >= GDN_WMMA_MIN_TOKENS
+            && matches!(self.dn_state.quant, StateQuant::FP32)
+            && self
+                .tree_verify
+                .as_ref()
+                .and_then(|c| c.parent_indices)
+                .is_none()
+            && self.gdn_tape.is_none()
+            && !(self.n <= self.pbs.max_batch && !self.pbs.dn_ckpt_tape.is_empty())
+            && gpu.gdn_chunk_wmma_available()
+    }
+
     pub(crate) fn proj_qkvza(&mut self, gpu: &mut Gpu) -> HipResult<()> {
         let layer = self.layer;
         let pbs = self.pbs;
@@ -3175,7 +3198,9 @@ impl<'a> Qwen35PrefillDnBindings<'a> {
         // The fused kernel reads q_raw/k_raw (unchanged on exit), so
         // the conv1d output is preserved if downstream readers need it
         // (no current consumer reads _raw after this).
-        if config.linear_num_key_heads < n_v_heads {
+        if self.gdn_wmma_route(gpu) {
+            // The chunked WMMA recurrence normalizes the raw q/k itself.
+        } else if config.linear_num_key_heads < n_v_heads {
             let ratio = n_v_heads / config.linear_num_key_heads;
             gpu.fused_qk_l2_norm_scale_interleave_f32_batched(
                 &pbs.dn_q_raw_batch,
@@ -3269,6 +3294,36 @@ impl<'a> Qwen35PrefillDnBindings<'a> {
                 n_v_heads,
                 config.linear_value_head_dim,
             )?;
+        } else if self.gdn_wmma_route(gpu)
+            && gpu.gated_delta_net_f32_chunk_wmma(
+                &pbs.dn_q_raw_batch,
+                &pbs.dn_k_raw_batch,
+                &pbs.dn_v_batch,
+                &pbs.dn_alpha_batch,
+                &pbs.dn_beta_batch,
+                &dn_state.s_matrices[delta_layer_idx],
+                &pbs.dn_attn_out_batch,
+                n,
+                n_v_heads,
+                config.linear_num_key_heads,
+                true,
+                1.0 / (config.linear_key_head_dim as f32).sqrt(),
+                config.norm_eps,
+                Some((
+                    &pbs.dn_z_batch,
+                    self.layer.norm_weight,
+                    config.norm_eps,
+                    &pbs.dn_normed_batch,
+                )),
+            )?
+        {
+            // Chunked WMMA (`gated_delta_net_chunk_wmma.hip`): f16 operands,
+            // f32 state; not bit-identical to the serial arm. It also applied
+            // the gated output norm (`norm_gated` skips), and writes no
+            // checkpoint slots.
+            self.norm_fused = true;
+            pbs.dn_snapshots_written
+                .store(0, std::sync::atomic::Ordering::Relaxed);
         } else if matches!(dn_state.quant, StateQuant::FP32)
             && hipfire_rdna::gdn_chunk::chunk_enabled()
         {
@@ -3395,6 +3450,10 @@ impl<'a> Qwen35PrefillDnBindings<'a> {
     }
 
     pub(crate) fn norm_gated(&mut self, gpu: &mut Gpu) -> HipResult<()> {
+        if self.norm_fused {
+            // Done by the chunked WMMA recurrence (no gdn_tape on that route).
+            return Ok(());
+        }
         let layer = self.layer;
         let pbs = self.pbs;
         let config = self.config;
