@@ -927,7 +927,7 @@
     ],
     "mutability": "load_time",
     "owner": "hipfire-config",
-    "description": "Opt-in drafter-free n-gram speculative decode.",
+    "description": "Opt-in drafter-free n-gram speculative decode; ignored while a DFlash drafter is loaded.",
     "validation": null,
     "secret": false,
     "restart_impact": "none",

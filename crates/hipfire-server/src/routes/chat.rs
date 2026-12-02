@@ -647,7 +647,6 @@ pub(crate) async fn ensure_model_loaded(
                 let arch = loaded.arch.clone();
                 let batch_prefill_capable = loaded.batch_prefill_capable;
                 let has_draft_model = loaded.has_draft_model.unwrap_or(false);
-                let has_draft_model = loaded.has_draft_model.unwrap_or(false);
                 let worker_key_id = Some(loaded.worker_key_id);
                 set_loaded_model_state(
                     state,

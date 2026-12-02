@@ -2333,6 +2333,7 @@ impl Gpu {
     /// takes `&mut self`, so a pooled upload cannot be offered behind `&self`.
     /// Unifying them is a workspace-wide change — see the P3 entry in
     /// `docs/plans/2026-08-20-v2-prerequisites-autonomous.md`.
+    #[track_caller]
     pub fn upload_raw(&self, data: &[u8], shape: &[usize]) -> HipResult<GpuTensor> {
         self.bind_thread()?;
         upload_raw_census(data.len());

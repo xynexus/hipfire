@@ -62,6 +62,7 @@ pub mod export_safetensors;
 pub mod hub_archive;
 pub mod import_safetensors;
 pub mod induction;
+pub mod kldref_import;
 pub mod repack;
 pub mod residual_compare;
 pub mod router_profile;

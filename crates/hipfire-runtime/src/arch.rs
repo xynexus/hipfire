@@ -746,8 +746,25 @@ pub fn run_simple_ar_with_terminators(
     if ids.is_empty() {
         return Err("run_simple_ar: empty prompt after tokenize".to_string());
     }
+    // Timed here so `done` reports a real prefill_ms / prefill_tok_s / ttft_ms.
+    // Without it the loop's ttft was only the first decode step: Flash-Next
+    // reported ttft_ms 1-8 for prefills that took up to 41 s.
+    let t0 = std::time::Instant::now();
     backend.prefill(gpu, &ids)?;
-    decode_loop_with_terminators(gpu, backend, tok, terminators, ctx, ids.len(), ids.len())
+    let _ = gpu.hip.device_synchronize();
+    let timing = DecodeLoopTiming {
+        prefill_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
+    };
+    decode_loop_with_timing_terminators(
+        gpu,
+        backend,
+        tok,
+        terminators,
+        ctx,
+        ids.len(),
+        ids.len(),
+        timing,
+    )
 }
 
 /// Shared post-prefill greedy decode loop: from the just-prefilled
