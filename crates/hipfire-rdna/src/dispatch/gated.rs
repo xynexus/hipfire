@@ -137,6 +137,23 @@ impl Gpu {
     ) -> HipResult<()> {
         self.bind_thread()?;
         Self::ensure_gdn_hd128(head_dim)?;
+        if n_tokens == 1 && std::env::var("HIPFIRE_GDN_DECODE_REG").as_deref() != Ok("0") {
+            // Decode: S in registers, float4 traffic (gated_delta_net_f32_decode).
+            self.ensure_kernel(
+                "gated_delta_net",
+                kernels::GATED_DELTA_NET_SRC,
+                "gated_delta_net_f32_decode",
+            )?;
+            return self.launch_kernargs(
+                "gated_delta_net_f32_decode",
+                [n_heads as u32, 4, 1],
+                [256, 1, 1],
+                0,
+                &kernargs![ptr q.buf.as_ptr(), ptr k.buf.as_ptr(), ptr v.buf.as_ptr(),
+                           ptr gate.buf.as_ptr(), ptr beta.buf.as_ptr(), ptr state.buf.as_ptr(),
+                           ptr output.buf.as_ptr(), i32 n_heads as i32],
+            );
+        }
         self.ensure_kernel(
             "gated_delta_net",
             kernels::GATED_DELTA_NET_SRC,

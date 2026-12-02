@@ -189,3 +189,71 @@ extern "C" __launch_bounds__(256) __global__ void gated_delta_net_f32_ckpt_resto
     }
     S[idx] = s;
 }
+
+// One-token decode step of gated_delta_net_f32 (no checkpoint tape). The
+// general kernel stages each 4-row S tile through LDS in a one-wave
+// workgroup and loads q/k only after it: ~49 us a layer for 6.3 MB of state
+// traffic. Here each thread owns 16 columns of one row in registers, loaded
+// and stored as float4, with q/k/v issued alongside, 32 rows per 256-thread
+// workgroup. Same arithmetic in the same order: bit-identical.
+// Grid: [n_heads, HD / 32]. Block: [256].
+extern "C" __launch_bounds__(256) __global__ void gated_delta_net_f32_decode(
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    const float* __restrict__ gate,
+    const float* __restrict__ beta,
+    float* __restrict__ state,
+    float* __restrict__ output,
+    int n_heads
+) {
+    const int h = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int l = tid & 7;
+    const int col = l * 16;
+    const int row = blockIdx.y * 32 + (tid >> 3);
+    float4* S = (float4*)(state + ((long long)h * HD + row) * HD + col);
+    const float4* q4 = (const float4*)(q + h * HD + col);
+    const float4* k4 = (const float4*)(k + h * HD + col);
+    float sreg[16], kk[16], qq[16];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float4 s4 = S[j], a4 = k4[j], b4 = q4[j];
+        sreg[4 * j] = s4.x; sreg[4 * j + 1] = s4.y; sreg[4 * j + 2] = s4.z; sreg[4 * j + 3] = s4.w;
+        kk[4 * j] = a4.x; kk[4 * j + 1] = a4.y; kk[4 * j + 2] = a4.z; kk[4 * j + 3] = a4.w;
+        qq[4 * j] = b4.x; qq[4 * j + 1] = b4.y; qq[4 * j + 2] = b4.z; qq[4 * j + 3] = b4.w;
+    }
+    const float vr = v[h * HD + row];
+    const float alpha = expf(gate[h]);
+    const float beta_v = beta[h];
+
+    float part[16];
+    #pragma unroll
+    for (int i = 0; i < 16; i++) part[i] = sreg[i] * kk[i];
+    #pragma unroll
+    for (int w = 8; w > 0; w >>= 1)
+        #pragma unroll
+        for (int i = 0; i < w; i++) part[i] += part[i + w];
+    float kv = part[0];
+    #pragma unroll
+    for (int o = 4; o > 0; o >>= 1) kv += __shfl_down(kv, o, 8);
+    kv = __shfl(kv, 0, 8);
+
+    const float delta = (vr - alpha * kv) * beta_v;
+    #pragma unroll
+    for (int i = 0; i < 16; i++) sreg[i] = alpha * sreg[i] + kk[i] * delta;
+    #pragma unroll
+    for (int i = 0; i < 16; i++) part[i] = sreg[i] * qq[i];
+    #pragma unroll
+    for (int w = 8; w > 0; w >>= 1)
+        #pragma unroll
+        for (int i = 0; i < w; i++) part[i] += part[i + w];
+    float out_v = part[0];
+    #pragma unroll
+    for (int o = 4; o > 0; o >>= 1) out_v += __shfl_down(out_v, o, 8);
+
+    #pragma unroll
+    for (int j = 0; j < 4; ++j)
+        S[j] = make_float4(sreg[4 * j], sreg[4 * j + 1], sreg[4 * j + 2], sreg[4 * j + 3]);
+    if (l == 0) output[h * HD + row] = out_v;
+}
