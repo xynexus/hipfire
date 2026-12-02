@@ -5346,6 +5346,14 @@ pub fn load_weights(
         eprintln!("  paged experts: registered {registered_tables} expert pointer tables");
     }
 
+    if layers.iter().any(|l| match l {
+        LayerWeights::DeltaNet(l) => l.w_gate.gpu_dtype == DType::OqCompactG256,
+        LayerWeights::FullAttn(l) => l.w_gate.gpu_dtype == DType::OqCompactG256,
+        _ => false,
+    }) {
+        gpu.note_compact_dense_ffn();
+    }
+
     let slab_storage = slab_index.map(|idx| idx.storage);
     let rq_corrections = load_rq_corrections(hfq, gpu)?;
     Ok(Qwen35Weights {

@@ -24,6 +24,7 @@ CASES=(
     "hipfire-rdna parity_oq_compact_route"                            # dense compact routes, 27B K=5120/17408: multicol, BN=32/64, default, 128x64, chunked
     "hipfire-rdna parity_oq_overlay_tr"                               # overlay correction _tr/_trs/_t, B % 4 != 0 (the B=78 fault), nothing written past B
     "hipfire-rdna parity_kvarn_routed"                                # routed batched KVarN attention, head_dim 256, GQA
+    "hipfire-rdna parity_gdn_chunk_wmma"                              # chunked WMMA DeltaNet prefill (27B: 48/16 heads, 2048 tokens) + fused gated norm vs serial
     "hipfire-rdna parity_gemm_q8_0_x64"                               # Q8_0 batched at prefill widths (MoE router/shared gate): WMMA rows + scalar tail
     "hipfire-runtime parity_gemv_oq_compact_moe"                      # compact-resident indexed MoE GEMVs (coder decode)
     "hipfire-runtime parity_kvarn_grow paged"                         # paged KV grow and fork: shared prefix pages, rewind re-homes before a write below the floor
@@ -40,7 +41,10 @@ for c in "${CASES[@]}"; do
 done
 for pkg in "${!EXAMPLES[@]}"; do
     # shellcheck disable=SC2086
-    if ! cargo build -q --release -p "$pkg" ${EXAMPLES[$pkg]} 2>/dev/null; then
+    feats=""
+    [ "$pkg" = hipfire-rdna ] && feats="--features deltanet"   # the GDN dispatch is feature-gated
+    # shellcheck disable=SC2086
+    if ! cargo build -q --release -p "$pkg" $feats ${EXAMPLES[$pkg]} 2>/dev/null; then
         echo "serving-shape gate: could not build the $pkg examples" >&2
         exit 2
     fi

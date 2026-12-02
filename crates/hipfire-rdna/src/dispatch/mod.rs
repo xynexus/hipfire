@@ -211,6 +211,8 @@ mod gemm_hfq;
 mod gemm_misc;
 mod gemm_qkv;
 mod gemv;
+mod hipblaslt;
+pub use hipblaslt::{wide_prefill_route, WIDE_PREFILL_CHUNK};
 mod kv;
 pub mod lmhead_twostage;
 mod mamba2;
@@ -667,6 +669,9 @@ pub struct Gpu {
     /// verify graph without allocating.
     gdn_chunk_scratch: Option<hip_bridge::DeviceBuffer>,
     gdn_chunk_scratch_bytes: usize,
+    /// K tiles for every block a KVarN prefill chunk completes
+    /// (`kvarn_attend`'s whole-chunk path), grown on demand.
+    kvarn_chunk_tiles: Option<GpuTensor>,
     bf16_x_source_ptr: *mut c_void,
     /// Displaced FP16/BF16 activation-staging buffers that may still be
     /// referenced by captured graph nodes.
@@ -802,6 +807,29 @@ pub struct Gpu {
     /// librocblas.so fails to load. Engine code should always gate on
     /// `.is_some()` and fall back to the hand-rolled HFQ4 kernels otherwise.
     pub rocblas: Option<Rocblas>,
+
+    // ── hipBLASLt (bf16 prefill route for compact Opus weights) ──────────
+    /// Loaded lazily on the first wide compact projection; see
+    /// `dispatch/hipblaslt.rs`.
+    hipblaslt: Option<hip_bridge::HipblasLt>,
+    hipblaslt_tried: bool,
+    hblt_w_bf16: Option<DeviceBuffer>,
+    hblt_w_bytes: usize,
+    hblt_x_bf16: Option<DeviceBuffer>,
+    hblt_x_bytes: usize,
+    hblt_y_bf16: Option<DeviceBuffer>,
+    hblt_y_bytes: usize,
+    /// bf16 gate|up pair from `oq_compact_gate_up_bf16`, read by the paired
+    /// `oq_compact_swiglu_down_bf16`; `hblt_swiglu_pending` = its row count.
+    hblt_gu_bf16: Option<DeviceBuffer>,
+    hblt_gu_bytes: usize,
+    hblt_swiglu_pending: Option<usize>,
+    /// The rotated activation last handed to `quantize_act_oq8_batched_g`
+    /// (ptr, n, k): what `gemm_oq_compact_grouped_prequant` feeds the bf16
+    /// route, which needs the f32 activation rather than the int8 scratch.
+    oq_last_x_rot: Option<(*const c_void, usize, usize)>,
+    /// (ptr, n, k, act gen) whose bf16 copy sits in `hblt_x_bf16`.
+    hblt_x_key: Option<(*const c_void, usize, usize, Option<u64>)>,
 
     /// FP16 shadow cache for HFQ4-G256 weights. Populated lazily on first
     /// batched prefill through the rocBLAS path: we dequantize the MQ4
@@ -1120,6 +1148,7 @@ impl Gpu {
             bf16_x_scratch_bytes: 0,
             gdn_chunk_scratch: None,
             gdn_chunk_scratch_bytes: 0,
+            kvarn_chunk_tiles: None,
             bf16_x_source_ptr: std::ptr::null_mut(),
             capture_staging_scratch: Vec::new(),
             fp8_x_scratch: None,
@@ -1148,6 +1177,19 @@ impl Gpu {
             replay_warmed_up: HashSet::new(),
             replay_capturing_n: None,
             rocblas: None,
+            hipblaslt: None,
+            hipblaslt_tried: false,
+            hblt_w_bf16: None,
+            hblt_w_bytes: 0,
+            hblt_x_bf16: None,
+            hblt_x_bytes: 0,
+            hblt_y_bf16: None,
+            hblt_y_bytes: 0,
+            hblt_gu_bf16: None,
+            hblt_gu_bytes: 0,
+            hblt_swiglu_pending: None,
+            oq_last_x_rot: None,
+            hblt_x_key: None,
             fp16_shadow_cache: HashMap::new(),
             capture_handler: None,
         }).map(|mut gpu| {
@@ -1184,8 +1226,7 @@ impl Gpu {
                 // the default (null) stream, which still works — just bigger
                 // host-side sync cost.
                 if let Some(stream) = self.active_stream.as_ref() {
-                    let raw = stream as *const _ as *mut c_void;
-                    let _ = rb.set_stream(raw);
+                    let _ = rb.set_stream(stream.raw_ptr());
                 }
                 eprintln!("[rocblas] loaded for {}", self.arch);
                 self.rocblas = Some(rb);

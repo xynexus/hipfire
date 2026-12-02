@@ -12,6 +12,9 @@
 use hipfire_rdna::{DType, Gpu};
 
 fn main() {
+    // The bit-exact checks are W4A8 tile/chunk invariants; the bf16 hipBLASLt
+    // route (>= 1024 rows) is checked separately below, against a tolerance.
+    std::env::set_var("HIPFIRE_PREFILL_HIPBLASLT", "0");
     let mut gpu = Gpu::init().expect("gpu");
     let mut seed = 0x2468_ACE1u32;
     let mut rnd = || {
@@ -138,6 +141,27 @@ fn main() {
                 "M={m} K={k} B={b} chunked vs unchunked rows: bit_exact={same} -> {}",
                 if same { "PASS" } else { "FAIL" }
             );
+            // Same batch on the bf16 route (A16, bf16 output) vs W4A8: relative
+            // L2 error of the rows. Skipped where the route does not run.
+            std::env::set_var("HIPFIRE_PREFILL_HIPBLASLT", "1");
+            if gpu.oq_compact_bf16_route(b, k) {
+                gpu.gemm_oq_compact_act_batched(&wb, &xs, &y, m, k, b, stride)
+                    .unwrap();
+                let got = gpu.download_f32(&y).unwrap();
+                let (mut num, mut den) = (0f64, 0f64);
+                for (g, r) in got[..PAD * m].iter().zip(&reference) {
+                    num += ((g - r) as f64).powi(2);
+                    den += (*r as f64).powi(2);
+                }
+                let rel = (num / den).sqrt();
+                let pass = rel < 2e-2;
+                fail |= !pass;
+                println!(
+                    "M={m} K={k} B={b} bf16 route vs W4A8: rel_l2={rel:.2e} -> {}",
+                    if pass { "PASS" } else { "FAIL" }
+                );
+            }
+            std::env::set_var("HIPFIRE_PREFILL_HIPBLASLT", "0");
             let _ = gpu.free_tensor(xs);
             let _ = gpu.free_tensor(y);
         }
