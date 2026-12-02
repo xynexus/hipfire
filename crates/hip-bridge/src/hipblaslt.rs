@@ -270,6 +270,45 @@ impl HipblasLt {
         Ok(())
     }
 
+    /// Whether the heuristic has any algorithm for this problem (packed leading
+    /// dimensions). Caches the plan, so a later `matmul` on it is free to start.
+    #[allow(clippy::too_many_arguments)]
+    pub fn has_algo(
+        &self,
+        trans_a: bool,
+        trans_b: bool,
+        m: usize,
+        n: usize,
+        k: usize,
+        ab_type: HipDataType,
+        d_type: HipDataType,
+    ) -> bool {
+        let key = Key {
+            trans_a,
+            trans_b,
+            m: m as u64,
+            n: n as u64,
+            k: k as u64,
+            lda: if trans_a { k } else { m } as i64,
+            ldb: if trans_b { n } else { k } as i64,
+            ldd: m as i64,
+            ab: ab_type,
+            d: d_type,
+            accumulate: false,
+        };
+        let mut plans = self.plans.lock().unwrap();
+        if plans.contains_key(&key) {
+            return true;
+        }
+        match self.make_plan(&key) {
+            Ok(plan) => {
+                plans.insert(key, plan);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
     /// Time every heuristic candidate for this problem (`reps` runs each,
     /// `sync` must block until the stream is idle) and keep the fastest for
     /// later `matmul` calls. Returns (candidate, median ms) per candidate.

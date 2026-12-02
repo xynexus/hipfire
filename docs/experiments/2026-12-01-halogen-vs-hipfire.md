@@ -324,6 +324,32 @@ halogen's 17.95 s. What is left is attention + KV quantize (5.6 s vs 2.05),
 the serial DeltaNet (2.97 s vs 0.43), and ~1.6 s of conversions, of which the
 residual widening (0.34 s) and the SwiGLU itself (0.42 s) stay.
 
+#### Route on by default (2026-12-02)
+
+The route is now default-on (`HIPFIRE_PREFILL_HIPBLASLT=0` turns it off). A
+qwen35 load whose dense FFN is compact Opus, on a GPU where hipBLASLt loads and
+has a bf16 plan, sets `hipfire_rdna::wide_prefill_route()`, and
+`default_prefill_max_batch` then chunks at 2048 instead of 512. Every other
+model keeps 512; `HIPFIRE_PREFILL_MAX_BATCH` still overrides.
+
+Evidence, gfx1151:
+
+| | 3.6K | 14.4K | 4.5K real text |
+|---|---|---|---|
+| Qwen3.8-27B, master | 8.52 | 37.03 | 10.53 |
+| Qwen3.8-27B, defaults | 8.10 | 34.37 | 10.22 |
+| Qwen3.5-9B, master | 3.13 | 13.21 | 3.95 |
+| Qwen3.5-9B, defaults | 2.67 | 10.90 | 3.45 |
+
+- Quality, Qwen3.5-9B oq4.25++ against its bf16 KLD reference (32 x 2048
+  wikitext, prefill scoring at chunk 2048, f32 KV): mean KLD 0.0372 / PPL
+  7.4748 / top-1 91.32% with the route, 0.0375 / 7.4754 / 91.34% without.
+  The per-token `perplexity` example cannot see the route; only the daemon
+  `kld_eval` path (batched prefill) can.
+- 27B with the DFlash2 drafter: prefill 6-8% faster, tau 2.59 / 2.29 vs
+  2.45 / 2.24 without the route, decode unchanged, output coherent.
+- The tiny gates cannot reach the route (it needs >= 1024-row chunks).
+
 What would still close halogen's gap is not the GEMM library: it is the
 overlay (which halogen's Hadamard-rotated `ht4` checkpoint does not have),
 KVarN attention re-unpacking K/V per query block, and the serial DeltaNet.

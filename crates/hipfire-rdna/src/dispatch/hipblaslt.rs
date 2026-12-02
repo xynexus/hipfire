@@ -11,10 +11,15 @@
 //! (`oq_compact_gate_up_bf16` -> `oq_compact_swiglu_down_bf16`). With f32
 //! between the GEMMs it was break-even.
 //!
-//! The weight is expanded per call, ~1.8 ms for the 27B's gate+up, so the
-//! route pays off at wide batches only (`HIPFIRE_PREFILL_HIPBLASLT_MIN_ROWS`).
+//! On by default (`HIPFIRE_PREFILL_HIPBLASLT=0` turns it off). The weight is
+//! expanded per call, so the route takes chunks of at least
+//! `HIPFIRE_PREFILL_HIPBLASLT_MIN_ROWS` (1024) rows, and a loader that puts
+//! compact dense-FFN weights on a GPU where the route runs calls
+//! [`Gpu::note_compact_dense_ffn`] so qwen35 prefill chunks at
+//! [`WIDE_PREFILL_CHUNK`] instead of 512.
 //! Numerics differ from the W4A8 path: activations stay bf16 (A16, not A8)
-//! and the GEMM output is rounded to bf16 before widening to f32.
+//! and the GEMM output is rounded to bf16 before widening to f32. Qwen3.5-9B
+//! KLD vs bf16 (32 x 2048 wikitext): 0.0372 route, 0.0375 W4A8.
 
 use super::*;
 use hip_bridge::{HipDataType, HipblasLt};
@@ -29,10 +34,21 @@ fn route_min_rows() -> usize {
     })
 }
 
-/// Off unless `HIPFIRE_PREFILL_HIPBLASLT=1`: measured break-even end to end on
-/// gfx1151 (see the module doc), so it is an experiment, not a default.
+/// On unless `HIPFIRE_PREFILL_HIPBLASLT=0`.
 fn route_enabled() -> bool {
-    std::env::var("HIPFIRE_PREFILL_HIPBLASLT").ok().as_deref() == Some("1")
+    std::env::var("HIPFIRE_PREFILL_HIPBLASLT").ok().as_deref() != Some("0")
+}
+
+/// Prefill chunk for models whose dense FFN takes the route: best of
+/// 1024/1536/2048/3072/4096 on Qwen3.8-27B (gfx1151).
+pub const WIDE_PREFILL_CHUNK: usize = 2048;
+
+static WIDE_PREFILL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set by [`Gpu::note_compact_dense_ffn`]: prefill should chunk at
+/// [`WIDE_PREFILL_CHUNK`]. Process-wide, like the env knobs it sits beside.
+pub fn wide_prefill_route() -> bool {
+    WIDE_PREFILL.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// A/B switch for the bf16 gate/up -> SwiGLU -> down chain inside the route:
@@ -52,10 +68,25 @@ impl Gpu {
         if !self.hipblaslt_tried {
             self.hipblaslt_tried = true;
             match HipblasLt::load() {
-                Ok(lt) => {
+                // An arch the library has no bf16 kernels for gets no plan.
+                Ok(lt)
+                    if lt.has_algo(
+                        true,
+                        false,
+                        1024,
+                        1024,
+                        1024,
+                        HipDataType::Bf16,
+                        HipDataType::Bf16,
+                    ) =>
+                {
                     eprintln!("[hipblaslt] loaded for {} (bf16 prefill route)", self.arch);
                     self.hipblaslt = Some(lt);
                 }
+                Ok(_) => eprintln!(
+                    "[hipblaslt] no bf16 kernels for {}; compact prefill stays W4A8",
+                    self.arch
+                ),
                 Err(e) => eprintln!("[hipblaslt] not available ({e}); compact prefill stays W4A8"),
             }
         }
@@ -70,6 +101,14 @@ impl Gpu {
             && self.arch_caps.has_wmma_w32()
             && route_enabled()
             && self.hipblaslt_ready()
+    }
+
+    /// A loader put compact dense-FFN weights on this GPU: when the route runs
+    /// here, widen qwen35's default prefill chunk to [`WIDE_PREFILL_CHUNK`].
+    pub fn note_compact_dense_ffn(&mut self) {
+        if self.oq_compact_bf16_route(WIDE_PREFILL_CHUNK, 256) {
+            WIDE_PREFILL.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     fn grow_scratch(

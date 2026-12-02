@@ -5609,9 +5609,16 @@ pub const PREFILL_MAX_BATCH: usize = 256;
 ///
 ///     Qwen3.6-35B-A3B  cold 14.7 / 11.5 / 10.3 / 10.2   attached 10.2 / 8.1 / 7.2 / 7.2
 ///     Qwen3.8-27B      cold 37.6 / 35.9 / 37.0 / 41.5   attached 26.7 / 25.0 / 25.4 / 28.2
+///
+/// Those dense numbers are the W4A8 path. Compact-Opus dense FFNs on a GPU
+/// where the hipBLASLt bf16 route runs (`hipfire_rdna::wide_prefill_route`)
+/// need >= 1024-row chunks for it and do best at 2048: Qwen3.8-27B 3.6K /
+/// 14.4K tokens 7.86 / 33.65 s vs 8.52 / 37.03 at 512 on W4A8 (gfx1151).
 pub fn default_prefill_max_batch(config: &Qwen35Config) -> usize {
     if config.num_experts > 0 {
         1024
+    } else if hipfire_rdna::wide_prefill_route() {
+        hipfire_rdna::WIDE_PREFILL_CHUNK
     } else {
         512
     }

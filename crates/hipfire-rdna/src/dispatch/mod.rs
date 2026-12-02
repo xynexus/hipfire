@@ -212,6 +212,7 @@ mod gemm_misc;
 mod gemm_qkv;
 mod gemv;
 mod hipblaslt;
+pub use hipblaslt::{wide_prefill_route, WIDE_PREFILL_CHUNK};
 mod kv;
 pub mod lmhead_twostage;
 mod mamba2;
