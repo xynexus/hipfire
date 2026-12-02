@@ -5471,3 +5471,11 @@ pub const QSA_GATHER_KVARN_SRC: &str = include_str!("../../../kernels/src/qsa_ga
 /// Routed-expert decode GEMVs for all of a token's experts in one launch
 /// (`Gpu::gemv_oq4_grouped_slots` / `gemv_oq_compact_grouped_slots`).
 pub const GEMV_MOE_SLOTS_SRC: &str = include_str!("../../../kernels/src/gemv_moe_slots.hip");
+
+/// Routed-expert prefill GEMMs over every expert of a layer in one launch
+/// (`Gpu::gemm_moe_tiles_f16_wmma`) and the sorted-row combine.
+pub const GEMM_MOE_TILES_F16_WMMA_SRC: &str =
+    include_str!("../../../kernels/src/gemm_moe_tiles_f16_wmma.hip");
+
+/// QSA block selection for every row of a prefill chunk (`Gpu::qsa_select_rows_mask`).
+pub const QSA_SELECT_ROWS_SRC: &str = include_str!("../../../kernels/src/qsa_select_rows.hip");

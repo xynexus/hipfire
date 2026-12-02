@@ -38,6 +38,10 @@ extern "C" __global__ void hc_input_map_perchannel(
 ) {
     const int d = blockIdx.x * BLOCK_HIDDEN + threadIdx.x;
     if (d >= hidden) return;
+    // grid.y = row of a batch.
+    mix += (long long)blockIdx.y * hc_mult * hidden;
+    streams += (long long)blockIdx.y * hc_mult * hidden;
+    x_out += (long long)blockIdx.y * hidden;
 
     float acc = 0.0f;
     for (int s = 0; s < hc_mult; ++s) {

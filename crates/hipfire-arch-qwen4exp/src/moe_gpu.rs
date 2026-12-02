@@ -81,6 +81,26 @@ impl ExpertStack {
         }
     }
 
+    /// After paging a SET of experts in, whether every one of them is still
+    /// resident: under a tight budget, admitting a later expert can evict an
+    /// earlier one, and a kernel that holds all their pointers at once must not
+    /// run then. Always true for resident stacks.
+    pub fn all_resident(&self, experts: &[usize]) -> HipResult<bool> {
+        let ExpertStack::Paged(p) = self else {
+            return Ok(true);
+        };
+        let pager = p
+            .pager
+            .lock()
+            .map_err(|_| HipError::new(0, "qwen4_exp: expert pager mutex poisoned"))?;
+        Ok(experts.iter().all(|&e| {
+            pager.is_expert_module_resident(hipfire_runtime::weight_pager::ExpertModuleKey {
+                layer: p.layer,
+                expert: e as u16,
+            })
+        }))
+    }
+
     /// A `WeightTensor` view of expert `e`, paging it in first if needed.
     ///
     /// The 2-D shape has to be restored explicitly for F32. `sub_offset` returns

@@ -273,6 +273,64 @@ impl QsaCache {
         }
     }
 
+    /// [`Self::write`] for rows `pos0 .. pos0 + n` in a handful of launches:
+    /// K rotated (or copied) into the window a 128-token segment at a time, V
+    /// in one batched Q8 write, each block quantized as it closes. Same kernels
+    /// and the same order of block closes as `n` single-row writes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_rows(
+        &mut self,
+        gpu: &mut Gpu,
+        cfg: &Qwen4ExpConfig,
+        k_rows: &GpuTensor,
+        v_rows: &GpuTensor,
+        pos0: usize,
+        n: usize,
+        pos_dev: &GpuTensor,
+    ) -> HipResult<()> {
+        let (nkv, hd) = (cfg.n_kv_heads, cfg.head_dim);
+        let kv_dim = nkv * hd;
+        let QsaKv::Kvarn {
+            recs,
+            window,
+            v_q8,
+            tiles,
+            bits,
+            record_bytes,
+            rotated,
+        } = &self.kv
+        else {
+            for t in 0..n {
+                let k = k_rows.sub_offset(t * kv_dim, kv_dim);
+                let v = v_rows.sub_offset(t * kv_dim, kv_dim);
+                self.write(gpu, cfg, &k, &v, pos0 + t, &pos_dev.sub_offset(t, 1))?;
+            }
+            return Ok(());
+        };
+        gpu.kv_cache_write_q8_0_batched(v_q8, v_rows, pos_dev, nkv, hd, n)?;
+        let mut t = 0;
+        while t < n {
+            let pos = pos0 + t;
+            let slot = pos % KVARN_GROUP;
+            let take = (KVARN_GROUP - slot).min(n - t);
+            let src = k_rows.sub_offset(t * kv_dim, take * kv_dim);
+            let dst = window.sub_offset(slot * kv_dim, take * kv_dim);
+            if *rotated {
+                gpu.rotate_x_mq_batched(&src, &dst, kv_dim, take)?;
+            } else {
+                gpu.memcpy_dtod_auto(&dst.buf, &src.buf, take * kv_dim * 4)?;
+            }
+            if slot + take == KVARN_GROUP {
+                let blk = pos / KVARN_GROUP;
+                gpu.kvarn_gather_k_tiles(window, tiles, 1, nkv, hd, KVARN_GROUP)?;
+                let rec = recs.sub_offset(blk * nkv * record_bytes, nkv * record_bytes);
+                gpu.kvarn_quantize_tile(tiles, &rec, nkv, hd, KVARN_GROUP, *record_bytes, *bits)?;
+            }
+            t += take;
+        }
+        Ok(())
+    }
+
     /// Gather the `n_sel` positions in `slots` into `out_k`/`out_v`
     /// (`[n_kv, n_sel, head_dim]` f32), dequantising in KVarN mode.
     pub fn gather(
@@ -337,14 +395,14 @@ pub struct QsaScratch {
     v: GpuTensor,
     ix_qk: GpuTensor,
     ix_q: GpuTensor,
-    block_keys: GpuTensor,
-    starts: GpuTensor,
+    pub(crate) block_keys: GpuTensor,
+    pub(crate) starts: GpuTensor,
     scores: GpuTensor,
     block_mask: GpuTensor,
     slots: GpuTensor,
     count: GpuTensor,
-    gath_k: GpuTensor,
-    gath_v: GpuTensor,
+    pub(crate) gath_k: GpuTensor,
+    pub(crate) gath_v: GpuTensor,
     ctx: GpuTensor,
     gated: GpuTensor,
     /// `[n_heads * head_dim]` — the rotated query, when K is stored rotated.

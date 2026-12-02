@@ -39,6 +39,11 @@ __global__ void moe_softmax_topk_renorm(
     int k_top                               // clamped to [1, MAX_K]
 ) {
     const int K_TOP = (k_top < 1) ? 1 : ((k_top > MAX_K) ? MAX_K : k_top);
+    // Row-batched: workgroup x handles row x (one launch per token row in
+    // batched prefill); a [1] grid is the single-row call it always was.
+    logits_in += (long long)blockIdx.x * n_exp;
+    topk_idx += (long long)blockIdx.x * k_top;
+    topk_w += (long long)blockIdx.x * k_top;
     __shared__ float smem_v[MAX_NEXP];
     __shared__ int   smem_i[MAX_NEXP];
     __shared__ float reduce_v[BLOCK_SIZE];

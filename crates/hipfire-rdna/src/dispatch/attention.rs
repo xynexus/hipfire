@@ -4759,6 +4759,116 @@ impl Gpu {
         result
     }
 
+    /// [`Self::attention_dflash_wmma_causal_f32`] over HEAD-MAJOR K/V
+    /// (`[n_kv_heads][l][head_dim]`, the layout `qsa_gather_kv*` produces) with
+    /// the queries at key positions `q_off .. q_off + b` (a prefill chunk that
+    /// does not start at 0). Built from the same kernel source by text
+    /// substitution, like the KVarN bit-width variants, so the shared kernel and
+    /// its callers are untouched.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_dflash_wmma_causal_hm(
+        &mut self,
+        q: &GpuTensor,
+        k: &GpuTensor,
+        v: &GpuTensor,
+        out: &GpuTensor,
+        b: usize,
+        l: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        q_off: usize,
+        // QSA block selection: (per-row bitmask `[b][words]`, words, block ratio).
+        // A key in a full block the row did not select is masked; the row's
+        // open tail (past its last full block) is always admitted.
+        sel: Option<(&GpuTensor, usize, usize)>,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        assert!(head_dim % 16 == 0 && head_dim <= 256 && n_heads % n_kv_heads == 0);
+        assert!(
+            q_off + b <= l,
+            "attention_dflash_wmma_causal_hm: queries past the keys"
+        );
+        const NAME: &str = "attention_dflash_wmma_f32_hm";
+        if !self.functions.contains_key(NAME) {
+            let mut src = kernels::ATTENTION_DFLASH_WMMA_SRC.to_string();
+            for (from, to) in [
+                ("void attention_dflash_wmma_f32(", "void attention_dflash_wmma_f32_hm("),
+                (
+                    "    int is_causal\n) {",
+                    "    int is_causal, int q_off,\n    const unsigned int* __restrict__ selmask, int mask_words, int ratio\n) {",
+                ),
+                (
+                    "(k + my_k * kv_stride + kv_head * head_dim)",
+                    "(k + ((long long)kv_head * L + my_k) * head_dim)",
+                ),
+                (
+                    "(v + my_k * kv_stride + kv_head * head_dim)",
+                    "(v + ((long long)kv_head * L + my_k) * head_dim)",
+                ),
+                (
+                    "if (is_causal && kt_start >= q_start + 16) continue;",
+                    "if (is_causal && kt_start >= q_start + q_off + 16) continue;\n\
+        if (selmask) {\n\
+            bool any_ = false;\n\
+            const int qr_ = q_start + (tid & 15);\n\
+            if (qr_ < B) {\n\
+                const int pos_ = qr_ + q_off;\n\
+                const int nb_ = (pos_ + 1) / ratio;\n\
+                for (int kk = 0; kk < 16 && !any_; kk += ratio) {\n\
+                    const int kp_ = kt_start + kk;\n\
+                    if (kp_ > pos_ || kp_ >= L) break;\n\
+                    const int blk_ = kp_ / ratio;\n\
+                    any_ = blk_ >= nb_ || ((selmask[(long long)qr_ * mask_words + (blk_ >> 5)] >> (blk_ & 31)) & 1u);\n\
+                }\n\
+            }\n\
+            if (!__any(any_)) continue;\n\
+        }",
+                ),
+                // A selection mask can leave a row with no admitted key in its
+                // first tiles: keep alpha = 1 / p = 0 until it sees one
+                // (exp(-inf - -inf) is NaN). Causal-only rows never hit this.
+                (
+                    "float alpha = expf(m_old - m_new);",
+                    "float alpha = (m_new == -INFINITY) ? 1.0f : expf(m_old - m_new);",
+                ),
+                (
+                    "float e = expf(s_row[j] - m_new);",
+                    "float e = (m_new == -INFINITY) ? 0.0f : expf(s_row[j] - m_new);",
+                ),
+                (
+                    "if (is_causal && (kt_start + s_col > q_start + s_row)) s_val = -INFINITY;",
+                    "if (is_causal && (kt_start + s_col > q_start + s_row + q_off)) s_val = -INFINITY;\n\
+            if (selmask && q_start + s_row < B) {\n\
+                const int kp_ = kt_start + s_col;\n\
+                const int nb_ = (q_start + s_row + q_off + 1) / ratio;\n\
+                const int blk_ = kp_ / ratio;\n\
+                if (blk_ < nb_ && !((selmask[(long long)(q_start + s_row) * mask_words + (blk_ >> 5)] >> (blk_ & 31)) & 1u)) s_val = -INFINITY;\n\
+            }",
+                ),
+            ] {
+                assert_eq!(src.matches(from).count(), 1, "dflash_wmma hm variant: {from:?}");
+                src = src.replace(from, to);
+            }
+            self.ensure_kernel(NAME, &src, NAME)?;
+        }
+        let lds_f32 = 3 * 16 * head_dim + 16 * 16 + 16 * 3;
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        self.launch_kernargs(
+            NAME,
+            [n_heads as u32, b.div_ceil(16) as u32, 1],
+            [32, 1, 1],
+            (lds_f32 * 4) as u32,
+            &kernargs![
+                ptr q.buf.as_ptr(), ptr k.buf.as_ptr(), ptr v.buf.as_ptr(), ptr out.buf.as_ptr(),
+                i32 b as i32, i32 l as i32, i32 n_heads as i32, i32 n_kv_heads as i32,
+                i32 head_dim as i32, f32 scale, i32 1, i32 q_off as i32,
+                ptr sel.map_or(std::ptr::null_mut(), |(m, _, _)| m.buf.as_ptr()),
+                i32 sel.map_or(0, |(_, w, _)| w) as i32,
+                i32 sel.map_or(1, |(_, _, r)| r) as i32
+            ],
+        )
+    }
     /// BF16-compute causal prefill parity primitive. This mirrors the dtype
     /// boundaries of PyTorch ROCm SDPA while keeping Hipfire's generic F32
     /// tensor ABI. It is deliberately not selected by architecture dispatch;

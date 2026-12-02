@@ -218,6 +218,7 @@ pub mod lmhead_twostage;
 mod mamba2;
 mod misc;
 mod moe;
+pub use moe::MoeTileWeights;
 mod norm;
 mod npu_io;
 pub use npu_io::OpusNpuIoLayout;

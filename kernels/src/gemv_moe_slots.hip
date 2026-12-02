@@ -159,3 +159,52 @@ extern "C" __global__ void moe_combine_slots(
     }
     out[i] = acc;
 }
+
+// gemv_oq_compact_grouped_slots specialised for G128 with a 4-byte side record
+// (f16 scale + one overlay entry): Flash-Next's routed down_proj. The generic
+// body issues byte loads for the nibbles, the scale and the overlay bytes; here
+// a group is one 16-bit nibble load per lane and one 32-bit side load, and the
+// group loop is unrolled so its loads issue together. Same arithmetic, same
+// order: bit-identical to the generic kernel.
+__launch_bounds__(256)
+extern "C" __global__ void gemv_oq_compact_g128s4_slots(
+    GMS_PTRS,
+    const float* __restrict__ X, int x_stride,
+    float* __restrict__ Y,
+    int M, int K
+) {
+    const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (row >= M) return;
+    const int s = blockIdx.y;
+    const uint8_t* W = gms_pick(s, GMS_ARGS);
+    X += (long long)s * x_stride;
+    Y += (long long)s * M;
+    const int lane = threadIdx.x & 31;
+    const int ng = K >> 7;
+    const uint16_t* n_row = (const uint16_t*)(W + (long long)row * ng * 64);
+    const uint32_t* s_row = (const uint32_t*)(W + (long long)M * ng * 64 + (long long)row * ng * 4);
+    float facc = 0.0f;
+    #pragma unroll 5
+    for (int g = 0; g < ng; ++g) {
+        const uint32_t wv = n_row[g * 32 + lane];
+        const uint32_t side = s_row[g];
+        const float sw = (float)__builtin_bit_cast(_Float16, (uint16_t)(side & 0xffff));
+        const int idx = (side >> 16) & 0xff;
+        const int val = (int)(int8_t)(side >> 24);
+        const int xoff = g * 128 + lane * 4;
+        float gsum = 0.0f;
+        #pragma unroll
+        for (int n = 0; n < 4; ++n) {
+            const int qw = gms_sext4((int)((wv >> (4 * n)) & 0xf));
+            gsum += (float)qw * X[xoff + n];
+        }
+        if ((idx >> 2) == lane) {
+            const int slot = idx - lane * 4;
+            const int bulk = gms_sext4((int)((wv >> (4 * slot)) & 0xf));
+            gsum += (float)(val - bulk) * X[g * 128 + idx];
+        }
+        facc += gsum * sw;
+    }
+    for (int off = 16; off > 0; off >>= 1) facc += __shfl_down(facc, off);
+    if (lane == 0) Y[row] = facc;
+}

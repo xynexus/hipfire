@@ -118,6 +118,10 @@ pub struct BatchScratch {
     m_gu: GpuTensor,
     m_inter: GpuTensor,
     m_eo: GpuTensor,
+    m_x16: GpuTensor,
+    m_inv: GpuTensor,
+    m_tiles_gu: GpuTensor,
+    m_tiles_dn: GpuTensor,
     m_sg: GpuTensor,
     m_su: GpuTensor,
     m_sinter: GpuTensor,
@@ -137,6 +141,7 @@ impl BatchScratch {
         let k_span = d.key_heads * d.key_head_dim;
         let v_span = d.z_dim();
         let z = |g: &mut Gpu, per_row: usize| g.zeros(&[(rows * per_row).max(1)], DType::F32);
+        let g_tiles = |g: &mut Gpu, n: usize| g.zeros(&[4 * n.max(1)], DType::F32);
         Ok(Self {
             rows,
             wide: z(gpu, width)?,
@@ -178,10 +183,18 @@ impl BatchScratch {
             m_w: z(gpu, m.experts_per_tok)?,
             m_rows: z(gpu, m.experts_per_tok)?,
             m_scale: z(gpu, m.experts_per_tok)?,
-            m_x: z(gpu, cfg.hidden)?,
-            m_gu: z(gpu, 2 * m.intermediate)?,
-            m_inter: z(gpu, m.intermediate)?,
-            m_eo: z(gpu, cfg.hidden)?,
+            // Sized for every routed row of the chunk at once (k per token):
+            // the grouped path runs all experts in one launch.
+            m_x: z(gpu, m.experts_per_tok * cfg.hidden)?,
+            m_gu: z(gpu, m.experts_per_tok * 2 * m.intermediate)?,
+            m_inter: z(gpu, m.experts_per_tok * m.intermediate)?,
+            m_eo: z(gpu, m.experts_per_tok * cfg.hidden)?,
+            m_x16: z(gpu, m.experts_per_tok * cfg.hidden / 2)?,
+            m_inv: z(gpu, m.experts_per_tok)?,
+            // {ptr, row0|nrows} u64 pairs, at most one tile per routed row plus
+            // one partial per expert: 4 f32 slots per tile.
+            m_tiles_gu: g_tiles(gpu, rows * m.experts_per_tok + m.num_experts)?,
+            m_tiles_dn: g_tiles(gpu, rows * m.experts_per_tok + m.num_experts)?,
             m_sg: z(gpu, m.shared_intermediate)?,
             m_su: z(gpu, m.shared_intermediate)?,
             m_sinter: z(gpu, m.shared_intermediate)?,
@@ -258,6 +271,10 @@ impl BatchScratch {
             m_gu,
             m_inter,
             m_eo,
+            m_x16,
+            m_inv,
+            m_tiles_gu,
+            m_tiles_dn,
             m_sg,
             m_su,
             m_sinter,
@@ -269,7 +286,7 @@ impl BatchScratch {
             ple_value, ple_out, g_qkv, g_z, g_a, g_b, g_alpha, g_beta, g_q_raw, g_k_raw, g_v, g_q,
             g_k, g_attn, g_gated, q_qg, q_query, q_gate, q_qn, q_k, q_kn, q_v, q_ix_qk, q_ix_q,
             q_gated, m_logits, m_idx, m_w, m_rows, m_scale, m_x, m_gu, m_inter, m_eo, m_sg, m_su,
-            m_sinter, m_sgate,
+            m_sinter, m_sgate, m_x16, m_inv, m_tiles_gu, m_tiles_dn,
         ]
         .into_iter()
         .chain(logits)
@@ -295,31 +312,29 @@ fn hc_read_rows(
     let lr = cfg.gated_residual.lowrank;
     let inv = 1.0 / hc as f32;
 
-    // The norm weight spans ONE row's hc streams, so the kernel cannot take
-    // n*hc groups — it would index the weight past its end.
-    for t in 0..n {
-        gpu.hc_grouped_rmsnorm(
-            &row(streams, t, width),
-            &w.hc_norm,
-            &row(&b.hc_normed, t, width),
-            hidden as i32,
-            hc as i32,
-            cfg.rms_norm_eps,
-        )?;
-    }
+    // The norm weight spans ONE row's hc streams; the row-batched launch reads
+    // it per row (grid.y = row), not as n*hc groups.
+    gpu.hc_grouped_rmsnorm_rows(
+        &rows(streams, n, width),
+        &w.hc_norm,
+        &rows(&b.hc_normed, n, width),
+        hidden as i32,
+        hc as i32,
+        cfg.rms_norm_eps,
+        n,
+    )?;
     weight_gemm(gpu, &w.mix_down, &b.hc_normed, &b.hc_lowrank, n)?;
     gpu.hc_scaled_silu(&b.hc_lowrank, &b.hc_lowrank, (n * lr) as i32, inv)?;
     weight_gemm(gpu, &w.mix_up, &b.hc_lowrank, &b.hc_mix, n)?;
     gpu.hc_sigmoid(&b.hc_mix, &b.hc_mix, (n * width) as i32)?;
-    for t in 0..n {
-        gpu.hc_input_map_perchannel(
-            &row(&b.hc_mix, t, width),
-            &row(&b.hc_normed, t, width),
-            &row(mixed_out, t, hidden),
-            hidden as i32,
-            hc as i32,
-        )?;
-    }
+    gpu.hc_input_map_perchannel_rows(
+        &rows(&b.hc_mix, n, width),
+        &rows(&b.hc_normed, n, width),
+        &rows(mixed_out, n, hidden),
+        hidden as i32,
+        hc as i32,
+        n,
+    )?;
     if let Some(bi) = w.block_inject.as_ref() {
         weight_gemm(gpu, bi, &b.hc_normed, &b.hc_inject, n)?;
         gpu.hc_inject_gate(&b.hc_inject, &b.hc_inject, (n * hc) as i32, inv)?;
@@ -339,16 +354,14 @@ fn hc_write_rows(
 ) -> HipResult<()> {
     let hc = cfg.gated_residual.count;
     let width = hc * cfg.hidden;
-    for t in 0..n {
-        gpu.hc_residual_inject(
-            &row(streams, t, width),
-            &row(block_out, t, cfg.hidden),
-            &row(&b.hc_inject, t, hc),
-            cfg.hidden as i32,
-            hc as i32,
-        )?;
-    }
-    Ok(())
+    gpu.hc_residual_inject_rows(
+        &rows(streams, n, width),
+        &rows(block_out, n, cfg.hidden),
+        &rows(&b.hc_inject, n, hc),
+        cfg.hidden as i32,
+        hc as i32,
+        n,
+    )
 }
 
 /// Batched [`crate::gdn::gdn_decode_step`]: the recurrence and the conv ring both
@@ -495,7 +508,105 @@ fn qsa_rows(
         cfg.n_heads * cfg.head_dim,
         cfg.indexer.n_heads * cfg.indexer.head_dim,
     );
-    for t in 0..n {
+    // Every row's QSA attention in ONE launch: a causal WMMA attention over the
+    // gathered prefix, with each row's block selection as a bitmask. While a
+    // row's visible prefix fits the indexer budget it selects every block (its
+    // attention is plain causal); past it, the selection is scored and top-k'd
+    // for all rows at once. This replaced a per-row pool + score + top-k +
+    // select + host sync + gather + attend.
+    let ix = &cfg.indexer;
+    let ratio = ix.compress_ratio;
+    let l = pos0 + n;
+    let nb_total = l / ratio;
+    let words = nb_total.div_ceil(32).max(1);
+    // Bounded by the selection kernel's LDS (~48K tokens); longer falls back.
+    let batched = qsa_dense_enabled()
+        && gpu.arch_caps.has_wmma_w32()
+        && cfg.head_dim <= 256
+        && words <= 512
+        && nb_total <= 12_000;
+    let dense = if batched { n } else { 0 };
+    if batched {
+        let mask = if nb_total > ix.block_topk() {
+            gpu.qsa_pool_norm_blocks(
+                &cache.ix_keys,
+                visible,
+                &w.ix_k_norm,
+                &s.block_keys,
+                &s.starts,
+                nb_total as i32,
+                ratio as i32,
+                ix.head_dim as i32,
+                cfg.rms_norm_eps,
+            )?;
+            gpu.rope_partial_interleaved_f32_batched(
+                &s.block_keys,
+                &s.block_keys,
+                &s.starts,
+                1,
+                0,
+                ix.head_dim,
+                ix.head_dim,
+                ix.head_dim,
+                cfg.rope_theta,
+                nb_total,
+                0,
+            )?;
+            let m = gpu.alloc_tensor(&[n * words], DType::F32)?;
+            gpu.qsa_select_rows_mask(
+                &rows(&b.q_ix_q, n, ix_qw),
+                &s.block_keys,
+                &m,
+                n,
+                pos0,
+                ratio,
+                ix.block_topk(),
+                ix.n_heads,
+                ix.head_dim,
+                words,
+                nb_total,
+            )?;
+            Some(m)
+        } else {
+            None
+        };
+        let r = (|| -> HipResult<()> {
+            cache.gather(gpu, cfg, &visible.sub_offset(0, l), l, &s.gath_k, &s.gath_v)?;
+            let qn = rows(&b.q_qn, n, qw);
+            let q = if cache.k_rotated() {
+                let qr = rows(&b.q_query, n, qw);
+                gpu.rotate_x_mq_batched(&qn, &qr, qw, n)?;
+                qr
+            } else {
+                qn
+            };
+            let ctx = rows(&b.q_qg, n, qw);
+            gpu.attention_dflash_wmma_causal_hm(
+                &q,
+                &s.gath_k,
+                &s.gath_v,
+                &ctx,
+                n,
+                l,
+                cfg.n_heads,
+                cfg.n_kv_heads,
+                cfg.head_dim,
+                pos0,
+                mask.as_ref().map(|m| (m, words, ratio)),
+            )?;
+            gpu.qsa_apply_output_gate(
+                &ctx,
+                &rows(&b.q_gate, n, qw),
+                &rows(&b.q_gated, n, qw),
+                (n * qw) as i32,
+            )
+        })();
+        if let Some(m) = mask {
+            gpu.free_tensor(m)?;
+        }
+        r?;
+    }
+    for t in dense..n {
         let n_vis = pos0 + t + 1;
         qsa_select_attend(
             gpu,
@@ -512,6 +623,33 @@ fn qsa_rows(
         )?;
     }
     weight_gemm(gpu, &w.o_proj, &b.q_gated, out, n)
+}
+
+/// `HIPFIRE_QWEN4EXP_QSA_BATCHED_WRITE=0` writes the QSA caches one row at a time.
+fn qsa_batched_write_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("HIPFIRE_QWEN4EXP_QSA_BATCHED_WRITE")
+            .ok()
+            .as_deref()
+            != Some("0")
+    })
+}
+
+/// How many leading rows of a chunk at `pos0` see a prefix within the indexer
+/// budget, i.e. select every visible position and take the dense attention.
+fn qsa_dense_rows(gpu: &Gpu, cfg: &Qwen4ExpConfig, pos0: usize, n: usize) -> usize {
+    if qsa_dense_enabled() && gpu.arch_caps.has_wmma_w32() && cfg.head_dim <= 256 {
+        cfg.indexer.budget.saturating_sub(pos0).min(n)
+    } else {
+        0
+    }
+}
+
+/// `HIPFIRE_QWEN4EXP_QSA_DENSE=0` keeps the per-row QSA select/attend in prefill.
+fn qsa_dense_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("HIPFIRE_QWEN4EXP_QSA_DENSE").ok().as_deref() != Some("0"))
 }
 
 /// The projection half of [`qsa_rows`]: every row's query (normed + rotated,
@@ -539,15 +677,14 @@ fn qsa_project_write(
     let ix_qw = ix.n_heads * ix.head_dim;
 
     weight_gemm(gpu, &w.q_proj, x, &b.q_qg, n)?;
-    for t in 0..n {
-        gpu.qsa_split_query_gate(
-            &row(&b.q_qg, t, 2 * qw),
-            &row(&b.q_query, t, qw),
-            &row(&b.q_gate, t, qw),
-            nh as i32,
-            hd as i32,
-        )?;
-    }
+    gpu.qsa_split_query_gate_rows(
+        &rows(&b.q_qg, n, 2 * qw),
+        &rows(&b.q_query, n, qw),
+        &rows(&b.q_gate, n, qw),
+        nh as i32,
+        hd as i32,
+        n,
+    )?;
     // One shared per-head weight, so n rows of heads are just more heads.
     gpu.rms_norm_heads_shared_w(
         &rows(&b.q_query, n, qw),
@@ -585,19 +722,50 @@ fn qsa_project_write(
     )?;
 
     weight_gemm(gpu, &w.ix_qk_proj, x, &b.q_ix_qk, n)?;
-    for t in 0..n {
-        let p = (pos0 + t) as i32;
-        cache.write(
+    if qsa_batched_write_enabled() {
+        cache.write_rows(
             gpu,
             cfg,
-            &row(&b.q_kn, t, kvw),
-            &row(&b.q_v, t, kvw),
-            p as usize,
-            &visible.sub_offset(p as usize, 1),
+            &rows(&b.q_kn, n, kvw),
+            &rows(&b.q_v, n, kvw),
+            pos0,
+            n,
+            &pos_buf,
         )?;
         // The indexer key is cached RAW, exactly as the decode step does.
-        let ix_key = b.q_ix_qk.sub_offset(t * ix_row + ix_qw, ix.head_dim);
-        gpu.qsa_cache_write(&ix_key, &cache.ix_keys, p, 1, ix.head_dim as i32, ms as i32)?;
+        let ix_keys = b.q_ix_qk.sub_offset(ix_qw, n * ix_row - ix_qw);
+        gpu.qsa_cache_write_rows(
+            &ix_keys,
+            ix_row,
+            &cache.ix_keys,
+            pos0,
+            n,
+            1,
+            ix.head_dim,
+            ms,
+        )?;
+    }
+    // Rows on the dense attention path never read their indexer query.
+    let first_ix = if qsa_batched_write_enabled() {
+        qsa_dense_rows(gpu, cfg, pos0, n)
+    } else {
+        0
+    };
+    for t in first_ix..n {
+        let p = (pos0 + t) as i32;
+        if !qsa_batched_write_enabled() {
+            cache.write(
+                gpu,
+                cfg,
+                &row(&b.q_kn, t, kvw),
+                &row(&b.q_v, t, kvw),
+                p as usize,
+                &visible.sub_offset(p as usize, 1),
+            )?;
+            // The indexer key is cached RAW, exactly as the decode step does.
+            let ix_key = b.q_ix_qk.sub_offset(t * ix_row + ix_qw, ix.head_dim);
+            gpu.qsa_cache_write(&ix_key, &cache.ix_keys, p, 1, ix.head_dim as i32, ms as i32)?;
+        }
         gpu.rms_norm_heads_shared_w(
             &row(&b.q_ix_qk, t, ix_row),
             &w.ix_q_norm,
@@ -652,23 +820,20 @@ fn moe_rows(
     )?;
     weight_gemm(gpu, &w.shared_down, &b.m_sinter, out, n)?;
     weight_gemm(gpu, &w.shared_expert_gate, x, &b.m_sgate, n)?;
-    for t in 0..n {
-        let o = row(out, t, hidden);
-        gpu.moe_shared_gate(&o, &row(&b.m_sgate, t, 1), &o, hidden as i32)?;
-    }
+    let o = rows(out, n, hidden);
+    gpu.moe_shared_gate_rows(&o, &rows(&b.m_sgate, n, 1), &o, hidden as i32, n)?;
 
     // ── routing
     weight_gemm(gpu, &w.router, x, &b.m_logits, n)?;
-    for t in 0..n {
-        gpu.moe_softmax_topk_renorm(
-            &row(&b.m_logits, t, ne),
-            &row(&b.m_idx, t, k),
-            &row(&b.m_w, t, k),
-            ne,
-            m.norm_topk_prob,
-            k,
-        )?;
-    }
+    gpu.moe_softmax_topk_renorm_rows(
+        &rows(&b.m_logits, n, ne),
+        &rows(&b.m_idx, n, k),
+        &rows(&b.m_w, n, k),
+        ne,
+        m.norm_topk_prob,
+        k,
+        n,
+    )?;
     let idx: Vec<usize> = gpu.download_f32(&rows(&b.m_idx, n, k))?[..n * k]
         .iter()
         .map(|v| (v.to_bits() as i32).max(0) as usize)
@@ -722,6 +887,11 @@ fn moe_rows(
     }
     let as_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|f| f.to_le_bytes()).collect() };
     gpu.memcpy_htod_auto(&b.m_rows.buf, &as_bytes(&row_ids))?;
+
+    if moe_rows_grouped(gpu, cfg, w, b, x, out, n, &idx, &spans, layer)? {
+        page_timing::admission(n * k);
+        return Ok(());
+    }
     gpu.memcpy_htod_auto(&b.m_scale.buf, &as_bytes(&scales))?;
 
     for &(e, start, cnt) in &spans {
@@ -760,6 +930,150 @@ fn moe_rows(
     }
     page_timing::admission(n * k);
     Ok(())
+}
+
+/// `HIPFIRE_QWEN4EXP_MOE_GROUPED=0` forces the per-expert prefill MoE loop.
+fn moe_grouped_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("HIPFIRE_QWEN4EXP_MOE_GROUPED")
+            .ok()
+            .as_deref()
+            != Some("0")
+    })
+}
+
+/// Every routed expert of the chunk in a handful of launches: one gather of the
+/// expert-sorted rows (already in `b.m_rows`), one rotation, one f16 convert,
+/// ONE gate_up WMMA over all experts (`gemm_moe_tiles_f16_wmma`, a per-16-row
+/// tile table of expert pointers), SwiGLU, one FWHT-128 rotation, one convert,
+/// ONE down WMMA, and a per-token combine. The per-expert loop below ran ~10
+/// launches per routed expert.
+///
+/// Numerics differ from that loop in one place: down_proj's activation is f16
+/// here (the loop quantized it to int8 per group), so this is the more precise
+/// of the two. Returns false, having launched nothing, for shapes it does not
+/// cover (Oq4G256 gate_up + compact G128 down, no AWQ), off RDNA3, under
+/// calibration capture, or when the experts do not all fit resident at once.
+#[allow(clippy::too_many_arguments)]
+fn moe_rows_grouped(
+    gpu: &mut Gpu,
+    cfg: &Qwen4ExpConfig,
+    w: &MoeWeights,
+    b: &BatchScratch,
+    x: &GpuTensor,
+    out: &GpuTensor,
+    n: usize,
+    idx: &[usize],
+    spans: &[(usize, usize, usize)],
+    layer: Option<usize>,
+) -> HipResult<bool> {
+    let m = &cfg.moe;
+    let (hidden, mi, k) = (cfg.hidden, m.intermediate, m.experts_per_tok);
+    if !moe_grouped_enabled()
+        || !gpu.arch_caps.has_wmma_w32()
+        || gpu.active_capture.is_some()
+        || hidden % 256 != 0
+        || mi % 128 != 0
+    {
+        return Ok(false);
+    }
+    let _ = layer;
+    let mut pairs = Vec::with_capacity(spans.len());
+    for &(e, _, _) in spans {
+        pairs.push(ExpertStack::expert_pair(&w.gate_up, &w.down, gpu, e)?);
+    }
+    let experts: Vec<usize> = spans.iter().map(|s| s.0).collect();
+    if !w.gate_up.all_resident(&experts)? {
+        return Ok(false);
+    }
+    let stride = |t: &WeightTensor| {
+        let blocks = t.m * (t.k / 128);
+        (blocks > 0 && t.buf.byte_size() % blocks == 0).then(|| t.buf.byte_size() / blocks)
+    };
+    let bs = stride(&pairs[0].1);
+    let fits = bs.is_some()
+        && pairs.iter().all(|(gu, dn)| {
+            gu.gpu_dtype == DType::Oq4G256
+                && gu.awq_scale.is_none()
+                && (gu.m, gu.k) == (2 * mi, hidden)
+                && dn.gpu_dtype == DType::OqCompactG128
+                && dn.awq_scale.is_none()
+                && (dn.m, dn.k) == (hidden, mi)
+                && stride(dn) == bs
+        });
+    if !fits {
+        return Ok(false);
+    }
+    // Tile tables and the (token, slot) -> sorted-row map.
+    let total = n * k;
+    let mut t_gu: Vec<u64> = Vec::new();
+    let mut t_dn: Vec<u64> = Vec::new();
+    for (&(_, start, cnt), (gu, dn)) in spans.iter().zip(&pairs) {
+        for r in (0..cnt).step_by(16) {
+            let meta = (start + r) as u64 | (((cnt - r).min(16) as u64) << 32);
+            t_gu.extend([gu.buf.buf.as_ptr() as u64, meta]);
+            t_dn.extend([dn.buf.buf.as_ptr() as u64, meta]);
+        }
+    }
+    let n_tiles = t_gu.len() / 2;
+    // The sorted position of every (token, slot), filled expert by expert in the
+    // same order the caller built `m_rows`.
+    let mut next: Vec<usize> = spans.iter().map(|s| s.1).collect();
+    let span_of: std::collections::HashMap<usize, usize> =
+        spans.iter().enumerate().map(|(i, s)| (s.0, i)).collect();
+    let mut inv = vec![0i32; total];
+    for t in 0..n {
+        for j in 0..k {
+            let si = span_of[&idx[t * k + j]];
+            inv[t * k + j] = next[si] as i32;
+            next[si] += 1;
+        }
+    }
+    let u64_bytes = |v: &[u64]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    gpu.memcpy_htod_auto(&b.m_tiles_gu.buf, &u64_bytes(&t_gu))?;
+    gpu.memcpy_htod_auto(&b.m_tiles_dn.buf, &u64_bytes(&t_dn))?;
+    let inv_bytes: Vec<u8> = inv.iter().flat_map(|v| v.to_le_bytes()).collect();
+    gpu.memcpy_htod_auto(&b.m_inv.buf, &inv_bytes)?;
+
+    gpu.ensure_mq_signs()?;
+    gpu.ensure_mq_signs_128()?;
+    let xg = rows(&b.m_x, total, hidden);
+    gpu.zaya_gather_rows_f32(&xg, x, &b.m_rows.buf, hidden, total * hidden)?;
+    let xr = rows(&b.m_eo, total, hidden);
+    gpu.rotate_x_mq_batched(&xg, &xr, hidden, total)?;
+    let x16 = b.m_x16.sub_offset(0, total * hidden / 2);
+    gpu.convert_f32_to_f16_into(&xr, &x16, total * hidden)?;
+    let gu_out = rows(&b.m_gu, total, 2 * mi);
+    gpu.gemm_moe_tiles_f16_wmma(
+        hipfire_rdna::MoeTileWeights::Oq4G256,
+        &b.m_tiles_gu,
+        n_tiles,
+        &x16,
+        &gu_out,
+        2 * mi,
+        hidden,
+    )?;
+    let inter = rows(&b.m_inter, total, mi);
+    gpu.zaya_silu_mul_gate_up_f32(&inter, &gu_out, mi, total * mi)?;
+    let ir = rows(&b.m_x, total, mi);
+    gpu.rotate_x_mq_128(&inter, &ir, total * mi)?;
+    let i16 = b.m_x16.sub_offset(0, total * mi / 2);
+    gpu.convert_f32_to_f16_into(&ir, &i16, total * mi)?;
+    let eo = rows(&b.m_eo, total, hidden);
+    gpu.gemm_moe_tiles_f16_wmma(
+        hipfire_rdna::MoeTileWeights::OqCompactG128 {
+            block_stride: bs.unwrap(),
+        },
+        &b.m_tiles_dn,
+        n_tiles,
+        &i16,
+        &eo,
+        hidden,
+        mi,
+    )?;
+    gpu.moe_combine_sorted(out, &eo, &b.m_inv, &rows(&b.m_w, n, k), hidden, k, n)?;
+    Ok(true)
 }
 
 /// Run positions `pos0 .. history.len()` through the trunk as one chunk.

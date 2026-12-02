@@ -5949,6 +5949,22 @@ impl Gpu {
         group: usize,
         block_stride: usize,
     ) -> HipResult<()> {
+        // G128 with a 4-byte side record (one overlay entry): vector loads.
+        if group == 128
+            && block_stride == 64 + 4
+            && std::env::var("HIPFIRE_SLOTS_G128S4").as_deref() != Ok("0")
+        {
+            let tail = kernargs![i32 m as i32, i32 k as i32];
+            return self.gemv_slots_launch(
+                "gemv_oq_compact_g128s4_slots",
+                weights,
+                x,
+                x_stride,
+                y,
+                m,
+                &tail,
+            );
+        }
         let tail = kernargs![i32 m as i32, i32 k as i32, i32 group as i32, i32 block_stride as i32];
         self.gemv_slots_launch(
             "gemv_oq_compact_grouped_slots",

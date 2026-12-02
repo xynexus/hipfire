@@ -61,9 +61,11 @@ extern "C" __global__ void qsa_split_query_gate(
     if (i >= total) return;
     const int h = i / head_dim;
     const int d = i - h * head_dim;
-    const long long src = (long long)h * 2 * head_dim + d;
-    query[i] = qg[src];
-    gate[i] = qg[src + head_dim];
+    // grid.y = row of a batch.
+    const long long r = blockIdx.y;
+    const long long src = r * 2 * total + (long long)h * 2 * head_dim + d;
+    query[r * total + i] = qg[src];
+    gate[r * total + i] = qg[src + head_dim];
 }
 
 // `out = ctx * sigmoid(gate)` — the attention output gate, applied before o_proj.
@@ -115,6 +117,36 @@ extern "C" __global__ void qsa_cache_write_f16(
     cache[((long long)kv * max_seq + pos) * head_dim + d] = (_Float16)src[i];
 }
 
+// Row-batched `qsa_cache_write` / `_f16`: row r (grid.y) of `src`, `src_stride`
+// floats apart, lands at position pos0 + r. Batched prefill wrote these one
+// launch per token row.
+extern "C" __global__ void qsa_cache_write_rows(
+    const float* __restrict__ src, int src_stride,
+    float*       __restrict__ cache,
+    int pos0, int n_kv, int head_dim, int max_seq
+) {
+    const int i = blockIdx.x * BLOCK + threadIdx.x;
+    if (i >= n_kv * head_dim) return;
+    const int r = blockIdx.y;
+    const int kv = i / head_dim;
+    const int d = i - kv * head_dim;
+    cache[((long long)kv * max_seq + pos0 + r) * head_dim + d] = src[(long long)r * src_stride + i];
+}
+
+extern "C" __global__ void qsa_cache_write_rows_f16(
+    const float* __restrict__ src, int src_stride,
+    _Float16*    __restrict__ cache,
+    int pos0, int n_kv, int head_dim, int max_seq
+) {
+    const int i = blockIdx.x * BLOCK + threadIdx.x;
+    if (i >= n_kv * head_dim) return;
+    const int r = blockIdx.y;
+    const int kv = i / head_dim;
+    const int d = i - kv * head_dim;
+    cache[((long long)kv * max_seq + pos0 + r) * head_dim + d] =
+        (_Float16)src[(long long)r * src_stride + i];
+}
+
 // Accumulate one expert's contribution into the MoE output.
 //
 // `accumulate == 0` OVERWRITES, so the first routed expert seeds the buffer and no
@@ -143,5 +175,7 @@ extern "C" __global__ void moe_shared_gate(
 ) {
     const int i = blockIdx.x * BLOCK + threadIdx.x;
     if (i >= n) return;
-    out[i] = a[i] / (1.0f + __expf(-g[0]));
+    // grid.y = row: row r scales a[r] by sigmoid(g[r]).
+    const long long r = blockIdx.y;
+    out[r * n + i] = a[r * n + i] / (1.0f + __expf(-g[r]));
 }

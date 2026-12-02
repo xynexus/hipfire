@@ -248,10 +248,24 @@ enum Rows {
 }
 
 /// Tokens per batched prefill chunk. Every routed expert hit in a chunk is read
-/// once for the whole chunk, so bigger amortises the expert sweep further; the
-/// scratch is ~25 MB at this size (logits excluded — those are only allocated
-/// when a scorer asks for every position).
-const PREFILL_CHUNK: usize = 512;
+/// once for the whole chunk, so bigger amortises the expert sweep further. With
+/// the MoE, QSA attention and cache writes batched over the chunk, 2048 beats
+/// 512 on a 4.5K-token prompt (warm 23.5 -> 21.8 s, cold 50.4 -> 44.6 s on
+/// gfx1151); the scratch is then ~0.7 GB, sized for every routed row.
+const PREFILL_CHUNK: usize = 2048;
+
+/// [`PREFILL_CHUNK`], or `HIPFIRE_QWEN4EXP_PREFILL_CHUNK` (debug override, for
+/// sweeping the chunk size).
+fn prefill_chunk() -> usize {
+    static C: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *C.get_or_init(|| {
+        std::env::var("HIPFIRE_QWEN4EXP_PREFILL_CHUNK")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&v: &usize| v >= 16)
+            .unwrap_or(PREFILL_CHUNK)
+    })
+}
 
 /// How the head folds the token embedding into the trunk's streams: the
 /// reading that measured 60.9% acceptance on the shipped 180B.
@@ -468,7 +482,7 @@ impl Qwen4ExpBackend {
             eos,
             pager,
             batch: None,
-            chunk_rows: PREFILL_CHUNK.min(max_seq),
+            chunk_rows: prefill_chunk().min(max_seq),
             max_seq,
             mtp: None,
             kv_mode,
@@ -879,7 +893,7 @@ impl Qwen4ExpBackend {
     /// Override the prefill chunk size (capped at `PREFILL_CHUNK`). For tests: a
     /// small chunk puts a chunk boundary inside a short prompt.
     pub fn set_prefill_chunk(&mut self, gpu: &mut Gpu, rows: usize) {
-        self.chunk_rows = rows.clamp(1, PREFILL_CHUNK);
+        self.chunk_rows = rows.clamp(1, prefill_chunk());
         if let Some(b) = self.batch.take() {
             b.free(gpu);
         }

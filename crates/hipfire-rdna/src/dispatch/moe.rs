@@ -183,6 +183,34 @@ impl Gpu {
         }
         result
     }
+    /// [`Self::moe_softmax_topk_renorm`] for `rows` rows in one launch (one
+    /// workgroup per row; any `k_top` up to the kernel's MAX_K).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_softmax_topk_renorm_rows(
+        &mut self,
+        logits: &GpuTensor,
+        topk_idx: &GpuTensor,
+        topk_w: &GpuTensor,
+        n_exp: usize,
+        norm_topk: bool,
+        k_top: usize,
+        rows: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        self.ensure_kernel(
+            "moe_softmax_topk",
+            kernels::MOE_SOFTMAX_TOPK_SRC,
+            "moe_softmax_topk_renorm",
+        )?;
+        self.launch_kernargs(
+            "moe_softmax_topk_renorm",
+            [rows as u32, 1, 1],
+            [256, 1, 1],
+            0,
+            &kernargs![ptr logits.buf.as_ptr(), ptr topk_idx.buf.as_ptr(), ptr topk_w.buf.as_ptr(),
+                       i32 n_exp as i32, i32 norm_topk as i32, i32 k_top as i32],
+        )
+    }
     /// MoE top-K + renorm given pre-softmaxed probs. Companion to the
     /// regular `softmax_f32`. The dispatch site runs `softmax_f32` first,
     /// then this kernel — same softmax math everywhere, no 1-ULP
@@ -688,5 +716,79 @@ impl Gpu {
             t.finish(&self.hip);
         }
         result
+    }
+}
+
+/// Which weight layout a [`Gpu::gemm_moe_tiles_f16_wmma`] tile table points at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoeTileWeights {
+    /// Oq4G256: nibbles then f32 group scales.
+    Oq4G256,
+    /// Compact Opus G128 with this block stride (bytes per row-group).
+    OqCompactG128 { block_stride: usize },
+}
+
+impl Gpu {
+    /// Every expert of a layer in one WMMA launch: `tiles` holds `n_tiles`
+    /// `{weight ptr, row0 | nrows << 32}` u64 pairs over the expert-sorted rows
+    /// of `x16` (f16 `[R][k]`); writes `y` (`[R][m]` f32). gfx11 only.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_moe_tiles_f16_wmma(
+        &mut self,
+        weights: MoeTileWeights,
+        tiles: &GpuTensor,
+        n_tiles: usize,
+        x16: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        let (func, last) = match weights {
+            MoeTileWeights::Oq4G256 => ("gemm_oq4_moe_tiles_f16_wmma", 256i32),
+            MoeTileWeights::OqCompactG128 { block_stride } => {
+                ("gemm_oqc128_moe_tiles_f16_wmma", block_stride as i32)
+            }
+        };
+        self.ensure_kernel(
+            "gemm_moe_tiles_f16_wmma",
+            kernels::GEMM_MOE_TILES_F16_WMMA_SRC,
+            func,
+        )?;
+        self.launch_kernargs(
+            func,
+            [m.div_ceil(16) as u32, n_tiles as u32, 1],
+            [32, 1, 1],
+            0,
+            &kernargs![ptr tiles.buf.as_ptr(), ptr x16.buf.as_ptr(), ptr y.buf.as_ptr(),
+                       i32 m as i32, i32 k as i32, i32 last],
+        )
+    }
+
+    /// `out[t] += sum_j w[t*k+j] * eo[inv[t*k+j]]` for `rows` token rows.
+    pub fn moe_combine_sorted(
+        &mut self,
+        out: &GpuTensor,
+        eo: &GpuTensor,
+        inv: &GpuTensor,
+        w: &GpuTensor,
+        hidden: usize,
+        k: usize,
+        rows: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        self.ensure_kernel(
+            "gemm_moe_tiles_f16_wmma",
+            kernels::GEMM_MOE_TILES_F16_WMMA_SRC,
+            "moe_combine_sorted",
+        )?;
+        self.launch_kernargs(
+            "moe_combine_sorted",
+            [hidden.div_ceil(256) as u32, rows as u32, 1],
+            [256, 1, 1],
+            0,
+            &kernargs![ptr out.buf.as_ptr(), ptr eo.buf.as_ptr(), ptr inv.buf.as_ptr(),
+                       ptr w.buf.as_ptr(), i32 hidden as i32, i32 k as i32],
+        )
     }
 }

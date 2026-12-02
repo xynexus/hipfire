@@ -58,9 +58,11 @@ extern "C" __global__ void hc_residual_inject(
     const int d = blockIdx.x * BLOCK + threadIdx.x;
     if (d >= hidden) return;
     const int s = blockIdx.y;
-    const float g = inject[s];
-    const long long i = (long long)s * hidden + d;
-    streams[i] = fmaf(g, block_out[d], streams[i]);
+    // grid.z = row of a batch (inject holds gridDim.y gates per row).
+    const long long r = blockIdx.z;
+    const float g = inject[r * gridDim.y + s];
+    const long long i = (r * gridDim.y + s) * hidden + d;
+    streams[i] = fmaf(g, block_out[r * hidden + d], streams[i]);
 }
 
 // The write-side gate: `2 * sigmoid(x / hc_count)`, one value per stream.
