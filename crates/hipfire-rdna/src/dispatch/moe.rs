@@ -744,6 +744,44 @@ impl Gpu {
         k: usize,
     ) -> HipResult<()> {
         self.bind_thread()?;
+        if weights == MoeTileWeights::Oq4G256
+            && k % 256 == 0
+            && std::env::var("HIPFIRE_MOE_TILES_LDS").as_deref() != Ok("0")
+        {
+            // 128 weight rows per workgroup sharing the token tile via LDS.
+            let func = "gemm_oq4_moe_tiles_f16_wmma_lds";
+            self.ensure_kernel(
+                "gemm_moe_tiles_f16_wmma",
+                kernels::GEMM_MOE_TILES_F16_WMMA_SRC,
+                func,
+            )?;
+            return self.launch_kernargs(
+                func,
+                [m.div_ceil(128) as u32, n_tiles as u32, 1],
+                [256, 1, 1],
+                0,
+                &kernargs![ptr tiles.buf.as_ptr(), ptr x16.buf.as_ptr(), ptr y.buf.as_ptr(),
+                           i32 m as i32, i32 k as i32],
+            );
+        }
+        if let MoeTileWeights::OqCompactG128 { block_stride } = weights {
+            if k % 128 == 0 && std::env::var("HIPFIRE_MOE_TILES_LDS").as_deref() != Ok("0") {
+                let func = "gemm_oqc128_moe_tiles_f16_wmma_lds";
+                self.ensure_kernel(
+                    "gemm_moe_tiles_f16_wmma",
+                    kernels::GEMM_MOE_TILES_F16_WMMA_SRC,
+                    func,
+                )?;
+                return self.launch_kernargs(
+                    func,
+                    [m.div_ceil(128) as u32, n_tiles as u32, 1],
+                    [256, 1, 1],
+                    0,
+                    &kernargs![ptr tiles.buf.as_ptr(), ptr x16.buf.as_ptr(), ptr y.buf.as_ptr(),
+                               i32 m as i32, i32 k as i32, i32 block_stride as i32],
+                );
+            }
+        }
         let (func, last) = match weights {
             MoeTileWeights::Oq4G256 => ("gemm_oq4_moe_tiles_f16_wmma", 256i32),
             MoeTileWeights::OqCompactG128 { block_stride } => {
