@@ -135,15 +135,14 @@ pub fn gdn_decode_step(
         &[
             (&w.in_proj_qkv, &s.qkv),
             (&w.in_proj_z, &s.z),
-            (&w.in_proj_a, &s.a),
-            (&w.in_proj_b, &s.b),
+            // a and b land straight in alpha/beta, which the gate kernel
+            // rewrites in place.
+            (&w.in_proj_a, &s.alpha),
+            (&w.in_proj_b, &s.beta),
         ],
     )?;
 
     // beta = sigmoid(b); alpha = softplus(a + dt_bias) * -exp(A_log).
-    // The kernel reads `a`/`b` in place through the alpha/beta buffers.
-    gpu.memcpy_dtod_auto(&s.beta.buf, &s.b.buf, d.value_heads * 4)?;
-    gpu.memcpy_dtod_auto(&s.alpha.buf, &s.a.buf, d.value_heads * 4)?;
     gpu.fused_sigmoid_alpha_gate_f32(&s.beta, &s.alpha, &w.dt_bias, &w.a_log, d.value_heads)?;
 
     // Causal depthwise conv + SiLU, splitting the fused projection into Q, K at

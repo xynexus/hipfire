@@ -358,6 +358,9 @@ pub struct MoeWeights {
 
 pub struct MoeScratch {
     logits: GpuTensor,
+    /// `[topk_idx | topk_w]`, the trace record's layout, so staging the
+    /// router telemetry is one copy. The two fields below are views of it.
+    topk_both: GpuTensor,
     topk_idx: GpuTensor,
     topk_w: GpuTensor,
     gu: GpuTensor,
@@ -403,12 +406,15 @@ impl MoeScratch {
     pub fn new(gpu: &mut Gpu, cfg: &Qwen4ExpConfig) -> HipResult<Self> {
         let m = &cfg.moe;
         let z = |g: &mut Gpu, n: usize| g.zeros(&[n], DType::F32);
+        let k = m.experts_per_tok;
+        let topk_both = z(gpu, 2 * k)?;
         Ok(Self {
             logits: z(gpu, m.num_experts)?,
             // No I32 dtype in this tree: integer buffers ride f32 storage and are
             // read back through `to_bits`, the same convention the QSA slot list uses.
-            topk_idx: z(gpu, m.experts_per_tok)?,
-            topk_w: z(gpu, m.experts_per_tok)?,
+            topk_idx: topk_both.sub_offset(0, k),
+            topk_w: topk_both.sub_offset(k, k),
+            topk_both,
             gu: z(gpu, 2 * m.intermediate)?,
             inter: z(gpu, m.intermediate)?,
             expert_out: z(gpu, cfg.hidden)?,
@@ -694,8 +700,7 @@ fn moe_forward_table(
     if telemetry::moe_router_histogram_active() {
         // Recorded by `moe_flush_trace` at the end of the token.
         let off = l * 2 * k * 4;
-        gpu.memcpy_dtod_at_auto(&s.trace_buf.buf, off, &s.topk_idx.buf, 0, k * 4)?;
-        gpu.memcpy_dtod_at_auto(&s.trace_buf.buf, off + k * 4, &s.topk_w.buf, 0, k * 4)?;
+        gpu.memcpy_dtod_at_auto(&s.trace_buf.buf, off, &s.topk_both.buf, 0, 2 * k * 4)?;
         s.trace_pending.push(l);
     }
     Ok(true)
@@ -897,8 +902,9 @@ impl MoeScratch {
     pub fn free(self, gpu: &mut Gpu) {
         let Self {
             logits,
-            topk_idx,
-            topk_w,
+            topk_both,
+            topk_idx: _,
+            topk_w: _,
             gu,
             inter,
             expert_out,
@@ -924,8 +930,8 @@ impl MoeScratch {
             }
         }
         for t in [
-            logits, topk_idx, topk_w, gu, inter, expert_out, sg, su, sinter, sout, sgate, x_rot,
-            slot_gu, slot_inter, slot_rot, slot_out,
+            logits, topk_both, gu, inter, expert_out, sg, su, sinter, sout, sgate, x_rot, slot_gu,
+            slot_inter, slot_rot, slot_out,
         ] {
             let _ = gpu.free_tensor(t);
         }

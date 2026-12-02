@@ -4362,4 +4362,31 @@ impl Gpu {
                        i32 n_heads as i32, f32 eps],
         )
     }
+
+    /// [`Self::hc_residual_inject`] taking the RAW inject projection and
+    /// applying `hc_inject_gate` itself (one launch fewer per HC write).
+    pub fn hc_residual_inject_gate(
+        &mut self,
+        streams: &GpuTensor,
+        block_out: &GpuTensor,
+        inject_raw: &GpuTensor,
+        hidden: usize,
+        hc_mult: usize,
+        inv_scale: f32,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        self.ensure_kernel(
+            "hc_residual_inject_gate",
+            kernels::HC_GATE_ACTIVATIONS_SRC,
+            "hc_residual_inject_gate",
+        )?;
+        self.launch_kernargs(
+            "hc_residual_inject_gate",
+            [hidden.div_ceil(256) as u32, hc_mult as u32, 1],
+            [256, 1, 1],
+            0,
+            &kernargs![ptr streams.buf.as_ptr(), ptr block_out.buf.as_ptr(),
+                       ptr inject_raw.buf.as_ptr(), i32 hidden as i32, f32 inv_scale],
+        )
+    }
 }
