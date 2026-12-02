@@ -1867,6 +1867,33 @@ impl HfqFile {
         }
     }
 
+    /// Ask the kernel to start reading `[offset, offset + len)` of `name` into
+    /// the page cache (`POSIX_FADV_WILLNEED`), without waiting. Issued for many
+    /// small ranges before reading them with [`Self::tensor_byte_range`], the
+    /// reads go to the device in parallel instead of one blocking pread each.
+    /// A no-op where the range is not file-backed.
+    pub fn tensor_byte_range_prefetch(&self, name: &str, offset: usize, len: usize) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let Some(idx) = self.resolve_idx(name) else {
+                return;
+            };
+            if self.st_source.is_some() || self.bf16_packed[idx].is_some() {
+                return;
+            }
+            let (phys_off, _) = self.physical_range(idx);
+            unsafe {
+                libc::posix_fadvise(
+                    self._file.as_raw_fd(),
+                    (phys_off + offset) as libc::off_t,
+                    len as libc::off_t,
+                    libc::POSIX_FADV_WILLNEED,
+                );
+            }
+        }
+    }
+
     fn physical_range(&self, idx: usize) -> (usize, usize) {
         match self.bf16_packed[idx] {
             Some((_, off, len)) => (off, len),

@@ -1024,6 +1024,8 @@ pub fn decode_step_into(
             let rows = hasher.rows(hist[i], &preds);
             // `heads_per_ngram` rows, whether they come from a resident slice or a
             // ranged read of the shard tensors — the trunk does not know which.
+            // Prefetching first overlaps the uncached rows' device reads.
+            src.prefetch(&rows, hd);
             let emb = src.gather(&rows, hd).map_err(|e| HipError::new(0, &e))?;
             let g_emb = gpu.upload_f32(&emb, &[n.embed_dim])?;
             ple_step(gpu, cfg, pw, ps, &s.wide, &g_emb, &s.ple_out)?;

@@ -29,6 +29,8 @@ use hipfire_runtime::hfq::HfqFile;
 pub trait NgramRows {
     /// Gather `rows`, concatenated in order, as `rows.len() * head_dim` f32.
     fn gather(&self, rows: &[u64], head_dim: usize) -> Result<Vec<f32>, String>;
+    /// Start fetching `rows` without waiting (a later `gather` reads them).
+    fn prefetch(&self, _rows: &[u64], _head_dim: usize) {}
 }
 
 /// The whole table, resident on the host.
@@ -130,6 +132,23 @@ impl<'a> HfqShardRows<'a> {
 }
 
 impl NgramRows for HfqShardRows<'_> {
+    fn prefetch(&self, rows: &[u64], head_dim: usize) {
+        // The table is ~100 GB of random rows, mostly not in page cache next to
+        // a resident model: one blocking pread per row ran at NVMe latency
+        // (~50 us), ~1.6 s per 2048-row prefill chunk. WILLNEED for all of them
+        // first lets the device serve them in parallel.
+        let row_bytes = head_dim * self.elem_bytes();
+        for &r in rows {
+            let loc = self.hasher.locate(r);
+            let name = format!("{}{}.weight", self.prefix, loc.shard);
+            self.hfq.tensor_byte_range_prefetch(
+                &name,
+                loc.row_in_shard as usize * row_bytes,
+                row_bytes,
+            );
+        }
+    }
+
     fn gather(&self, rows: &[u64], head_dim: usize) -> Result<Vec<f32>, String> {
         let eb = self.elem_bytes();
         let row_bytes = head_dim * eb;

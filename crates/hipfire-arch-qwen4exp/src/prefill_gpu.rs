@@ -1223,12 +1223,19 @@ pub fn prefill_chunk_into(
                 let ctx_len = ng.ngram_size - 1;
                 let mut hist: Vec<u32> = vec![eos; ctx_len];
                 hist.extend_from_slice(history);
+                // The hasher reads only the last ngram_size - 1 predecessors.
+                let all_rows: Vec<Vec<u64>> = (0..n)
+                    .map(|t| {
+                        let i = ctx_len + pos0 + t;
+                        let preds: Vec<Option<u32>> =
+                            hist[i - ctx_len..i].iter().map(|&v| Some(v)).collect();
+                        hasher.rows(hist[i], &preds)
+                    })
+                    .collect();
+                src.prefetch(&all_rows.concat(), hd);
                 let mut emb: Vec<f32> = Vec::with_capacity(n * ng.embed_dim);
-                for t in 0..n {
-                    let i = ctx_len + pos0 + t;
-                    let preds: Vec<Option<u32>> = hist[..i].iter().map(|&v| Some(v)).collect();
-                    let r = hasher.rows(hist[i], &preds);
-                    emb.extend(src.gather(&r, hd).map_err(|e| HipError::new(0, &e))?);
+                for r in &all_rows {
+                    emb.extend(src.gather(r, hd).map_err(|e| HipError::new(0, &e))?);
                 }
                 let g_emb = gpu.upload_f32(&emb, &[emb.len()])?;
                 let r = (|| -> HipResult<()> {
