@@ -3143,6 +3143,7 @@ fn main() {
         eprintln!("decode_secs: {:.4}", elapsed);
         eprintln!("decode_tok_s: {:.2}", tok_s);
         eprintln!("decode_tau: {:.4}", stats.tau());
+        gpu.copy_report();
         eprintln!("decode_accept_rate: {:.4}", accept_rate);
         eprintln!("vram_used_mb: {}", vram_used_mb);
         eprintln!("vram_total_mb: {}", vram_total_mb);
