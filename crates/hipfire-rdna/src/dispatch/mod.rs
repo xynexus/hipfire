@@ -211,6 +211,7 @@ mod gemm_hfq;
 mod gemm_misc;
 mod gemm_qkv;
 mod gemv;
+pub use gemv::SlotWeights;
 mod hipblaslt;
 pub use hipblaslt::{wide_prefill_route, WIDE_PREFILL_CHUNK};
 mod kv;

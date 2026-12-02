@@ -29,7 +29,7 @@ pub use dispatch::{
     gen_fwht_signs, q8hfq_row_stride, ActivationCapture, DType, Gpu, GpuTensor, OpusNpuIoLayout,
     OwnedTensor, LLOYD_MQ4_GROUP_BYTES, MMQ_CURRENT_LAYER, OQ_OVERLAY_SLACK,
 };
-pub use dispatch::{wide_prefill_route, MoeTileWeights, WIDE_PREFILL_CHUNK};
+pub use dispatch::{wide_prefill_route, MoeTileWeights, SlotWeights, WIDE_PREFILL_CHUNK};
 pub use feature_flags::FeatureFlags;
 pub use gtt_share::{ImportedTensor, SharedGttBuffer};
 pub use kernels::GEMV_SRC;

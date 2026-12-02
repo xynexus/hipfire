@@ -12,6 +12,9 @@
 // their base pointers ride in as up to 16 kernel arguments; no device table,
 // no upload.
 //
+// With `table` non-null the pointers come from a device table indexed by the
+// router's top-k ids instead (`ids`, i32), and the 16 pointer args are unused.
+//
 // x_stride: elements between slots' inputs (0 = every slot reads the same x).
 // Y is [n_slots][M].
 
@@ -38,6 +41,7 @@ __device__ __forceinline__ const uint8_t* gms_pick(int s, GMS_PTRS) {
 __launch_bounds__(256)
 extern "C" __global__ void gemv_oq4_grouped_slots(
     GMS_PTRS,
+    const unsigned long long* __restrict__ table, const int* __restrict__ ids,
     const float* __restrict__ X, int x_stride,
     float* __restrict__ Y,
     int M, int K, int group
@@ -46,7 +50,9 @@ extern "C" __global__ void gemv_oq4_grouped_slots(
     const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
     if (row >= M) return;
     const int s = blockIdx.y;
-    const uint8_t* W = gms_pick(s, GMS_ARGS);
+    // Device expert table: slot s is expert ids[s] (the router's top-k, read on
+    // the GPU, so decode needs no host round trip for the expert ids).
+    const uint8_t* W = table ? (const uint8_t*)table[ids[s]] : gms_pick(s, GMS_ARGS);
     const float* Ws = (const float*)(W + (long long)M * (K / 2));
     X += (long long)s * x_stride;
     Y += (long long)s * M;
@@ -83,6 +89,7 @@ static __device__ __forceinline__ int gms_sext4(int q) { return (q << 28) >> 28;
 __launch_bounds__(256)
 extern "C" __global__ void gemv_oq_compact_grouped_slots(
     GMS_PTRS,
+    const unsigned long long* __restrict__ table, const int* __restrict__ ids,
     const float* __restrict__ X, int x_stride,
     float* __restrict__ Y,
     int M, int K, int group, int block_stride
@@ -91,7 +98,9 @@ extern "C" __global__ void gemv_oq_compact_grouped_slots(
     const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
     if (row >= M) return;
     const int s = blockIdx.y;
-    const uint8_t* W = gms_pick(s, GMS_ARGS);
+    // Device expert table: slot s is expert ids[s] (the router's top-k, read on
+    // the GPU, so decode needs no host round trip for the expert ids).
+    const uint8_t* W = table ? (const uint8_t*)table[ids[s]] : gms_pick(s, GMS_ARGS);
     X += (long long)s * x_stride;
     Y += (long long)s * M;
     const int lane = threadIdx.x & 31;
@@ -169,6 +178,7 @@ extern "C" __global__ void moe_combine_slots(
 __launch_bounds__(256)
 extern "C" __global__ void gemv_oq_compact_g128s4_slots(
     GMS_PTRS,
+    const unsigned long long* __restrict__ table, const int* __restrict__ ids,
     const float* __restrict__ X, int x_stride,
     float* __restrict__ Y,
     int M, int K
@@ -176,7 +186,9 @@ extern "C" __global__ void gemv_oq_compact_g128s4_slots(
     const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
     if (row >= M) return;
     const int s = blockIdx.y;
-    const uint8_t* W = gms_pick(s, GMS_ARGS);
+    // Device expert table: slot s is expert ids[s] (the router's top-k, read on
+    // the GPU, so decode needs no host round trip for the expert ids).
+    const uint8_t* W = table ? (const uint8_t*)table[ids[s]] : gms_pick(s, GMS_ARGS);
     X += (long long)s * x_stride;
     Y += (long long)s * M;
     const int lane = threadIdx.x & 31;

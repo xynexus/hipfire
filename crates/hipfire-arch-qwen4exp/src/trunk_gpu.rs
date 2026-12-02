@@ -1070,7 +1070,8 @@ pub fn decode_step_into(
 
     // The mixer's own norm is the LAST normalisation — there is no `model.norm`.
     hc_read(gpu, cfg, &w.mixer, &mut s.hc, &s.wide, &s.collapsed)?;
-    hipfire_runtime::weights::weight_gemv(gpu, &w.lm_head, &s.collapsed, &s.logits)
+    hipfire_runtime::weights::weight_gemv(gpu, &w.lm_head, &s.collapsed, &s.logits)?;
+    crate::moe_gpu::moe_flush_trace(gpu, cfg, &mut s.moe)
 }
 
 /// [`decode_step_into`] followed by a download of the logits.

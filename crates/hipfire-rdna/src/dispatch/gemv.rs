@@ -5885,28 +5885,32 @@ impl Gpu {
     fn gemv_slots_launch(
         &mut self,
         func: &str,
-        weights: &[&GpuTensor],
+        weights: SlotWeights<'_>,
         x: &GpuTensor,
         x_stride: usize,
         y: &GpuTensor,
         m: usize,
         tail: &[hip_bridge::KernArg],
     ) -> HipResult<()> {
-        assert!(
-            !weights.is_empty() && weights.len() <= 16,
-            "{func}: 1..=16 expert slots"
-        );
+        let n_slots = weights.len();
+        assert!((1..=16).contains(&n_slots), "{func}: 1..=16 expert slots");
         self.bind_thread()?;
         self.ensure_kernel("gemv_moe_slots", kernels::GEMV_MOE_SLOTS_SRC, func)?;
+        let (list, table, ids) = match weights {
+            SlotWeights::List(w) => (w, std::ptr::null_mut(), std::ptr::null_mut()),
+            SlotWeights::Table { table, ids, .. } => {
+                (&[][..], table.buf.as_ptr(), ids.buf.as_ptr())
+            }
+        };
         let mut args: Vec<hip_bridge::KernArg> = (0..16)
             .map(|s| {
                 hip_bridge::KernArg::Ptr(
-                    weights
-                        .get(s)
+                    list.get(s)
                         .map_or(std::ptr::null(), |w| w.buf.as_ptr() as *const c_void),
                 )
             })
             .collect();
+        args.extend(kernargs![ptr table, ptr ids]);
         args.extend(kernargs![ptr x.buf.as_ptr(), i32 x_stride as i32, ptr y.buf.as_ptr()]);
         args.extend_from_slice(tail);
         self.launch_kernargs(
@@ -5923,7 +5927,7 @@ impl Gpu {
     #[allow(clippy::too_many_arguments)]
     pub fn gemv_oq4_grouped_slots(
         &mut self,
-        weights: &[&GpuTensor],
+        weights: SlotWeights<'_>,
         x: &GpuTensor,
         x_stride: usize,
         y: &GpuTensor,
@@ -5940,7 +5944,7 @@ impl Gpu {
     #[allow(clippy::too_many_arguments)]
     pub fn gemv_oq_compact_grouped_slots(
         &mut self,
-        weights: &[&GpuTensor],
+        weights: SlotWeights<'_>,
         x: &GpuTensor,
         x_stride: usize,
         y: &GpuTensor,
@@ -6703,5 +6707,28 @@ impl Gpu {
             0,
             &kernargs![ptr w_ptr, ptr x_ptr, ptr y_ptr, i32 m_val, i32 k_val, i32 b_val],
         )
+    }
+}
+
+/// Where an expert-slot GEMV finds its experts' weights.
+#[derive(Clone, Copy)]
+pub enum SlotWeights<'a> {
+    /// Slot s is `list[s]` (up to 16, passed as kernel arguments).
+    List(&'a [&'a GpuTensor]),
+    /// Slot s is `table[ids[s]]`: a device u64 table of expert base pointers
+    /// and the router's i32 top-k ids, both on the GPU.
+    Table {
+        table: &'a GpuTensor,
+        ids: &'a GpuTensor,
+        n_slots: usize,
+    },
+}
+
+impl SlotWeights<'_> {
+    fn len(&self) -> usize {
+        match self {
+            SlotWeights::List(w) => w.len(),
+            SlotWeights::Table { n_slots, .. } => *n_slots,
+        }
     }
 }

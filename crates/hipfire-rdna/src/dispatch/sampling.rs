@@ -344,6 +344,25 @@ impl Gpu {
         frequency_penalty: f32,
     ) -> HipResult<(u32, u32)> {
         self.bind_thread()?;
+        // Greedy with no logit penalty is a plain argmax (the kernel's own
+        // temperature-0 path returns its top-K max with the RNG untouched). The
+        // top-K kernel is one workgroup doing a per-element insertion over the
+        // whole vocab, ~1 ms at 248K; the argmax scan is a few microseconds.
+        let penalised = repeat_window > 0
+            && (repeat_penalty > 1.0 || presence_penalty > 0.0 || frequency_penalty > 0.0);
+        if temperature <= 1e-6 && !penalised && !self.arch_caps.is_gfx1103() {
+            self.ensure_kernel("argmax_f32", kernels::ARGMAX_SRC, "argmax_f32")?;
+            self.launch_kernargs(
+                "argmax_f32",
+                [1, 1, 1],
+                [1024, 1, 1],
+                1024 * 8,
+                &kernargs![ptr logits.buf.as_ptr(), ptr result_buf.buf.as_ptr(), i32 vocab_size as i32],
+            )?;
+            let mut out = [0u8; 4];
+            self.hip.memcpy_dtoh(&mut out, &result_buf.buf)?;
+            return Ok((u32::from_ne_bytes(out), rng_state));
+        }
         self.ensure_kernel("sample_top_p", kernels::SAMPLE_TOP_P_SRC, "sample_top_p")?;
         let func = &self.functions["sample_top_p"];
 
