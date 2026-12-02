@@ -1047,6 +1047,10 @@ fn moe_rows_grouped(
         return Ok(false);
     }
     let _ = layer;
+    // Cold experts page in one blocking read at a time below; hint them all to
+    // the kernel first so the device reads them in parallel.
+    let wanted: Vec<usize> = spans.iter().map(|s| s.0).collect();
+    w.gate_up.prefetch(&wanted)?;
     let mut pairs = Vec::with_capacity(spans.len());
     for &(e, _, _) in spans {
         pairs.push(ExpertStack::expert_pair(&w.gate_up, &w.down, gpu, e)?);

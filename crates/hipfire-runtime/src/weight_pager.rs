@@ -174,6 +174,11 @@ pub trait Transport: Send {
     /// canonical routed OQ module takes the explicit host-repack path.
     fn read_host(&mut self, hfq_offset: usize, len: usize, gpu: &mut Gpu) -> HipResult<Vec<u8>>;
 
+    /// Hint that `[hfq_offset, hfq_offset + len)` will be read soon, so the
+    /// kernel can start fetching it while earlier reads are processed. Default:
+    /// nothing (a transport that bypasses the page cache gains nothing).
+    fn prefetch(&self, _hfq_offset: usize, _len: usize) {}
+
     /// Block until every handle in `handles` has completed. v0.1 no-op
     /// because `fetch` is synchronous; defined for forward compatibility.
     fn wait(&mut self, handles: &[TransferHandle]) -> HipResult<()>;
@@ -495,6 +500,10 @@ impl Transport for DirectH2DTransport {
 }
 
 impl Transport for PreadH2DTransport {
+    fn prefetch(&self, hfq_offset: usize, len: usize) {
+        fadvise_willneed(&self.file, hfq_offset, len);
+    }
+
     fn fetch(
         &mut self,
         hfq_offset: usize,
@@ -533,6 +542,10 @@ impl Transport for PreadH2DTransport {
 }
 
 impl Transport for PinnedH2DTransport {
+    fn prefetch(&self, hfq_offset: usize, len: usize) {
+        fadvise_willneed(&self.file, hfq_offset, len);
+    }
+
     fn fetch(
         &mut self,
         hfq_offset: usize,
@@ -2238,6 +2251,20 @@ impl WeightPager {
         self.resident_modules.contains_key(&key)
     }
 
+    /// Hint the transport to start reading every non-resident module of
+    /// `keys` (cold paging reads them one blocking pread at a time; with the
+    /// hint the device serves them in parallel and the preads hit page cache).
+    pub fn prefetch_expert_modules(&self, keys: &[ExpertModuleKey]) {
+        for key in keys {
+            if self.resident_modules.contains_key(key) {
+                continue;
+            }
+            if let Some(m) = self.module_catalog.get(key) {
+                self.transport.prefetch(m.data_offset, m.data_size);
+            }
+        }
+    }
+
     pub fn ensure_expert_module_resident(
         &mut self,
         key: ExpertModuleKey,
@@ -3775,4 +3802,23 @@ mod module_lru_tests {
         assert_eq!(order, vec![1, 3, 0, 2]);
         assert!(lru.pop_front().is_none());
     }
+}
+
+/// `POSIX_FADV_WILLNEED` on a byte range of `file`: start reading it into the
+/// page cache without waiting.
+fn fadvise_willneed(file: &File, offset: usize, len: usize) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        unsafe {
+            libc::posix_fadvise(
+                file.as_raw_fd(),
+                offset as libc::off_t,
+                len as libc::off_t,
+                libc::POSIX_FADV_WILLNEED,
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (file, offset, len);
 }

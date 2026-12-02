@@ -94,6 +94,27 @@ impl ExpertStack {
         Ok(pager.module_stats().module_evictions)
     }
 
+    /// Start reading the non-resident experts of `experts` from disk without
+    /// waiting (a no-op for resident stacks).
+    pub fn prefetch(&self, experts: &[usize]) -> HipResult<()> {
+        let ExpertStack::Paged(p) = self else {
+            return Ok(());
+        };
+        let pager = p
+            .pager
+            .lock()
+            .map_err(|_| HipError::new(0, "qwen4_exp: expert pager mutex poisoned"))?;
+        let keys: Vec<_> = experts
+            .iter()
+            .map(|&e| hipfire_runtime::weight_pager::ExpertModuleKey {
+                layer: p.layer,
+                expert: e as u16,
+            })
+            .collect();
+        pager.prefetch_expert_modules(&keys);
+        Ok(())
+    }
+
     /// The experts of `experts` that are not resident right now.
     pub fn missing(&self, experts: &[usize]) -> HipResult<Vec<usize>> {
         let ExpertStack::Paged(p) = self else {
