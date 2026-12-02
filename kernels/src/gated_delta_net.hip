@@ -29,18 +29,23 @@ __global__ void gated_delta_net_f32(
     int n_tokens,
     int n_heads,
     int head_dim,
-    // Per-token S checkpoints for spec-decode rollback. When non-null, the
-    // state AFTER token t is written to `state_snapshots + t * n_heads*HD*HD`,
-    // so a rejected block can be rewound by RESTORING the accepted token's
-    // slot instead of re-forwarding the committed prefix through the whole
-    // model (~37% of a DFlash cycle). Exact by construction: these are the
-    // same bytes this kernel would have left in `state`.
+    // Per-token CHECKPOINT TAPE for spec-decode rollback. When non-null, each
+    // token's rank-1 update S <- alpha*S + k (x) delta is recorded as its three
+    // factors instead of the 3 MB state it produces (n = n_tokens):
+    //     delta  tape[(t*n_heads + h)*HD + row]
+    //     k      tape[n*n_heads*HD + (t*n_heads + h)*HD + col]
+    //     alpha  tape[2*n*n_heads*HD + t*n_heads + h]
+    // `gated_delta_net_f32_ckpt_restore` (below) replays them elementwise from the
+    // pre-call state with the same expression under the same fp-contract pragma,
+    // so the restored state is bit-identical to what this kernel left after
+    // token t. Writing whole per-token states cost 1.15 GB per DFlash cycle on
+    // Qwen3.8-27B (48 layers x 8 tokens x 3 MB), ~6 ms of a ~100 ms cycle.
     //
     // Null (the default for every non-spec caller) costs one predicated branch
-    // per token and writes nothing. The write sits OUTSIDE the replicated
+    // per token and writes nothing. The writes sit OUTSIDE the replicated
     // "identical f32 GDN step" block below, so the bit-for-bit contract with
     // gated_delta_net_f32_tree.hip and _routed_batch_seq.hip is untouched.
-    float* __restrict__ state_snapshots
+    float* __restrict__ ckpt_tape
 ) {
     const int h = blockIdx.x;
     const int tile = blockIdx.y;  // which row tile (0..HD/TILE_ROWS-1)
@@ -135,20 +140,52 @@ __global__ void gated_delta_net_f32(
             output[t * stride + h * HD + row] = out_v;
         // --- end identical step ---
 
-        // Checkpoint this block's tile for token t. Each block owns
-        // TILE_ROWS x HD contiguous floats, so this is the same coalesced
-        // shape as the final writeback below.
-        if (state_snapshots != nullptr) {
-            float* snap = state_snapshots
-                        + (size_t)t * (size_t)n_heads * HD * HD
-                        + (size_t)h * HD * HD
-                        + (size_t)row_start * HD;
-            for (int i = tid; i < TILE_ROWS * HD; i += 32)
-                snap[i] = S_tile[i];
+        // Checkpoint tape for token t (layout above). delta is per row and
+        // uniform across a row group's 8 lanes; k and alpha are per head, so only
+        // tile 0 records them.
+        if (ckpt_tape != nullptr) {
+            const size_t nh = (size_t)n_tokens * n_heads * HD;
+            const size_t th = (size_t)t * n_heads + h;
+            if (l == 0) ckpt_tape[th * HD + row] = delta;
+            if (tile == 0 && g == 0) {
+                #pragma unroll
+                for (int i = 0; i < 16; i++) ckpt_tape[nh + th * HD + col + i] = kk[i];
+            }
+            if (tile == 0 && tid == 0) ckpt_tape[2 * nh + th] = alpha;
         }
     }
 
     // Store tile back
     for (int i = tid; i < TILE_ROWS * HD; i += 32)
         S_global[i] = S_tile[i];
+}
+
+// Rebuild the DeltaNet state after `steps` tokens of a checkpointed
+// `gated_delta_net_f32` call from the pre-call state `S0` and its tape. Same
+// update expression as the recurrence (`alpha * s + kk * delta`) under this
+// file's fp-contract pragma: bit-identical to the state that call reached after
+// token steps-1 (examples/test_gdn_ckpt_tape checks it).
+extern "C" __launch_bounds__(256) __global__ void gated_delta_net_f32_ckpt_restore(
+    const float* __restrict__ S0,
+    float* __restrict__ S,
+    const float* __restrict__ tape,
+    int n_tokens,
+    int n_heads,
+    int steps
+) {
+    const int idx = blockIdx.x * 256 + threadIdx.x;
+    if (idx >= n_heads * HD * HD) return;
+    const int h = idx / (HD * HD);
+    const int row = (idx / HD) % HD;
+    const int col = idx % HD;
+    const size_t nh = (size_t)n_tokens * n_heads * HD;
+    float s = S0[idx];
+    for (int t = 0; t < steps; t++) {
+        const size_t th = (size_t)t * n_heads + h;
+        const float alpha = tape[2 * nh + th];
+        const float kk = tape[nh + th * HD + col];
+        const float delta = tape[th * HD + row];
+        s = alpha * s + kk * delta;
+    }
+    S[idx] = s;
 }

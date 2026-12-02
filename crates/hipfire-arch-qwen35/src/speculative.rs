@@ -5773,7 +5773,7 @@ impl VerifyScratch {
             // Snapshots follow the DeltaNet state precision, and for FP16 that
             // means NOT ALLOCATING THEM AT ALL.
             //
-            // Only the FP32 kernels take a `state_snapshots` pointer —
+            // Only the FP32 kernels take a checkpoint (`ckpt_tape`) pointer —
             // `gated_delta_net_f16{,_routed_batch_seq,_tree}.hip` have no such
             // parameter, so under FP16 nothing ever writes these slots. The
             // restore already refuses to read them (it gates on
@@ -5792,7 +5792,7 @@ impl VerifyScratch {
                     // Up front, not on demand: the verify forward can run inside
                     // a captured graph and hipMalloc is not permitted under
                     // stream capture.
-                    pbs.alloc_dn_s_snapshots(gpu, config)?;
+                    pbs.alloc_dn_checkpoints(gpu, config)?;
                 }
                 other => {
                     eprintln!(
@@ -6550,44 +6550,50 @@ pub struct DflashVerifyOutput {
 /// NOTE `HIPFIRE_COMPACT_GDN_TAPE=0` is NOT a substitute: it gates only the
 /// COMPACT tape writer, so on a bf16 target the non-compact tape stays live and
 /// the broken path is still taken. This knob covers both.
-/// `HIPFIRE_DFLASH_CHECKPOINT_ROLLBACK=1` — rewind DeltaNet by RESTORING the
-/// per-token state the verify forward already produced, instead of re-forwarding
-/// the committed prefix through the whole model.
+/// Checkpoint rollback — rewind DeltaNet by RESTORING the per-token state the
+/// verify forward already produced, instead of re-forwarding the committed
+/// prefix through the whole model. DEFAULT ON; `HIPFIRE_DFLASH_CHECKPOINT_ROLLBACK=0`
+/// turns it off (debug A/B only).
 ///
 /// Exact by construction (the restored bytes are the ones verify wrote), so
-/// unlike the GDN-tape fast path it has no parity question. Off by default
-/// while it is proven, and because the checkpoint slots cost ~832 MB on
-/// Qwen3.5-35B-A3B (2 MB/layer x 26 layers x 16 slots).
+/// unlike the GDN-tape path it has no parity question. Engages only under FP32
+/// DeltaNet state on the serial FP32 GDN arm, and only after that arm marked
+/// this block size written (`dn_snapshots_written`); everything else falls back
+/// to full-prefill replay. State is rebuilt from a per-token DELTA TAPE (the
+/// rank-1 factors of each update, ~38 MB on Qwen3.8-27B) replayed from the
+/// pre-verify snapshot; it replaced whole per-token states (~768 MB, 1.15 GB of
+/// writes per cycle), +8.2% decode on the 27B (46.07 -> 49.83 tok/s, 9 tasks,
+/// token streams identical).
 ///
-/// 🔴 **DO NOT ENABLE ON THE SERVING PATH.** Measured 2026-08-26 through the
-/// daemon, same model/drafter/prompt/B=4, fp32 KV, ONE variable:
+/// Measured 2026-12-01 on gfx1151 (Strix Halo), greedy, 256 tokens, through
+/// `hipfire-daemon`:
 ///
 /// ```text
-///     HIPFIRE_DFLASH_CHECKPOINT_ROLLBACK=0   tau 1.595   accept 0.399   14.6 tok/s
-///     HIPFIRE_DFLASH_CHECKPOINT_ROLLBACK=1   tau 0.056   accept 0.014    9.4 tok/s
+///                                       replay          checkpoint
+///     Qwen3.8-27B + DFlash2, B=8        29.0 / 23.6     42.6 / 37.6 tok/s
+///     Qwen3.5-35B-A3B + DFlash, 5 req   20.2-22.9       45.2-51.1 tok/s
+///       (default / session_id A, B, A / default), tau 2.3-3.1 both arms
 /// ```
 ///
-/// A 28x acceptance collapse, and the path ENGAGED (the announce fired), so it
-/// is restoring WRONG state rather than skipping. Stock serving DFlash is
-/// healthy at tau 1.595 — identical to dflash_spec_demo.
+/// `dflash_spec_demo` on the 27B, B=8: 21.4 -> 40.4 tok/s, token stream
+/// byte-identical to the replay path (256/256).
 ///
-/// This does NOT reproduce in `dflash_spec_demo`, where the restore is
-/// byte-exact against both the replay path and --ar-baseline, on the 35B and on
-/// a tiny fixture. So the defect is in how SERVING reaches it, not in the
-/// restore arithmetic. Prime suspect: the two harnesses build `VerifyScratch`
-/// through different constructors (demo `new_with_prefill_batch`, serving
-/// `with_prefill` at load.rs:4595), so the snapshot slots may be sized or
-/// populated differently than the code that reads them assumes.
-///
-/// Until that is understood, treat this as demo/bench-only.
+/// History: on 2026-08-26 this collapsed acceptance through the daemon
+/// (tau 1.595 -> 0.056 on the 35B) and no longer reproduces (table above).
+/// Two defects that could cause it are closed, though neither was isolated as
+/// THE cause: serving's routed GDN path never wrote the slots (the
+/// `dn_snapshots_written == b` gate refuses those), and the restore strode
+/// slots by the pooled `buf.size()` instead of the tensor's byte size, which
+/// mis-addresses every slot past 0 whenever a state buffer sits in a larger
+/// bucket.
 fn dflash_checkpoint_rollback_from_env() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        matches!(
+        !matches!(
             std::env::var("HIPFIRE_DFLASH_CHECKPOINT_ROLLBACK")
                 .ok()
                 .as_deref(),
-            Some("1" | "true" | "TRUE" | "on" | "ON" | "yes" | "YES")
+            Some("0" | "false" | "FALSE" | "off" | "OFF" | "no" | "NO")
         )
     })
 }
@@ -8592,7 +8598,7 @@ pub fn spec_step_dflash(
             // not. Restoring from unwritten slots copies ZEROS over live
             // DeltaNet state — measured tau 1.595 -> 0.056 through the daemon.
             // Require the writer to have marked exactly this block size.
-            !p.dn_s_snapshots.is_empty()
+            !p.dn_ckpt_tape.is_empty()
                 && !p.dn_conv_snapshots.is_empty()
                 && p.dn_snapshots_written
                     .load(std::sync::atomic::Ordering::Relaxed)
@@ -8611,18 +8617,28 @@ pub fn spec_step_dflash(
             );
         }
         let pbs = verify_scratch.prefill_batch.as_ref().unwrap();
+        // S: replay the first accept_len+1 rank-1 updates from the pre-verify
+        // snapshot (`target_snap`, saved above for every b > 1) using verify's
+        // own tape. Exact: same factors, same expression, same fp contraction.
+        let n_heads = target.config.linear_num_value_heads;
+        let head_dim = target.config.linear_key_head_dim;
         for (layer_idx, s_dst) in target.dn_state.s_matrices.iter().enumerate() {
-            let per_slot = s_dst.buf.size();
-            gpu.hip.memcpy_dtod_at(
-                &s_dst.buf,
-                0,
-                &pbs.dn_s_snapshots[layer_idx].buf,
-                accept_len * per_slot,
-                per_slot,
+            gpu.gated_delta_net_f32_ckpt_restore(
+                &target_snap.s_matrix_bufs[layer_idx],
+                s_dst,
+                &pbs.dn_ckpt_tape[layer_idx],
+                b,
+                n_heads,
+                head_dim,
+                accept_len + 1,
             )?;
         }
+        // Conv rings: copy slot accept_len. Slot stride is the TENSOR's byte
+        // size, never `buf.size()`: the pool rounds buffers up to a size bucket
+        // (35B conv state: 98304 B in a 131072 B bucket) while the kernel packs
+        // slots at the tensor size.
         for (layer_idx, c_dst) in target.dn_state.conv_states.iter().enumerate() {
-            let per_slot = c_dst.buf.size();
+            let per_slot = c_dst.byte_size();
             gpu.hip.memcpy_dtod_at(
                 &c_dst.buf,
                 0,
