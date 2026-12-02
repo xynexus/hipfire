@@ -403,3 +403,34 @@ no DFlash GDN tape and no checkpoint tape, so spec-decode verify stays on the
 serial kernel decode matches bit for bit. RDNA3 only (gfx11 WMMA layout);
 `HIPFIRE_GDN_WMMA=0` restores the serial kernel. C=32 does not fit
 double-buffered (70 KB LDS).
+
+### KVarN prefill attention: one launch per chunk (2026-12-02)
+
+`kvarn_attend` attended each 128-row block between writing it to the f32
+window and quantizing it, so a row sees earlier blocks as 4-bit records and its
+own block in f32. Correct, but at 14.4K tokens that was 1,792 attention
+launches of 48 workgroups (24 heads x 2 query groups) and 1,792 quantize
+launches of 4 workgroups (one per KV head, ~0.5 ms each).
+
+Whole-chunk mode (`kvarn_attend_whole_chunk`, the kernel's `chunk_k` argument):
+quantize every block the chunk completes first, in one launch; then one
+attention launch over all rows, with workgroups owning 64-POSITION-aligned
+row groups so each sits in one 128-token block. A row reads blocks before its
+own from the records, its own block's pre-chunk tokens from the window and the
+rest from the chunk's f32 K: the same K the segment loop gave it, and rows are
+independent in the kernel, so the output is unchanged. The window is refilled
+last, exactly as the segment loop leaves it.
+
+- `kvarn_write_batch_parity --head-dim 256` (n=500, batches 77/128/200/300,
+  chunks starting mid-block): records and window byte-identical to row-at-a-
+  time writes.
+- 27B, 14.4K profile: attention 4.72 -> 3.15 s, quantize 0.88 -> 0.36 s.
+  Prefill 3.6K/14.4K/4.5K: 7.32/31.24/9.29 -> 7.00/29.12/8.89 s, greedy
+  tokens identical. With DFlash2: 9.80 -> 9.37 s and 7.69 -> 7.40 s.
+- `HIPFIRE_KVARN_WHOLE_CHUNK=0` restores the segment loop. Tree verify and
+  sub-32-row batches keep their paths.
+
+Not done: precomputing the Sinkhorn exponentials in `kvarn_quantize_tile` was
+bit-identical and no faster (3.0 ms per 64 tiles either way); the thread-per-
+row pass reading global memory at a 512-byte stride is what costs, and fixing
+that changes the summation order and the stored bytes.

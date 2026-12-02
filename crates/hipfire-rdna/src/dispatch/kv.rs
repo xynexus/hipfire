@@ -1797,6 +1797,12 @@ impl Gpu {
         // a 32.5 s 7.8K-token step at 13-21K depth, more than the WMMA kernel
         // spent on the other 256 rows of each chunk.
         let wmma = self.kvarn_prefill_wmma_ok(head_dim, n, bits);
+        if wmma && kvarn_whole_chunk_enabled() {
+            return self.kvarn_attend_whole_chunk(
+                records, window, v_cache, fa_q, fa_k, positions, out, n, start_pos, n_heads,
+                n_kv_heads, head_dim, rec_bytes, bits,
+            );
+        }
         let mut written = 0usize;
         while written < n {
             let t = start_pos + written;
@@ -1821,7 +1827,7 @@ impl Gpu {
             if wmma {
                 self.attention_prefill_kvarn_wmma(
                     &q_view, records, window, v_cache, &out_view, &pos_view, n_heads, n_kv_heads,
-                    take, block, rec_bytes, bits,
+                    take, block, rec_bytes, bits, None,
                 )?;
             } else {
                 self.attention_flash_kvarn_batched_masked(
@@ -1860,4 +1866,144 @@ impl Gpu {
         }
         Ok(())
     }
+
+    /// `kvarn_attend` for a whole prefill chunk in one attention launch.
+    ///
+    /// The segment loop above attends each 128-row block between writing it to
+    /// the window and quantizing it: 16 launches of 48 workgroups per 2048-row
+    /// chunk, and a 4-workgroup quantize per block. Here every block the chunk
+    /// completes is quantized first, in one launch, and one attention launch
+    /// covers every row; the kernel's whole-chunk mode gives each row the same
+    /// K the segment loop did (earlier blocks as records, its own block in f32:
+    /// pre-chunk tokens from the window, chunk tokens from `fa_k`). The window
+    /// is refilled with the trailing partial block last, after the attention
+    /// has read the pre-chunk part it overwrites.
+    #[allow(clippy::too_many_arguments)]
+    fn kvarn_attend_whole_chunk(
+        &mut self,
+        records: &GpuTensor,
+        window: &GpuTensor,
+        v_cache: &GpuTensor,
+        fa_q: &GpuTensor,
+        fa_k: &GpuTensor,
+        positions: &GpuTensor,
+        out: &GpuTensor,
+        n: usize,
+        start_pos: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        rec_bytes: usize,
+        bits: usize,
+    ) -> HipResult<()> {
+        const GROUP: usize = 128;
+        let kv_dim = n_kv_heads * head_dim;
+        let end = start_pos + n;
+        let first_blk = start_pos / GROUP;
+        let n_done = (end / GROUP).saturating_sub(first_blk); // blocks this chunk completes
+        if n_done > 0 {
+            let tile_elems = n_kv_heads * head_dim * GROUP;
+            let need = n_done * tile_elems;
+            if self.kvarn_chunk_tiles.as_ref().map_or(0, |t| t.numel()) < need {
+                if let Some(old) = self.kvarn_chunk_tiles.take() {
+                    self.free_tensor(old)?;
+                }
+                self.kvarn_chunk_tiles = Some(self.alloc_tensor(&[need], crate::DType::F32)?);
+            }
+            let tiles = self.kvarn_chunk_tiles.take().unwrap();
+            let r = (|| -> HipResult<()> {
+                let mut done = 0usize;
+                let lead = start_pos % GROUP;
+                if lead != 0 {
+                    // The first block began before this chunk: complete it in the
+                    // window, which holds its earlier tokens.
+                    let take = GROUP - lead;
+                    self.memcpy_dtod_at_auto(
+                        &window.buf,
+                        lead * kv_dim * 4,
+                        &fa_k.buf,
+                        0,
+                        take * kv_dim * 4,
+                    )?;
+                    self.kvarn_gather_k_tiles(window, &tiles, 1, n_kv_heads, head_dim, GROUP)?;
+                    done = 1;
+                }
+                if n_done > done {
+                    let row0 = if lead != 0 { GROUP - lead } else { 0 };
+                    let src = fa_k.sub_offset(row0 * kv_dim, (n_done - done) * GROUP * kv_dim);
+                    let dst = tiles.sub_offset(done * tile_elems, (n_done - done) * tile_elems);
+                    self.kvarn_gather_k_tiles(
+                        &src,
+                        &dst,
+                        n_done - done,
+                        n_kv_heads,
+                        head_dim,
+                        GROUP,
+                    )?;
+                }
+                let rec_view = records.sub_offset(
+                    first_blk * n_kv_heads * rec_bytes / 4,
+                    n_done * n_kv_heads * rec_bytes / 4,
+                );
+                self.kvarn_quantize_tile(
+                    &tiles,
+                    &rec_view,
+                    n_done * n_kv_heads,
+                    head_dim,
+                    GROUP,
+                    rec_bytes,
+                    bits,
+                )
+            })();
+            self.kvarn_chunk_tiles = Some(tiles);
+            r?;
+        }
+        self.attention_prefill_kvarn_wmma(
+            fa_q,
+            records,
+            window,
+            v_cache,
+            out,
+            positions,
+            n_heads,
+            n_kv_heads,
+            n,
+            0,
+            rec_bytes,
+            bits,
+            Some((fa_k, start_pos)),
+        )?;
+        // Leave the window exactly as the segment loop would: the last block
+        // this chunk completed (its chunk rows; earlier rows are already
+        // there), then the trailing partial block over its leading slots.
+        if n_done > 0 {
+            let p0 = ((end / GROUP - 1) * GROUP).max(start_pos);
+            let p1 = (end / GROUP) * GROUP;
+            self.memcpy_dtod_at_auto(
+                &window.buf,
+                (p0 % GROUP) * kv_dim * 4,
+                &fa_k.buf,
+                (p0 - start_pos) * kv_dim * 4,
+                (p1 - p0) * kv_dim * 4,
+            )?;
+        }
+        if end % GROUP != 0 {
+            let p0 = (end - end % GROUP).max(start_pos);
+            self.memcpy_dtod_at_auto(
+                &window.buf,
+                (p0 % GROUP) * kv_dim * 4,
+                &fa_k.buf,
+                (p0 - start_pos) * kv_dim * 4,
+                (end - p0) * kv_dim * 4,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// `HIPFIRE_KVARN_WHOLE_CHUNK=0` restores the per-128-row segment loop in
+/// `kvarn_attend` (default: one attention launch per prefill chunk).
+fn kvarn_whole_chunk_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("HIPFIRE_KVARN_WHOLE_CHUNK").ok().as_deref() != Some("0"))
 }
