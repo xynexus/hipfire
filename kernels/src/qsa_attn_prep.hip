@@ -117,6 +117,39 @@ extern "C" __global__ void qsa_cache_write_f16(
     cache[((long long)kv * max_seq + pos) * head_dim + d] = (_Float16)src[i];
 }
 
+// Row-batched rms_norm_heads_shared_w over strided rows: row r (grid.y) reads
+// n_heads heads at x + r * x_stride and writes out + r * out_stride. Same
+// arithmetic per head, one launch instead of one per row.
+extern "C" __global__ void rms_norm_heads_shared_w_rows(
+    const float* __restrict__ x, int x_stride,
+    const float* __restrict__ weight,
+    float*       __restrict__ out, int out_stride,
+    int   head_dim,
+    int   n_heads,
+    float eps
+) {
+    const int h = blockIdx.x;
+    if (h >= n_heads) return;
+    const long long xb = (long long)blockIdx.y * x_stride + (long long)h * head_dim;
+    const long long ob = (long long)blockIdx.y * out_stride + (long long)h * head_dim;
+    float acc = 0.0f;
+    for (int i = threadIdx.x; i < head_dim; i += BLOCK) {
+        const float v = x[xb + i];
+        acc = fmaf(v, v, acc);
+    }
+    __shared__ float red[BLOCK];
+    red[threadIdx.x] = acc;
+    __syncthreads();
+    for (int s = BLOCK / 2; s > 0; s >>= 1) {
+        if ((int)threadIdx.x < s) red[threadIdx.x] += red[threadIdx.x + s];
+        __syncthreads();
+    }
+    const float scale = rsqrtf(red[0] / (float)head_dim + eps);
+    for (int i = threadIdx.x; i < head_dim; i += BLOCK) {
+        out[ob + i] = x[xb + i] * scale * (1.0f + weight[i]);
+    }
+}
+
 // Row-batched `qsa_cache_write` / `_f16`: row r (grid.y) of `src`, `src_stride`
 // floats apart, lands at position pos0 + r. Batched prefill wrote these one
 // launch per token row.

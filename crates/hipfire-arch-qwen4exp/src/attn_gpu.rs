@@ -403,6 +403,9 @@ pub struct QsaScratch {
     count: GpuTensor,
     pub(crate) gath_k: GpuTensor,
     pub(crate) gath_v: GpuTensor,
+    /// f16 copies of the gathered prefix for the batched prefill attention.
+    pub(crate) gath_k16: GpuTensor,
+    pub(crate) gath_v16: GpuTensor,
     ctx: GpuTensor,
     gated: GpuTensor,
     /// `[n_heads * head_dim]` — the rotated query, when K is stored rotated.
@@ -437,6 +440,8 @@ impl QsaScratch {
             count: z(gpu, 1)?,
             gath_k: z(gpu, nkv * max_seq * hd)?,
             gath_v: z(gpu, nkv * max_seq * hd)?,
+            gath_k16: z(gpu, nkv * max_seq * hd / 2)?,
+            gath_v16: z(gpu, nkv * max_seq * hd / 2)?,
             ctx: z(gpu, nh * hd)?,
             gated: z(gpu, nh * hd)?,
             q_rot: z(gpu, nh * hd)?,
@@ -808,6 +813,8 @@ impl QsaScratch {
             count,
             gath_k,
             gath_v,
+            gath_k16,
+            gath_v16,
             ctx,
             gated,
             q_rot,
@@ -817,7 +824,7 @@ impl QsaScratch {
         } = self;
         for t in [
             qg, query, gate, qn, k, kn, v, ix_qk, ix_q, block_keys, starts, scores, block_mask,
-            slots, count, gath_k, gath_v, ctx, gated, q_rot, m, l, part,
+            slots, count, gath_k, gath_v, gath_k16, gath_v16, ctx, gated, q_rot, m, l, part,
         ] {
             let _ = gpu.free_tensor(t);
         }

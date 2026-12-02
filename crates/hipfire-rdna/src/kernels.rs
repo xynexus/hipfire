@@ -5483,3 +5483,7 @@ pub const QSA_SELECT_ROWS_SRC: &str = include_str!("../../../kernels/src/qsa_sel
 /// Split-K single-query attention over gathered slots (`Gpu::attention_slots_splitk`).
 pub const ATTENTION_SLOTS_SPLITK_SRC: &str =
     include_str!("../../../kernels/src/attention_slots_splitk.hip");
+
+/// QSA causal prefill attention on WMMA (`Gpu::attention_qsa_prefill_wmma`).
+pub const ATTENTION_QSA_PREFILL_WMMA_SRC: &str =
+    include_str!("../../../kernels/src/attention_qsa_prefill_wmma.hip");

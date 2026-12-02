@@ -248,6 +248,77 @@ impl Gpu {
         )
     }
 
+    /// Oq8G256 (`w` = `[int8 M*K | f32 scales]`) times a rotated f32
+    /// activation through hipBLASLt bf16: expand the weight to bf16, convert x,
+    /// one matmul, widen to f32 into `y` (`[n][m]`). Callers gate on
+    /// [`Self::oq_compact_bf16_route`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_oq8_bf16_hipblaslt(
+        &mut self,
+        w: &GpuTensor,
+        x_rot: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        let x16 = self.hblt_x16(x_rot.buf.as_ptr() as *const c_void, n, k, None)?;
+        let y16 = Self::grow_scratch(
+            &mut self.hblt_y_bf16,
+            &mut self.hblt_y_bytes,
+            n * m * 2,
+            &self.hip,
+        )?;
+        self.ensure_kernel(
+            HBLT_MODULE,
+            kernels::OQ_COMPACT_DEQUANT_BF16_SRC,
+            "oq8_dequant_bf16",
+        )?;
+        let w16 = Self::grow_scratch(
+            &mut self.hblt_w_bf16,
+            &mut self.hblt_w_bytes,
+            m * k * 2,
+            &self.hip,
+        )?;
+        let ws = w.sub_offset(m * k, m * (k / 256) * 4);
+        self.launch_kernargs(
+            "oq8_dequant_bf16",
+            [(m * k / 8).div_ceil(256) as u32, 1, 1],
+            [256, 1, 1],
+            0,
+            &kernargs![ptr w.buf.as_ptr(), ptr ws.buf.as_ptr(), ptr w16, i32 m as i32, i32 k as i32],
+        )?;
+        let stream = self
+            .active_stream
+            .as_ref()
+            .map_or(std::ptr::null_mut(), |s| s.raw_ptr());
+        unsafe {
+            self.hipblaslt
+                .as_ref()
+                .expect("oq_compact_bf16_route checked")
+                .matmul(
+                    true,
+                    false,
+                    m,
+                    n,
+                    k,
+                    w16,
+                    k,
+                    x16,
+                    k,
+                    HipDataType::Bf16,
+                    y16,
+                    m,
+                    HipDataType::Bf16,
+                    false,
+                    stream,
+                )
+                .map_err(|e| hip_bridge::HipError::new(e.status, &e.to_string()))?;
+        }
+        self.hblt_store_f32(y16, y, n * m, false)
+    }
+
     /// `y[N,M] (+)= x_rot[N,K] . W[M,K]^T` with W compact blocks. `x_rot` f32,
     /// already FWHT-rotated (the same input the W4A8 path quantizes).
     #[allow(clippy::too_many_arguments)]

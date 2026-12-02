@@ -5,8 +5,11 @@
 // (gfx11 wave32 WMMA, f16 activations, f32 accumulate).
 //
 // The rows routed to an expert are contiguous in X (the caller sorts them by
-// expert). `tiles` has one entry per 16-row tile: {weight base pointer,
-// row0 | nrows << 32}; workgroup (x, y) computes 16 weight rows (x) of tile y.
+// expert). `tiles` has one entry per run of rows of one expert: {weight base
+// pointer, row0 | nrows << 32}; workgroup (x, y) computes 16 weight rows (x)
+// for the token rows of entry y. gate_up (Oq4) entries are 16 rows; down
+// (compact, whose dequant patches the overlay and so costs more) entries are
+// up to 16 * GMT_TT rows, each weight tile dequantized once for all of them.
 // qwen4_exp's batched prefill used to run gather -> rotate -> convert -> GEMM
 // -> SwiGLU -> rotate -> quantize -> GEMM -> scatter once per expert: ~10
 // launches x 512 experts x 48 layers.
@@ -20,6 +23,9 @@ typedef _Float16 __attribute__((ext_vector_type(16))) gmt_half16;
 typedef float    __attribute__((ext_vector_type(8)))  gmt_float8;
 
 #define GMT_SEXT4(v) ((((int)(v)) << 28) >> 28)
+// Token tiles per table entry: an entry covers up to 16 * GMT_TT rows of one
+// expert, so its weight tiles are dequantized once for all of them.
+#define GMT_TT 4
 
 // Oq4G256 ([M][K/2] nibbles, then [M][K/group] f32 scales): body of
 // gemm_oq4_grouped_f16_wmma with the expert and row range taken from `tiles`.
@@ -88,7 +94,7 @@ extern "C" __global__ void gemm_oq4_moe_tiles_f16_wmma(
 // [M][ng][block_stride - 64]: f16 scale + n_ov x (u8 idx, i8 val), a later entry
 // for the same index superseding an earlier one). Weight = scale * (overlay
 // value at its index, else the nibble). f16 activations.
-__launch_bounds__(32, 4)
+__launch_bounds__(32)
 extern "C" __global__ void gemm_oqc128_moe_tiles_f16_wmma(
     const unsigned long long* __restrict__ tiles,
     const _Float16* __restrict__ X,
@@ -103,19 +109,25 @@ extern "C" __global__ void gemm_oqc128_moe_tiles_f16_wmma(
     const unsigned long long meta = tiles[2 * blockIdx.y + 1];
     const int row0 = (int)(meta & 0xffffffffu);
     const int nrows = (int)(meta >> 32);
+    const int ntt = (nrows + 15) >> 4;
 
     const int a_row = row_start + lane;
     const int safe_a = (a_row < M) ? a_row : (M - 1);
-    const int x_row = row0 + ((lane < nrows) ? lane : (nrows - 1));
     const int ng = K >> 7;
     const int side_stride = block_stride - 64;
     const int n_ov = (side_stride - 2) >> 1;
     const uint8_t* n_row = W + (long long)safe_a * ng * 64;
     const uint8_t* s_row = W + (long long)M * ng * 64 + (long long)safe_a * ng * side_stride;
-    const _Float16* x_prow = X + (long long)x_row * K;
+    const _Float16* x_rows[GMT_TT];
+    #pragma unroll
+    for (int t = 0; t < GMT_TT; ++t) {
+        const int r = t * 16 + lane;
+        x_rows[t] = X + (long long)(row0 + (r < nrows ? r : nrows - 1)) * K;
+    }
 
-    gmt_float8 acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-    gmt_float8 acc1 = acc;
+    gmt_float8 acc[GMT_TT];
+    #pragma unroll
+    for (int t = 0; t < GMT_TT; ++t) acc[t] = (gmt_float8){0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     for (int g = 0; g < ng; ++g) {
         const uint8_t* sb = s_row + (long long)g * side_stride;
         const _Float16 sw = *(const _Float16*)sb;
@@ -140,17 +152,25 @@ extern "C" __global__ void gemm_oqc128_moe_tiles_f16_wmma(
             gmt_half16 a;
             #pragma unroll
             for (int i = 0; i < 16; ++i) a[i] = sw * (_Float16)(float)q[i];
-            const gmt_half16 xb = *(const gmt_half16*)(x_prow + g * 128 + kt * 16);
-            if (kt & 1) acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, xb, acc1);
-            else acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, xb, acc);
+            const int koff = g * 128 + kt * 16;
+            #pragma unroll
+            for (int t = 0; t < GMT_TT; ++t) {
+                if (t < ntt) {
+                    const gmt_half16 xb = *(const gmt_half16*)(x_rows[t] + koff);
+                    acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, xb, acc[t]);
+                }
+            }
         }
     }
-    acc += acc1;
-    if (lane < nrows) {
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const int out_row = row_start + 2 * j + (tid >> 4);
-            if (out_row < M) Y[(long long)(row0 + lane) * M + out_row] = acc[j];
+    #pragma unroll
+    for (int t = 0; t < GMT_TT; ++t) {
+        const int r = t * 16 + lane;
+        if (t < ntt && r < nrows) {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int out_row = row_start + 2 * j + (tid >> 4);
+                if (out_row < M) Y[(long long)(row0 + r) * M + out_row] = acc[t][j];
+            }
         }
     }
 }

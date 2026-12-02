@@ -4869,6 +4869,48 @@ impl Gpu {
             ],
         )
     }
+    /// qwen4_exp QSA causal prefill attention (`attention_qsa_prefill_wmma.hip`):
+    /// `b` query rows at positions `q_off..`, over `l` keys of f16 head-major
+    /// K/V, with an optional per-row block-selection bitmask `(mask, words,
+    /// ratio)`. head_dim 256, gfx11.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_qsa_prefill_wmma(
+        &mut self,
+        q: &GpuTensor,
+        k16: &GpuTensor,
+        v16: &GpuTensor,
+        out: &GpuTensor,
+        b: usize,
+        l: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        q_off: usize,
+        sel: Option<(&GpuTensor, usize, usize)>,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        assert!(n_heads % n_kv_heads == 0 && q_off + b <= l);
+        self.ensure_kernel(
+            "attention_qsa_prefill_wmma",
+            kernels::ATTENTION_QSA_PREFILL_WMMA_SRC,
+            "attention_qsa_prefill_wmma",
+        )?;
+        let scale = 1.0f32 / 16.0; // 1 / sqrt(256)
+        self.launch_kernargs(
+            "attention_qsa_prefill_wmma",
+            [n_heads as u32, b.div_ceil(64) as u32, 1],
+            [128, 1, 1],
+            0,
+            &kernargs![
+                ptr q.buf.as_ptr(), ptr k16.buf.as_ptr(), ptr v16.buf.as_ptr(), ptr out.buf.as_ptr(),
+                i32 b as i32, i32 l as i32, i32 n_heads as i32, i32 n_kv_heads as i32, f32 scale,
+                i32 q_off as i32,
+                ptr sel.map_or(std::ptr::null_mut(), |(m, _, _)| m.buf.as_ptr()),
+                i32 sel.map_or(0, |(_, w, _)| w) as i32,
+                i32 sel.map_or(1, |(_, _, r)| r) as i32
+            ],
+        )
+    }
+
     /// One query per head over `n_slots` gathered slots (slot-major f32,
     /// head-major over KV heads, head_dim 256), split over up to 32 slices per
     /// head plus a merge (`attention_slots_splitk.hip`). `part` holds

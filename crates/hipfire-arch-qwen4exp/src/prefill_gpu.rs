@@ -581,19 +581,44 @@ fn qsa_rows(
                 qn
             };
             let ctx = rows(&b.q_qg, n, qw);
-            gpu.attention_dflash_wmma_causal_hm(
-                &q,
-                &s.gath_k,
-                &s.gath_v,
-                &ctx,
-                n,
-                l,
-                cfg.n_heads,
-                cfg.n_kv_heads,
-                cfg.head_dim,
-                pos0,
-                mask.as_ref().map(|m| (m, words, ratio)),
-            )?;
+            let sel = mask.as_ref().map(|m| (m, words, ratio));
+            if cfg.head_dim == 256 && std::env::var("HIPFIRE_QWEN4EXP_QSA_FA").as_deref() != Ok("0")
+            {
+                // 64 rows per workgroup, K/V staged once per tile as f16.
+                let kv = cfg.n_kv_heads * l * cfg.head_dim;
+                let (k16, v16) = (
+                    s.gath_k16.sub_offset(0, kv / 2),
+                    s.gath_v16.sub_offset(0, kv / 2),
+                );
+                gpu.convert_f32_to_f16_into(&s.gath_k, &k16, kv)?;
+                gpu.convert_f32_to_f16_into(&s.gath_v, &v16, kv)?;
+                gpu.attention_qsa_prefill_wmma(
+                    &q,
+                    &k16,
+                    &v16,
+                    &ctx,
+                    n,
+                    l,
+                    cfg.n_heads,
+                    cfg.n_kv_heads,
+                    pos0,
+                    sel,
+                )?;
+            } else {
+                gpu.attention_dflash_wmma_causal_hm(
+                    &q,
+                    &s.gath_k,
+                    &s.gath_v,
+                    &ctx,
+                    n,
+                    l,
+                    cfg.n_heads,
+                    cfg.n_kv_heads,
+                    cfg.head_dim,
+                    pos0,
+                    sel,
+                )?;
+            }
             gpu.qsa_apply_output_gate(
                 &ctx,
                 &rows(&b.q_gate, n, qw),
@@ -766,13 +791,30 @@ fn qsa_project_write(
             let ix_key = b.q_ix_qk.sub_offset(t * ix_row + ix_qw, ix.head_dim);
             gpu.qsa_cache_write(&ix_key, &cache.ix_keys, p, 1, ix.head_dim as i32, ms as i32)?;
         }
-        gpu.rms_norm_heads_shared_w(
-            &row(&b.q_ix_qk, t, ix_row),
+        if !qsa_batched_write_enabled() {
+            gpu.rms_norm_heads_shared_w(
+                &row(&b.q_ix_qk, t, ix_row),
+                &w.ix_q_norm,
+                &row(&b.q_ix_q, t, ix_qw),
+                ix.head_dim as i32,
+                ix.n_heads as i32,
+                eps,
+            )?;
+        }
+    }
+    if qsa_batched_write_enabled() && first_ix < n {
+        gpu.rms_norm_heads_shared_w_rows(
+            &b.q_ix_qk
+                .sub_offset(first_ix * ix_row, (n - first_ix) * ix_row),
+            ix_row,
             &w.ix_q_norm,
-            &row(&b.q_ix_q, t, ix_qw),
-            ix.head_dim as i32,
-            ix.n_heads as i32,
+            &b.q_ix_q
+                .sub_offset(first_ix * ix_qw, (n - first_ix) * ix_qw),
+            ix_qw,
+            ix.head_dim,
+            ix.n_heads,
             eps,
+            n - first_ix,
         )?;
     }
     cache.len = cache.len.max(pos0 + n);
@@ -1009,14 +1051,19 @@ fn moe_rows_grouped(
     let total = n * k;
     let mut t_gu: Vec<u64> = Vec::new();
     let mut t_dn: Vec<u64> = Vec::new();
+    // gate_up: one entry per 16-row tile. down: one per up to 64 rows (the
+    // kernel dequantizes each weight tile once for all of them).
     for (&(_, start, cnt), (gu, dn)) in spans.iter().zip(&pairs) {
         for r in (0..cnt).step_by(16) {
             let meta = (start + r) as u64 | (((cnt - r).min(16) as u64) << 32);
             t_gu.extend([gu.buf.buf.as_ptr() as u64, meta]);
+        }
+        for r in (0..cnt).step_by(64) {
+            let meta = (start + r) as u64 | (((cnt - r).min(64) as u64) << 32);
             t_dn.extend([dn.buf.buf.as_ptr() as u64, meta]);
         }
     }
-    let n_tiles = t_gu.len() / 2;
+    let (n_tiles, n_tiles_dn) = (t_gu.len() / 2, t_dn.len() / 2);
     // The sorted position of every (token, slot), filled expert by expert in the
     // same order the caller built `m_rows`.
     let mut next: Vec<usize> = spans.iter().map(|s| s.1).collect();
@@ -1066,7 +1113,7 @@ fn moe_rows_grouped(
             block_stride: bs.unwrap(),
         },
         &b.m_tiles_dn,
-        n_tiles,
+        n_tiles_dn,
         &i16,
         &eo,
         hidden,

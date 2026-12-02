@@ -4331,4 +4331,35 @@ impl Gpu {
                        i32 head_dim as i32, i32 words as i32],
         )
     }
+
+    /// [`Self::rms_norm_heads_shared_w`] over `rows` strided rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rms_norm_heads_shared_w_rows(
+        &mut self,
+        x: &GpuTensor,
+        x_stride: usize,
+        weight: &GpuTensor,
+        out: &GpuTensor,
+        out_stride: usize,
+        head_dim: usize,
+        n_heads: usize,
+        eps: f32,
+        rows: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        self.ensure_kernel(
+            "rms_norm_heads_shared_w_rows",
+            kernels::QSA_ATTN_PREP_SRC,
+            "rms_norm_heads_shared_w_rows",
+        )?;
+        self.launch_kernargs(
+            "rms_norm_heads_shared_w_rows",
+            [n_heads as u32, rows as u32, 1],
+            [256, 1, 1],
+            0,
+            &kernargs![ptr x.buf.as_ptr(), i32 x_stride as i32, ptr weight.buf.as_ptr(),
+                       ptr out.buf.as_ptr(), i32 out_stride as i32, i32 head_dim as i32,
+                       i32 n_heads as i32, f32 eps],
+        )
+    }
 }

@@ -137,3 +137,25 @@ extern "C" __launch_bounds__(32, 16) __global__ void silu_mul_rotate_bf16(
              | (oqd_bf16(v[2 * i + 1] * 0.0625f * signs2[d0 + 2 * i + 1]) << 16);
     *(uint4*)(out + base) = make_uint4(o[0], o[1], o[2], o[3]);
 }
+
+// Opus Quant W8 (Oq8G256: int8 [M][K], then f32 group scales [M][K/256]) to
+// dense bf16 [M][K] for the hipBLASLt route. One thread per 8 weights.
+extern "C" __global__ void oq8_dequant_bf16(
+    const int8_t* __restrict__ W,
+    const float* __restrict__ Ws,
+    unsigned short* __restrict__ out,
+    int M, int K
+) {
+    const long long i8 = ((long long)blockIdx.x * 256 + threadIdx.x) * 8;
+    if (i8 >= (long long)M * K) return;
+    const long long row = i8 / K;
+    const int col = (int)(i8 - row * K);
+    const float s = Ws[row * (K / 256) + col / 256];
+    const uint2 w = *(const uint2*)(W + i8);
+    uint4 o;
+    o.x = oqd_bf16((float)(int8_t)(w.x) * s) | (oqd_bf16((float)(int8_t)(w.x >> 8) * s) << 16);
+    o.y = oqd_bf16((float)(int8_t)(w.x >> 16) * s) | (oqd_bf16((float)(int8_t)(w.x >> 24) * s) << 16);
+    o.z = oqd_bf16((float)(int8_t)(w.y) * s) | (oqd_bf16((float)(int8_t)(w.y >> 8) * s) << 16);
+    o.w = oqd_bf16((float)(int8_t)(w.y >> 16) * s) | (oqd_bf16((float)(int8_t)(w.y >> 24) * s) << 16);
+    *(uint4*)(out + i8) = o;
+}
