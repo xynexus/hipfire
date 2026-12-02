@@ -2088,7 +2088,7 @@ async fn admit_into_cycle(
     let specs: Vec<SessionSpec> = newcomers.iter().map(|p| p.spec.clone()).collect();
     let mut positions = HashMap::new();
     let mut cached: HashMap<String, usize> = HashMap::new();
-    let mut failed: HashMap<String, String> = HashMap::new();
+    let failed: HashMap<String, String>;
     let mut remaining: HashMap<String, usize> = specs
         .iter()
         .map(|s| (s.id.clone(), s.policy.max_tokens.max(1)))
