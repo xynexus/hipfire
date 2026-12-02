@@ -262,7 +262,7 @@ impl Gpu {
         k: usize,
         n: usize,
     ) -> HipResult<()> {
-        self.gemm_opus_bf16_hipblaslt(w, false, x_rot, y, m, k, n)
+        self.gemm_opus_bf16_hipblaslt(w, OpusBf16::Oq8, x_rot, y, m, k, n)
     }
 
     /// [`Self::gemm_oq8_bf16_hipblaslt`] for Oq4G256 (`w` = `[nibbles M*K/2 |
@@ -276,14 +276,32 @@ impl Gpu {
         k: usize,
         n: usize,
     ) -> HipResult<()> {
-        self.gemm_opus_bf16_hipblaslt(w, true, x_rot, y, m, k, n)
+        self.gemm_opus_bf16_hipblaslt(w, OpusBf16::Oq4, x_rot, y, m, k, n)
+    }
+
+    /// DFlash drafter plain Opus blocks (`block_stride` 130 = int4, 258 = int8)
+    /// times an f32 activation through hipBLASLt bf16 (prefill widths: the
+    /// drafter's pass over the whole context). Callers gate on
+    /// [`Self::oq_compact_bf16_route`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_dflash_plain_bf16_hipblaslt(
+        &mut self,
+        w: &GpuTensor,
+        block_stride: usize,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> HipResult<()> {
+        self.gemm_opus_bf16_hipblaslt(w, OpusBf16::DflashPlain(block_stride), x, y, m, k, n)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn gemm_opus_bf16_hipblaslt(
         &mut self,
         w: &GpuTensor,
-        four_bit: bool,
+        fmt: OpusBf16,
         x_rot: &GpuTensor,
         y: &GpuTensor,
         m: usize,
@@ -305,7 +323,21 @@ impl Gpu {
             &self.hip,
         )?;
         let grid = [(m * k / 8).div_ceil(256) as u32, 1, 1];
-        if four_bit {
+        if let OpusBf16::DflashPlain(stride) = fmt {
+            self.ensure_kernel(
+                HBLT_MODULE,
+                kernels::OQ_COMPACT_DEQUANT_BF16_SRC,
+                "dflash_oq_plain_dequant_bf16",
+            )?;
+            self.launch_kernargs(
+                "dflash_oq_plain_dequant_bf16",
+                grid,
+                [256, 1, 1],
+                0,
+                &kernargs![ptr w.buf.as_ptr(), ptr w16, u64 (m * k) as u64, i32 stride as i32,
+                           i32 (stride == 258) as i32],
+            )?;
+        } else if fmt == OpusBf16::Oq4 {
             self.ensure_kernel(
                 HBLT_MODULE,
                 kernels::OQ_COMPACT_DEQUANT_BF16_SRC,
@@ -481,4 +513,13 @@ impl Gpu {
         self.hblt_store_f32(y16, resid, n * m, true)?;
         Ok(true)
     }
+}
+
+/// Weight formats [`Gpu::gemm_opus_bf16_hipblaslt`] expands to bf16.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpusBf16 {
+    Oq4,
+    Oq8,
+    /// DFlash drafter plain blocks with this byte stride (130 or 258).
+    DflashPlain(usize),
 }

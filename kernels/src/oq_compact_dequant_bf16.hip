@@ -183,3 +183,47 @@ extern "C" __global__ void oq4_dequant_bf16(
     }
     *(uint4*)(out + i8) = make_uint4(o[0], o[1], o[2], o[3]);
 }
+
+// DFlash drafter "plain" Opus blocks (arch-20: 256 consecutive weights per
+// block, [f16 scale | 128 B signed int4] = 130 B, or [f16 scale | 256 int8]
+// = 258 B) to dense bf16 [M][K] for the hipBLASLt route. One thread per 8
+// weights; blocks are only 2-byte aligned, so 16-bit loads.
+extern "C" __global__ void dflash_oq_plain_dequant_bf16(
+    const uint8_t* __restrict__ W,
+    unsigned short* __restrict__ out,
+    unsigned long long n, // M * K
+    int block_stride,     // 130 (int4) or 258 (int8)
+    int eight_bit
+) {
+    const long long i8 = ((long long)blockIdx.x * 256 + threadIdx.x) * 8;
+    if (i8 >= n) return;
+    const long long blk = i8 >> 8;
+    const int pos = (int)(i8 & 255);
+    const uint8_t* b = W + blk * block_stride;
+    const float s = (float)*(const _Float16*)b;
+    float v[8];
+    if (eight_bit) {
+        const uint16_t* p = (const uint16_t*)(b + 2 + pos);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint16_t w = p[i];
+            v[2 * i] = (float)(int8_t)(w & 0xff) * s;
+            v[2 * i + 1] = (float)(int8_t)(w >> 8) * s;
+        }
+    } else {
+        const uint16_t* p = (const uint16_t*)(b + 2 + pos / 2);
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const uint32_t w = p[i];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j)
+                v[4 * i + j] = (float)((((int)((w >> (4 * j)) & 0xF)) << 28) >> 28) * s;
+        }
+    }
+    uint4 o;
+    o.x = oqd_bf16(v[0]) | (oqd_bf16(v[1]) << 16);
+    o.y = oqd_bf16(v[2]) | (oqd_bf16(v[3]) << 16);
+    o.z = oqd_bf16(v[4]) | (oqd_bf16(v[5]) << 16);
+    o.w = oqd_bf16(v[6]) | (oqd_bf16(v[7]) << 16);
+    *(uint4*)(out + i8) = o;
+}

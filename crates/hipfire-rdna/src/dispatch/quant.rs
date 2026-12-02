@@ -82,6 +82,22 @@ impl Gpu {
         self.bind_thread()?;
         const QUANT_CHUNK_ROWS: usize = 64;
         let aligned = k % 256 == 0;
+        // The drafter's pass over a whole prompt (thousands of rows): bf16
+        // hipBLASLt instead of the W4A8 dp4a GEMM (~19 ms a call at 4.5K).
+        if aligned
+            && matches!(dtype, DType::DflashOq4Plain | DType::DflashOq8Plain)
+            && self.oq_compact_bf16_route(batch_size, k)
+        {
+            return self.gemm_dflash_plain_bf16_hipblaslt(
+                w_blocks,
+                block_stride,
+                x_f32,
+                y_f32,
+                m,
+                k,
+                batch_size,
+            );
+        }
         let (kernel_name, expected_stride) = dflash_plain_kernel(dtype, aligned);
         validate_dflash_plain_stride(kernel_name, block_stride, expected_stride);
         if aligned {
