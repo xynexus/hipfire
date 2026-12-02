@@ -1834,6 +1834,21 @@ impl<'a> Qwen35PrefillBindings<'a> {
                 layer.w_gate.k,
                 n,
             )?;
+        } else if matches!(layer.w_gate.gpu_dtype, DType::OqCompactG256)
+            && matches!(layer.w_down.gpu_dtype, DType::OqCompactG256)
+            && gpu.oq_compact_gate_up_bf16(
+                &layer.w_gate.buf,
+                &layer.w_up.buf,
+                &pbs.x_rot_batch,
+                layer.w_gate.m,
+                layer.w_gate.k,
+                n,
+                super::prefill_batch::oq_compact_block_stride(&layer.w_gate)?,
+                super::prefill_batch::oq_compact_block_stride(&layer.w_up)?,
+            )?
+        {
+            // bf16 hipBLASLt route: gate/up stay bf16 (not in gate_ffn_batch /
+            // up_batch) for resid_down_swiglu's oq_compact_swiglu_down_bf16.
         } else if matches!(layer.w_gate.gpu_dtype, DType::OqCompactG256) {
             // Compact-resident Opus: one quantize of the shared rotated
             // activation, then one compact GEMM per projection.
@@ -2084,6 +2099,20 @@ impl<'a> Qwen35PrefillBindings<'a> {
         let fa_w_down_is_q8 = matches!(layer.w_down.gpu_dtype, DType::Q8_0);
         let fa_w_down_is_f32 = matches!(layer.w_down.gpu_dtype, DType::F32);
         let fa_w_down_is_f16 = matches!(layer.w_down.gpu_dtype, DType::F16 | DType::BF16);
+        if matches!(layer.w_down.gpu_dtype, DType::OqCompactG256)
+            && gpu.oq_compact_swiglu_down_bf16(
+                &layer.w_down.buf,
+                layer.w_down.awq_scale.as_ref(),
+                &pbs.x_batch,
+                layer.w_down.m,
+                layer.w_down.k,
+                n,
+                super::prefill_batch::oq_compact_block_stride(&layer.w_down)?,
+            )?
+        {
+            // bf16 route: SwiGLU + down from proj_gate_up's bf16 gate/up.
+            return Ok(());
+        }
         if fa_w_down_is_mq {
             // F2: AWQ-aware silu_mul+rotate for FullAttention w_down input.
             fused_silu_mul_rotate_mq_batched_for(
@@ -3991,6 +4020,22 @@ impl<'a> Qwen35PrefillDnBindings<'a> {
                 layer.w_gate.k,
                 n,
             )?;
+        } else if matches!(layer.w_gate.gpu_dtype, DType::OqCompactG256)
+            && matches!(layer.w_down.gpu_dtype, DType::OqCompactG256)
+            && gdn_tape.is_none()
+            && gpu.oq_compact_gate_up_bf16(
+                &layer.w_gate.buf,
+                &layer.w_up.buf,
+                &pbs.x_rot_batch,
+                layer.w_gate.m,
+                layer.w_gate.k,
+                n,
+                super::prefill_batch::oq_compact_block_stride(&layer.w_gate)?,
+                super::prefill_batch::oq_compact_block_stride(&layer.w_up)?,
+            )?
+        {
+            // bf16 hipBLASLt route: gate/up stay bf16 (not in gate_ffn_batch /
+            // up_batch) for resid_down_swiglu's oq_compact_swiglu_down_bf16.
         } else if matches!(layer.w_gate.gpu_dtype, DType::OqCompactG256) {
             // Compact-resident Opus: one quantize of the shared rotated
             // activation, then one compact GEMM per projection.
@@ -4197,6 +4242,20 @@ impl<'a> Qwen35PrefillDnBindings<'a> {
         let w_down_is_q8 = matches!(layer.w_down.gpu_dtype, DType::Q8_0);
         let w_down_is_f32 = matches!(layer.w_down.gpu_dtype, DType::F32);
         let w_down_is_f16 = matches!(layer.w_down.gpu_dtype, DType::F16 | DType::BF16);
+        if matches!(layer.w_down.gpu_dtype, DType::OqCompactG256)
+            && gpu.oq_compact_swiglu_down_bf16(
+                &layer.w_down.buf,
+                layer.w_down.awq_scale.as_ref(),
+                &pbs.x_batch,
+                layer.w_down.m,
+                layer.w_down.k,
+                n,
+                super::prefill_batch::oq_compact_block_stride(&layer.w_down)?,
+            )?
+        {
+            // bf16 route: SwiGLU + down from proj_gate_up's bf16 gate/up.
+            return Ok(());
+        }
         if w_down_is_mq {
             // F2: AWQ-aware silu_mul+rotate for w_down input.
             fused_silu_mul_rotate_mq_batched_for(

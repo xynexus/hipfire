@@ -293,6 +293,37 @@ Why it does not win (rocprofv3, route, 14.4K at chunk 4096):
 - Net: overlay 4.4 s + quantize ~0.7 s saved, expand 2.2 s + conversions
   ~3.2 s added.
 
+#### bf16 SwiGLU chain: the route now wins (2026-12-02)
+
+f32 between the route's GEMMs carried no information: the GEMM output is
+already bf16-rounded. The dense-FFN chain now stays bf16: gate and up GEMMs
+write bf16, `silu_mul_rotate_bf16` (same math and order as the f32 SwiGLU +
+FWHT + bf16 convert, so bit-identical) feeds the down GEMM, and only the
+residual add widens to f32. That drops the gate/up widening, the f32 SwiGLU
+pass, the down-input convert and the oq8 activation quantize the gate/up arm
+still ran. `HIPFIRE_PREFILL_HIPBLASLT_SWIGLU=0` restores the old chain.
+
+Same box and requests, prefill seconds:
+
+| | 3.6K | 14.4K | 4.5K real text |
+|---|---|---|---|
+| master, chunk 512 (W4A8) | 8.52 | 37.03 | 10.53 |
+| route, chunk 4096, f32 SwiGLU | 8.80 | 36.36 | 11.17 |
+| route, chunk 4096, bf16 SwiGLU | 8.16 | 34.07 | 10.79 |
+| route, chunk 3072, bf16 SwiGLU | 8.34 | 34.28 | 10.36 |
+| **route, chunk 2048, bf16 SwiGLU** | **7.86** | **33.65** | **10.13** |
+| route, chunk 1536, bf16 SwiGLU | 8.19 | 34.69 | 10.22 |
+| route, chunk 1024, bf16 SwiGLU | 8.19 | 34.94 | 10.30 |
+
+All generated tokens are identical between the f32 and bf16 SwiGLU runs.
+
+The 14.4K profile (chunk 4096) corrects the GEMM rate above: per launch, the
+gate/up and down GEMMs run at 40-41 TFLOP/s on real data (18.1 ms for
+2x17408x4096x5120), the same as halogen's. GEMMs total 19.9 s against
+halogen's 17.95 s. What is left is attention + KV quantize (5.6 s vs 2.05),
+the serial DeltaNet (2.97 s vs 0.43), and ~1.6 s of conversions, of which the
+residual widening (0.34 s) and the SwiGLU itself (0.42 s) stay.
+
 What would still close halogen's gap is not the GEMM library: it is the
 overlay (which halogen's Hadamard-rotated `ht4` checkpoint does not have),
 KVarN attention re-unpacking K/V per query block, and the serial DeltaNet.

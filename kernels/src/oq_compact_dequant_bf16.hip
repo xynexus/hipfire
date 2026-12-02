@@ -75,3 +75,65 @@ extern "C" __global__ void bf16_to_f32_store(
     const float v = __uint_as_float((uint32_t)x[i] << 16);
     y[i] = accumulate ? y[i] + v : v;
 }
+
+// bf16 SwiGLU + FWHT for the w_down input on the bf16 route:
+// out = rotate(silu(gate) * up [/ awq]) with bf16 in and out. Same math and
+// order as fused_silu_mul_mq_rotate(_awq) + convert_f32_to_bf16, so the route
+// is bit-identical to widening gate/up to f32 first; it skips three f32
+// passes over [N x K]. `awq` may be null. grid = [K/256, N], block = 32.
+__device__ __forceinline__ float oqd_f32(unsigned short h) {
+    return __uint_as_float((uint32_t)h << 16);
+}
+
+extern "C" __launch_bounds__(32, 16) __global__ void silu_mul_rotate_bf16(
+    const unsigned short* __restrict__ gate,
+    const unsigned short* __restrict__ up,
+    const float* __restrict__ awq,
+    const float* __restrict__ signs1,
+    const float* __restrict__ signs2,
+    unsigned short* __restrict__ out,
+    int K
+) {
+    const int tid = threadIdx.x;
+    const int d0 = tid * 8;
+    const long long base = (long long)blockIdx.y * K + blockIdx.x * 256 + d0;
+    const int col = blockIdx.x * 256 + d0;
+    const uint4 gq = *(const uint4*)(gate + base);
+    const uint4 uq = *(const uint4*)(up + base);
+    const uint32_t gw[4] = {gq.x, gq.y, gq.z, gq.w};
+    const uint32_t uw[4] = {uq.x, uq.y, uq.z, uq.w};
+    float v[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const float g = oqd_f32((unsigned short)(gw[j >> 1] >> (16 * (j & 1))));
+        const float u = oqd_f32((unsigned short)(uw[j >> 1] >> (16 * (j & 1))));
+        float a = g / (1.0f + expf(-g)) * u;
+        if (awq) a = a / awq[col + j];
+        v[j] = a * signs1[d0 + j];
+    }
+    float t;
+    #pragma unroll
+    for (int s = 1; s < 8; s <<= 1)
+        #pragma unroll
+        for (int i = 0; i < 8; ++i)
+            if (!(i & s)) { t = v[i]; v[i] = v[i] + v[i + s]; v[i + s] = t - v[i + s]; }
+    #define HBFLY(x, pat, str) do { \
+        float _p = __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(x), (pat))); \
+        if (tid & (str)) { (x) = _p - (x); } else { (x) = (x) + _p; } \
+    } while (0)
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        HBFLY(v[i], 0x041F, 1);
+        HBFLY(v[i], 0x081F, 2);
+        HBFLY(v[i], 0x101F, 4);
+        HBFLY(v[i], 0x201F, 8);
+        HBFLY(v[i], 0x401F, 16);
+    }
+    #undef HBFLY
+    uint32_t o[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        o[i] = oqd_bf16(v[2 * i] * 0.0625f * signs2[d0 + 2 * i])
+             | (oqd_bf16(v[2 * i + 1] * 0.0625f * signs2[d0 + 2 * i + 1]) << 16);
+    *(uint4*)(out + base) = make_uint4(o[0], o[1], o[2], o[3]);
+}

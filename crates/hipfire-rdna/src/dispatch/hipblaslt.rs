@@ -6,9 +6,10 @@
 //! Replaces the W4A8 iu4x2 GEMM + activation quantize + overlay-correct pass
 //! at wide batches. Measured basis: docs/experiments/2026-12-01-halogen-vs-hipfire.md.
 //!
-//! RESULT (gfx1151, Qwen3.8-27B oq4.25++): break-even. On real weights
-//! hipBLASLt runs ~34 TFLOP/s, the same as the iu4x2 W4A8 GEMM it replaces,
-//! and the expand + bf16 conversions cost about what the overlay pass did.
+//! RESULT (gfx1151, Qwen3.8-27B oq4.25++, chunk 2048): 4-9% faster prefill
+//! than master's W4A8 at chunk 512, once the dense-FFN chain stays bf16
+//! (`oq_compact_gate_up_bf16` -> `oq_compact_swiglu_down_bf16`). With f32
+//! between the GEMMs it was break-even.
 //!
 //! The weight is expanded per call, ~1.8 ms for the 27B's gate+up, so the
 //! route pays off at wide batches only (`HIPFIRE_PREFILL_HIPBLASLT_MIN_ROWS`).
@@ -33,6 +34,17 @@ fn route_min_rows() -> usize {
 fn route_enabled() -> bool {
     std::env::var("HIPFIRE_PREFILL_HIPBLASLT").ok().as_deref() == Some("1")
 }
+
+/// A/B switch for the bf16 gate/up -> SwiGLU -> down chain inside the route:
+/// `HIPFIRE_PREFILL_HIPBLASLT_SWIGLU=0` widens gate/up to f32 as before.
+fn swiglu_bf16_enabled() -> bool {
+    std::env::var("HIPFIRE_PREFILL_HIPBLASLT_SWIGLU")
+        .ok()
+        .as_deref()
+        != Some("0")
+}
+
+const HBLT_MODULE: &str = "oq_compact_dequant_bf16";
 
 impl Gpu {
     /// Load hipBLASLt once; `false` (logged once) when the library is absent.
@@ -74,61 +86,30 @@ impl Gpu {
         Ok(slot.as_ref().unwrap().as_ptr())
     }
 
-    /// `y[N,M] (+)= x_rot[N,K] . W[M,K]^T` with W compact blocks. `x_rot` f32,
-    /// already FWHT-rotated (the same input the W4A8 path quantizes).
-    /// `act_gen`: the activation-quantize generation when the caller shares
-    /// one activation across projections (gate/up, q/k/v) -- its bf16 copy is
-    /// then converted once; `None` converts unconditionally.
+    /// `y16[N,M] = x16[N,K] . W[M,K]^T`, all bf16: expand the compact weight
+    /// into the bf16 scratch, then one hipBLASLt GEMM.
     #[allow(clippy::too_many_arguments)]
-    pub fn gemm_oq_compact_bf16_hipblaslt(
+    fn hblt_gemm_bf16(
         &mut self,
         w_blocks: &GpuTensor,
-        x_rot_ptr: *const c_void,
-        y: &GpuTensor,
+        x16: *const c_void,
+        y16: *mut c_void,
         m: usize,
         k: usize,
         n: usize,
         block_stride: usize,
-        accumulate: bool,
-        act_gen: Option<u64>,
     ) -> HipResult<()> {
-        self.bind_thread()?;
-        const MODULE: &str = "oq_compact_dequant_bf16";
         self.ensure_kernel(
-            MODULE,
+            HBLT_MODULE,
             kernels::OQ_COMPACT_DEQUANT_BF16_SRC,
             "oq_compact_dequant_bf16",
         )?;
-        self.ensure_kernel(
-            MODULE,
-            kernels::OQ_COMPACT_DEQUANT_BF16_SRC,
-            "bf16_to_f32_store",
-        )?;
-        self.ensure_kernel(
-            "convert_f32_to_bf16",
-            kernels::CONVERT_F32_TO_BF16_SRC,
-            "convert_f32_to_bf16",
-        )?;
-
         let w16 = Self::grow_scratch(
             &mut self.hblt_w_bf16,
             &mut self.hblt_w_bytes,
             m * k * 2,
             &self.hip,
         )?;
-        let x16 = Self::grow_scratch(
-            &mut self.hblt_x_bf16,
-            &mut self.hblt_x_bytes,
-            n * k * 2,
-            &self.hip,
-        )?;
-        let y16 = Self::grow_scratch(
-            &mut self.hblt_y_bf16,
-            &mut self.hblt_y_bytes,
-            n * m * 2,
-            &self.hip,
-        )?;
-
         let (mi, ki, bsi) = (m as i32, k as i32, block_stride as i32);
         let wp = w_blocks.buf.as_ptr();
         self.launch_kernargs(
@@ -138,18 +119,6 @@ impl Gpu {
             0,
             &kernargs![ptr wp, ptr w16, i32 mi, i32 ki, i32 bsi],
         )?;
-        let key = (x_rot_ptr, n, k, act_gen);
-        if act_gen.is_none() || self.hblt_x_key != Some(key) {
-            let nk = (n * k) as i32;
-            self.launch_kernargs(
-                "convert_f32_to_bf16",
-                [((n * k + 255) / 256) as u32, 1, 1],
-                [256, 1, 1],
-                0,
-                &kernargs![ptr x_rot_ptr, ptr x16, i32 nk],
-            )?;
-            self.hblt_x_key = act_gen.map(|_| key);
-        }
         let stream = self
             .active_stream
             .as_ref()
@@ -166,7 +135,7 @@ impl Gpu {
                     k,
                     w16,
                     k,
-                    x16,
+                    x16 as *mut c_void,
                     k,
                     HipDataType::Bf16,
                     y16,
@@ -175,17 +144,187 @@ impl Gpu {
                     false,
                     stream,
                 )
-                .map_err(|e| hip_bridge::HipError::new(e.status, &e.to_string()))?;
+                .map_err(|e| hip_bridge::HipError::new(e.status, &e.to_string()))
         }
-        let total = (n * m) as u64;
+    }
+
+    /// bf16 copy of the f32 activation `x[N,K]` in `hblt_x_bf16`. `act_gen`:
+    /// the activation-quantize generation when the caller shares one
+    /// activation across projections (gate/up, q/k/v) -- it is then converted
+    /// once; `None` converts unconditionally.
+    fn hblt_x16(
+        &mut self,
+        x_ptr: *const c_void,
+        n: usize,
+        k: usize,
+        act_gen: Option<u64>,
+    ) -> HipResult<*mut c_void> {
+        self.ensure_kernel(
+            "convert_f32_to_bf16",
+            kernels::CONVERT_F32_TO_BF16_SRC,
+            "convert_f32_to_bf16",
+        )?;
+        let x16 = Self::grow_scratch(
+            &mut self.hblt_x_bf16,
+            &mut self.hblt_x_bytes,
+            n * k * 2,
+            &self.hip,
+        )?;
+        let key = (x_ptr, n, k, act_gen);
+        if act_gen.is_none() || self.hblt_x_key != Some(key) {
+            let nk = (n * k) as i32;
+            self.launch_kernargs(
+                "convert_f32_to_bf16",
+                [((n * k + 255) / 256) as u32, 1, 1],
+                [256, 1, 1],
+                0,
+                &kernargs![ptr x_ptr, ptr x16, i32 nk],
+            )?;
+            self.hblt_x_key = act_gen.map(|_| key);
+        }
+        Ok(x16)
+    }
+
+    /// `y[i] (+)= y16[i]` widened to f32, `total` elements.
+    fn hblt_store_f32(
+        &mut self,
+        y16: *const c_void,
+        y: &GpuTensor,
+        total: usize,
+        accumulate: bool,
+    ) -> HipResult<()> {
+        self.ensure_kernel(
+            HBLT_MODULE,
+            kernels::OQ_COMPACT_DEQUANT_BF16_SRC,
+            "bf16_to_f32_store",
+        )?;
         let yp = y.buf.as_ptr();
-        let acc = accumulate as i32;
+        let (t, acc) = (total as u64, accumulate as i32);
         self.launch_kernargs(
             "bf16_to_f32_store",
-            [((n * m + 255) / 256) as u32, 1, 1],
+            [total.div_ceil(256) as u32, 1, 1],
             [256, 1, 1],
             0,
-            &kernargs![ptr y16, ptr yp, u64 total, i32 acc],
+            &kernargs![ptr y16, ptr yp, u64 t, i32 acc],
         )
+    }
+
+    /// `y[N,M] (+)= x_rot[N,K] . W[M,K]^T` with W compact blocks. `x_rot` f32,
+    /// already FWHT-rotated (the same input the W4A8 path quantizes).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_oq_compact_bf16_hipblaslt(
+        &mut self,
+        w_blocks: &GpuTensor,
+        x_rot_ptr: *const c_void,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        n: usize,
+        block_stride: usize,
+        accumulate: bool,
+        act_gen: Option<u64>,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        let x16 = self.hblt_x16(x_rot_ptr, n, k, act_gen)?;
+        let y16 = Self::grow_scratch(
+            &mut self.hblt_y_bf16,
+            &mut self.hblt_y_bytes,
+            n * m * 2,
+            &self.hip,
+        )?;
+        self.hblt_gemm_bf16(w_blocks, x16, y16, m, k, n, block_stride)?;
+        self.hblt_store_f32(y16, y, n * m, accumulate)
+    }
+
+    /// Dense-FFN gate+up on the bf16 route, kept in bf16 for the paired
+    /// [`Self::oq_compact_swiglu_down_bf16`]: the f32 gate/up buffers are NOT
+    /// written. Returns `false` (nothing done) when the route does not apply;
+    /// the caller then runs its f32 path. Only call it when the same layer's
+    /// down projection is compact and nothing else reads gate/up.
+    #[allow(clippy::too_many_arguments)]
+    pub fn oq_compact_gate_up_bf16(
+        &mut self,
+        w_gate: &GpuTensor,
+        w_up: &GpuTensor,
+        x_rot: &GpuTensor,
+        m: usize,
+        k: usize,
+        n: usize,
+        bs_gate: usize,
+        bs_up: usize,
+    ) -> HipResult<bool> {
+        self.hblt_swiglu_pending = None;
+        if !swiglu_bf16_enabled() || !self.oq_compact_bf16_route(n, k) {
+            return Ok(false);
+        }
+        self.bind_thread()?;
+        let x16 = self.hblt_x16(x_rot.buf.as_ptr(), n, k, None)?;
+        let gu = Self::grow_scratch(
+            &mut self.hblt_gu_bf16,
+            &mut self.hblt_gu_bytes,
+            2 * n * m * 2,
+            &self.hip,
+        )?;
+        let up16 = unsafe { (gu as *mut u8).add(n * m * 2) } as *mut c_void;
+        self.hblt_gemm_bf16(w_gate, x16, gu, m, k, n, bs_gate)?;
+        self.hblt_gemm_bf16(w_up, x16, up16, m, k, n, bs_up)?;
+        self.hblt_swiglu_pending = Some(n);
+        Ok(true)
+    }
+
+    /// `resid[N,M] += rotate(silu(gate) * up [/ awq]) . W_down^T` from the bf16
+    /// gate/up left by [`Self::oq_compact_gate_up_bf16`]. Returns `false`
+    /// (nothing done) when no bf16 pair for `n` rows is pending; the caller
+    /// then runs its f32 SwiGLU + down. `k` = FFN dim, `m` = hidden dim.
+    #[allow(clippy::too_many_arguments)]
+    pub fn oq_compact_swiglu_down_bf16(
+        &mut self,
+        w_down: &GpuTensor,
+        awq_scale: Option<&GpuTensor>,
+        resid: &GpuTensor,
+        m: usize,
+        k: usize,
+        n: usize,
+        block_stride: usize,
+    ) -> HipResult<bool> {
+        if self.hblt_swiglu_pending.take() != Some(n) {
+            return Ok(false);
+        }
+        self.bind_thread()?;
+        self.ensure_mq_signs()?;
+        self.ensure_kernel(
+            HBLT_MODULE,
+            kernels::OQ_COMPACT_DEQUANT_BF16_SRC,
+            "silu_mul_rotate_bf16",
+        )?;
+        let gu = self.hblt_gu_bf16.as_ref().expect("pending pair").as_ptr();
+        let up16 = unsafe { (gu as *mut u8).add(n * k * 2) } as *mut c_void;
+        let x16 = Self::grow_scratch(
+            &mut self.hblt_x_bf16,
+            &mut self.hblt_x_bytes,
+            n * k * 2,
+            &self.hip,
+        )?;
+        self.hblt_x_key = None;
+        let s1 = self.mq_signs1.as_ref().unwrap().buf.as_ptr();
+        let s2 = self.mq_signs2.as_ref().unwrap().buf.as_ptr();
+        let awq = awq_scale.map_or(std::ptr::null_mut(), |a| a.buf.as_ptr());
+        let ki = k as i32;
+        self.launch_kernargs(
+            "silu_mul_rotate_bf16",
+            [super::fwht_groups(k)?, n as u32, 1],
+            [32, 1, 1],
+            0,
+            &kernargs![ptr gu, ptr up16, ptr awq, ptr s1, ptr s2, ptr x16, i32 ki],
+        )?;
+        let y16 = Self::grow_scratch(
+            &mut self.hblt_y_bf16,
+            &mut self.hblt_y_bytes,
+            n * m * 2,
+            &self.hip,
+        )?;
+        self.hblt_gemm_bf16(w_down, x16, y16, m, k, n, block_stride)?;
+        self.hblt_store_f32(y16, resid, n * m, true)?;
+        Ok(true)
     }
 }

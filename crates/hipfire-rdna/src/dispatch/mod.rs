@@ -813,6 +813,11 @@ pub struct Gpu {
     hblt_x_bytes: usize,
     hblt_y_bf16: Option<DeviceBuffer>,
     hblt_y_bytes: usize,
+    /// bf16 gate|up pair from `oq_compact_gate_up_bf16`, read by the paired
+    /// `oq_compact_swiglu_down_bf16`; `hblt_swiglu_pending` = its row count.
+    hblt_gu_bf16: Option<DeviceBuffer>,
+    hblt_gu_bytes: usize,
+    hblt_swiglu_pending: Option<usize>,
     /// The rotated activation last handed to `quantize_act_oq8_batched_g`
     /// (ptr, n, k): what `gemm_oq_compact_grouped_prequant` feeds the bf16
     /// route, which needs the f32 activation rather than the int8 scratch.
@@ -1173,6 +1178,9 @@ impl Gpu {
             hblt_x_bytes: 0,
             hblt_y_bf16: None,
             hblt_y_bytes: 0,
+            hblt_gu_bf16: None,
+            hblt_gu_bytes: 0,
+            hblt_swiglu_pending: None,
             oq_last_x_rot: None,
             hblt_x_key: None,
             fp16_shadow_cache: HashMap::new(),
