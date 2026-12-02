@@ -994,6 +994,14 @@ impl Gpu {
     }
 
     pub fn init_with_device(id: i32) -> HipResult<Self> {
+        // ROCr's fragment allocator carves small requests from 2 MiB blocks: a
+        // block stays mapped while any piece lives, and a 2.44 MiB routed expert
+        // costs 4 MiB. The daemon adapter already spawns the daemon with it off;
+        // set it here too so examples and gates allocate like the daemon does.
+        // Must precede HIP init (ROCr reads it once). An operator value wins.
+        if std::env::var_os("HSA_DISABLE_FRAGMENT_ALLOCATOR").is_none() {
+            std::env::set_var("HSA_DISABLE_FRAGMENT_ALLOCATOR", "1");
+        }
         let hip = HipRuntime::load()?;
         let count = hip.device_count()?;
         if count == 0 {

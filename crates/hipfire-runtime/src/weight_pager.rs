@@ -648,7 +648,19 @@ pub fn per_expert_native_form(
     if crate::oq4_arch::oq4_arch_unsupported_reason(m, k).is_some() {
         return None;
     }
-    crate::oq4_arch::oq4_arch_load(qt, source, m, k).map(|(b, d)| (b.into_owned(), d))
+    // Canonical OQ4 keeps only the SPLIT prefix of the arch combined layout.
+    // The per-expert consumers (`weight_gemv` / `weight_gemm` on one expert:
+    // qwen4_exp, the only `PerExpertNative` user) read nothing else; the
+    // interleaved tail is the `hipfire-dispatch` fused-decode pipeline's, which
+    // no paged expert reaches. Uploading it doubled every routed gate_up
+    // (1.66 → 3.38 MB) and made Flash-Next's expert table 97 GiB instead of 59.
+    crate::oq4_arch::oq4_arch_load(qt, source, m, k).map(|(b, d)| {
+        let mut b = b.into_owned();
+        if qt == QuantType::Oq4G256.code() {
+            b.truncate(crate::oq4_arch::oq4_arch_split_len(m, k));
+        }
+        (b, d)
+    })
 }
 
 /// Byte length [`per_expert_native_form`] produces, without producing it.
@@ -665,7 +677,7 @@ fn per_expert_native_len(qt: QuantType, m: usize, k: usize) -> Option<usize> {
         QuantType::OqPlusCompact | QuantType::OqPlusCompactG128 => None,
         QuantType::Oq8G256 | QuantType::OqPlusG256 | QuantType::Oq3G256 => Some(combined(256)),
         QuantType::Oq8G128 => Some(combined(128)),
-        QuantType::Oq4G256 => Some(crate::oq4_arch::oq4_arch_combined_len(m, k)),
+        QuantType::Oq4G256 => Some(crate::oq4_arch::oq4_arch_split_len(m, k)),
         _ => None,
     }
 }
@@ -1002,7 +1014,32 @@ fn module_requires_host_repack(module: &HfqModuleRecord, layout: ExpertResidentL
     })
 }
 
-/// Round a device allocation to what it actually costs in GTT.
+/// What a device allocation actually costs in GTT, for THIS process's allocator.
+///
+/// The 2 MiB granule below is ROCr's FRAGMENT allocator: small requests are
+/// carved from 2 MiB blocks. With `HSA_DISABLE_FRAGMENT_ALLOCATOR=1` (set by
+/// the daemon adapter and by `Gpu::init`) each request is its own buffer object
+/// and the rounding is gone — the 2026-10-02 two-model replay lost exactly the
+/// weights' rounding (40.8 → 36.2 GiB loaded). Charging the fragmented cost
+/// then under-fills an expert budget by up to 1.64x on Qwen3.8-Flash-Next.
+pub fn gtt_alloc_cost(bytes: usize) -> usize {
+    if fragment_allocator_disabled() {
+        bytes.div_ceil(4 << 10) * (4 << 10)
+    } else {
+        gtt_alloc_cost_fragmented(bytes)
+    }
+}
+
+/// `HSA_DISABLE_FRAGMENT_ALLOCATOR=1` in this process. Read once: ROCr reads it
+/// once too, at init, so a later change would not describe the live allocator.
+pub fn fragment_allocator_disabled() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| {
+        std::env::var("HSA_DISABLE_FRAGMENT_ALLOCATOR").is_ok_and(|v| v.trim() == "1")
+    })
+}
+
+/// Round a device allocation to what it costs under ROCr's fragment allocator.
 ///
 /// MEASURED on gfx1151 (`examples/gtt_granularity`), not assumed. Three regimes:
 ///
@@ -1026,7 +1063,7 @@ fn module_requires_host_repack(module: &HfqModuleRecord, layout: ExpertResidentL
 /// under-estimates by ~12% there. It does not matter for the callers -- routed
 /// expert tensors are >= 1 MiB -- and over-estimating small allocations is the
 /// worse error, since it was charging a 32 KiB scale block a full MiB.
-pub fn gtt_alloc_cost(bytes: usize) -> usize {
+pub fn gtt_alloc_cost_fragmented(bytes: usize) -> usize {
     const KIB: usize = 1 << 10;
     const MIB: usize = 1 << 20;
     if bytes == 0 {
@@ -1043,7 +1080,31 @@ pub fn gtt_alloc_cost(bytes: usize) -> usize {
 
 #[cfg(test)]
 mod gtt_granularity_agreement_tests {
-    use super::gtt_alloc_cost;
+    use super::gtt_alloc_cost_fragmented;
+
+    /// A paged Oq4G256 expert keeps exactly the split prefix of the arch
+    /// combined layout — the bytes `weight_gemv`/`weight_gemm` read — and its
+    /// reserved length agrees, so the pager neither drops data it reads nor
+    /// budgets for the interleaved tail it no longer uploads.
+    #[test]
+    fn per_expert_oq4_is_the_split_prefix_of_the_combined_layout() {
+        use hipfire_quant_format::QuantType;
+        let (m, k) = (32usize, 512usize);
+        let canon: Vec<u8> = (0..m * (k / 256) * 130)
+            .map(|i| (i * 37 % 251) as u8)
+            .collect();
+        let (form, _) =
+            super::per_expert_native_form(QuantType::Oq4G256.code(), &canon, m, k).unwrap();
+        let split = crate::oq4_arch::oq4_arch_split_len(m, k);
+        assert_eq!(form.len(), split);
+        assert_eq!(
+            super::per_expert_native_len(QuantType::Oq4G256, m, k),
+            Some(split)
+        );
+        let full = crate::oq4_arch::oq4_pack_arch_combined(&canon, m, k);
+        assert_eq!(full.len(), crate::oq4_arch::oq4_arch_combined_len(m, k));
+        assert_eq!(&full[..split], &form[..]);
+    }
 
     /// `estimated_module_resident_bytes` rounds PER TENSOR (`for tensor in
     /// &module.tensors { resident += gtt_alloc_cost(len) }`) while
@@ -1070,8 +1131,8 @@ mod gtt_granularity_agreement_tests {
         // 2560, down Oq4G128 over K=mi 640.
         let gate_up = 1_689_600usize;
         let down = 870_400usize;
-        let per_tensor = gtt_alloc_cost(gate_up) + gtt_alloc_cost(down);
-        let per_module = gtt_alloc_cost(gate_up + down);
+        let per_tensor = gtt_alloc_cost_fragmented(gate_up) + gtt_alloc_cost_fragmented(down);
+        let per_module = gtt_alloc_cost_fragmented(gate_up + down);
         assert_eq!(
             per_tensor, per_module,
             "admission ({per_tensor}) must not under-count the pager ({per_module})"
@@ -1084,10 +1145,18 @@ mod gtt_granularity_agreement_tests {
     #[test]
     fn divergence_is_exactly_three_mib_versus_four() {
         let (gate_up, down) = (1_689_600usize, 870_400usize);
-        assert_eq!(gtt_alloc_cost(gate_up), 2 << 20, "gate_up rounds to 2 MiB");
-        assert_eq!(gtt_alloc_cost(down), 1 << 20, "down rounds to 1 MiB");
         assert_eq!(
-            gtt_alloc_cost(gate_up + down),
+            gtt_alloc_cost_fragmented(gate_up),
+            2 << 20,
+            "gate_up rounds to 2 MiB"
+        );
+        assert_eq!(
+            gtt_alloc_cost_fragmented(down),
+            1 << 20,
+            "down rounds to 1 MiB"
+        );
+        assert_eq!(
+            gtt_alloc_cost_fragmented(gate_up + down),
             4 << 20,
             "module rounds to 4 MiB"
         );
@@ -1101,8 +1170,8 @@ mod gtt_granularity_agreement_tests {
             fx_gu + fx_dn <= 512 << 10,
             "fixture module is page-granular"
         );
-        let fx_per_tensor = gtt_alloc_cost(fx_gu) + gtt_alloc_cost(fx_dn);
-        let fx_per_module = gtt_alloc_cost(fx_gu + fx_dn);
+        let fx_per_tensor = gtt_alloc_cost_fragmented(fx_gu) + gtt_alloc_cost_fragmented(fx_dn);
+        let fx_per_module = gtt_alloc_cost_fragmented(fx_gu + fx_dn);
         assert!(
             fx_per_tensor.abs_diff(fx_per_module) * 100 / fx_per_module < 2,
             "fixture-sized modules agree to within page alignment \
@@ -1180,6 +1249,19 @@ pub fn estimated_module_resident_bytes(hfq: &HfqFile) -> (u64, u64) {
         }
     }
     (resident, on_disk)
+}
+
+/// GTT bytes every routed-expert module of `hfq` would cost resident in
+/// `layout` — what a pager needs to hold the whole table without evicting.
+pub fn module_table_resident_bytes(hfq: &HfqFile, layout: ExpertResidentLayout) -> u64 {
+    hfq.modules()
+        .iter()
+        .map(|m| {
+            module_resident_len(m, layout)
+                .map(|len| gtt_alloc_cost(len) as u64)
+                .unwrap_or(m.data_size as u64)
+        })
+        .sum()
 }
 
 /// Bytes that are NEVER resident: read from drive during the forward pass
@@ -3551,7 +3633,7 @@ mod tests {
 
 #[cfg(test)]
 mod gtt_cost_tests {
-    use super::gtt_alloc_cost;
+    use super::gtt_alloc_cost_fragmented;
 
     const KIB: usize = 1 << 10;
     const MIB: usize = 1 << 20;
@@ -3583,9 +3665,9 @@ mod gtt_cost_tests {
         ];
         for &(request, expect) in measured {
             assert_eq!(
-                gtt_alloc_cost(request),
+                gtt_alloc_cost_fragmented(request),
                 expect,
-                "gtt_alloc_cost({request}) should be {expect}"
+                "gtt_alloc_cost_fragmented({request}) should be {expect}"
             );
         }
     }
@@ -3593,8 +3675,8 @@ mod gtt_cost_tests {
     #[test]
     fn the_two_routed_expert_sizes_pay_the_tax() {
         // What a 35B-A3B load actually requests per expert, today.
-        assert_eq!(gtt_alloc_cost(1_064_960), 2 * MIB);
-        assert_eq!(gtt_alloc_cost(2_129_920), 4 * MIB);
+        assert_eq!(gtt_alloc_cost_fragmented(1_064_960), 2 * MIB);
+        assert_eq!(gtt_alloc_cost_fragmented(2_129_920), 4 * MIB);
     }
 
     #[test]
@@ -3603,12 +3685,13 @@ mod gtt_cost_tests {
         // two (1 byte per weight, and weight counts are powers of two), so it
         // pays nothing -- and the scales, grouped per layer, are one clean
         // allocation instead of 128 boundary-crossing ones.
-        assert_eq!(gtt_alloc_cost(2 * MIB), 2 * MIB);
-        assert_eq!(gtt_alloc_cost(MIB), MIB);
-        assert_eq!(gtt_alloc_cost(6 * MIB), 6 * MIB);
+        assert_eq!(gtt_alloc_cost_fragmented(2 * MIB), 2 * MIB);
+        assert_eq!(gtt_alloc_cost_fragmented(MIB), MIB);
+        assert_eq!(gtt_alloc_cost_fragmented(6 * MIB), 6 * MIB);
         // Same weights, same scales, 1.969x less GTT.
-        let split = gtt_alloc_cost(2 * MIB) + gtt_alloc_cost(MIB);
-        let interleaved = gtt_alloc_cost(2_129_920) + gtt_alloc_cost(1_064_960);
+        let split = gtt_alloc_cost_fragmented(2 * MIB) + gtt_alloc_cost_fragmented(MIB);
+        let interleaved =
+            gtt_alloc_cost_fragmented(2_129_920) + gtt_alloc_cost_fragmented(1_064_960);
         assert_eq!(interleaved, 6 * MIB);
         assert_eq!(split, 3 * MIB);
     }
@@ -3617,12 +3700,12 @@ mod gtt_cost_tests {
     fn a_small_scale_block_is_not_charged_a_whole_mib() {
         // The bug this replaced: charging a 1 MiB granule below 2 MiB made a
         // 32 KiB scale block cost 32x what it does.
-        assert_eq!(gtt_alloc_cost(32 * KIB), 32 * KIB);
-        assert_eq!(gtt_alloc_cost(49_152), 49_152);
+        assert_eq!(gtt_alloc_cost_fragmented(32 * KIB), 32 * KIB);
+        assert_eq!(gtt_alloc_cost_fragmented(49_152), 49_152);
     }
 
     #[test]
     fn zero_is_free() {
-        assert_eq!(gtt_alloc_cost(0), 0);
+        assert_eq!(gtt_alloc_cost_fragmented(0), 0);
     }
 }
