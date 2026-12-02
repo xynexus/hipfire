@@ -409,6 +409,8 @@ pub struct QsaScratch {
     q_rot: GpuTensor,
     m: GpuTensor,
     l: GpuTensor,
+    /// Split-K partials for the decode attention (`attention_slots_splitk`).
+    part: GpuTensor,
 }
 
 impl QsaScratch {
@@ -440,6 +442,7 @@ impl QsaScratch {
             q_rot: z(gpu, nh * hd)?,
             m: z(gpu, nh)?,
             l: z(gpu, nh)?,
+            part: z(gpu, nh * 32 * (hd + 2))?,
         })
     }
 }
@@ -625,23 +628,42 @@ pub fn qsa_select_attend(
     // ── gather + attend ─────────────────────────────────────────────────────
     cache.gather(gpu, cfg, &s.slots, n_sel, &s.gath_k, &s.gath_v)?;
     let qn = cache.query_for_attention(gpu, cfg, qn, &s.q_rot)?;
-    gpu.attention_cold_slots(
-        qn,
-        &s.gath_k,
-        &s.gath_v,
-        &s.ctx,
-        &s.m,
-        &s.l,
-        nh,
-        nkv,
-        n_sel,
-        1.0 / (hd as f32).sqrt(),
-        0,
-        0,
-        0,
-        None,
-        hd,
-    )?;
+    // The one-wave-per-head kernel walks every selected slot serially (~750 us
+    // at 2K slots); split over slices it is latency-bound no longer.
+    if hd == 256
+        && n_sel >= 64
+        && std::env::var("HIPFIRE_QWEN4EXP_SPLITK_ATTN").as_deref() != Ok("0")
+    {
+        gpu.attention_slots_splitk(
+            qn,
+            &s.gath_k,
+            &s.gath_v,
+            &s.ctx,
+            &s.part,
+            nh,
+            nkv,
+            n_sel,
+            1.0 / (hd as f32).sqrt(),
+        )?;
+    } else {
+        gpu.attention_cold_slots(
+            qn,
+            &s.gath_k,
+            &s.gath_v,
+            &s.ctx,
+            &s.m,
+            &s.l,
+            nh,
+            nkv,
+            n_sel,
+            1.0 / (hd as f32).sqrt(),
+            0,
+            0,
+            0,
+            None,
+            hd,
+        )?;
+    }
     gpu.qsa_apply_output_gate(&s.ctx, gate, gated, (nh * hd) as i32)?;
     Ok(())
 }
@@ -791,10 +813,11 @@ impl QsaScratch {
             q_rot,
             m,
             l,
+            part,
         } = self;
         for t in [
             qg, query, gate, qn, k, kn, v, ix_qk, ix_q, block_keys, starts, scores, block_mask,
-            slots, count, gath_k, gath_v, ctx, gated, q_rot, m, l,
+            slots, count, gath_k, gath_v, ctx, gated, q_rot, m, l, part,
         ] {
             let _ = gpu.free_tensor(t);
         }

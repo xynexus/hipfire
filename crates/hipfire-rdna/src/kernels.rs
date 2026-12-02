@@ -5479,3 +5479,7 @@ pub const GEMM_MOE_TILES_F16_WMMA_SRC: &str =
 
 /// QSA block selection for every row of a prefill chunk (`Gpu::qsa_select_rows_mask`).
 pub const QSA_SELECT_ROWS_SRC: &str = include_str!("../../../kernels/src/qsa_select_rows.hip");
+
+/// Split-K single-query attention over gathered slots (`Gpu::attention_slots_splitk`).
+pub const ATTENTION_SLOTS_SPLITK_SRC: &str =
+    include_str!("../../../kernels/src/attention_slots_splitk.hip");

@@ -4869,6 +4869,56 @@ impl Gpu {
             ],
         )
     }
+    /// One query per head over `n_slots` gathered slots (slot-major f32,
+    /// head-major over KV heads, head_dim 256), split over up to 32 slices per
+    /// head plus a merge (`attention_slots_splitk.hip`). `part` holds
+    /// `n_heads * 32 * 258` floats. The [`Self::attention_cold_slots`] layout-0
+    /// case without the tier-merge outputs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_slots_splitk(
+        &mut self,
+        q: &GpuTensor,
+        k: &GpuTensor,
+        v: &GpuTensor,
+        out: &GpuTensor,
+        part: &GpuTensor,
+        n_heads: usize,
+        n_kv_heads: usize,
+        n_slots: usize,
+        scale: f32,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        assert!(n_slots > 0 && n_heads % n_kv_heads == 0);
+        let per_split = n_slots.div_ceil(32).max(32);
+        let n_split = n_slots.div_ceil(per_split);
+        self.ensure_kernel(
+            "attention_slots_splitk",
+            kernels::ATTENTION_SLOTS_SPLITK_SRC,
+            "attention_slots_split",
+        )?;
+        self.ensure_kernel(
+            "attention_slots_splitk",
+            kernels::ATTENTION_SLOTS_SPLITK_SRC,
+            "attention_slots_merge",
+        )?;
+        self.launch_kernargs(
+            "attention_slots_split",
+            [n_heads as u32, n_split as u32, 1],
+            [32, 1, 1],
+            0,
+            &kernargs![ptr q.buf.as_ptr(), ptr k.buf.as_ptr(), ptr v.buf.as_ptr(),
+                       ptr part.buf.as_ptr(), i32 n_heads as i32, i32 n_kv_heads as i32,
+                       i32 n_slots as i32, i32 per_split as i32, f32 scale],
+        )?;
+        self.launch_kernargs(
+            "attention_slots_merge",
+            [n_heads as u32, 1, 1],
+            [256, 1, 1],
+            0,
+            &kernargs![ptr part.buf.as_ptr(), ptr out.buf.as_ptr(), i32 n_split as i32],
+        )
+    }
+
     /// BF16-compute causal prefill parity primitive. This mirrors the dtype
     /// boundaries of PyTorch ROCm SDPA while keeping Hipfire's generic F32
     /// tensor ABI. It is deliberately not selected by architecture dispatch;
