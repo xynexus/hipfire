@@ -1680,6 +1680,10 @@ pub fn weight_gemm_oq4_act(
                     Some("8") => {
                         gpu.gemm_oq4_residual_mmq(&w.buf, &x_rot, y, w.m, w.k, batch_size, false)
                     }
+                    // A16 at prefill widths: bf16 hipBLASLt (the route's 1024-row floor).
+                    Some("16") if gpu.oq_compact_bf16_route(batch_size, w.k) => {
+                        gpu.gemm_oq4_bf16_hipblaslt(&w.buf, &x_rot, y, w.m, w.k, batch_size)
+                    }
                     Some("16") => gpu
                         .gemm_oq4_grouped_f16_wmma(&w.buf, &x_rot, y, w.m, w.k, batch_size, GROUP),
                     _ if batch_size >= 64 => {

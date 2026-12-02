@@ -262,6 +262,34 @@ impl Gpu {
         k: usize,
         n: usize,
     ) -> HipResult<()> {
+        self.gemm_opus_bf16_hipblaslt(w, false, x_rot, y, m, k, n)
+    }
+
+    /// [`Self::gemm_oq8_bf16_hipblaslt`] for Oq4G256 (`w` = `[nibbles M*K/2 |
+    /// f32 scales]`).
+    pub fn gemm_oq4_bf16_hipblaslt(
+        &mut self,
+        w: &GpuTensor,
+        x_rot: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> HipResult<()> {
+        self.gemm_opus_bf16_hipblaslt(w, true, x_rot, y, m, k, n)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_opus_bf16_hipblaslt(
+        &mut self,
+        w: &GpuTensor,
+        four_bit: bool,
+        x_rot: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> HipResult<()> {
         self.bind_thread()?;
         let x16 = self.hblt_x16(x_rot.buf.as_ptr() as *const c_void, n, k, None)?;
         let y16 = Self::grow_scratch(
@@ -270,25 +298,41 @@ impl Gpu {
             n * m * 2,
             &self.hip,
         )?;
-        self.ensure_kernel(
-            HBLT_MODULE,
-            kernels::OQ_COMPACT_DEQUANT_BF16_SRC,
-            "oq8_dequant_bf16",
-        )?;
         let w16 = Self::grow_scratch(
             &mut self.hblt_w_bf16,
             &mut self.hblt_w_bytes,
             m * k * 2,
             &self.hip,
         )?;
-        let ws = w.sub_offset(m * k, m * (k / 256) * 4);
-        self.launch_kernargs(
-            "oq8_dequant_bf16",
-            [(m * k / 8).div_ceil(256) as u32, 1, 1],
-            [256, 1, 1],
-            0,
-            &kernargs![ptr w.buf.as_ptr(), ptr ws.buf.as_ptr(), ptr w16, i32 m as i32, i32 k as i32],
-        )?;
+        let grid = [(m * k / 8).div_ceil(256) as u32, 1, 1];
+        if four_bit {
+            self.ensure_kernel(
+                HBLT_MODULE,
+                kernels::OQ_COMPACT_DEQUANT_BF16_SRC,
+                "oq4_dequant_bf16",
+            )?;
+            self.launch_kernargs(
+                "oq4_dequant_bf16",
+                grid,
+                [256, 1, 1],
+                0,
+                &kernargs![ptr w.buf.as_ptr(), ptr w16, i32 m as i32, i32 k as i32],
+            )?;
+        } else {
+            self.ensure_kernel(
+                HBLT_MODULE,
+                kernels::OQ_COMPACT_DEQUANT_BF16_SRC,
+                "oq8_dequant_bf16",
+            )?;
+            let ws = w.sub_offset(m * k, m * (k / 256) * 4);
+            self.launch_kernargs(
+                "oq8_dequant_bf16",
+                grid,
+                [256, 1, 1],
+                0,
+                &kernargs![ptr w.buf.as_ptr(), ptr ws.buf.as_ptr(), ptr w16, i32 m as i32, i32 k as i32],
+            )?;
+        }
         let stream = self
             .active_stream
             .as_ref()
