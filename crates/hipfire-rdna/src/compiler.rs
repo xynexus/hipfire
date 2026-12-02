@@ -236,6 +236,28 @@ impl KernelCompiler {
         Ok(())
     }
 
+    /// hipcc from PATH, then `$ROCM_PATH/bin`, then `/opt/rocm/bin`.
+    ///
+    /// A service manager's PATH usually lacks `/opt/rocm/bin` (systemd's
+    /// default does). Looking only on PATH then made the compiler report
+    /// "hipcc unavailable" on a box with ROCm installed, and every blob whose
+    /// hash it could not validate was loaded as-is: a kernel source change was
+    /// served from a stale code object, with only a warning.
+    fn hipcc_bin() -> PathBuf {
+        std::env::var_os("PATH")
+            .and_then(|path| {
+                std::env::split_paths(&path)
+                    .map(|p| p.join("hipcc"))
+                    .find(|p| p.exists())
+            })
+            .or_else(|| {
+                std::env::var_os("ROCM_PATH")
+                    .map(|p| PathBuf::from(p).join("bin/hipcc"))
+                    .filter(|p| p.exists())
+            })
+            .unwrap_or_else(|| PathBuf::from("/opt/rocm/bin/hipcc"))
+    }
+
     fn find_clang_offload_bundler() -> Option<PathBuf> {
         if let Some(path) = std::env::var_os("ROCM_PATH")
             .map(PathBuf::from)
@@ -253,18 +275,26 @@ impl KernelCompiler {
             return Some(path);
         }
 
-        std::fs::read_dir("/usr/lib").ok().and_then(|entries| {
-            entries
-                .filter_map(Result::ok)
-                .map(|entry| entry.path())
-                .filter(|path| {
-                    path.file_name()
-                        .and_then(|s| s.to_str())
-                        .is_some_and(|name| name.starts_with("llvm-"))
-                })
-                .map(|path| path.join("bin/clang-offload-bundler"))
-                .find(|path| path.exists())
-        })
+        std::fs::read_dir("/usr/lib")
+            .ok()
+            .and_then(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.path())
+                    .filter(|path| {
+                        path.file_name()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|name| name.starts_with("llvm-"))
+                    })
+                    .map(|path| path.join("bin/clang-offload-bundler"))
+                    .find(|path| path.exists())
+            })
+            .or_else(|| {
+                Some(PathBuf::from(
+                    "/opt/rocm/lib/llvm/bin/clang-offload-bundler",
+                ))
+                .filter(|p| p.exists())
+            })
     }
 
     fn default_kernel_root() -> PathBuf {
@@ -349,7 +379,10 @@ impl KernelCompiler {
         // rather than discarded: it is the toolchain identity that goes into
         // every cache key (see `toolchain_id`), and this is the same one spawn
         // the probe already cost.
-        let hipcc_version = Command::new("hipcc").arg("--version").output().ok();
+        let hipcc_version = Command::new(Self::hipcc_bin())
+            .arg("--version")
+            .output()
+            .ok();
         let has_hipcc = hipcc_version
             .as_ref()
             .map(|out| out.status.success())
@@ -619,7 +652,7 @@ impl KernelCompiler {
         args.push(obj_path.to_str().unwrap().into());
         args.push(src_path.to_str().unwrap().into());
 
-        let output = Command::new("hipcc")
+        let output = Command::new(Self::hipcc_bin())
             .args(&args)
             .output()
             .map_err(|e| hip_bridge::HipError::new(0, &format!("failed to run hipcc: {e}")))?;
