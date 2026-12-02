@@ -5938,7 +5938,16 @@ impl Gpu {
         args.extend_from_slice(tail);
         self.launch_kernargs(
             func,
-            [m.div_ceil(8) as u32, weights.len() as u32, 1],
+            // 8 waves per workgroup; the G128 down kernel does 4 rows per wave.
+            [
+                m.div_ceil(if func == "gemv_oq_compact_g128s4_slots" {
+                    32
+                } else {
+                    8
+                }) as u32,
+                weights.len() as u32,
+                1,
+            ],
             [256, 1, 1],
             0,
             &args,

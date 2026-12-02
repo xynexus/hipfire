@@ -21,7 +21,7 @@
 
 use crate::config::Qwen4ExpConfig;
 use hipfire_rdna::{DType, Gpu, GpuTensor, HipResult};
-use hipfire_runtime::weights::{weight_gemv, WeightTensor};
+use hipfire_runtime::weights::{weight_gemv, weight_gemv_shared_x, WeightTensor};
 
 /// Per-layer weights, already resident.
 pub struct GdnWeights {
@@ -129,10 +129,16 @@ pub fn gdn_decode_step(
     let d = &cfg.deltanet;
     let hd = d.key_head_dim;
 
-    weight_gemv(gpu, &w.in_proj_qkv, x, &s.qkv)?;
-    weight_gemv(gpu, &w.in_proj_z, x, &s.z)?;
-    weight_gemv(gpu, &w.in_proj_a, x, &s.a)?;
-    weight_gemv(gpu, &w.in_proj_b, x, &s.b)?;
+    weight_gemv_shared_x(
+        gpu,
+        x,
+        &[
+            (&w.in_proj_qkv, &s.qkv),
+            (&w.in_proj_z, &s.z),
+            (&w.in_proj_a, &s.a),
+            (&w.in_proj_b, &s.b),
+        ],
+    )?;
 
     // beta = sigmoid(b); alpha = softplus(a + dt_bias) * -exp(A_log).
     // The kernel reads `a`/`b` in place through the alpha/beta buffers.

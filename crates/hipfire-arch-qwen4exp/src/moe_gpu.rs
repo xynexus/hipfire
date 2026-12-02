@@ -16,7 +16,7 @@
 
 use crate::config::Qwen4ExpConfig;
 use hipfire_rdna::{DType, Gpu, GpuTensor, HipError, HipResult};
-use hipfire_runtime::weights::{weight_gemv, WeightTensor};
+use hipfire_runtime::weights::{weight_gemv, weight_gemv_shared_x, WeightTensor};
 
 /// The routed experts for ONE projection, in a single allocation.
 ///
@@ -542,8 +542,7 @@ fn moe_shared_tail(
     n_routed: usize,
 ) -> HipResult<()> {
     let hidden = cfg.hidden;
-    weight_gemv(gpu, &w.shared_gate, x, &s.sg)?;
-    weight_gemv(gpu, &w.shared_up, x, &s.su)?;
+    weight_gemv_shared_x(gpu, x, &[(&w.shared_gate, &s.sg), (&w.shared_up, &s.su)])?;
     gpu.silu_mul_f32(&s.sg, &s.su, &s.sinter)?;
     weight_gemv(gpu, &w.shared_down, &s.sinter, &s.sout)?;
     weight_gemv(gpu, &w.shared_expert_gate, x, &s.sgate)?;

@@ -455,6 +455,47 @@ fn trace_rotation(gpu: &mut Gpu, tag: &str, w: &WeightTensor, x: &GpuTensor, xr:
     );
 }
 
+/// [`weight_gemv`] for several weights reading the same `x`. When every weight
+/// is Oq4G256/Oq8G256 without AWQ (one FWHT-256 sign set, so one rotated `x`),
+/// `x` is rotated once instead of once per weight; otherwise, or with a
+/// calibration capture armed, it is `weight_gemv` per weight.
+pub fn weight_gemv_shared_x(
+    gpu: &mut Gpu,
+    x: &GpuTensor,
+    outs: &[(&WeightTensor, &GpuTensor)],
+) -> HipResult<()> {
+    const GROUP: usize = 256;
+    let k = outs.first().map_or(0, |(w, _)| w.k);
+    let shared = gpu.active_capture.is_none()
+        && outs.iter().all(|(w, _)| {
+            matches!(w.gpu_dtype, DType::Oq4G256 | DType::Oq8G256)
+                && w.awq_scale.is_none()
+                && w.k == k
+                && k % GROUP == 0
+        });
+    if !shared {
+        for (w, y) in outs {
+            weight_gemv(gpu, w, x, y)?;
+        }
+        return Ok(());
+    }
+    gpu.ensure_mq_signs()?;
+    gpu.ensure_oq4_scratch()?;
+    let xr = gpu.mq_x_rot_f32();
+    gpu.rotate_x_mq(x, &xr, k)?;
+    let ng = k / GROUP;
+    for (w, y) in outs {
+        if w.gpu_dtype == DType::Oq4G256 {
+            let ws = w.buf.sub_offset(w.m * (k / 2), w.m * ng * 4);
+            gpu.gemv_oq4_grouped(&w.buf, &ws, &xr, y, w.m, k, GROUP)?;
+        } else {
+            let ws = w.buf.sub_offset(w.m * k, w.m * ng * 4);
+            gpu.gemv_oq8_grouped(&w.buf, &ws, &xr, y, w.m, k, GROUP)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn weight_gemv(gpu: &mut Gpu, w: &WeightTensor, x: &GpuTensor, y: &GpuTensor) -> HipResult<()> {
     // Every call here is ONE column. A caller looping this over B rows re-reads
     // the whole weight once per row, which is the defect shape behind three of

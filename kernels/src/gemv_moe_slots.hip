@@ -59,14 +59,20 @@ extern "C" __global__ void gemv_oq4_grouped_slots(
     const int lane = threadIdx.x & 31;
     const int ng = K / group;
     const int gbytes = group / 2;
-    const uint8_t* w_row = W + (long long)row * (K / 2);
-    const float* ws_row = Ws + (long long)row * ng;
+    // Global address space (W is a loaded pointer: flat loads otherwise) and
+    // an unrolled group loop, so a row's loads issue together instead of one
+    // round trip per group.
+    typedef const __attribute__((address_space(1))) uint8_t g_u8;
+    typedef const __attribute__((address_space(1))) float g_f32;
+    g_u8* w_row = (g_u8*)W + (long long)row * (K / 2);
+    g_f32* ws_row = (g_f32*)Ws + (long long)row * ng;
 
     float facc = 0.0f;
+    #pragma unroll 10
     for (int g = 0; g < ng; ++g) {
         const int boff = g * gbytes + lane * 4;
         const int xoff = g * group + lane * 8;
-        uint32_t wv = *(const uint32_t*)(w_row + boff);
+        uint32_t wv = *(const __attribute__((address_space(1))) uint32_t*)(w_row + boff);
         float gsum = 0.0f;
         #pragma unroll
         for (int n = 0; n < 8; ++n) {
@@ -175,7 +181,9 @@ extern "C" __global__ void moe_combine_slots(
 // a group is one 16-bit nibble load per lane and one 32-bit side load, and the
 // group loop is unrolled so its loads issue together. Same arithmetic, same
 // order: bit-identical to the generic kernel.
-__launch_bounds__(256)
+// Rows per wave: a G128 row at K=640 is 320 bytes of nibbles, so one row per
+// wave left each wave a few 64-byte loads and the call at ~95 GB/s.
+#define GMS_G128_R 4
 extern "C" __global__ void gemv_oq_compact_g128s4_slots(
     GMS_PTRS,
     const unsigned long long* __restrict__ table, const int* __restrict__ ids,
@@ -183,8 +191,8 @@ extern "C" __global__ void gemv_oq_compact_g128s4_slots(
     float* __restrict__ Y,
     int M, int K
 ) {
-    const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
-    if (row >= M) return;
+    const int row0 = (blockIdx.x * 8 + (threadIdx.x >> 5)) * GMS_G128_R;
+    if (row0 >= M) return;
     const int s = blockIdx.y;
     // Device expert table: slot s is expert ids[s] (the router's top-k, read on
     // the GPU, so decode needs no host round trip for the expert ids).
@@ -193,30 +201,52 @@ extern "C" __global__ void gemv_oq_compact_g128s4_slots(
     Y += (long long)s * M;
     const int lane = threadIdx.x & 31;
     const int ng = K >> 7;
-    const uint16_t* n_row = (const uint16_t*)(W + (long long)row * ng * 64);
-    const uint32_t* s_row = (const uint32_t*)(W + (long long)M * ng * 64 + (long long)row * ng * 4);
-    float facc = 0.0f;
+    // Global address space: W comes from a loaded pointer, which otherwise
+    // compiles to flat loads that also wait on the LDS counter.
+    typedef const __attribute__((address_space(1))) uint16_t g_u16;
+    typedef const __attribute__((address_space(1))) uint32_t g_u32;
+    g_u16* n_base = (g_u16*)W;
+    g_u32* s_base = (g_u32*)(W + (long long)M * ng * 64);
+    float facc[GMS_G128_R];
+    #pragma unroll
+    for (int r = 0; r < GMS_G128_R; ++r) facc[r] = 0.0f;
     #pragma unroll 5
     for (int g = 0; g < ng; ++g) {
-        const uint32_t wv = n_row[g * 32 + lane];
-        const uint32_t side = s_row[g];
-        const float sw = (float)__builtin_bit_cast(_Float16, (uint16_t)(side & 0xffff));
-        const int idx = (side >> 16) & 0xff;
-        const int val = (int)(int8_t)(side >> 24);
-        const int xoff = g * 128 + lane * 4;
-        float gsum = 0.0f;
+        const float4 xv = *(const float4*)(X + g * 128 + lane * 4);
+        // Every row's loads first, then branch-free math, so the R rows'
+        // round trips overlap instead of serializing.
+        uint32_t wv[GMS_G128_R], side[GMS_G128_R];
         #pragma unroll
-        for (int n = 0; n < 4; ++n) {
-            const int qw = gms_sext4((int)((wv >> (4 * n)) & 0xf));
-            gsum += (float)qw * X[xoff + n];
+        for (int r = 0; r < GMS_G128_R; ++r) {
+            const long long row = min(row0 + r, M - 1);
+            wv[r] = n_base[(row * ng + g) * 32 + lane];
+            side[r] = s_base[row * ng + g];
         }
-        if ((idx >> 2) == lane) {
-            const int slot = idx - lane * 4;
-            const int bulk = gms_sext4((int)((wv >> (4 * slot)) & 0xf));
-            gsum += (float)(val - bulk) * X[g * 128 + idx];
+        #pragma unroll
+        for (int r = 0; r < GMS_G128_R; ++r) {
+            const float sw = (float)__builtin_bit_cast(_Float16, (uint16_t)(side[r] & 0xffff));
+            const int idx = (side[r] >> 16) & 0xff;
+            const int val = (int)(int8_t)(side[r] >> 24);
+            float gsum = (float)gms_sext4((int)(wv[r] & 0xf)) * xv.x
+                       + (float)gms_sext4((int)((wv[r] >> 4) & 0xf)) * xv.y
+                       + (float)gms_sext4((int)((wv[r] >> 8) & 0xf)) * xv.z
+                       + (float)gms_sext4((int)((wv[r] >> 12) & 0xf)) * xv.w;
+            // The overlay entry patches one weight; its lane already holds
+            // x[idx] in xv. Integer masks, no branch: a branch here made every
+            // row x group wait on its own memory round trip.
+            const int slot = idx & 3;
+            const int bulk = gms_sext4((int)((wv[r] >> (4 * slot)) & 0xf));
+            const int own = -(int)((idx >> 2) == lane);
+            const float xlo = (slot & 1) ? xv.y : xv.x;
+            const float xhi = (slot & 1) ? xv.w : xv.z;
+            gsum += (float)((val - bulk) & own) * ((slot & 2) ? xhi : xlo);
+            facc[r] += gsum * sw;
         }
-        facc += gsum * sw;
     }
-    for (int off = 16; off > 0; off >>= 1) facc += __shfl_down(facc, off);
-    if (lane == 0) Y[row] = facc;
+    #pragma unroll
+    for (int r = 0; r < GMS_G128_R; ++r) {
+        float v = facc[r];
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_down(v, off);
+        if (lane == 0 && row0 + r < M) Y[row0 + r] = v;
+    }
 }

@@ -15,7 +15,7 @@
 
 use crate::config::Qwen4ExpConfig;
 use hipfire_rdna::{DType, Gpu, GpuTensor, HipResult};
-use hipfire_runtime::weights::{weight_gemv, WeightTensor};
+use hipfire_runtime::weights::{weight_gemv, weight_gemv_shared_x, WeightTensor};
 
 pub struct QsaWeights {
     /// `[n_heads * head_dim * 2, hidden]` — query AND output gate.
@@ -414,6 +414,9 @@ pub struct QsaScratch {
     l: GpuTensor,
     /// Split-K partials for the decode attention (`attention_slots_splitk`).
     part: GpuTensor,
+    /// Positions `0..max_seq` (i32 bits): decode's `pos` and its causal
+    /// `visible` list are views of this instead of two uploads per layer.
+    iota: GpuTensor,
 }
 
 impl QsaScratch {
@@ -448,6 +451,12 @@ impl QsaScratch {
             m: z(gpu, nh)?,
             l: z(gpu, nh)?,
             part: z(gpu, nh * 32 * (hd + 2))?,
+            iota: {
+                let v: Vec<f32> = (0..max_seq.max(1))
+                    .map(|i| f32::from_bits(i as u32))
+                    .collect();
+                gpu.upload_f32(&v, &[v.len()])?
+            },
         })
     }
 }
@@ -474,14 +483,32 @@ pub fn qsa_decode_step(
     let ms = cache.max_seq;
 
     // Query and its output gate share one doubled projection, per head.
-    weight_gemv(gpu, &w.q_proj, x, &s.qg)?;
+    // q, k, v and the indexer read the same x: one rotation for all four.
+    weight_gemv_shared_x(
+        gpu,
+        x,
+        &[
+            (&w.q_proj, &s.qg),
+            (&w.k_proj, &s.k),
+            (&w.v_proj, &s.v),
+            (&w.ix_qk_proj, &s.ix_qk),
+        ],
+    )?;
     gpu.qsa_split_query_gate(&s.qg, &s.query, &s.gate, nh as i32, hd as i32)?;
     gpu.rms_norm_heads_shared_w(&s.query, &w.q_norm, &s.qn, hd as i32, nh as i32, eps)?;
-    weight_gemv(gpu, &w.k_proj, x, &s.k)?;
     gpu.rms_norm_heads_shared_w(&s.k, &w.k_norm, &s.kn, hd as i32, nkv as i32, eps)?;
-    weight_gemv(gpu, &w.v_proj, x, &s.v)?;
 
-    let pos_buf = gpu.upload_f32(&[f32::from_bits(pos as u32)], &[1])?;
+    // The trunk and MTP pass the causal view 0..=pos; that is a prefix of
+    // `iota`. Anything else is uploaded.
+    let n_vis = visible_positions.len();
+    let causal = pos < s.iota.buf.size() / 4
+        && n_vis == pos + 1
+        && visible_positions.iter().enumerate().all(|(i, &v)| i == v);
+    let pos_buf = if causal {
+        s.iota.sub_offset(pos, 1)
+    } else {
+        gpu.upload_f32(&[f32::from_bits(pos as u32)], &[1])?
+    };
     gpu.rope_partial_interleaved_f32_batched(
         &s.qn,
         &s.kn,
@@ -499,7 +526,6 @@ pub fn qsa_decode_step(
     cache.len = cache.len.max(pos + 1);
 
     // ── indexer ─────────────────────────────────────────────────────────────
-    weight_gemv(gpu, &w.ix_qk_proj, x, &s.ix_qk)?;
     // The indexer's key is stored RAW; norm and rotation apply to the pooled
     // block key, not to the per-token one.
     let ix_key = s.ix_qk.sub_offset(ix.n_heads * ix.head_dim, ix.head_dim);
@@ -533,21 +559,24 @@ pub fn qsa_decode_step(
         0,
     )?;
 
-    let vis_f: Vec<f32> = visible_positions
-        .iter()
-        .map(|v| f32::from_bits(*v as u32))
-        .collect();
-    let n_vis = vis_f.len();
-    // ponytail: fresh upload per step, O(context) bytes. A persistent prefix
-    // buffer (as the batched prefill uses) is the upgrade if decode traces show it.
-    let visible = gpu.upload_f32(&vis_f, &[n_vis])?;
+    let visible = if causal {
+        s.iota.sub_offset(0, n_vis)
+    } else {
+        let vis_f: Vec<f32> = visible_positions
+            .iter()
+            .map(|v| f32::from_bits(*v as u32))
+            .collect();
+        gpu.upload_f32(&vis_f, &[n_vis])?
+    };
     let r = qsa_select_attend(
         gpu, cfg, w, s, cache, &s.qn, &s.ix_q, &s.gate, &visible, n_vis, &s.gated,
     );
-    // Both are pooled uploads with no Drop. `visible` is `pos+1` entries, so
+    // Uploads are pooled with no Drop. `visible` is `pos+1` entries, so
     // leaking it cost O(context^2) device memory over a generation.
-    gpu.free_tensor(visible)?;
-    gpu.free_tensor(pos_buf)?;
+    if !causal {
+        gpu.free_tensor(visible)?;
+        gpu.free_tensor(pos_buf)?;
+    }
     r?;
     weight_gemv(gpu, &w.o_proj, &s.gated, out)
 }
@@ -821,10 +850,11 @@ impl QsaScratch {
             m,
             l,
             part,
+            iota,
         } = self;
         for t in [
             qg, query, gate, qn, k, kn, v, ix_qk, ix_q, block_keys, starts, scores, block_mask,
-            slots, count, gath_k, gath_v, gath_k16, gath_v16, ctx, gated, q_rot, m, l, part,
+            slots, count, gath_k, gath_v, gath_k16, gath_v16, ctx, gated, q_rot, m, l, part, iota,
         ] {
             let _ = gpu.free_tensor(t);
         }
