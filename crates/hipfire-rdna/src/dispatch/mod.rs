@@ -211,6 +211,7 @@ mod gemm_hfq;
 mod gemm_misc;
 mod gemm_qkv;
 mod gemv;
+mod hipblaslt;
 mod kv;
 pub mod lmhead_twostage;
 mod mamba2;
@@ -801,6 +802,24 @@ pub struct Gpu {
     /// `.is_some()` and fall back to the hand-rolled HFQ4 kernels otherwise.
     pub rocblas: Option<Rocblas>,
 
+    // ── hipBLASLt (bf16 prefill route for compact Opus weights) ──────────
+    /// Loaded lazily on the first wide compact projection; see
+    /// `dispatch/hipblaslt.rs`.
+    hipblaslt: Option<hip_bridge::HipblasLt>,
+    hipblaslt_tried: bool,
+    hblt_w_bf16: Option<DeviceBuffer>,
+    hblt_w_bytes: usize,
+    hblt_x_bf16: Option<DeviceBuffer>,
+    hblt_x_bytes: usize,
+    hblt_y_bf16: Option<DeviceBuffer>,
+    hblt_y_bytes: usize,
+    /// The rotated activation last handed to `quantize_act_oq8_batched_g`
+    /// (ptr, n, k): what `gemm_oq_compact_grouped_prequant` feeds the bf16
+    /// route, which needs the f32 activation rather than the int8 scratch.
+    oq_last_x_rot: Option<(*const c_void, usize, usize)>,
+    /// (ptr, n, k, act gen) whose bf16 copy sits in `hblt_x_bf16`.
+    hblt_x_key: Option<(*const c_void, usize, usize, Option<u64>)>,
+
     /// FP16 shadow cache for HFQ4-G256 weights. Populated lazily on first
     /// batched prefill through the rocBLAS path: we dequantize the MQ4
     /// weight into an FP16 buffer once, then reuse for every subsequent
@@ -1146,6 +1165,16 @@ impl Gpu {
             replay_warmed_up: HashSet::new(),
             replay_capturing_n: None,
             rocblas: None,
+            hipblaslt: None,
+            hipblaslt_tried: false,
+            hblt_w_bf16: None,
+            hblt_w_bytes: 0,
+            hblt_x_bf16: None,
+            hblt_x_bytes: 0,
+            hblt_y_bf16: None,
+            hblt_y_bytes: 0,
+            oq_last_x_rot: None,
+            hblt_x_key: None,
             fp16_shadow_cache: HashMap::new(),
             capture_handler: None,
         }).map(|mut gpu| {
@@ -1182,8 +1211,7 @@ impl Gpu {
                 // the default (null) stream, which still works — just bigger
                 // host-side sync cost.
                 if let Some(stream) = self.active_stream.as_ref() {
-                    let raw = stream as *const _ as *mut c_void;
-                    let _ = rb.set_stream(raw);
+                    let _ = rb.set_stream(stream.raw_ptr());
                 }
                 eprintln!("[rocblas] loaded for {}", self.arch);
                 self.rocblas = Some(rb);

@@ -176,3 +176,123 @@ DeltaNet S saves + 48 conv + 48 empty-scale copies per cycle (pre-verify
 cycle. Host time in D2D `hipMemcpy` is 0.65 ms/cycle: these copies do not
 block the host on this ROCm. Not worth batching; dropping the S save needs a
 pre-verify guarantee that verify takes the tape-writing GDN path.
+
+## halogen 0.21.0 on the 27B, and why its prefill is 1.65x ours (2026-12-02)
+
+The local 27B column above ran halogen-server 0.1.4, the last release of that
+product. Since 0.21.0 the 27B is served by `halogen-flash-server` from a new
+checkpoint (`halogen-qwen3.8-27b-ht4`, 12.84 GiB, Hadamard-rotated 4-bit with the
+model's draft head); the two releases cannot load each other's checkpoints.
+halogen 0.21.0 measured here, same client (wall clock incl. TTFT):
+
+| | halogen 0.21.0 ht4 | hipfire server (DFlash2) |
+|---|---|---|
+| drafting decode code / proof / prose | 47.1 / 48.9 / 28.6 tok/s | 42.5 / 43.8 / 24.6 |
+| prefill 2.7K / 10.9K | 634 / 659 tok/s | 387 / 380 |
+
+Kernel traces (rocprofv3) of both engines, same two prompts (3.6K and 14.4K
+tokens, nonce-prefixed, cold). hipfire through the daemon stdin route,
+`--kvarn4`, DFlash off; halogen with rocprofv3 wrapped around its engine inside
+the container and stopped with SIGINT so the trace finalizes. GPU seconds:
+
+| bucket | hipfire 3.6K / 14.4K | halogen 3.6K / 14.4K | gap |
+|---|---|---|---|
+| GEMM | 5.29 / 21.15 | 4.38 / 17.95 | 0.91 / 3.20 |
+| sparse outlier overlay | 1.08 / 4.41 | none | 1.08 / 4.41 |
+| attention + KV quantize | 0.59 / 5.88 | 0.14 / 2.05 | 0.45 / 3.83 |
+| gated DeltaNet | 0.59 / 2.45 | 0.11 / 0.43 | 0.48 / 2.02 |
+| norms / elementwise | 0.43 / 1.71 | 0.10 / 0.87 | 0.33 / 0.84 |
+| weight unpack / act quantize | 0.28 / 1.19 | 0.47 / 0.51 | -0.19 / 0.68 |
+| total | 8.27 / 36.80 | 5.23 / 21.83 | 3.04 / 14.97 |
+
+- **The W4A4 explanation no longer applies.** The 0.21 dense27 engine has no
+  integer WMMA or integer dot instructions at all. Prefill unpacks the 4-bit
+  trunk to bf16 per pass (`k_ht_deq_orig_p`, ~0.24 s, fixed per pass) and runs
+  hipBLASLt bf16 GEMMs (Tensile `MT128x96x64` / `MT96x128x64`) at ~41 TFLOPS,
+  plus its own f16-WMMA kernel straight from 4-bit for the K=17408 down
+  projection (`k_ht_tg256`, ~37 TFLOPS). Ours: W4A8 as two iu4 passes,
+  33-35 TOPS-equivalent on every shape. Same peak rate (bf16 WMMA = iu8 = half
+  of iu4), they reach ~75% of it, we reach ~62%.
+- **One pass per prompt.** halogen runs the whole prompt layer-major in one pass
+  (max_tok 32768): 2,110 kernels for 14.4K tokens, against our 512-token chunks.
+  The big pass is what amortizes the per-pass dequant.
+- **No overlay.** Its checkpoint log says "overlay: none needed"; the rotation
+  removes the outliers our oq4.25++ corrects in a separate pass.
+- **Attention**: bf16 KV, `k_attn_fa2` once per layer per prompt. Our KVarN
+  attention re-unpacks 4-bit K / Q8 V per query tile; the gap grows with depth.
+- **DeltaNet**: `k_dn_fused16`, chunked on f16 WMMA, 5x faster per token than
+  our serial `gated_delta_net_f32`. Our existing chunkwise kernel
+  (`HIPFIRE_GDN_CHUNK=1`, scalar, C=16) is SLOWER on prefill: 427.8 -> 383.5
+  tok/s at 3.6K, 385.6 -> 347.2 at 14.4K.
+- Serving overhead is small: the server (DFlash2 drafter loaded) prefills the
+  same prompts in 8.89 / 38.35 s against the bare daemon's 8.43 / 37.29 s.
+
+### bf16 GEMM: hipfire kernels vs hipBLASLt at the 27B's prefill shapes (2026-12-02)
+
+gfx1151, median TFLOP/s. Ours: `examples/bench_prefill_bf16_gemm` (f32
+activation staged to bf16, timing includes staging). hipBLASLt:
+`hipblaslt-bench` from ROCm 7.14, TN, bf16 in/out, f32 compute.
+
+| shape (M x K) | N | best of ours | hipBLASLt |
+|---|---|---|---|
+| gate+up 34816 x 5120 | 512 / 2048 / 8192 | 10.0 / 10.8 / 9.2 | 39.2 / 40.1 / 40.6 |
+| down 5120 x 17408 | 512 / 2048 / 8192 | 10.3 / 9.0 / 8.8 | 29.2 / 29.6 / 26.3 |
+| DeltaNet qkvz 16384 x 5120 | 512 / 2048 / 8192 | 8.0 / 8.9 / 9.3 | 37.4 / 38.0 / 39.5 |
+| attn q+gate 12288 x 5120 | 512 / 2048 / 8192 | 7.7 / 8.9 / 9.4 | 37.6 / 39.9 / 39.9 |
+| out proj 5120 x 6144 | 512 / 2048 / 8192 | 7.7 / 8.8 / 8.7 | 25.4 / 35.0 / 34.4 |
+
+"Best of ours" is `gemm_bf16_x_bf16_wmma` (gfx1151 N-heavy) in every row;
+`tiled_wmma_lds` sits at 7.1-7.6, `tiled_wmma` 4x4 and `_pf` at 1-7.
+
+- Our bf16 GEMMs are ~4x behind hipBLASLt; not a usable base for this.
+- hipBLASLt bf16 is only ~15% faster per FLOP than our existing W4A8
+  `gemm_oq_compact_iu4x2` (33-35 TOPS-equivalent). The prize of a
+  dequant-to-bf16 path is mostly dropping the overlay pass and activation
+  quantize, not the GEMM itself.
+- hipBLASLt already reaches ~39 TFLOPS at N=512, so large chunks are only
+  needed to amortize the weight dequant (~0.25 s per full-model pass), which
+  argues for layer-major (dequant a layer once, run every chunk through it)
+  rather than bigger chunks.
+- K=17408 (down) is hipBLASLt's weak shape (26-30); halogen routes it to its
+  own 4-bit kernel.
+
+### hipBLASLt prefill route for compact Opus weights: break-even (2026-12-02)
+
+Branch `perf/prefill-hipblaslt`, off by default (`HIPFIRE_PREFILL_HIPBLASLT=1`).
+Wide compact projections expand the weight to bf16 with the overlay folded in
+(`oq_compact_dequant_bf16`), convert the activation to bf16, run one hipBLASLt
+bf16 GEMM (bf16 out), and widen to f32. It replaces the iu4x2 GEMM, the int8
+activation quantize, and the overlay-correct pass. `hip_bridge::HipblasLt` is a
+dlopen wrapper with per-shape plans and an optional candidate tuner.
+
+Quiet box, daemon, Qwen3.8-27B oq4.25++, kvarn4, prefill seconds:
+
+| | 3.6K | 14.4K | 4.5K real text |
+|---|---|---|---|
+| master, chunk 512 (W4A8) | 8.52 | 37.03 | 10.53 |
+| route, chunk 4096 | 8.65 | 36.17 | 11.10 |
+| route, chunk 8192 | 11.75 | 45.35 | 15.60 |
+| master, chunk 4096 (W4A8) | 10.38 | 49.52 | 15.29 |
+| route, chunk 512 (earlier, unoptimized expand) | 12.25 | 65.1 | -- |
+
+The first 64 greedy tokens of the real-text request are identical on all rows.
+
+Why it does not win (rocprofv3, route, 14.4K at chunk 4096):
+- **The GEMM is no faster on real data.** 21.06 s for the hipBLASLt GEMMs
+  against 21.15 s for iu4x2: ~33-34 TFLOP/s either way. hipBLASLt's 41-45 on
+  this box is an all-zero-input number (lower power, higher clock); on random
+  data it is 36-39 for the wide shapes and 26-30 for down (K=17408), and its 16
+  heuristic candidates are within 1-4% of the default. halogen's trace shows its
+  own (ROCm 7.14 container) hipBLASLt at ~41 on real activations, kernel
+  `MT128x96x64`; ours picks `MT96x128x64`.
+- **f32 output is untuned on gfx1151** (5.7 TFLOP/s, every shape), so the GEMM
+  writes bf16 and a widening pass follows: 1.7 s at 14.4K.
+- The weight expand is a fixed ~0.25-0.5 s per chunk pass, so chunks must be
+  wide, and wider chunks slow the rest of the layer (attention, DeltaNet);
+  master's own W4A8 path loses 34% at chunk 4096.
+- Net: overlay 4.4 s + quantize ~0.7 s saved, expand 2.2 s + conversions
+  ~3.2 s added.
+
+What would still close halogen's gap is not the GEMM library: it is the
+overlay (which halogen's Hadamard-rotated `ht4` checkpoint does not have),
+KVarN attention re-unpacking K/V per query block, and the serial DeltaNet.

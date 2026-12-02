@@ -3181,6 +3181,11 @@ pub const CAST_F32_TO_F16_SRC: &str = include_str!("../../../kernels/src/cast_f3
 pub const CONVERT_F32_TO_BF16_SRC: &str =
     include_str!("../../../kernels/src/convert_f32_to_bf16.hip");
 
+/// Compact Opus (qt 36) weight -> dense bf16 with the overlay folded in, plus
+/// the bf16 -> f32 (accumulating) store. See `dispatch/hipblaslt.rs`.
+pub const OQ_COMPACT_DEQUANT_BF16_SRC: &str =
+    include_str!("../../../kernels/src/oq_compact_dequant_bf16.hip");
+
 /// In-place F32 → bf16 → F32 round-trip. Truncates each F32 to bf16's
 /// 7-bit mantissa with round-to-nearest-even. Used by the dots.ocr
 /// vision encoder to match HF's bf16 forward path at residual-stream
