@@ -34,8 +34,22 @@ extern "C" __global__ void gemv_bf16_xf32(
     const unsigned short* w_row = W + (size_t)row * K;
 
     float sum = 0.0f;
-    for (int i = tid; i < K; i += 32) {
-        sum += bf16_to_f32_x(w_row[i]) * x[i];
+    if ((K & 7) == 0) {
+        // 8 weights (16 bytes) per lane per step: the scalar loop issued one
+        // 2-byte load per lane, 80 serial steps for a K=2560 row.
+        for (int i = tid * 8; i < K; i += 256) {
+            const uint4 w8 = *(const uint4*)(w_row + i);
+            const float4 xa = *(const float4*)(x + i);
+            const float4 xb = *(const float4*)(x + i + 4);
+            sum += __uint_as_float(w8.x << 16) * xa.x + __uint_as_float(w8.x & 0xffff0000u) * xa.y
+                 + __uint_as_float(w8.y << 16) * xa.z + __uint_as_float(w8.y & 0xffff0000u) * xa.w
+                 + __uint_as_float(w8.z << 16) * xb.x + __uint_as_float(w8.z & 0xffff0000u) * xb.y
+                 + __uint_as_float(w8.w << 16) * xb.z + __uint_as_float(w8.w & 0xffff0000u) * xb.w;
+        }
+    } else {
+        for (int i = tid; i < K; i += 32) {
+            sum += bf16_to_f32_x(w_row[i]) * x[i];
+        }
     }
     for (int offset = 16; offset > 0; offset >>= 1) {
         sum += __shfl_down(sum, offset);

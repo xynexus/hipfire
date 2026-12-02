@@ -5814,6 +5814,29 @@ impl Gpu {
         let mi = m as i32;
         let ki = k as i32;
         let gi = group as i32;
+        // Split K over waves when the row is long (32+ groups): the one-wave form
+        // is latency-bound from DRAM (~70 GB/s at 320 x 10240).
+        static SK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let sk = *SK.get_or_init(|| std::env::var("HIPFIRE_OQ4_GEMV_SK").as_deref() != Ok("0"));
+        let ng = k / group;
+        // 4 waves per row measured best at 320 x 10240 (24.0 -> 13.5 us from
+        // DRAM); short rows (640 x 2560) are fastest on the one-wave kernel.
+        if sk && ng >= 32 {
+            let split: usize = 4;
+            self.ensure_kernel(
+                "gemv_oq4_grouped",
+                kernels::GEMV_OQ4_GROUPED_SRC,
+                "gemv_oq4_grouped_sk",
+            )?;
+            let rows_per_wg = 8 / split;
+            return self.launch_kernargs(
+                "gemv_oq4_grouped_sk",
+                [m.div_ceil(rows_per_wg) as u32, 1, 1],
+                [256, 1, 1],
+                0,
+                &kernargs![ptr wp, ptr wsp, ptr xp, ptr yp, i32 mi, i32 ki, i32 gi, i32 split as i32],
+            );
+        }
         self.launch_kernargs(
             "gemv_oq4_grouped",
             [m as u32, 1, 1],
