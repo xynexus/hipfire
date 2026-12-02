@@ -415,7 +415,32 @@ fn gdn_rows(
         n,
     )?;
     let ratio = d.value_per_key();
-    if ratio > 1 {
+    // The chunked WMMA recurrence (the qwen35 prefill kernel, same 48/16-head
+    // d=128 geometry) reads the normalized key-head q/k directly, so neither the
+    // interleave copy nor the serial per-token kernel runs. Speculative verify
+    // (`snap`) keeps the serial kernel's per-token checkpoints.
+    let ran_wmma = snap.is_none()
+        && n >= 64
+        && hd == 128
+        && d.value_head_dim == 128
+        && gpu.gated_delta_net_f32_chunk_wmma(
+            &b.g_q_raw,
+            &b.g_k_raw,
+            &b.g_v,
+            &b.g_alpha,
+            &b.g_beta,
+            &st.recurrent,
+            &b.g_attn,
+            n,
+            vh,
+            d.key_heads,
+            false,
+            1.0,
+            cfg.rms_norm_eps,
+            None,
+        )?;
+    if ran_wmma {
+    } else if ratio > 1 {
         gpu.repeat_interleave_qk_f32_batched(
             &b.g_q_raw,
             &b.g_k_raw,
@@ -432,6 +457,7 @@ fn gdn_rows(
         gpu.memcpy_dtod_auto(&b.g_k.buf, &b.g_k_raw.buf, bytes)?;
     }
     match snap {
+        _ if ran_wmma => {}
         None => gpu.gated_delta_net_f32(
             &b.g_q,
             &b.g_k,
