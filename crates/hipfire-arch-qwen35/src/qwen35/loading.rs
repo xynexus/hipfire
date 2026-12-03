@@ -3326,6 +3326,11 @@ pub fn capture_pflash_block_scores(
         gpu.reclaim_pending();
         out.push(row);
     }
+    // The scratch carries the resident batched-prefill scratch (~1.2 GB at a
+    // 2048-row chunk on the 27B): dropping it un-freed leaks it per call.
+    scratch.free_gpu(gpu);
+    kv.free_gpu(gpu);
+    dn.free_gpu(gpu);
     Ok(out)
 }
 
@@ -3504,6 +3509,10 @@ fn forward_chunk_scored(
     }
     let _ = gpu.free_tensor(batch_logits);
     let _ = gpu.free_tensor(hidden);
+    // Per chunk: the scratch holds the resident batched-prefill scratch, so an
+    // un-freed one leaked ~1.2 GB a chunk and a 24-chunk 27B KLD run hit the
+    // memory floor at chunk 10.
+    scratch.free_gpu(gpu);
     kv.free_gpu(gpu);
     dn.free_gpu(gpu);
     Ok(())
@@ -4290,6 +4299,9 @@ fn collect_calibration_artifacts_sequences(
                     }
                 }
                 completed_before += tokens.len();
+                scratch.free_gpu(gpu);
+                kv.free_gpu(gpu);
+                dn.free_gpu(gpu);
             }
 
             let mut extra_meta: Vec<(String, serde_json::Value)> = Vec::new();
