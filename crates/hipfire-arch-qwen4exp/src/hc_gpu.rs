@@ -94,27 +94,13 @@ impl HcWeights {
                 return gpu.gemv_q8_0_bm_rows(q, s, lowrank, mix, m, k, n, Some(inv), true);
             }
         }
+        gpu.hc_scaled_silu(lowrank, lowrank, (n * k) as i32, inv)?;
         if n == 1 {
-            gpu.hc_scaled_silu(lowrank, lowrank, k as i32, inv)?;
             weight_gemv(gpu, &self.mix_up, lowrank, mix)?;
         } else {
-            self.mix_rows_presigmoid(gpu, lowrank, mix, n, inv)?;
+            hipfire_runtime::weights::weight_gemm(gpu, &self.mix_up, lowrank, mix, n)?;
         }
         gpu.hc_sigmoid(mix, mix, (n * m) as i32)
-    }
-
-    /// [`Self::mix_gate_rows`] without the final sigmoid, for a consumer that
-    /// applies it on read (`hc_input_map_norm_sig`). GEMM path only.
-    pub fn mix_rows_presigmoid(
-        &self,
-        gpu: &mut Gpu,
-        lowrank: &GpuTensor,
-        mix: &GpuTensor,
-        n: usize,
-        inv: f32,
-    ) -> HipResult<()> {
-        gpu.hc_scaled_silu(lowrank, lowrank, (n * self.mix_up.k) as i32, inv)?;
-        hipfire_runtime::weights::weight_gemm(gpu, &self.mix_up, lowrank, mix, n)
     }
 }
 

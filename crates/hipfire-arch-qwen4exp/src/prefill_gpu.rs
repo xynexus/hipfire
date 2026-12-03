@@ -361,9 +361,25 @@ fn hc_read_rows(
             w.mix_down.k,
             n,
         )?;
-        w.mix_rows_presigmoid(gpu, &b.hc_lowrank, &b.hc_mix, n, inv)?;
+        // mix_up straight to an f16 pre-sigmoid mix when hipBLASLt has the
+        // kernel (Q8_0, short K: ~3x the WMMA GEMM), else the f32 GEMM.
+        let lr = w.mix_up.k;
+        gpu.hc_scaled_silu(&b.hc_lowrank, &b.hc_lowrank, (n * lr) as i32, inv)?;
+        let mix_f16 = w.mix_up.gpu_dtype == DType::Q8_0
+            && gpu.gemm_q8_0_f16out_hipblaslt(
+                &w.mix_up.buf,
+                &rows(&b.hc_lowrank, n, lr),
+                &b.hc_mix.sub_offset(0, n * width / 2),
+                width,
+                lr,
+                n,
+            )?;
+        if !mix_f16 {
+            hipfire_runtime::weights::weight_gemm(gpu, &w.mix_up, &b.hc_lowrank, &b.hc_mix, n)?;
+        }
         gpu.hc_input_map_norm_sig_rows(
             &rows(&b.hc_mix, n, width),
+            mix_f16,
             &rows(streams, n, width),
             &rows(&b.hc_scale, n, hc),
             &w.hc_norm,

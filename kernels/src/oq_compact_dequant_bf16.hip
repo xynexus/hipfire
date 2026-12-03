@@ -227,3 +227,17 @@ extern "C" __global__ void dflash_oq_plain_dequant_bf16(
     o.w = oqd_bf16(v[6]) | (oqd_bf16(v[7]) << 16);
     *(uint4*)(out + i8) = o;
 }
+
+// Q8_0 ([M][K/32] blocks of {f16 scale, 32 x i8}) expanded to dense f16
+// [M][K], for an f16 hipBLASLt GEMM. One thread per weight.
+extern "C" __global__ void q8_0_dequant_f16(
+    const uint8_t* __restrict__ W,
+    _Float16* __restrict__ out,
+    long long n
+) {
+    const long long i = (long long)blockIdx.x * 256 + threadIdx.x;
+    if (i >= n) return;
+    const uint8_t* blk = W + (i >> 5) * 34;
+    const float sc = (float)*(const _Float16*)blk;
+    out[i] = (_Float16)(sc * (float)(int8_t)blk[2 + (i & 31)]);
+}

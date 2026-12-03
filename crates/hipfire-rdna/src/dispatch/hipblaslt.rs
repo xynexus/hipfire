@@ -293,6 +293,99 @@ impl Gpu {
         self.gemm_opus_bf16_hipblaslt(w, OpusBf16::Oq4, x_rot, y, m, k, n)
     }
 
+    /// `y16[N,M] = x[N,K] . W[M,K]^T` for a Q8_0 `w` through hipBLASLt f16 (f32
+    /// accumulate), written as f16 -- at a short K hipBLASLt's f32-output kernels
+    /// are ~5x slower (10240x320, N 2760: 3.3 vs 0.64 ms). `x` is f32. Returns
+    /// `false`, doing nothing, when the route or an f16 kernel is unavailable.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_q8_0_f16out_hipblaslt(
+        &mut self,
+        w: &GpuTensor,
+        x: &GpuTensor,
+        y16: &GpuTensor,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> HipResult<bool> {
+        if k % 32 != 0
+            || !self.arch_caps.has_wmma_w32()
+            || !route_enabled()
+            || !self.hipblaslt_ready()
+            || !self.hipblaslt.as_ref().is_some_and(|lt| {
+                lt.has_algo(true, false, m, n, k, HipDataType::F16, HipDataType::F16)
+            })
+        {
+            return Ok(false);
+        }
+        self.bind_thread()?;
+        let x16 = Self::grow_scratch(
+            &mut self.hblt_x_bf16,
+            &mut self.hblt_x_bytes,
+            n * k * 2,
+            &self.hip,
+        )?;
+        // The scratch now holds f16, not the bf16 activation the key names.
+        self.hblt_x_key = None;
+        self.ensure_kernel(
+            "convert_f32_to_f16",
+            kernels::GEMM_HFQ4G256_RESIDUAL_FP16_SRC,
+            "convert_f32_to_f16",
+        )?;
+        self.launch_kernargs(
+            "convert_f32_to_f16",
+            [(n * k).div_ceil(256) as u32, 1, 1],
+            [256, 1, 1],
+            0,
+            &kernargs![ptr x.buf.as_ptr(), ptr x16, i32 (n * k) as i32],
+        )?;
+        let w16 = Self::grow_scratch(
+            &mut self.hblt_w_bf16,
+            &mut self.hblt_w_bytes,
+            m * k * 2,
+            &self.hip,
+        )?;
+        self.ensure_kernel(
+            HBLT_MODULE,
+            kernels::OQ_COMPACT_DEQUANT_BF16_SRC,
+            "q8_0_dequant_f16",
+        )?;
+        self.launch_kernargs(
+            "q8_0_dequant_f16",
+            [(m * k).div_ceil(256) as u32, 1, 1],
+            [256, 1, 1],
+            0,
+            &kernargs![ptr w.buf.as_ptr(), ptr w16, u64 (m * k) as u64],
+        )?;
+        let stream = self
+            .active_stream
+            .as_ref()
+            .map_or(std::ptr::null_mut(), |s| s.raw_ptr());
+        unsafe {
+            self.hipblaslt
+                .as_ref()
+                .expect("checked above")
+                .matmul(
+                    true,
+                    false,
+                    m,
+                    n,
+                    k,
+                    w16,
+                    k,
+                    x16,
+                    k,
+                    HipDataType::F16,
+                    y16.buf.as_ptr(),
+                    m,
+                    HipDataType::F16,
+                    false,
+                    stream,
+                )
+                .map_err(|e| hip_bridge::HipError::new(e.status, &e.to_string()))?;
+        }
+        Ok(true)
+    }
+
     /// [`Self::gemm_oq4_bf16_hipblaslt`] with the activation already rotated
     /// AND narrowed: `x16` is bf16 `[n, k]` (e.g. from `hc_norm_read_rows`).
     pub fn gemm_oq4_bf16x_hipblaslt(

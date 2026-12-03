@@ -4282,11 +4282,13 @@ impl Gpu {
     }
 
     /// [`Self::hc_input_map_perchannel_rows`] after [`Self::hc_norm_read_rows`]:
-    /// `mix` is pre-sigmoid and `streams` raw; `scale`/`weight` renormalise them.
+    /// `mix` is pre-sigmoid (f16 when `mix_f16`, else f32) and `streams` raw;
+    /// `scale`/`weight` renormalise them.
     #[allow(clippy::too_many_arguments)]
     pub fn hc_input_map_norm_sig_rows(
         &mut self,
         mix: &GpuTensor,
+        mix_f16: bool,
         streams: &GpuTensor,
         scale: &GpuTensor,
         weight: &GpuTensor,
@@ -4296,13 +4298,18 @@ impl Gpu {
         rows: usize,
     ) -> HipResult<()> {
         self.bind_thread()?;
+        let func = if mix_f16 {
+            "hc_input_map_norm_sig_h"
+        } else {
+            "hc_input_map_norm_sig"
+        };
         self.ensure_kernel(
             "hc_input_map_perchannel",
             kernels::HC_INPUT_MAP_PERCHANNEL_SRC,
-            "hc_input_map_norm_sig",
+            func,
         )?;
         self.launch_kernargs(
-            "hc_input_map_norm_sig",
+            func,
             [((hidden + 255) / 256) as u32, rows as u32, 1],
             [256, 1, 1],
             0,
