@@ -60,43 +60,62 @@ pub fn deltanet_forward(
     hd_k: usize,
     hd_v: usize,
 ) -> (Vec<f32>, DeltaNetActs) {
-    let mut s = vec![0.0f32; n_heads * hd_v * hd_k];
+    use rayon::prelude::*;
+    // Heads are independent: each runs its own recurrence into head-local
+    // buffers (same arithmetic, same order as the serial loop it replaced), and
+    // the results scatter into the interleaved [seq, n_heads, ...] layout.
+    let per_head: Vec<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>)> = (0..n_heads)
+        .into_par_iter()
+        .map(|h| {
+            let mut s = vec![0.0f32; hd_v * hd_k];
+            let mut out = vec![0.0f32; seq * hd_v];
+            let mut kvs = vec![0.0f32; seq * hd_v];
+            let mut states = vec![0.0f32; seq * hd_v * hd_k];
+            let mut alpha = vec![0.0f32; seq];
+            for t in 0..seq {
+                let a = gate[t * n_heads + h].exp();
+                let b = beta[t * n_heads + h];
+                alpha[t] = a;
+                let ko = (t * n_heads + h) * hd_k;
+                let vo = (t * n_heads + h) * hd_v;
+                for r in 0..hd_v {
+                    // kv on the PRE-update state.
+                    let mut kv = 0.0f32;
+                    for c in 0..hd_k {
+                        kv += s[r * hd_k + c] * k[ko + c];
+                    }
+                    kvs[t * hd_v + r] = kv;
+                    let delta = (v[vo + r] - a * kv) * b;
+                    for c in 0..hd_k {
+                        s[r * hd_k + c] = a * s[r * hd_k + c] + k[ko + c] * delta;
+                    }
+                    // out on the POST-update state.
+                    let mut o = 0.0f32;
+                    for c in 0..hd_k {
+                        o += s[r * hd_k + c] * q[ko + c];
+                    }
+                    out[t * hd_v + r] = o;
+                }
+                states[t * hd_v * hd_k..(t + 1) * hd_v * hd_k].copy_from_slice(&s);
+            }
+            (out, kvs, states, alpha)
+        })
+        .collect();
     let mut out = vec![0.0f32; seq * n_heads * hd_v];
     let mut acts = DeltaNetActs {
         states: vec![0.0f32; seq * n_heads * hd_v * hd_k],
         kv: vec![0.0f32; seq * n_heads * hd_v],
         alpha: vec![0.0f32; seq * n_heads],
     };
-
-    for t in 0..seq {
-        for h in 0..n_heads {
-            let a = gate[t * n_heads + h].exp();
-            let b = beta[t * n_heads + h];
-            acts.alpha[t * n_heads + h] = a;
-            let ko = (t * n_heads + h) * hd_k;
+    let sz = hd_v * hd_k;
+    for (h, (o, kv, st, al)) in per_head.into_iter().enumerate() {
+        for t in 0..seq {
             let vo = (t * n_heads + h) * hd_v;
-            let so = h * hd_v * hd_k;
-
-            for r in 0..hd_v {
-                // kv on the PRE-update state.
-                let mut kv = 0.0f32;
-                for c in 0..hd_k {
-                    kv += s[so + r * hd_k + c] * k[ko + c];
-                }
-                acts.kv[vo + r] = kv;
-                let delta = (v[vo + r] - a * kv) * b;
-                for c in 0..hd_k {
-                    s[so + r * hd_k + c] = a * s[so + r * hd_k + c] + k[ko + c] * delta;
-                }
-                // out on the POST-update state.
-                let mut o = 0.0f32;
-                for c in 0..hd_k {
-                    o += s[so + r * hd_k + c] * q[ko + c];
-                }
-                out[vo + r] = o;
-            }
-            let dst = ((t * n_heads + h) * hd_v) * hd_k;
-            acts.states[dst..dst + hd_v * hd_k].copy_from_slice(&s[so..so + hd_v * hd_k]);
+            out[vo..vo + hd_v].copy_from_slice(&o[t * hd_v..(t + 1) * hd_v]);
+            acts.kv[vo..vo + hd_v].copy_from_slice(&kv[t * hd_v..(t + 1) * hd_v]);
+            let dst = (t * n_heads + h) * sz;
+            acts.states[dst..dst + sz].copy_from_slice(&st[t * sz..(t + 1) * sz]);
+            acts.alpha[t * n_heads + h] = al[t];
         }
     }
     (out, acts)
@@ -121,66 +140,84 @@ pub fn deltanet_backward(
     hd_k: usize,
     hd_v: usize,
 ) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+    use rayon::prelude::*;
+    // Per head, as the forward: head-local adjoints, then a scatter.
+    type HeadGrads = (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>);
+    let per_head: Vec<HeadGrads> = (0..n_heads)
+        .into_par_iter()
+        .map(|h| {
+            let mut dq = vec![0.0f32; seq * hd_k];
+            let mut dk = vec![0.0f32; seq * hd_k];
+            let mut dv = vec![0.0f32; seq * hd_v];
+            let mut dgate = vec![0.0f32; seq];
+            let mut dbeta = vec![0.0f32; seq];
+            // dS = dL/dS_t, carried backwards.
+            let mut ds = vec![0.0f32; hd_v * hd_k];
+            for t in (0..seq).rev() {
+                let a = acts.alpha[t * n_heads + h];
+                let b = beta[t * n_heads + h];
+                let ko = (t * n_heads + h) * hd_k;
+                let vo = (t * n_heads + h) * hd_v;
+                let st = ((t * n_heads + h) * hd_v) * hd_k; // S_t
+                                                            // S_{t-1}: the previous step's saved state, or zero at t = 0.
+                let sp: Option<usize> = if t > 0 {
+                    Some((((t - 1) * n_heads + h) * hd_v) * hd_k)
+                } else {
+                    None
+                };
+                let (lk, lv) = (t * hd_k, t * hd_v);
+                let mut da = 0.0f32;
+                for r in 0..hd_v {
+                    let g = d_out[vo + r];
+                    // out_t = S_t · q_t
+                    for c in 0..hd_k {
+                        dq[lk + c] += acts.states[st + r * hd_k + c] * g;
+                        ds[r * hd_k + c] += g * q[ko + c];
+                    }
+                    // S_t = α·S_{t-1} + delta ⊗ k
+                    let kv = acts.kv[vo + r];
+                    let delta = (v[vo + r] - a * kv) * b;
+                    let mut dd = 0.0f32; // dL/d delta_r
+                    for c in 0..hd_k {
+                        let dsv = ds[r * hd_k + c];
+                        dd += dsv * k[ko + c];
+                        dk[lk + c] += dsv * delta;
+                        let sprev = sp.map_or(0.0, |p| acts.states[p + r * hd_k + c]);
+                        da += dsv * sprev;
+                        ds[r * hd_k + c] = a * dsv;
+                    }
+                    // delta = (v − α·kv)·β
+                    dv[lv + r] += b * dd;
+                    dbeta[t] += dd * (v[vo + r] - a * kv);
+                    da += dd * (-b * kv);
+                    let dkv = -b * a * dd;
+                    // kv = S_{t-1} · k
+                    for c in 0..hd_k {
+                        let sprev = sp.map_or(0.0, |p| acts.states[p + r * hd_k + c]);
+                        dk[lk + c] += dkv * sprev;
+                        ds[r * hd_k + c] += dkv * k[ko + c];
+                    }
+                }
+                // α = exp(gate)
+                dgate[t] += da * a;
+            }
+            (dq, dk, dv, dgate, dbeta)
+        })
+        .collect();
     let mut dq = vec![0.0f32; seq * n_heads * hd_k];
     let mut dk = vec![0.0f32; seq * n_heads * hd_k];
     let mut dv = vec![0.0f32; seq * n_heads * hd_v];
     let mut dgate = vec![0.0f32; seq * n_heads];
     let mut dbeta = vec![0.0f32; seq * n_heads];
-    // dS[h] = dL/dS_t, carried backwards.
-    let mut ds = vec![0.0f32; n_heads * hd_v * hd_k];
-
-    for t in (0..seq).rev() {
-        for h in 0..n_heads {
-            let a = acts.alpha[t * n_heads + h];
-            let b = beta[t * n_heads + h];
+    for (h, (q_, k_, v_, g_, b_)) in per_head.into_iter().enumerate() {
+        for t in 0..seq {
             let ko = (t * n_heads + h) * hd_k;
             let vo = (t * n_heads + h) * hd_v;
-            let so = h * hd_v * hd_k;
-            let st = ((t * n_heads + h) * hd_v) * hd_k; // S_t
-                                                        // S_{t-1}: the previous step's saved state, or zero at t = 0.
-            let sp: Option<usize> = if t > 0 {
-                Some((((t - 1) * n_heads + h) * hd_v) * hd_k)
-            } else {
-                None
-            };
-
-            let mut da = 0.0f32;
-            for r in 0..hd_v {
-                let g = d_out[vo + r];
-                // out_t = S_t · q_t
-                for c in 0..hd_k {
-                    dq[ko + c] += acts.states[st + r * hd_k + c] * g;
-                    ds[so + r * hd_k + c] += g * q[ko + c];
-                }
-
-                // S_t = α·S_{t-1} + delta ⊗ k
-                let kv = acts.kv[vo + r];
-                let delta = (v[vo + r] - a * kv) * b;
-                let mut dd = 0.0f32; // dL/d delta_r
-                for c in 0..hd_k {
-                    let dsv = ds[so + r * hd_k + c];
-                    dd += dsv * k[ko + c];
-                    dk[ko + c] += dsv * delta;
-                    let sprev = sp.map_or(0.0, |p| acts.states[p + r * hd_k + c]);
-                    da += dsv * sprev;
-                    ds[so + r * hd_k + c] = a * dsv;
-                }
-
-                // delta = (v − α·kv)·β
-                dv[vo + r] += b * dd;
-                dbeta[t * n_heads + h] += dd * (v[vo + r] - a * kv);
-                da += dd * (-b * kv);
-                let dkv = -b * a * dd;
-
-                // kv = S_{t-1} · k
-                for c in 0..hd_k {
-                    let sprev = sp.map_or(0.0, |p| acts.states[p + r * hd_k + c]);
-                    dk[ko + c] += dkv * sprev;
-                    ds[so + r * hd_k + c] += dkv * k[ko + c];
-                }
-            }
-            // α = exp(gate)
-            dgate[t * n_heads + h] += da * a;
+            dq[ko..ko + hd_k].copy_from_slice(&q_[t * hd_k..(t + 1) * hd_k]);
+            dk[ko..ko + hd_k].copy_from_slice(&k_[t * hd_k..(t + 1) * hd_k]);
+            dv[vo..vo + hd_v].copy_from_slice(&v_[t * hd_v..(t + 1) * hd_v]);
+            dgate[t * n_heads + h] = g_[t];
+            dbeta[t * n_heads + h] = b_[t];
         }
     }
     (dq, dk, dv, dgate, dbeta)
@@ -367,6 +404,20 @@ pub struct LinearAttnCore<'a> {
     pub a_log: &'a [f32],
     pub dt_bias: &'a [f32],
     pub norm: &'a [f32],
+    /// Output-gate activation: `sigmoid(z)` (Qwen3.8-Flash-Next,
+    /// `output_gate_type = "sigmoid"`, kernel `gated_norm_sigmoid_f32`) instead
+    /// of qwen3.5's `silu(z)`.
+    pub gate_sigmoid: bool,
+}
+
+/// The output gate `g(z)` and its derivative, by family.
+fn out_gate(z: f32, sigmoid_gate: bool) -> (f32, f32) {
+    if sigmoid_gate {
+        let s = sigmoid(z);
+        (s, s * (1.0 - s))
+    } else {
+        (silu(z), dsilu(z))
+    }
 }
 
 impl<'a> LinearAttnWeights<'a> {
@@ -376,6 +427,7 @@ impl<'a> LinearAttnWeights<'a> {
             a_log: self.a_log,
             dt_bias: self.dt_bias,
             norm: self.norm,
+            gate_sigmoid: false,
         }
     }
 }
@@ -474,7 +526,8 @@ pub fn linear_attn_core_forward(
             let ss: f32 = (0..hv).map(|i| dn_out[o + i] * dn_out[o + i]).sum();
             let inv = 1.0 / (ss / hv as f32 + d.eps).sqrt();
             for i in 0..hv {
-                normed[o + i] = dn_out[o + i] * inv * w.norm[i] * silu(z[o + i]);
+                normed[o + i] =
+                    dn_out[o + i] * inv * w.norm[i] * out_gate(z[o + i], w.gate_sigmoid).0;
             }
         }
     }
@@ -533,10 +586,9 @@ pub fn linear_attn_core_backward(
             let mut gi = vec![0.0f32; hv];
             let mut dot = 0.0f32;
             for i in 0..hv {
-                let sz = silu(a.z[o + i]);
+                let (sz, dsz) = out_gate(a.z[o + i], w.gate_sigmoid);
                 gi[i] = d_normed[o + i] * w.norm[i] * sz;
-                d_z[o + i] =
-                    d_normed[o + i] * w.norm[i] * a.dn_out[o + i] * inv * dsilu(a.z[o + i]);
+                d_z[o + i] = d_normed[o + i] * w.norm[i] * a.dn_out[o + i] * inv * dsz;
                 dot += gi[i] * a.dn_out[o + i];
             }
             for i in 0..hv {

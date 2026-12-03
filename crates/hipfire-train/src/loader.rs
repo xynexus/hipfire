@@ -370,13 +370,15 @@ impl WeightSource for HfqFile {
 
 impl WeightSource for SafetensorsSource {
     fn shape_of(&self, name: &str) -> Option<Vec<usize>> {
-        self.tensor_data(name).map(|(i, _)| i.shape.clone())
+        self.tensor_info(name).map(|i| i.shape.clone())
     }
     fn fetch_f32(&self, name: &str) -> Result<(Vec<usize>, Vec<f32>), String> {
+        // `tensor` (not the borrow-only `tensor_data`): an `.hfa` archive shard
+        // has no mapped payload to lend and must be decoded.
         let (info, bytes) = self
-            .tensor_data(name)
+            .tensor(name)
             .ok_or_else(|| format!("missing tensor {name}"))?;
-        let f32s = bytes_to_f32(&info.dtype, bytes).map_err(|e| format!("tensor {name}: {e}"))?;
+        let f32s = bytes_to_f32(&info.dtype, &bytes).map_err(|e| format!("tensor {name}: {e}"))?;
         Ok((info.shape.clone(), f32s))
     }
 }

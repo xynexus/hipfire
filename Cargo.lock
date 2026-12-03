@@ -2773,6 +2773,7 @@ dependencies = [
  "faer",
  "glob",
  "half",
+ "hipfire-arch-qwen4exp-spec",
  "hipfire-kvquant",
  "hipfire-model",
  "hipfire-primitives",

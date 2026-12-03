@@ -34,6 +34,8 @@ crossterm = "0.29"
 # LDLQ inverse-Cholesky for the W×A precision-matrix sweep example (mirrors the
 # faer backend hipfire-quantize::ldlq uses; example-only).
 faer = "0.22"
+# Registers qwen4_exp so fn_gdn_blockap can open the Flash-Next .hfa source.
+hipfire-arch-qwen4exp-spec = { path = "../hipfire-arch-qwen4exp-spec" }
 
 [[example]]
 name = "train_load_supra50m"

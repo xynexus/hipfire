@@ -93,6 +93,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         a_log: &a_log,
         dt_bias: &dt_bias,
         norm: &norm,
+        gate_sigmoid: false,
     };
     let (normed, acts) = linear_attn_core_forward(&qkv, &a_raw, &b_raw, &z, &core, &d);
 

@@ -51,6 +51,7 @@ impl<'a> LinearAttnBlockWeights<'a> {
             a_log: self.a_log,
             dt_bias: self.dt_bias,
             norm: self.norm,
+            gate_sigmoid: false,
         }
     }
 }

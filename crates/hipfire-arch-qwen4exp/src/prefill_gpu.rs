@@ -863,6 +863,30 @@ fn qsa_project_write(
 /// then grouped by expert on the host, so each expert routed to at least once
 /// runs ONE gather → gate_up GEMM → SwiGLU → down GEMM → scaled scatter.
 #[allow(clippy::too_many_arguments)]
+/// `HIPFIRE_QWEN4EXP_DUMP_GDN_IN=<dir>`: append every DeltaNet layer's mixer
+/// INPUT rows (f32, `[rows, hidden]`) to `<dir>/L<layer>.f32`, one prefill chunk
+/// at a time. Diagnostic capture for block-wise quantization research
+/// (docs/plans/2026-12-03-flashnext-gdn-blockwise-qat.md); drive it with
+/// `kld_eval build_ref` so each chunk is a fresh sequence.
+fn gdn_input_dump_dir() -> Option<&'static std::path::Path> {
+    static D: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    D.get_or_init(|| std::env::var_os("HIPFIRE_QWEN4EXP_DUMP_GDN_IN").map(Into::into))
+        .as_deref()
+}
+
+fn dump_rows(gpu: &mut Gpu, dir: &std::path::Path, layer: usize, t: &GpuTensor) -> HipResult<()> {
+    use std::io::Write;
+    let v = gpu.download_f32(t)?;
+    let bytes: Vec<u8> = v.iter().flat_map(|f| f.to_le_bytes()).collect();
+    let path = dir.join(format!("L{layer:02}.f32"));
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .and_then(|mut f| f.write_all(&bytes))
+        .map_err(|e| HipError::new(0, &format!("dump {}: {e}", path.display())))
+}
+
 /// A verify's (or tiny prompt's) MoE for `n <= MOE_SMALL_ROWS` rows in one
 /// pass: routing for all rows, every row's top-k as slots of the decode slot
 /// GEMVs (one launch per projection), the shared expert as row GEMVs. False,
@@ -1397,6 +1421,9 @@ pub fn prefill_chunk_into(
                             &gs.recurrent.buf,
                             gs.recurrent.numel() * 4,
                         )?;
+                    }
+                    if let Some(dir) = gdn_input_dump_dir() {
+                        dump_rows(gpu, dir, l, &rows(&b.mixed, n, cfg.hidden))?;
                     }
                     gdn_rows(gpu, cfg, gw, b, gs, &b.mixed, &b.block_out, n, snap)?;
                 }
