@@ -73,6 +73,9 @@ pub fn is_diffusion_arch(arch_id: u32) -> bool {
 pub enum ArtifactKind {
     TextGen,
     TextEmbed,
+    /// Page image in, structured document out (Granite-Docling's DocTags).
+    /// Driven through chat completions, but with no image it invents a page.
+    DocumentConvert,
     ImageGen,
     /// A drafter / head sidecar, not loadable on its own.
     Draft,
@@ -89,6 +92,7 @@ pub fn artifact_kind(arch_id: u32) -> ArtifactKind {
     }
     match arch_id {
         hipfire_arch_api::ARCH_ID_EMBEDDINGGEMMA => ArtifactKind::TextEmbed,
+        hipfire_arch_api::ARCH_ID_IDEFICS3 => ArtifactKind::DocumentConvert,
         ARCH_ID_DFLASH_DRAFT | ARCH_ID_MTP_HEAD | hipfire_arch_api::ARCH_ID_DSPARK_DRAFT => {
             ArtifactKind::Draft
         }

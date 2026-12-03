@@ -41,6 +41,7 @@ enum ModelType {
     TextGen,
     TextVl,
     TextEmbed,
+    DocConvert,
     ImageGen,
     Draft,
     Unknown,
@@ -52,6 +53,7 @@ impl ModelType {
             ModelType::TextGen => "Text-gen",
             ModelType::TextVl => "Text-VL",
             ModelType::TextEmbed => "Text-embed",
+            ModelType::DocConvert => "Doc-convert",
             ModelType::ImageGen => "Image-gen",
             ModelType::Draft => "Draft",
             ModelType::Unknown => "?",
@@ -78,6 +80,7 @@ fn model_type(card: &ModelCard) -> ModelType {
     match hipfire_archs::artifact_kind(arch_id) {
         ArtifactKind::ImageGen => ModelType::ImageGen,
         ArtifactKind::TextEmbed => ModelType::TextEmbed,
+        ArtifactKind::DocumentConvert => ModelType::DocConvert,
         ArtifactKind::Draft => ModelType::Draft,
         ArtifactKind::TextGen if card.features.vision.is_full() => ModelType::TextVl,
         ArtifactKind::TextGen => ModelType::TextGen,
