@@ -829,6 +829,16 @@ impl TrunkWeights {
             }
             return out;
         }
+        // `HIPFIRE_CALIB_SET=moe_pool`: ONLY each layer's shared-expert gate,
+        // which reads the routed experts' input on every token -- the layer-
+        // pooled Hessian `HIPFIRE_POOLED_EXPERT_HESSIAN` lends their gate_up.
+        if std::env::var("HIPFIRE_CALIB_SET").as_deref() == Ok("moe_pool") {
+            for (l, lw) in self.layers.iter().enumerate() {
+                let name = format!("{p}.layers.{l}.mlp.shared_expert.gate_proj.weight");
+                push(&mut out, &lw.moe.shared_gate, name);
+            }
+            return out;
+        }
         for (l, lw) in self.layers.iter().enumerate() {
             let lp = format!("{p}.layers.{l}");
             hc(

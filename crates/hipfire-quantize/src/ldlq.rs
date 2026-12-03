@@ -396,7 +396,31 @@ thread_local! {
 /// the panel, factor it on the host in f64, upload, scatter, synchronise, once
 /// per 128 columns. Making this win needs the round-trips removed (panel
 /// factorization on device, or several panels in flight), not a faster SYRK.
+/// Last factorization, keyed by an exact hash of its input: a layer-pooled
+/// Hessian is shared by every routed expert of the layer (512 on Flash-Next), so
+/// without this the same K=2560 factorization ran once per expert.
+type CholCacheEntry = (u64, usize, u64, Option<(Mat<f64>, Option<usize>)>);
+static CHOL_CACHE: std::sync::Mutex<Option<CholCacheEntry>> = std::sync::Mutex::new(None);
+
 fn inv_cholesky_dispatch(h: &[f64], k: usize, damp: f64) -> Option<Mat<f64>> {
+    let key = h.iter().fold(0xcbf2_9ce4_8422_2325u64, |a, v| {
+        (a ^ v.to_bits()).wrapping_mul(0x100_0000_01b3)
+    });
+    if let Some((hk, kk, dk, hit)) = CHOL_CACHE.lock().unwrap().as_ref() {
+        if (*hk, *kk, *dk) == (key, k, damp.to_bits()) {
+            return hit.as_ref().map(|(l, rung)| {
+                record_damp_rung(*rung);
+                l.clone()
+            });
+        }
+    }
+    let l = inv_cholesky_factor(h, k, damp);
+    let cached = l.as_ref().map(|l| (l.clone(), last_damp_rung()));
+    *CHOL_CACHE.lock().unwrap() = Some((key, k, damp.to_bits(), cached));
+    l
+}
+
+fn inv_cholesky_factor(h: &[f64], k: usize, damp: f64) -> Option<Mat<f64>> {
     #[cfg(feature = "gpu")]
     {
         if hipfire_env::GPU_CHOLESKY.flag() {

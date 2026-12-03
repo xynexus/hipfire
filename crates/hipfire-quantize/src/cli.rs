@@ -398,9 +398,11 @@ fn pooled_donor_candidates(name: &str) -> Vec<String> {
     if idx.parse::<u32>().is_err() || !POOLABLE_EXPERT_LEAVES.contains(&leaf) {
         return Vec::new();
     }
+    // Calib names come both ways: zaya's carry no `.weight`, qwen4exp's
+    // `capture_map` names (the quantizer's own spelling) do.
     POOLED_HESSIAN_DONORS
         .iter()
-        .map(|d| format!("{prefix}.{d}"))
+        .flat_map(|d| [format!("{prefix}.{d}"), format!("{prefix}.{d}.weight")])
         .collect()
 }
 
@@ -17392,6 +17394,8 @@ mod tests {
         // resolve, or the fallback silently never fires on real tensors.
         let w = pooled_donor_candidates("model.layers.7.mlp.experts.3.gate_up_proj.weight");
         assert!(w.contains(&"model.layers.7.mlp.gate.down_proj".to_string()));
+        // ...and so must a calib that DOES spell donors with `.weight` (qwen4exp).
+        assert!(w.contains(&"model.layers.7.mlp.shared_expert.gate_proj.weight".to_string()));
         assert!(
             pooled_donor_candidates("model.layers.7.mlp.experts.3.down_proj.weight").is_empty()
         );
