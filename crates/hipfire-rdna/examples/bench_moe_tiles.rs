@@ -5,6 +5,9 @@
 //!
 //!     bench_moe_tiles [rows] [iters]
 //!
+//! `DOWN=<block_stride>` benches the down projection instead: compact Opus G128
+//! experts [2560 x 640] with that block stride (68 = one overlay entry).
+//!
 //! Prints time, TFLOPS, weight GB/s and an FNV hash of Y; run once per kernel
 //! (`HIPFIRE_MOE_TILES_GU_ROWS=16` selects the 16-row kernel) and compare the
 //! hashes for bit-identity.
@@ -23,18 +26,37 @@ fn main() {
         .collect();
     let total = a.first().copied().unwrap_or(20480);
     let iters = a.get(1).copied().unwrap_or(20);
-    let (n_exp, m, k) = (512usize, 1280usize, 2560usize);
+    let down: Option<usize> = std::env::var("DOWN").ok().and_then(|v| v.parse().ok());
+    let (n_exp, m, k) = if down.is_some() {
+        (512usize, 2560usize, 640usize)
+    } else {
+        (512usize, 1280usize, 2560usize)
+    };
     let mut gpu = Gpu::init().unwrap();
     let mut s = 7u32;
 
-    // Weights: random nibbles, sane f32 group scales.
+    // Weights: random nibbles, sane scales (f32 per 256 for Oq4; f16 per 128
+    // plus overlay entries for compact).
     let nib = m * k / 2;
     let mut experts = Vec::new();
     for _ in 0..n_exp {
         let mut blob: Vec<u8> = (0..nib).map(|_| lcg(&mut s) as u8).collect();
-        for _ in 0..m * (k / 256) {
-            let sc = 0.004 + (lcg(&mut s) % 1000) as f32 * 1e-5;
-            blob.extend(sc.to_le_bytes());
+        match down {
+            None => {
+                for _ in 0..m * (k / 256) {
+                    let sc = 0.004 + (lcg(&mut s) % 1000) as f32 * 1e-5;
+                    blob.extend(sc.to_le_bytes());
+                }
+            }
+            Some(bs) => {
+                for _ in 0..m * (k / 128) {
+                    let sc = 0.004 + (lcg(&mut s) % 1000) as f32 * 1e-5;
+                    blob.extend(f16_bits(sc).to_le_bytes());
+                    for _ in 0..(bs - 66) / 2 {
+                        blob.extend([(lcg(&mut s) % 128) as u8, lcg(&mut s) as u8]);
+                    }
+                }
+            }
         }
         experts.push(gpu.upload_raw(&blob, &[blob.len()]).unwrap());
     }
@@ -49,7 +71,11 @@ fn main() {
     for c in cnt.iter_mut().take(short) {
         *c += 1;
     }
-    let step = moe_tile_rows_gu();
+    let step = if down.is_some() {
+        64
+    } else {
+        moe_tile_rows_gu()
+    };
     let mut t: Vec<u64> = Vec::new();
     let mut start = 0usize;
     for (e, &c) in cnt.iter().enumerate() {
@@ -73,7 +99,11 @@ fn main() {
     let y = gpu.zeros(&[total * m], DType::F32).unwrap();
 
     let run = |gpu: &mut Gpu| {
-        gpu.gemm_moe_tiles_f16_wmma(MoeTileWeights::Oq4G256, &tiles, n_tiles, &x16, &y, m, k)
+        let wt = match down {
+            None => MoeTileWeights::Oq4G256,
+            Some(bs) => MoeTileWeights::OqCompactG128 { block_stride: bs },
+        };
+        gpu.gemm_moe_tiles_f16_wmma(wt, &tiles, n_tiles, &x16, &y, m, k)
             .unwrap();
     };
     for _ in 0..3 {
@@ -91,11 +121,30 @@ fn main() {
         (h ^ v.to_bits() as u64).wrapping_mul(0x100_0000_01b3)
     });
     let active = cnt.iter().filter(|&&c| c > 0).count();
-    let wbytes = active as f64 * (nib + m * (k / 256) * 4) as f64;
+    let per_expert = match down {
+        None => nib + m * (k / 256) * 4,
+        Some(bs) => m * (k / 128) * bs,
+    };
+    let wbytes = active as f64 * per_expert as f64;
     println!(
         "rows {total} step {step} tiles {n_tiles} active {active}: {:.3} ms  {:.1} TFLOPS  {:.0} GB/s weights  hash {h:016x}",
         dt * 1e3,
         2.0 * (total * m * k) as f64 / dt / 1e12,
         wbytes / dt / 1e9
     );
+}
+
+/// f32 -> f16 bits (round to nearest even; normal range only, which the
+/// scales above stay in).
+fn f16_bits(v: f32) -> u16 {
+    let b = v.to_bits();
+    let sign = ((b >> 16) & 0x8000) as u16;
+    let exp = ((b >> 23) & 0xff) as i32 - 127 + 15;
+    let man = b & 0x7f_ffff;
+    let mut h = (exp as u32) << 10 | (man >> 13);
+    let rem = man & 0x1fff;
+    if rem > 0x1000 || (rem == 0x1000 && (h & 1) == 1) {
+        h += 1;
+    }
+    sign | h as u16
 }
