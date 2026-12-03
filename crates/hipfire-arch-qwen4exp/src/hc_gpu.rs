@@ -40,7 +40,7 @@ impl HcWeights {
         if w.gpu_dtype != DType::Q8_0 || w.k % 32 != 0 || w.k > 1024 {
             return Ok(self);
         }
-        let (m, k, nb) = (w.m, w.k, w.k / 32);
+        let (m, nb) = (w.m, w.k / 32);
         let raw = gpu.download_raw(&w.buf, m * nb * 34)?;
         let mut q = vec![0u8; nb * m * 32];
         let mut sc = vec![0f32; nb * m];

@@ -197,6 +197,32 @@ struct Pending {
     drafts: Vec<u32>,
     /// The row the next step should consume.
     next: usize,
+    /// Draft confidences (`HIPFIRE_QWEN4EXP_MTP_LOG` only; diagnostic).
+    probs: Vec<f32>,
+}
+
+/// `HIPFIRE_QWEN4EXP_MTP_LOG=<file>`: one JSON line per verify with each
+/// draft's top-1 probability and how many drafts the history accepted.
+fn mtp_log(p: &Pending, accepted: usize) {
+    static F: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> =
+        std::sync::OnceLock::new();
+    let f = F.get_or_init(|| {
+        let path = std::env::var("HIPFIRE_QWEN4EXP_MTP_LOG").ok()?;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .ok()
+            .map(std::sync::Mutex::new)
+    });
+    if let Some(f) = f {
+        use std::io::Write;
+        let _ = writeln!(
+            f.lock().unwrap(),
+            "{{\"p\":{:?},\"acc\":{accepted}}}",
+            p.probs
+        );
+    }
 }
 
 /// Everything MTP speculation holds. Boxed: it is ~3 GB of head on the GPU and
@@ -763,7 +789,7 @@ impl Qwen4ExpBackend {
             logits: gpu
                 .zeros(&[cfg.vocab], hipfire_rdna::DType::F32)
                 .map_err(e)?,
-            pick: gpu.zeros(&[1], hipfire_rdna::DType::F32).map_err(e)?,
+            pick: gpu.zeros(&[2], hipfire_rdna::DType::F32).map_err(e)?,
             hb: BatchScratch::new(gpu, cfg, self.chunk_rows).map_err(e)?,
             vb: BatchScratch::new(gpu, cfg, rows).map_err(e)?,
             ckpt: crate::prefill_gpu::Row0Checkpoint::new(gpu, cfg, &self.state, rows)
@@ -900,11 +926,14 @@ impl Qwen4ExpBackend {
                 if i + 1 < n {
                     p.next = i + 1;
                     m.pending = Some(p);
+                } else {
+                    mtp_log(&p, n - 1);
                 }
                 return Ok(());
             }
             // Rows 0..i matched the history; row i's draft did not.
             m.stats.misses += 1;
+            mtp_log(&p, i - 1);
             m.ckpt
                 .restore(gpu, &mut self.state, pos, i, n)
                 .map_err(ge)?;
@@ -922,6 +951,8 @@ impl Qwen4ExpBackend {
             .min(self.max_seq.saturating_sub(pos + 1))
             .max(1);
         let mut drafts: Vec<u32> = Vec::with_capacity(k);
+        let mut probs: Vec<f32> = Vec::new();
+        let tau = mtp_tau();
         match m.script.as_ref() {
             Some(s) => {
                 for j in 0..k {
@@ -1003,8 +1034,26 @@ impl Qwen4ExpBackend {
                     }
                     gpu.argmax_f32_batched(&m.logits, &m.pick, vocab, 1)
                         .map_err(ge)?;
-                    prev = gpu.download_f32(&m.pick).map_err(ge)?[0].to_bits();
+                    let gate = tau > 0.0 || mtp_log_on();
+                    if gate {
+                        gpu.softmax_top1_prob(&m.logits, &m.pick.sub_offset(1, 1), vocab)
+                            .map_err(ge)?;
+                    }
+                    let pk = gpu.download_f32(&m.pick).map_err(ge)?;
+                    prev = pk[0].to_bits();
+                    // Calibrated: a draft below `tau` is accepted under ~half the
+                    // time, less than the verify row it would cost. Drop it and
+                    // stop the chain (the first draft always stands).
+                    if gate && j > 0 && pk[1] < tau {
+                        break;
+                    }
                     drafts.push(prev);
+                    if gate {
+                        probs.push(pk[1]);
+                    }
+                    if gate && pk[1] < tau {
+                        break;
+                    }
                     if prev == self.eos {
                         break;
                     }
@@ -1018,6 +1067,7 @@ impl Qwen4ExpBackend {
             pos0: pos,
             drafts,
             next: 1,
+            probs,
         });
         self.run_rows(gpu, pos, Rows::Verify)?;
         // The caller wants THIS position's logits: row 0.
@@ -1765,4 +1815,25 @@ impl SessionServingBackend for Qwen4ExpBackend {
             },
         )
     }
+}
+
+fn mtp_log_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("HIPFIRE_QWEN4EXP_MTP_LOG").is_some())
+}
+
+/// The draft chain stops at the first draft whose top-1 probability is below
+/// this, so `mtp_k` becomes a cap: confident spans draft deep, uncertain ones
+/// stop early. The head is calibrated (p >= 0.9 accepted ~95% at every depth,
+/// p < 0.5 under 40%). Flash-Next oq4, 6 prompts, cap 7: 0.85 best (harmonic
+/// mean 40.4 tok/s vs 37.7 for a fixed chain of 2; 0.8 40.2, 0.92 39.7).
+/// `HIPFIRE_QWEN4EXP_MTP_TAU=0` restores the fixed chain.
+fn mtp_tau() -> f32 {
+    static T: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *T.get_or_init(|| {
+        std::env::var("HIPFIRE_QWEN4EXP_MTP_TAU")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.85)
+    })
 }

@@ -64,3 +64,31 @@ extern "C" __global__ void argmax_f32_batched(
     // An all-NaN row never takes a value: report index 0, as before.
     if (threadIdx.x == 0) result[batch_idx] = si[0] == 0x7fffffff ? 0 : si[0];
 }
+
+// Top-1 softmax probability of one logits row: 1 / sum(exp(x - max)).
+// One block of 1024 threads; -inf entries (a two-stage head's non-shortlist)
+// contribute nothing. Speculative drafters read it to stop a chain early.
+extern "C" __global__ void softmax_top1_prob_f32(
+    const float* __restrict__ x, int n, float* __restrict__ out
+) {
+    __shared__ float red[32];
+    const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
+    float m = -INFINITY;
+    for (int i = tid; i < n; i += blockDim.x) m = fmaxf(m, x[i]);
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor(m, o));
+    if (lane == 0) red[w] = m;
+    __syncthreads();
+    m = red[0];
+    for (int i = 1; i < (int)(blockDim.x >> 5); ++i) m = fmaxf(m, red[i]);
+    __syncthreads();
+    float s = 0.0f;
+    for (int i = tid; i < n; i += blockDim.x) s += __expf(x[i] - m);
+    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor(s, o);
+    if (lane == 0) red[w] = s;
+    __syncthreads();
+    if (tid == 0) {
+        float t = 0.0f;
+        for (int i = 0; i < (int)(blockDim.x >> 5); ++i) t += red[i];
+        out[0] = 1.0f / t;
+    }
+}

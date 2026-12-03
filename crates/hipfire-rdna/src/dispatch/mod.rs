@@ -2314,11 +2314,15 @@ impl Gpu {
             }
             return Ok(());
         }
-        let data = vec![value; tensor.numel()];
-        let bytes =
-            unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4) };
-        self.hip.memcpy_htod(&tensor.buf, bytes)?;
-        Ok(())
+        let n = tensor.numel();
+        self.ensure_kernel("add_inplace", kernels::ADD_INPLACE_SRC, "fill_f32_value")?;
+        self.launch_kernargs(
+            "fill_f32_value",
+            [n.div_ceil(256).clamp(1, 1024) as u32, 1, 1],
+            [256, 1, 1],
+            0,
+            &kernargs![ptr tensor.buf.as_ptr(), f32 value, i32 n as i32],
+        )
     }
 
     #[track_caller]

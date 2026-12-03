@@ -60,6 +60,28 @@ impl Gpu {
     /// GPU-side batched argmax: writes one i32 index per row into `result`
     /// (shape `[batch_size]`). Avoids downloading `batch_size × n` floats
     /// to the host — only `batch_size × 4` bytes land on PCIe.
+    /// `out[0]` = the top-1 softmax probability of the `n` logits in `data`.
+    pub fn softmax_top1_prob(
+        &mut self,
+        data: &GpuTensor,
+        out: &GpuTensor,
+        n: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        self.ensure_kernel(
+            "argmax_f32_batched",
+            kernels::ARGMAX_BATCHED_SRC,
+            "softmax_top1_prob_f32",
+        )?;
+        self.launch_kernargs(
+            "softmax_top1_prob_f32",
+            [1, 1, 1],
+            [1024, 1, 1],
+            0,
+            &kernargs![ptr data.buf.as_ptr(), i32 n as i32, ptr out.buf.as_ptr()],
+        )
+    }
+
     pub fn argmax_f32_batched(
         &mut self,
         data: &GpuTensor,
