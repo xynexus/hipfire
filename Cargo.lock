@@ -1927,6 +1927,7 @@ dependencies = [
  "hipfire-arch-specs",
  "hipfire-arch-template",
  "hipfire-arch-template-spec",
+ "hipfire-model",
  "hipfire-runtime",
 ]
 

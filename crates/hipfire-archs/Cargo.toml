@@ -12,6 +12,7 @@ description = "Aggregation crate: depends on every arch crate so their register_
 
 [dependencies]
 hipfire-arch-api = { path = "../hipfire-arch-api" }
+hipfire-model = { path = "../hipfire-model" }
 hipfire-runtime = { path = "../hipfire-runtime" }
 # The template's two halves — its serving ToyModel and its offline Ingest register
 # on the same id and demonstrate the spec/serving merge (a self-test reference).

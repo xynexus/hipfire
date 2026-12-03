@@ -41,6 +41,7 @@ enum ModelType {
     TextGen,
     TextVl,
     TextEmbed,
+    Rerank,
     DocConvert,
     ImageGen,
     Draft,
@@ -53,6 +54,7 @@ impl ModelType {
             ModelType::TextGen => "Text-gen",
             ModelType::TextVl => "Text-VL",
             ModelType::TextEmbed => "Text-embed",
+            ModelType::Rerank => "Rerank",
             ModelType::DocConvert => "Doc-convert",
             ModelType::ImageGen => "Image-gen",
             ModelType::Draft => "Draft",
@@ -72,14 +74,15 @@ impl ModelType {
     }
 }
 
-fn model_type(card: &ModelCard) -> ModelType {
-    let Some(arch_id) = card.arch_id else {
+fn model_type(card: &ModelCard, path: &Path) -> ModelType {
+    use hipfire_archs::ArtifactKind;
+    let Some(kind) = hipfire_archs::artifact_kind_of_file(path) else {
         return ModelType::Unknown;
     };
-    use hipfire_archs::ArtifactKind;
-    match hipfire_archs::artifact_kind(arch_id) {
+    match kind {
         ArtifactKind::ImageGen => ModelType::ImageGen,
         ArtifactKind::TextEmbed => ModelType::TextEmbed,
+        ArtifactKind::Rerank => ModelType::Rerank,
         ArtifactKind::DocumentConvert => ModelType::DocConvert,
         ArtifactKind::Draft => ModelType::Draft,
         ArtifactKind::TextGen if card.features.vision.is_full() => ModelType::TextVl,
@@ -210,7 +213,7 @@ fn row_from_registry_entry(entry: &LlmModelRegistryEntry, store: &'static str) -
     let (ram_min, ram_full) = resident_bytes(Path::new(&entry.path), entry.bytes);
     ListRow {
         model: strip_quant(&entry.model, &entry.quant),
-        ty: model_type(&card),
+        ty: model_type(&card, Path::new(&entry.path)),
         params: optional_cell(entry.size.as_deref()),
         disk: entry.bytes,
         ram_min,

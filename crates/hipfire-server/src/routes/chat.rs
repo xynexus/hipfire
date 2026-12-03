@@ -2895,7 +2895,7 @@ async fn document_model_without_image(
         &state.models_dir,
         state.models_network_dir.as_deref(),
     )?;
-    let kind = hipfire_archs::artifact_kind(hipfire_model::read_hfq_arch_id(&path)?);
+    let kind = hipfire_archs::artifact_kind_of_file(&path)?;
     if kind != hipfire_archs::ArtifactKind::DocumentConvert
         || matches!(extract_request_image_base64(&body.messages), Ok(Some(_)))
     {

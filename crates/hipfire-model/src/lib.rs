@@ -1664,6 +1664,28 @@ pub fn list_local_models_in(models_dir: &Path) -> Vec<PathBuf> {
 /// The arch id from the 32-byte HFQ header alone. Listing needs nothing more,
 /// and the full inventory read it replaced parsed every model's metadata span
 /// and tensor index (104 MB over 50 models on halo): `/v1/models` took 5.5 s.
+/// The front metadata JSON only: no tensor index, no v2 tail, at most
+/// `max_bytes` read. Cheap enough to run over every model in a listing; role
+/// blocks such as `embedding` live here. `None` if it does not end in
+/// `max_bytes` or is not an HFQ container.
+pub fn read_hfq_front_metadata(path: &Path, max_bytes: usize) -> Option<Value> {
+    let mut f = File::open(path).ok()?;
+    let mut header = [0u8; 32];
+    f.read_exact(&mut header).ok()?;
+    if &header[0..4] != b"HFQM" {
+        return None;
+    }
+    let metadata_offset = u64::from_le_bytes(header[16..24].try_into().unwrap());
+    let data_offset = u64::from_le_bytes(header[24..32].try_into().unwrap());
+    let len = data_offset
+        .checked_sub(metadata_offset)?
+        .min(max_bytes as u64) as usize;
+    f.seek(SeekFrom::Start(metadata_offset)).ok()?;
+    let mut span = vec![0u8; len];
+    f.read_exact(&mut span).ok()?;
+    serde_json::from_slice(&span[..find_json_object_end(&span)?]).ok()
+}
+
 pub fn read_hfq_arch_id(path: &Path) -> Option<u32> {
     let mut header = [0u8; 12];
     File::open(path).ok()?.read_exact(&mut header).ok()?;
