@@ -3181,6 +3181,11 @@ pub const CAST_F32_TO_F16_SRC: &str = include_str!("../../../kernels/src/cast_f3
 pub const CONVERT_F32_TO_BF16_SRC: &str =
     include_str!("../../../kernels/src/convert_f32_to_bf16.hip");
 
+/// Compact Opus (qt 36) weight -> dense bf16 with the overlay folded in, plus
+/// the bf16 -> f32 (accumulating) store. See `dispatch/hipblaslt.rs`.
+pub const OQ_COMPACT_DEQUANT_BF16_SRC: &str =
+    include_str!("../../../kernels/src/oq_compact_dequant_bf16.hip");
+
 /// In-place F32 → bf16 → F32 round-trip. Truncates each F32 to bf16's
 /// 7-bit mantissa with round-to-nearest-even. Used by the dots.ocr
 /// vision encoder to match HF's bf16 forward path at residual-stream
@@ -3279,6 +3284,11 @@ pub const GATED_DELTA_NET_SRC: &str = include_str!("../../../kernels/src/gated_d
 /// are pinned by `crate::gdn_chunk::gdn_chunked_f64`.
 pub const GATED_DELTA_NET_CHUNK_SRC: &str =
     include_str!("../../../kernels/src/gated_delta_net_chunk.hip");
+
+/// Chunked gated DeltaNet on RDNA3 WMMA for batched prefill
+/// (`Gpu::gated_delta_net_f32_chunk_wmma`).
+pub const GATED_DELTA_NET_CHUNK_WMMA_SRC: &str =
+    include_str!("../../../kernels/src/gated_delta_net_chunk_wmma.hip");
 
 pub const GATED_DELTA_NET_F64ACC_SRC: &str =
     include_str!("../../../kernels/src/gated_delta_net_f64acc.hip");
@@ -5447,3 +5457,33 @@ mod dispatch_tests {
         }
     }
 }
+
+/// Routed-expert page-in repack on the device (`pager_oq4_combined`,
+/// `pager_compact_split`): byte-for-byte ports of the host transforms the
+/// weight pager used to run per cold load. See the kernel header.
+pub const PAGER_REPACK_SRC: &str = include_str!("../../../kernels/src/pager_repack.hip");
+
+/// QSA (qwen4_exp sparse attention) slot gather from a KVarN cache: K from the
+/// block records / open-block window, V from Q8_0, into the f32 layout
+/// `qsa_gather_kv` produces. See the kernel header.
+pub const QSA_GATHER_KVARN_SRC: &str = include_str!("../../../kernels/src/qsa_gather_kvarn.hip");
+
+/// Routed-expert decode GEMVs for all of a token's experts in one launch
+/// (`Gpu::gemv_oq4_grouped_slots` / `gemv_oq_compact_grouped_slots`).
+pub const GEMV_MOE_SLOTS_SRC: &str = include_str!("../../../kernels/src/gemv_moe_slots.hip");
+
+/// Routed-expert prefill GEMMs over every expert of a layer in one launch
+/// (`Gpu::gemm_moe_tiles_f16_wmma`) and the sorted-row combine.
+pub const GEMM_MOE_TILES_F16_WMMA_SRC: &str =
+    include_str!("../../../kernels/src/gemm_moe_tiles_f16_wmma.hip");
+
+/// QSA block selection for every row of a prefill chunk (`Gpu::qsa_select_rows_mask`).
+pub const QSA_SELECT_ROWS_SRC: &str = include_str!("../../../kernels/src/qsa_select_rows.hip");
+
+/// Split-K single-query attention over gathered slots (`Gpu::attention_slots_splitk`).
+pub const ATTENTION_SLOTS_SPLITK_SRC: &str =
+    include_str!("../../../kernels/src/attention_slots_splitk.hip");
+
+/// QSA causal prefill attention on WMMA (`Gpu::attention_qsa_prefill_wmma`).
+pub const ATTENTION_QSA_PREFILL_WMMA_SRC: &str =
+    include_str!("../../../kernels/src/attention_qsa_prefill_wmma.hip");

@@ -36,6 +36,9 @@ pub struct HcScratch {
     mix: GpuTensor,
     /// `[hc_count]` write gates; empty for the mixer.
     pub inject: GpuTensor,
+    /// Set by [`hc_read`] when `inject` holds the RAW projection and
+    /// [`hc_write`] applies the gate (with this 1/hc) itself.
+    inject_raw_inv: Option<f32>,
 }
 
 impl HcScratch {
@@ -46,6 +49,7 @@ impl HcScratch {
             lowrank: gpu.zeros(&[cfg.gated_residual.lowrank], DType::F32)?,
             mix: gpu.zeros(&[width], DType::F32)?,
             inject: gpu.zeros(&[cfg.gated_residual.count], DType::F32)?,
+            inject_raw_inv: None,
         })
     }
 }
@@ -88,10 +92,21 @@ pub fn hc_read(
     gpu.hc_sigmoid(&s.mix, &s.mix, width as i32)?;
     // MEAN over streams of the per-channel-gated normed streams.
     gpu.hc_input_map_perchannel(&s.mix, &s.normed, mixed_out, cfg.hidden as i32, hc as i32)?;
+    hc_inject(gpu, w, s, inv)
+}
 
+fn hc_inject(gpu: &mut Gpu, w: &HcWeights, s: &mut HcScratch, inv: f32) -> HipResult<()> {
+    s.inject_raw_inv = None;
     if let Some(bi) = w.block_inject.as_ref() {
-        weight_gemv(gpu, bi, &s.normed, &s.inject)?;
-        gpu.hc_inject_gate(&s.inject, &s.inject, hc as i32, inv)?;
+        // F16 [hc, hc*hidden]: a handful of very long rows, which the generic F16
+        // route runs as a 16-row WMMA tile at ~35 us; the wide GEMV is a few us.
+        if bi.gpu_dtype == hipfire_rdna::DType::F16 && bi.m <= 16 && gpu.active_capture.is_none() {
+            gpu.gemv_f16_xf32_wide(&bi.buf, &s.normed, &s.inject, bi.m, bi.k)?;
+        } else {
+            weight_gemv(gpu, bi, &s.normed, &s.inject)?;
+        }
+        // The write applies the gate (`hc_residual_inject_gate`).
+        s.inject_raw_inv = Some(inv);
     }
     Ok(())
 }
@@ -107,6 +122,16 @@ pub fn hc_write(
     streams: &GpuTensor,
     block_out: &GpuTensor,
 ) -> HipResult<()> {
+    if let Some(inv) = s.inject_raw_inv {
+        return gpu.hc_residual_inject_gate(
+            streams,
+            block_out,
+            &s.inject,
+            cfg.hidden,
+            cfg.gated_residual.count,
+            inv,
+        );
+    }
     gpu.hc_residual_inject(
         streams,
         block_out,
@@ -149,6 +174,7 @@ impl HcScratch {
             lowrank,
             mix,
             inject,
+            inject_raw_inv: _,
         } = self;
         for t in [normed, lowrank, mix, inject] {
             let _ = gpu.free_tensor(t);

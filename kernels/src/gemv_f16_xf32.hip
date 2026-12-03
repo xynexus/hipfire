@@ -44,3 +44,42 @@ extern "C" __global__ void gemv_f16_xf32(
         if (tid == 0) y[row] = sum;
     }
 }
+
+// Short-M, long-K variant: one 256-thread workgroup per row. gemv_f16_xf32
+// gives a row 32 lanes, so a [4 x 10240] weight (qwen4_exp's gated-residual
+// block_inject, 96 calls per token) is 320 serial steps per lane, ~30 us.
+__launch_bounds__(256)
+extern "C" __global__ void gemv_f16_xf32_wide(
+    const _Float16* __restrict__ W,   // [M, K] F16
+    const float*    __restrict__ x,   // [K] F32
+    float*          __restrict__ y,   // [M] F32
+    int M, int K
+) {
+    const int row = blockIdx.x;
+    if (row >= M) return;
+    const int tid = threadIdx.x;
+    const _Float16* w_row = W + (size_t)row * K;
+    float sum = 0.0f;
+    if ((K & 7) == 0) {
+        // 8 halves (16 bytes) per lane per step.
+        for (int i = tid * 8; i < K; i += 2048) {
+            const uint4 w8 = *(const uint4*)(w_row + i);
+            const float4 xa = *(const float4*)(x + i);
+            const float4 xb = *(const float4*)(x + i + 4);
+            const _Float16* h = (const _Float16*)&w8;
+            sum += (float)h[0] * xa.x + (float)h[1] * xa.y + (float)h[2] * xa.z + (float)h[3] * xa.w
+                 + (float)h[4] * xb.x + (float)h[5] * xb.y + (float)h[6] * xb.z + (float)h[7] * xb.w;
+        }
+    } else {
+        for (int i = tid; i < K; i += 256) sum += (float)w_row[i] * x[i];
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) sum += __shfl_down(sum, offset);
+    __shared__ float part[8];
+    if ((tid & 31) == 0) part[tid >> 5] = sum;
+    __syncthreads();
+    if (tid == 0) {
+        float t = 0.0f;
+        for (int w = 0; w < 8; ++w) t += part[w];
+        y[row] = t;
+    }
+}

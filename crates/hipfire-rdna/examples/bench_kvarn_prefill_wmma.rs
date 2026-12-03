@@ -126,6 +126,7 @@ fn main() {
             n_full_blocks,
             record_bytes,
             4,
+            None,
         )
         .unwrap()
     };

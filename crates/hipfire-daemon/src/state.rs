@@ -67,6 +67,8 @@ pub(crate) struct DaemonState {
     pub lora_train_session: Option<LoraTrainSession>,
     /// Per-request MoE routing traces (`moe_trace`).
     pub moe_trace: crate::moe_trace::MoeTraces,
+    /// The loaded model still has idle work (`expert_warmup`).
+    pub idle_work: bool,
     /// Resident micro-step-preemptible SSM-drafter training session (see
     /// DrafterTrainSession). Some between quanta of a run; runner drives one
     /// quantum of EPOCHS per TrainDrafter request.
@@ -216,6 +218,7 @@ impl DaemonState {
             dummy_model: None,
             lora_train_session: None,
             moe_trace: Default::default(),
+            idle_work: false,
             drafter_train_session: None,
             calibrate_session: None,
             resource_reservations: ResourceReservationManager::from_env(),

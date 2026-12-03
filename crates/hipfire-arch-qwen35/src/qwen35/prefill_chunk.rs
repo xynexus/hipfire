@@ -2928,6 +2928,7 @@ pub(crate) fn forward_prefill_chunk(
                         n,
                         tape_offset,
                         delta_layer_idx,
+                        norm_fused: false,
                     };
                     if take_prefill_lowered {
                         superop::run_layer_program(gpu, &ctx, &dn_program, &mut bind)
@@ -3168,6 +3169,7 @@ pub(crate) fn forward_prefill_chunk(
                         n,
                         tape_offset,
                         delta_layer_idx,
+                        norm_fused: false,
                     };
                     bind.proj_qkvza(gpu)?;
                     bind.attend_dn_prep(gpu)?;

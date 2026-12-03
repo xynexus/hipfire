@@ -66,6 +66,7 @@ fn main() {
         cask_budget: 0,
         cask_beta: 0,
         physical_cap: None,
+        mtp_mode: "off",
     };
     let loaded = factory
         .load(&mut hfq, &mut gpu, &options)
@@ -124,6 +125,145 @@ fn main() {
         prompt.len()
     );
 
+    // 3b. BATCHED prefill vs the per-token decode step. `prefill` above ran the
+    // layer-major batched forward; here the same prompt goes one token at a time
+    // through the decode step (the pre-batching path), and again in chunks of 3
+    // so a chunk boundary — the n-gram window and every recurrent state crossing
+    // it — is exercised on an 8-token prompt. Not a hash compare: Opus GEMMs
+    // quantise activations where the GEMV does not. One decode step after each
+    // arm then checks the STATE the prefill left, not just its last logits.
+    {
+        let max_abs = |l: &[f32]| l.iter().fold(0.0f32, |a, v| a.max(v.abs()));
+        let argmax = |l: &[f32]| {
+            l.iter()
+                .enumerate()
+                .fold((0usize, f32::NEG_INFINITY), |(bi, bv), (i, &v)| {
+                    if v > bv {
+                        (i, v)
+                    } else {
+                        (bi, bv)
+                    }
+                })
+                .0
+        };
+        let run = |m: &mut Qwen4ExpBackend, gpu: &mut hipfire_rdna::Gpu, mode: &str| {
+            m.reset_session(gpu, "serve_fixture")
+                .unwrap_or_else(|e| fail(format!("reset: {e}")));
+            match mode {
+                "per-token" => {
+                    for (pos, &t) in prompt.iter().enumerate() {
+                        if pos == 0 {
+                            m.prefill(gpu, &prompt[..1])
+                        } else {
+                            m.decode_step(gpu, t, pos)
+                        }
+                        .unwrap_or_else(|e| fail(format!("per-token step {pos}: {e}")));
+                    }
+                }
+                _ => m
+                    .prefill(gpu, &prompt)
+                    .unwrap_or_else(|e| fail(format!("{mode} prefill: {e}"))),
+            }
+            let after_prefill = gpu.download_f32(m.logits()).unwrap();
+            m.decode_step(gpu, prompt[0], prompt.len())
+                .unwrap_or_else(|e| fail(format!("{mode} decode: {e}")));
+            (after_prefill, gpu.download_f32(m.logits()).unwrap())
+        };
+        let (ref_p, ref_d) = run(&mut m, &mut gpu, "per-token");
+        let one = run(&mut m, &mut gpu, "batched");
+        m.set_prefill_chunk(&mut gpu, 3);
+        let chunked = run(&mut m, &mut gpu, "chunked");
+        m.set_prefill_chunk(&mut gpu, 64);
+        let scale = max_abs(&ref_p).max(max_abs(&ref_d)).max(1e-6);
+        for (name, (p, d)) in [("batched", &one), ("chunk=3", &chunked)] {
+            let dp = p
+                .iter()
+                .zip(&ref_p)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0, f32::max);
+            let dd = d
+                .iter()
+                .zip(&ref_d)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0, f32::max);
+            println!(
+                "  {name:8} vs per-token: prefill argmax {} / {}, max|d| {dp:.3e}; \
+                 next-step argmax {} / {}, max|d| {dd:.3e} (scale {scale:.3})",
+                argmax(p),
+                argmax(&ref_p),
+                argmax(d),
+                argmax(&ref_d)
+            );
+            if argmax(p) != argmax(&ref_p) || argmax(d) != argmax(&ref_d) {
+                fail(format!("{name} prefill changed the argmax vs per-token"));
+            }
+            // 2% of the logit scale: int8 activation quantisation is ~0.4% per
+            // GEMM; a wrong row, state or chunk boundary is O(1) — bf16 agrees to
+            // ~1e-7, so the layer-major forward itself contributes nothing.
+            //
+            // qwen4_exp's prefill asks for f16 activations on Oq4 (the shared
+            // default is int4 at small batch, 13-15% here); the gate also runs
+            // this at HIPFIRE_OQ4_PREFILL_ACT_BITS=8, which must hold the bound too.
+            let bound = 0.02;
+            if dp.max(dd) > bound * scale {
+                fail(format!(
+                    "{name} prefill diverges from per-token: max|d| {:.3e} > {}% of {scale:.3}",
+                    dp.max(dd),
+                    bound * 100.0
+                ));
+            }
+        }
+    }
+
+    // 3c. The KLD/PPL scorer the daemon's `kld_eval` drives: the batched scorer
+    // (`kld_forward`) against the blanket per-position `SimpleAr` walk, over the
+    // same chunk with a chunk boundary inside it. Mean NLL must agree; the row
+    // count must cover exactly `[scoring_start, len-1)`.
+    {
+        use hipfire_runtime::kld_eval::ChunkScoredForward;
+        let chunk: Vec<u32> = (0..12u32).map(|i| (i * 37 + 5) % vocab as u32).collect();
+        let start = 2usize;
+        let nll = |w: &hipfire_runtime::kld_eval::ScoredWindow<'_>, out: &mut Vec<f64>| {
+            for i in 0..w.rows() {
+                let r = w.row(i);
+                let mx = r.iter().fold(f32::NEG_INFINITY, |a, &v| a.max(v)) as f64;
+                let lse = mx + r.iter().map(|&v| (v as f64 - mx).exp()).sum::<f64>().ln();
+                out.push(lse - r[w.nexts[i] as usize] as f64);
+            }
+        };
+        let mut walk = Vec::new();
+        ChunkScoredForward::forward_chunk_scored(&mut m, &mut gpu, &chunk, start, &mut |w| {
+            nll(w, &mut walk)
+        })
+        .unwrap_or_else(|e| fail(format!("walk scorer: {e}")));
+        m.set_prefill_chunk(&mut gpu, 4);
+        let mut batched = Vec::new();
+        m.kld_forward()
+            .unwrap_or_else(|| fail("no kld_forward".into()))
+            .forward_chunk_scored(&mut gpu, &chunk, start, &mut |w| nll(w, &mut batched))
+            .unwrap_or_else(|e| fail(format!("batched scorer: {e}")));
+        m.set_prefill_chunk(&mut gpu, 64);
+        let want = chunk.len() - 1 - start;
+        let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
+        println!(
+            "  scorer:  batched {} rows mean NLL {:.5}, walk {} rows {:.5}",
+            batched.len(),
+            mean(&batched),
+            walk.len(),
+            mean(&walk)
+        );
+        if batched.len() != want || walk.len() != want {
+            fail(format!(
+                "scorer row count: batched {} walk {} want {want}",
+                batched.len(),
+                walk.len()
+            ));
+        }
+        if (mean(&batched) - mean(&walk)).abs() > 0.02 * mean(&walk).abs().max(1.0) {
+            fail("batched scorer NLL disagrees with the per-position walk".into());
+        }
+    }
+
     // Decode a few steps, feeding the argmax back in. A forward that is dead
     // (zeroed weights, unwired state) pins the argmax; that is the failure mode
     // this catches, so track whether it ever moves.
@@ -165,6 +305,87 @@ fn main() {
         ));
     }
     println!("  reset:   same prompt reproduces argmax {am1} ({mx1:.4})");
+
+    // 5. Sessions (batching plan P1): each session owns its state, a swap
+    // restores it exactly, and a fork is a deep copy. Bit-exact throughout —
+    // the forward is deterministic, so any difference is state leaking.
+    {
+        use hipfire_runtime::arch::SessionServingBackend;
+        use hipfire_state::SequenceStateForkRequest;
+        let dl = |m: &Qwen4ExpBackend, gpu: &mut hipfire_rdna::Gpu| {
+            gpu.download_f32(m.logits())
+                .unwrap_or_else(|e| fail(format!("download: {e:?}")))
+        };
+        let same = |a: &[f32], b: &[f32], what: &str| {
+            if a != b {
+                fail(format!("sessions: {what} — logits differ"));
+            }
+        };
+        let ok = |r: Result<bool, String>| r.unwrap_or_else(|e| fail(format!("sessions: {e}")));
+        m.reset_session(&mut gpu, "serve_fixture")
+            .unwrap_or_else(|e| fail(format!("reset: {e}")));
+        m.prefill(&mut gpu, &prompt)
+            .unwrap_or_else(|e| fail(format!("prefill: {e}")));
+        let la = dl(&m, &mut gpu);
+        // A second session, with a different prompt.
+        if !ok(m.activate_session(&mut gpu, "s1")) {
+            fail("sessions: a new id must be reported as created".into());
+        }
+        let other: Vec<u32> = prompt.iter().rev().copied().collect();
+        m.prefill(&mut gpu, &other)
+            .unwrap_or_else(|e| fail(format!("prefill s1: {e}")));
+        let lb = dl(&m, &mut gpu);
+        // Swap back: restored exactly, and untouched by s1's prefill.
+        ok(m.activate_session(&mut gpu, hipfire_arch_qwen4exp::serving::DEFAULT_SESSION));
+        same(
+            &la,
+            &dl(&m, &mut gpu),
+            "default session's logits after a swap",
+        );
+        let pos = m.active_logical_position().unwrap_or_else(|e| fail(e));
+        assert_eq!(pos, prompt.len(), "position survives the swap");
+        let t = 7u32;
+        m.decode_step(&mut gpu, t, pos)
+            .unwrap_or_else(|e| fail(format!("decode: {e}")));
+        // Fork the default session, then take the SAME step on both copies.
+        m.save_active_session(&mut gpu)
+            .unwrap_or_else(|e| fail(format!("save: {e}")));
+        m.fork_session_state(
+            &mut gpu,
+            SequenceStateForkRequest {
+                source_session_id: hipfire_arch_qwen4exp::serving::DEFAULT_SESSION,
+                dest_session_id: "f1",
+                requested_prefix_hash: None,
+            },
+        )
+        .unwrap_or_else(|e| fail(format!("fork: {e}")));
+        ok(m.activate_session(&mut gpu, "f1"));
+        let u = 11u32;
+        m.decode_step(&mut gpu, u, pos + 1)
+            .unwrap_or_else(|e| fail(format!("decode f1: {e}")));
+        let lf = dl(&m, &mut gpu);
+        ok(m.activate_session(&mut gpu, hipfire_arch_qwen4exp::serving::DEFAULT_SESSION));
+        m.decode_step(&mut gpu, u, pos + 1)
+            .unwrap_or_else(|e| fail(format!("decode default: {e}")));
+        same(
+            &lf,
+            &dl(&m, &mut gpu),
+            "a fork and its source after the same step",
+        );
+        ok(m.activate_session(&mut gpu, "s1"));
+        same(&lb, &dl(&m, &mut gpu), "s1's logits after the others ran");
+        let n = m.request_session_count();
+        let freed = m
+            .release_sessions(&mut gpu, &["s1".to_string(), "f1".to_string()])
+            .unwrap_or_else(|e| fail(format!("release: {e}")));
+        if n != 3 || freed != 2 || m.request_session_count() != 1 {
+            fail(format!(
+                "sessions: count {n} -> released {freed} -> {} (want 3 -> 2 -> 1)",
+                m.request_session_count()
+            ));
+        }
+        println!("  sessions: swap exact, isolated, fork deep-copies, release frees (3 -> 1)");
+    }
 
     // Whether the experts came from the pager, and if so how hard it worked.
     // Printed HERE, after decoding — read at load time every counter is zero,

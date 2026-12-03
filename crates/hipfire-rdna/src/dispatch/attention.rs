@@ -2125,6 +2125,7 @@ impl Gpu {
                 n_full_blocks,
                 rec_bytes,
                 bits,
+                None,
             );
         }
         // Decode / verify widths: the KV head's whole query group and every row on
@@ -2286,6 +2287,7 @@ impl Gpu {
         n_full_blocks: usize,
         rec_bytes: usize,
         bits: usize,
+        whole_chunk: Option<(&GpuTensor, usize)>,
     ) -> HipResult<()> {
         self.bind_thread()?;
         assert!(n_heads % n_kv_heads == 0);
@@ -2324,14 +2326,25 @@ impl Gpu {
         );
         let (b, nh, nkv) = (batch_size as i32, n_heads as i32, n_kv_heads as i32);
         let (nfb, rb, bt) = (n_full_blocks as i32, rec_bytes as i32, bits as i32);
+        // Whole-chunk mode: workgroups own 64-position-aligned row groups (so
+        // each sits in one 128-token block); see the kernel's chunk_k note.
+        let (ckp, sp, groups) = match whole_chunk {
+            Some((ck, start)) => (
+                ck.buf.as_ptr(),
+                start as i32,
+                (start + batch_size).div_ceil(64) - start / 64,
+            ),
+            None => (std::ptr::null_mut(), 0, batch_size.div_ceil(64)),
+        };
         self.launch_kernargs(
             kernel,
-            [n_heads as u32, batch_size.div_ceil(64) as u32, 1],
+            [n_heads as u32, groups as u32, 1],
             [128, 1, 1],
             lds as u32,
             &kernargs![
                 ptr qp, ptr rp, ptr wp, ptr vp, ptr op, ptr pp,
-                i32 b, i32 nh, i32 nkv, f32 scale, i32 nfb, i32 rb, i32 bt, i32 win_f16
+                i32 b, i32 nh, i32 nkv, f32 scale, i32 nfb, i32 rb, i32 bt, i32 win_f16,
+                ptr ckp, i32 sp
             ],
         )
     }
@@ -4744,6 +4757,208 @@ impl Gpu {
             t.finish(&self.hip);
         }
         result
+    }
+
+    /// [`Self::attention_dflash_wmma_causal_f32`] over HEAD-MAJOR K/V
+    /// (`[n_kv_heads][l][head_dim]`, the layout `qsa_gather_kv*` produces) with
+    /// the queries at key positions `q_off .. q_off + b` (a prefill chunk that
+    /// does not start at 0). Built from the same kernel source by text
+    /// substitution, like the KVarN bit-width variants, so the shared kernel and
+    /// its callers are untouched.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_dflash_wmma_causal_hm(
+        &mut self,
+        q: &GpuTensor,
+        k: &GpuTensor,
+        v: &GpuTensor,
+        out: &GpuTensor,
+        b: usize,
+        l: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        q_off: usize,
+        // QSA block selection: (per-row bitmask `[b][words]`, words, block ratio).
+        // A key in a full block the row did not select is masked; the row's
+        // open tail (past its last full block) is always admitted.
+        sel: Option<(&GpuTensor, usize, usize)>,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        assert!(head_dim % 16 == 0 && head_dim <= 256 && n_heads % n_kv_heads == 0);
+        assert!(
+            q_off + b <= l,
+            "attention_dflash_wmma_causal_hm: queries past the keys"
+        );
+        const NAME: &str = "attention_dflash_wmma_f32_hm";
+        if !self.functions.contains_key(NAME) {
+            let mut src = kernels::ATTENTION_DFLASH_WMMA_SRC.to_string();
+            for (from, to) in [
+                ("void attention_dflash_wmma_f32(", "void attention_dflash_wmma_f32_hm("),
+                (
+                    "    int is_causal\n) {",
+                    "    int is_causal, int q_off,\n    const unsigned int* __restrict__ selmask, int mask_words, int ratio\n) {",
+                ),
+                (
+                    "(k + my_k * kv_stride + kv_head * head_dim)",
+                    "(k + ((long long)kv_head * L + my_k) * head_dim)",
+                ),
+                (
+                    "(v + my_k * kv_stride + kv_head * head_dim)",
+                    "(v + ((long long)kv_head * L + my_k) * head_dim)",
+                ),
+                (
+                    "if (is_causal && kt_start >= q_start + 16) continue;",
+                    "if (is_causal && kt_start >= q_start + q_off + 16) continue;\n\
+        if (selmask) {\n\
+            bool any_ = false;\n\
+            const int qr_ = q_start + (tid & 15);\n\
+            if (qr_ < B) {\n\
+                const int pos_ = qr_ + q_off;\n\
+                const int nb_ = (pos_ + 1) / ratio;\n\
+                for (int kk = 0; kk < 16 && !any_; kk += ratio) {\n\
+                    const int kp_ = kt_start + kk;\n\
+                    if (kp_ > pos_ || kp_ >= L) break;\n\
+                    const int blk_ = kp_ / ratio;\n\
+                    any_ = blk_ >= nb_ || ((selmask[(long long)qr_ * mask_words + (blk_ >> 5)] >> (blk_ & 31)) & 1u);\n\
+                }\n\
+            }\n\
+            if (!__any(any_)) continue;\n\
+        }",
+                ),
+                // A selection mask can leave a row with no admitted key in its
+                // first tiles: keep alpha = 1 / p = 0 until it sees one
+                // (exp(-inf - -inf) is NaN). Causal-only rows never hit this.
+                (
+                    "float alpha = expf(m_old - m_new);",
+                    "float alpha = (m_new == -INFINITY) ? 1.0f : expf(m_old - m_new);",
+                ),
+                (
+                    "float e = expf(s_row[j] - m_new);",
+                    "float e = (m_new == -INFINITY) ? 0.0f : expf(s_row[j] - m_new);",
+                ),
+                (
+                    "if (is_causal && (kt_start + s_col > q_start + s_row)) s_val = -INFINITY;",
+                    "if (is_causal && (kt_start + s_col > q_start + s_row + q_off)) s_val = -INFINITY;\n\
+            if (selmask && q_start + s_row < B) {\n\
+                const int kp_ = kt_start + s_col;\n\
+                const int nb_ = (q_start + s_row + q_off + 1) / ratio;\n\
+                const int blk_ = kp_ / ratio;\n\
+                if (blk_ < nb_ && !((selmask[(long long)(q_start + s_row) * mask_words + (blk_ >> 5)] >> (blk_ & 31)) & 1u)) s_val = -INFINITY;\n\
+            }",
+                ),
+            ] {
+                assert_eq!(src.matches(from).count(), 1, "dflash_wmma hm variant: {from:?}");
+                src = src.replace(from, to);
+            }
+            self.ensure_kernel(NAME, &src, NAME)?;
+        }
+        let lds_f32 = 3 * 16 * head_dim + 16 * 16 + 16 * 3;
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        self.launch_kernargs(
+            NAME,
+            [n_heads as u32, b.div_ceil(16) as u32, 1],
+            [32, 1, 1],
+            (lds_f32 * 4) as u32,
+            &kernargs![
+                ptr q.buf.as_ptr(), ptr k.buf.as_ptr(), ptr v.buf.as_ptr(), ptr out.buf.as_ptr(),
+                i32 b as i32, i32 l as i32, i32 n_heads as i32, i32 n_kv_heads as i32,
+                i32 head_dim as i32, f32 scale, i32 1, i32 q_off as i32,
+                ptr sel.map_or(std::ptr::null_mut(), |(m, _, _)| m.buf.as_ptr()),
+                i32 sel.map_or(0, |(_, w, _)| w) as i32,
+                i32 sel.map_or(1, |(_, _, r)| r) as i32
+            ],
+        )
+    }
+    /// qwen4_exp QSA causal prefill attention (`attention_qsa_prefill_wmma.hip`):
+    /// `b` query rows at positions `q_off..`, over `l` keys of f16 head-major
+    /// K/V, with an optional per-row block-selection bitmask `(mask, words,
+    /// ratio)`. head_dim 256, gfx11.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_qsa_prefill_wmma(
+        &mut self,
+        q: &GpuTensor,
+        k16: &GpuTensor,
+        v16: &GpuTensor,
+        out: &GpuTensor,
+        b: usize,
+        l: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        q_off: usize,
+        sel: Option<(&GpuTensor, usize, usize)>,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        assert!(n_heads % n_kv_heads == 0 && q_off + b <= l);
+        self.ensure_kernel(
+            "attention_qsa_prefill_wmma",
+            kernels::ATTENTION_QSA_PREFILL_WMMA_SRC,
+            "attention_qsa_prefill_wmma",
+        )?;
+        let scale = 1.0f32 / 16.0; // 1 / sqrt(256)
+        self.launch_kernargs(
+            "attention_qsa_prefill_wmma",
+            [n_heads as u32, b.div_ceil(64) as u32, 1],
+            [128, 1, 1],
+            0,
+            &kernargs![
+                ptr q.buf.as_ptr(), ptr k16.buf.as_ptr(), ptr v16.buf.as_ptr(), ptr out.buf.as_ptr(),
+                i32 b as i32, i32 l as i32, i32 n_heads as i32, i32 n_kv_heads as i32, f32 scale,
+                i32 q_off as i32,
+                ptr sel.map_or(std::ptr::null_mut(), |(m, _, _)| m.buf.as_ptr()),
+                i32 sel.map_or(0, |(_, w, _)| w) as i32,
+                i32 sel.map_or(1, |(_, _, r)| r) as i32
+            ],
+        )
+    }
+
+    /// One query per head over `n_slots` gathered slots (slot-major f32,
+    /// head-major over KV heads, head_dim 256), split over up to 32 slices per
+    /// head plus a merge (`attention_slots_splitk.hip`). `part` holds
+    /// `n_heads * 32 * 258` floats. The [`Self::attention_cold_slots`] layout-0
+    /// case without the tier-merge outputs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_slots_splitk(
+        &mut self,
+        q: &GpuTensor,
+        k: &GpuTensor,
+        v: &GpuTensor,
+        out: &GpuTensor,
+        part: &GpuTensor,
+        n_heads: usize,
+        n_kv_heads: usize,
+        n_slots: usize,
+        scale: f32,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        assert!(n_slots > 0 && n_heads % n_kv_heads == 0);
+        let per_split = n_slots.div_ceil(32).max(32);
+        let n_split = n_slots.div_ceil(per_split);
+        self.ensure_kernel(
+            "attention_slots_splitk",
+            kernels::ATTENTION_SLOTS_SPLITK_SRC,
+            "attention_slots_split",
+        )?;
+        self.ensure_kernel(
+            "attention_slots_splitk",
+            kernels::ATTENTION_SLOTS_SPLITK_SRC,
+            "attention_slots_merge",
+        )?;
+        self.launch_kernargs(
+            "attention_slots_split",
+            [n_heads as u32, n_split as u32, 1],
+            [32, 1, 1],
+            0,
+            &kernargs![ptr q.buf.as_ptr(), ptr k.buf.as_ptr(), ptr v.buf.as_ptr(),
+                       ptr part.buf.as_ptr(), i32 n_heads as i32, i32 n_kv_heads as i32,
+                       i32 n_slots as i32, i32 per_split as i32, f32 scale],
+        )?;
+        self.launch_kernargs(
+            "attention_slots_merge",
+            [n_heads as u32, 1, 1],
+            [256, 1, 1],
+            0,
+            &kernargs![ptr part.buf.as_ptr(), ptr out.buf.as_ptr(), i32 n_split as i32],
+        )
     }
 
     /// BF16-compute causal prefill parity primitive. This mirrors the dtype

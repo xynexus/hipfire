@@ -466,6 +466,8 @@ pub struct PrefixIndex {
     entries: Vec<PrefixEntry>,
     batches: u64,
     pub stats: PrefixStats,
+    /// Host memory is tight (heatguard): mint and attach nothing.
+    pub paused: bool,
 }
 
 /// How the prefix cache is doing, for `/health`: lookups that found a
@@ -1055,7 +1057,7 @@ async fn prefill_with_prefix_reuse(
     // With the cache and the row budget both off this is still the path: the
     // preflight is what measures each prompt, and a prompt that fills the
     // context is refused here rather than failing the batch at the daemon.
-    let use_cache = prefix_cache_enabled();
+    let use_cache = prefix_cache_enabled() && !index.paused;
     let budget = prefill_row_budget();
     const MAX_ROUNDS: usize = 3;
     let mut events = Vec::new();
@@ -1240,6 +1242,50 @@ pub struct WorkerGauges {
     pub parked: usize,
     /// Prefix checkpoints held for reuse.
     pub checkpoints: usize,
+}
+
+/// Recount the parked requests and held checkpoints per worker.
+fn publish_gauges(state: &SharedState, parked: &Parked, prefix_index: &PrefixIndex) {
+    if let Ok(mut g) = state.worker_gauges.lock() {
+        for v in g.values_mut() {
+            v.parked = 0;
+            v.checkpoints = 0;
+        }
+        for (b, _, _) in parked {
+            if let Some(p) = b.first() {
+                g.entry(p.worker_key_id.clone()).or_default().parked += b.len();
+            }
+        }
+        for e in &prefix_index.entries {
+            g.entry(e.worker.clone()).or_default().checkpoints += 1;
+        }
+    }
+}
+
+/// Release every prefix checkpoint held, for heatguard's memory TIGHT. They are
+/// a cache: the next prompt re-prefills what it would have attached.
+async fn shed_prefix_cache(
+    state: &SharedState,
+    engine: &mut impl CycleEngine,
+    index: &mut PrefixIndex,
+) {
+    let before = crate::heatguard::Meter::now();
+    let workers: std::collections::BTreeSet<String> =
+        index.entries.iter().map(|e| e.worker.clone()).collect();
+    let mut released = Vec::new();
+    for worker in workers {
+        let ids = index.drain(&worker);
+        if let Err(e) = engine
+            .release_sessions(build_release_request(&worker, &ids))
+            .await
+        {
+            tracing::warn!("heatguard: releasing {worker}'s prefix checkpoints: {e}");
+        }
+        released.extend(ids);
+    }
+    state
+        .heatguard
+        .record("drop_prefix_checkpoints", released, before);
 }
 
 fn gauges(state: &SharedState, worker: &str, f: impl FnOnce(&mut WorkerGauges)) {
@@ -1461,22 +1507,20 @@ async fn batch_runner_loop(state: SharedState) {
             let sched = state.work_scheduler.lock().await;
             sched.peek_next_priority(now_ms())
         };
-        // Resume the top parked batch unless a strictly-higher-priority workload
-        // is queued (waiter < top parked priority). Nothing queued resumes it.
-        if let Ok(mut g) = state.worker_gauges.lock() {
-            for v in g.values_mut() {
-                v.parked = 0;
-                v.checkpoints = 0;
-            }
-            for (b, _, _) in &parked {
-                if let Some(p) = b.first() {
-                    g.entry(p.worker_key_id.clone()).or_default().parked += b.len();
+        // Host memory tight (heatguard): give the prefix checkpoints back, and
+        // keep none until it eases. Between cycles the engine sits in its slot;
+        // a caller holding it means next iteration.
+        prefix_index.paused = state.heatguard.drops_caches();
+        if prefix_index.paused && !prefix_index.entries.is_empty() {
+            if let Ok(mut slot) = state.engine.try_lock() {
+                if let Some(engine) = slot.as_mut() {
+                    shed_prefix_cache(&state, engine, &mut prefix_index).await;
                 }
             }
-            for e in &prefix_index.entries {
-                g.entry(e.worker.clone()).or_default().checkpoints += 1;
-            }
         }
+        publish_gauges(&state, &parked, &prefix_index);
+        // Resume the top parked batch unless a strictly-higher-priority workload
+        // is queued (waiter < top parked priority). Nothing queued resumes it.
         let top_parked = parked
             .last()
             .map(|(_, pri, at)| effective_priority(*pri, now_ms().saturating_sub(*at), aging_ms()));
@@ -1632,6 +1676,12 @@ async fn batch_runner_loop(state: SharedState) {
                 running_priority,
                 lease_id,
             } => {
+                // Busy from the lease on: the engine waiter yielded to below may be
+                // heatguard's releaser, and it must not unload this worker.
+                let leased = batch.first().map(|p| p.worker_key_id.clone());
+                if let Some(w) = &leased {
+                    gauges(&state, w, |g| g.active = g.active.max(batch.len()));
+                }
                 // Let a caller blocked on the engine have it first (it polls every
                 // 20 ms; taking it straight back would starve it again).
                 while state.engine_wanted() {
@@ -1651,11 +1701,17 @@ async fn batch_runner_loop(state: SharedState) {
                             &mut fit_cap,
                         )
                         .await;
+                        // Before the engine goes back: whoever takes it next must
+                        // see a batch parked just now as holding its worker.
+                        publish_gauges(&state, &parked, &prefix_index);
                         if engine.is_some() {
                             *state.engine.lock().await = engine;
                         }
                     }
                     None => {
+                        if let Some(w) = &leased {
+                            gauges(&state, w, |g| g.active = 0);
+                        }
                         for p in &batch {
                             let _ = p.tx.send(BatchEvent::Error(
                                 FailKind::Unavailable,
@@ -3420,6 +3476,35 @@ mod tests {
             );
             Ok(serde_json::json!({}))
         }
+    }
+
+    // heatguard TIGHT: every worker's checkpoints go back to its own session
+    // registry, and the release is recorded for /health.
+    #[tokio::test]
+    async fn tight_memory_sheds_every_prefix_checkpoint() {
+        let state = crate::state::AppState::new(hipfire_config::HipfireConfig::default());
+        let mut index = PrefixIndex::default();
+        for (worker, id) in [("27b", "a"), ("35b", "b"), ("27b", "c")] {
+            index.insert(PrefixEntry {
+                worker: worker.into(),
+                prefix_hash: serde_json::json!({ "value": id }),
+                prefix_len: 10,
+                checkpoint_id: id.into(),
+                hits: 0,
+                batch: 1,
+                mint_at: None,
+            });
+        }
+        let mut engine = FakeEngine::new();
+        shed_prefix_cache(&state, &mut engine, &mut index).await;
+        assert_eq!(engine.released, ["a", "c", "b"]);
+        assert!(index.entries.is_empty());
+        let health = state.heatguard.health_json();
+        assert_eq!(health["last_release"]["action"], "drop_prefix_checkpoints");
+        assert_eq!(
+            health["last_release"]["released"],
+            serde_json::json!(["a", "c", "b"])
+        );
     }
 
     fn pending(id: &str) -> (PendingRequest, mpsc::UnboundedReceiver<BatchEvent>) {

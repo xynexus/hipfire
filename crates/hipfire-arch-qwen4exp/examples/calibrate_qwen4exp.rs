@@ -150,10 +150,15 @@ fn main() {
     };
 
     let t1 = Instant::now();
-    m.prefill(&mut gpu, &toks[..1]).expect("prefill");
-    for i in 1..toks.len() {
-        m.decode_step(&mut gpu, toks[i - 1], i).expect("decode");
-    }
+    // One batched prefill over the whole stream. The dense taps fire in
+    // `weight_gemm` (a whole chunk of rows per launch) and the routed experts are
+    // named at their call site (`capture_routed_input`), so this captures the same
+    // statistics the per-token loop did at a fraction of the weight sweeps.
+    //
+    // The loop this replaced fed `decode_step(toks[i - 1], i)` — the PREVIOUS
+    // token at each position, so `toks[0]` ran twice and every later activation
+    // came from a stream shifted by one.
+    m.prefill(&mut gpu, toks).expect("prefill");
     println!(
         "captured over {n_use} real tokens ({distinct} distinct) in {:.1}s",
         t1.elapsed().as_secs_f32()
@@ -172,13 +177,24 @@ fn main() {
         std::process::exit(2);
     }
 
-    let meta = serde_json::json!({
-        "producer": "calibrate_qwen4exp",
-        "arch_id": 26,
-        "tokens": n_use,
-        "imatrix_only": ["experts."],
-    })
-    .to_string();
+    // The canonical builder, not a hand-rolled JSON: it records each tensor's
+    // `per_tensor_tokens`. A routed expert's count is how many tokens were
+    // ROUTED to it, and the imatrix is divided by that count on write, so
+    // without it routing frequency is lost — and frequency is what decides
+    // which expert stacks earn 8 bits (heretic plan, H0).
+    let meta = hipfire_runtime::calibration::build_calibration_metadata(
+        &collector.tensor_descriptors(),
+        None,
+        &[
+            ("producer", serde_json::json!("calibrate_qwen4exp")),
+            ("arch_id", serde_json::json!(26)),
+            ("tokens", serde_json::json!(n_use)),
+            ("imatrix_only", serde_json::json!(["experts."])),
+        ],
+        &[],
+    )
+    .expect("calibration metadata")
+    .json;
     let t2 = Instant::now();
     // `write_streaming`'s return is NOT the package size — printing it as MB
     // reported "0.0 MB" for a 21 GB package, which reads as a failed write.

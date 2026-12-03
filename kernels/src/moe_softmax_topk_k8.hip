@@ -39,6 +39,11 @@ __global__ void moe_softmax_topk_renorm(
     int k_top                               // clamped to [1, MAX_K]
 ) {
     const int K_TOP = (k_top < 1) ? 1 : ((k_top > MAX_K) ? MAX_K : k_top);
+    // Row-batched: workgroup x handles row x (one launch per token row in
+    // batched prefill); a [1] grid is the single-row call it always was.
+    logits_in += (long long)blockIdx.x * n_exp;
+    topk_idx += (long long)blockIdx.x * k_top;
+    topk_w += (long long)blockIdx.x * k_top;
     __shared__ float smem_v[MAX_NEXP];
     __shared__ int   smem_i[MAX_NEXP];
     __shared__ float reduce_v[BLOCK_SIZE];
@@ -57,34 +62,44 @@ __global__ void moe_softmax_topk_renorm(
     __syncthreads();
 
     // ── 2. Softmax over n_exp ──
-    // 2a. Find max (for numerical stability).
+    // 2a. Find max (for numerical stability). Wave shuffles plus one barrier
+    // instead of a barrier per tree level; max is order-independent.
+    const int lane0 = tid & 31;
     float my_max = -INFINITY;
     for (int i = tid; i < n_exp; i += BLOCK_SIZE) {
         my_max = fmaxf(my_max, smem_v[i]);
     }
     reduce_v[tid] = my_max;
     __syncthreads();
-    for (int s = BLOCK_SIZE >> 1; s > 0; s >>= 1) {
-        if (tid < s) reduce_v[tid] = fmaxf(reduce_v[tid], reduce_v[tid + s]);
-        __syncthreads();
-    }
-    const float max_val = reduce_v[0];
+    float mx = -INFINITY;
+    #pragma unroll
+    for (int w = 0; w < BLOCK_SIZE / 32; ++w) mx = fmaxf(mx, reduce_v[w * 32 + lane0]);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor(mx, off));
+    const float max_val = mx;
 
-    // 2b. Exp and sum.
+    // 2b. Exp and sum. The sum keeps the shared-memory tree's addition order
+    // (strides 128, 64, 32 across waves, then 16..1), so it is bit-identical.
     float my_sum = 0.0f;
     for (int i = tid; i < n_exp; i += BLOCK_SIZE) {
         float e = expf(smem_v[i] - max_val);
         smem_v[i] = e;
         my_sum += e;
     }
+    reduce_i[tid] = __float_as_int(my_sum);
     __syncthreads();
-    reduce_v[tid] = my_sum;
-    __syncthreads();
-    for (int s = BLOCK_SIZE >> 1; s > 0; s >>= 1) {
-        if (tid < s) reduce_v[tid] += reduce_v[tid + s];
-        __syncthreads();
+    float sv[BLOCK_SIZE / 32];
+    #pragma unroll
+    for (int w = 0; w < BLOCK_SIZE / 32; ++w) sv[w] = __int_as_float(reduce_i[w * 32 + lane0]);
+    #pragma unroll
+    for (int st = BLOCK_SIZE / 64; st > 0; st >>= 1) {
+        #pragma unroll
+        for (int w = 0; w < st; ++w) sv[w] += sv[w + st];
     }
-    const float sum_exp = reduce_v[0];
+    float sm = sv[0];
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sm += __shfl_down(sm, off);
+    const float sum_exp = __shfl(sm, 0);
     const float inv_sum = 1.0f / sum_exp;
 
     // 2c. Divide → smem_v now holds softmaxed probs.
@@ -94,45 +109,61 @@ __global__ void moe_softmax_topk_renorm(
     __syncthreads();
 
     // ── 3. Iterative top-K: k_top rounds of argmax + mask ──
+    // One barrier per round (it was one per tree level, ~9 a round). Every
+    // wave reduces the round's per-thread candidates itself, in the SAME
+    // order the shared-memory tree used -- strides 128, 64, 32 across waves,
+    // then 16..1 within one, the lower slot keeping ties -- so the winner,
+    // including tie-breaks, is unchanged. Candidates are double-buffered by
+    // round parity: a round's writes cannot overtake the previous round's
+    // reads, which all precede the barrier the writer has already passed.
+    // The masked slot is only ever read again by the thread that owns it.
+    __shared__ float cand_v[2][BLOCK_SIZE];
+    __shared__ int   cand_i[2][BLOCK_SIZE];
+    const int lane = tid & 31;
     for (int k = 0; k < K_TOP; k++) {
-        // Per-thread partial argmax over this thread's slice of smem_v.
         float best_v = -INFINITY;
         int   best_i = -1;
         for (int i = tid; i < n_exp; i += BLOCK_SIZE) {
             float v = smem_v[i];
             if (v > best_v) { best_v = v; best_i = smem_i[i]; }
         }
-        reduce_v[tid] = best_v;
-        reduce_i[tid] = best_i;
+        const int p = k & 1;
+        cand_v[p][tid] = best_v;
+        cand_i[p][tid] = best_i;
         __syncthreads();
-
-        // Tree reduction — compare (value, index) pairs.
-        for (int s = BLOCK_SIZE >> 1; s > 0; s >>= 1) {
-            if (tid < s) {
-                float va = reduce_v[tid];
-                float vb = reduce_v[tid + s];
-                if (vb > va) {
-                    reduce_v[tid] = vb;
-                    reduce_i[tid] = reduce_i[tid + s];
-                }
+        // Slot `lane` after the cross-wave levels: tree strides 128, 64, 32.
+        float v[8];
+        int   ix[8];
+        #pragma unroll
+        for (int w = 0; w < BLOCK_SIZE / 32; ++w) { v[w] = cand_v[p][w * 32 + lane]; ix[w] = cand_i[p][w * 32 + lane]; }
+        #pragma unroll
+        for (int s = BLOCK_SIZE / 64; s > 0; s >>= 1) {
+            #pragma unroll
+            for (int w = 0; w < s; ++w) {
+                if (v[w + s] > v[w]) { v[w] = v[w + s]; ix[w] = ix[w + s]; }
             }
-            __syncthreads();
         }
-        const int   winner = reduce_i[0];
-        const float winner_w = reduce_v[0];
+        float bv = v[0];
+        int   bi = ix[0];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_down(bv, off);
+            const int   oi = __shfl_down(bi, off);
+            if (lane + off < 32 && ov > bv) { bv = ov; bi = oi; }
+        }
+        const int   winner = __shfl(bi, 0);
+        const float winner_w = __shfl(bv, 0);
         if (tid == 0) {
             picked_idx[k] = winner;
             picked_w[k]   = winner_w;
         }
-        // Mask out the winner so the next round picks a different expert.
-        // Only one thread (the one holding that slot) does the write.
         if (winner >= 0 && winner < n_exp) {
             if ((winner & (BLOCK_SIZE - 1)) == tid) {
                 smem_v[winner] = -INFINITY;
             }
         }
-        __syncthreads();
     }
+    __syncthreads();
 
     // ── 4. Optional renormalize of the picked probs ──
     if (tid == 0) {

@@ -50,22 +50,22 @@ pub struct TrunkWeights {
 /// Per-sequence state: one recurrent state per Gated DeltaNet layer, one KV cache
 /// per sparse-attention layer, one conv ring per PLE layer.
 pub struct TrunkState {
-    gdn: Vec<Option<GdnState>>,
-    qsa: Vec<Option<QsaCache>>,
-    ple: Vec<Option<PleScratch>>,
+    pub(crate) gdn: Vec<Option<GdnState>>,
+    pub(crate) qsa: Vec<Option<QsaCache>>,
+    pub(crate) ple: Vec<Option<PleScratch>>,
 }
 
 pub struct TrunkScratch {
     hc: HcScratch,
     gdn: GdnScratch,
-    qsa: QsaScratch,
+    pub(crate) qsa: QsaScratch,
     moe: MoeScratch,
     mixed: GpuTensor,
     block_out: GpuTensor,
-    wide: GpuTensor,
+    pub(crate) wide: GpuTensor,
     ple_out: GpuTensor,
-    collapsed: GpuTensor,
-    logits: GpuTensor,
+    pub(crate) collapsed: GpuTensor,
+    pub(crate) logits: GpuTensor,
 }
 
 /// Yields one tensor at a time as f32.
@@ -129,8 +129,27 @@ fn load_linear(
                         .map(|(b, d)| (b.into_owned(), d))
                 }
             });
+        // Not Opus: keep the stored form if a GEMV reads it, exactly as the shared
+        // `TransformerLoader::load_weight` does. Without this, every BF16/F16/Q8F16
+        // linear was WIDENED to f32 — memory-irrelevant at 2.7% of the trunk, but
+        // not bandwidth-irrelevant: on the shipped oq4 artifact the Q8F16 lm_head
+        // alone went 0.68 -> 2.54 GB read per token, and the hyper-connection
+        // `mix_up`s (Q8F16), routers and shared `down`s (BF16/Q8F16) added ~1.7 GB.
+        let converted = converted.or_else(|| match qt {
+            16 => Some((bytes.clone(), DType::BF16)),
+            49 | 50 => hipfire_runtime::hfq::decode_bf16_packed(qt, &bytes, m * k)
+                .map(|b| (b, DType::BF16)),
+            _ => hipfire_runtime::quant::dtype_for_quant_type(qt, k)
+                .filter(|d| hipfire_runtime::weights::gemv_dtype_supported(*d, false).is_ok())
+                .map(|d| (bytes.clone(), d)),
+        });
         if let Some((bytes, dtype)) = converted {
-            let buf = gpu.upload_raw(&bytes, &[bytes.len()])?;
+            let mut buf = gpu.upload_raw(&bytes, &[bytes.len()])?;
+            // Same tagging as `TransformerLoader::load_weight`: BF16 carries its
+            // dtype on the buffer, the byte-level formats stay Raw.
+            if dtype == DType::BF16 {
+                buf.dtype = DType::BF16;
+            }
             return Ok(WeightTensor {
                 buf,
                 gpu_dtype: dtype,
@@ -233,6 +252,28 @@ fn stack_experts(
             .filter(|p| p.has_expert_module(key))
             .and_then(|p| p.expert_module_role_desc(key, role));
         if let Some(d) = desc {
+            // Each expert's own dtype: a stack may mix precisions per expert.
+            // Every expert must have registered, with expert 0's shape.
+            let dtypes = {
+                let p = pg
+                    .lock()
+                    .map_err(|_| read_err(mp, "expert pager mutex poisoned".into()))?;
+                (0..n_exp)
+                    .map(|e| {
+                        let key = ExpertModuleKey {
+                            layer: layer as u16,
+                            expert: e as u16,
+                        };
+                        match p.expert_module_role_desc(key, role) {
+                            Some(de) if de.m == d.m && de.k == d.k => Ok(de.dtype),
+                            _ => Err(read_err(
+                                &format!("{mp}.experts.{e}.{which}"),
+                                "missing from the module table, or shaped unlike expert 0".into(),
+                            )),
+                        }
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+            };
             if d.m != rows || d.k != cols {
                 return Err(read_err(
                     &format!("{mp}.experts.*.{which}"),
@@ -247,7 +288,7 @@ fn stack_experts(
                     pager: std::sync::Arc::clone(pg),
                     layer: layer as u16,
                     role,
-                    dtype: d.dtype,
+                    dtypes,
                     rows,
                     cols,
                 },
@@ -607,7 +648,17 @@ impl TrunkWeights {
 }
 
 impl TrunkState {
+    /// f32 KV — the reference the parity examples difference against.
     pub fn new(gpu: &mut Gpu, cfg: &Qwen4ExpConfig, max_seq: usize) -> HipResult<Self> {
+        Self::with_kv(gpu, cfg, max_seq, crate::attn_gpu::QsaKvMode::F32)
+    }
+
+    pub fn with_kv(
+        gpu: &mut Gpu,
+        cfg: &Qwen4ExpConfig,
+        max_seq: usize,
+        kv: crate::attn_gpu::QsaKvMode,
+    ) -> HipResult<Self> {
         let mut gdn = Vec::with_capacity(cfg.layers);
         let mut qsa = Vec::with_capacity(cfg.layers);
         let mut ple = Vec::with_capacity(cfg.layers);
@@ -621,7 +672,7 @@ impl TrunkState {
             qsa.push(if linear {
                 None
             } else {
-                Some(QsaCache::new(gpu, cfg, max_seq)?)
+                Some(QsaCache::with_kv(gpu, cfg, max_seq, kv)?)
             });
             ple.push(match cfg.ngram.as_ref().filter(|n| n.layer_idx == l) {
                 Some(_) => Some(PleScratch::new(gpu, cfg)?),
@@ -947,6 +998,9 @@ pub fn decode_step_into(
     let seeded: Vec<f32> = (0..hc).flat_map(|_| e.iter().copied()).collect();
     let wide = gpu.upload_f32(&seeded, &[hc * hidden])?;
     gpu.memcpy_dtod_auto(&s.wide.buf, &wide.buf, hc * hidden * 4)?;
+    // Pooled, and a GpuTensor has no Drop: an upload that is not freed is gone
+    // for the life of the process, every token.
+    gpu.free_tensor(wide)?;
 
     let visible: Vec<usize> = (0..=pos).collect();
 
@@ -970,9 +1024,12 @@ pub fn decode_step_into(
             let rows = hasher.rows(hist[i], &preds);
             // `heads_per_ngram` rows, whether they come from a resident slice or a
             // ranged read of the shard tensors — the trunk does not know which.
+            // Prefetching first overlaps the uncached rows' device reads.
+            src.prefetch(&rows, hd);
             let emb = src.gather(&rows, hd).map_err(|e| HipError::new(0, &e))?;
             let g_emb = gpu.upload_f32(&emb, &[n.embed_dim])?;
             ple_step(gpu, cfg, pw, ps, &s.wide, &g_emb, &s.ple_out)?;
+            gpu.free_tensor(g_emb)?;
             gpu.add_inplace_f32(&s.wide, &s.ple_out)?;
         }
 
@@ -1015,7 +1072,8 @@ pub fn decode_step_into(
 
     // The mixer's own norm is the LAST normalisation — there is no `model.norm`.
     hc_read(gpu, cfg, &w.mixer, &mut s.hc, &s.wide, &s.collapsed)?;
-    hipfire_runtime::weights::weight_gemv(gpu, &w.lm_head, &s.collapsed, &s.logits)
+    hipfire_runtime::weights::weight_gemv(gpu, &w.lm_head, &s.collapsed, &s.logits)?;
+    crate::moe_gpu::moe_flush_trace(gpu, cfg, &mut s.moe)
 }
 
 /// [`decode_step_into`] followed by a download of the logits.
@@ -1115,6 +1173,59 @@ impl TrunkState {
             p.reset(gpu)?;
         }
         Ok(())
+    }
+
+    /// Make this state a deep copy of `src` (a session fork). Both must have
+    /// been built by `with_kv` for the same config, `max_seq` and KV mode.
+    pub fn copy_from(&mut self, gpu: &mut Gpu, src: &TrunkState) -> HipResult<()> {
+        for (d, s) in self.gdn.iter().zip(&src.gdn) {
+            if let (Some(d), Some(s)) = (d, s) {
+                d.copy_from(gpu, s)?;
+            }
+        }
+        for (d, s) in self.qsa.iter_mut().zip(&src.qsa) {
+            if let (Some(d), Some(s)) = (d, s) {
+                d.copy_from(gpu, s)?;
+            }
+        }
+        for (d, s) in self.ple.iter().zip(&src.ple) {
+            if let (Some(d), Some(s)) = (d, s) {
+                d.copy_from(gpu, s)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `(sparse-attention KV + indexer keys, GDN + PLE recurrent)` device bytes.
+    pub fn resident_bytes(&self) -> (usize, usize) {
+        let kv = self.qsa.iter().flatten().map(|q| q.resident_bytes()).sum();
+        let gdn: usize = self
+            .gdn
+            .iter()
+            .flatten()
+            .map(|g| g.recurrent.buf.size() + g.conv.buf.size())
+            .sum();
+        let ple: usize = self
+            .ple
+            .iter()
+            .flatten()
+            .map(|p| p.conv_state.buf.size())
+            .sum();
+        (kv, gdn + ple)
+    }
+
+    /// A state with no layers: the parked slot while no session is active.
+    /// Forwarding through it is refused (`is_parked`), never indexed.
+    pub fn parked() -> Self {
+        Self {
+            gdn: Vec::new(),
+            qsa: Vec::new(),
+            ple: Vec::new(),
+        }
+    }
+
+    pub fn is_parked(&self) -> bool {
+        self.gdn.is_empty()
     }
 
     pub fn free(self, gpu: &mut Gpu) {

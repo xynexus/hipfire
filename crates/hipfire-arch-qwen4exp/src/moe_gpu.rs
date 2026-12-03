@@ -16,7 +16,7 @@
 
 use crate::config::Qwen4ExpConfig;
 use hipfire_rdna::{DType, Gpu, GpuTensor, HipError, HipResult};
-use hipfire_runtime::weights::{weight_gemv, WeightTensor};
+use hipfire_runtime::weights::{weight_gemv, weight_gemv_shared_x, WeightTensor};
 
 /// The routed experts for ONE projection, in a single allocation.
 ///
@@ -64,7 +64,8 @@ impl ExpertStack {
     pub fn dtype(&self) -> DType {
         match self {
             ExpertStack::Resident { dtype, .. } => *dtype,
-            ExpertStack::Paged(p) => p.dtype,
+            // Expert 0's, for diagnostics; per-expert calls use their own.
+            ExpertStack::Paged(p) => p.dtypes[0],
         }
     }
 
@@ -78,6 +79,81 @@ impl ExpertStack {
             ExpertStack::Resident { buf, .. } => buf.numel(),
             ExpertStack::Paged(_) => 0,
         }
+    }
+
+    /// The pager's lifetime eviction count (0 for resident stacks): a table of
+    /// expert pointers stays valid while this does not change.
+    pub fn evictions(&self) -> HipResult<u64> {
+        let ExpertStack::Paged(p) = self else {
+            return Ok(0);
+        };
+        let pager = p
+            .pager
+            .lock()
+            .map_err(|_| HipError::new(0, "qwen4_exp: expert pager mutex poisoned"))?;
+        Ok(pager.module_stats().module_evictions)
+    }
+
+    /// Start reading the non-resident experts of `experts` from disk without
+    /// waiting (a no-op for resident stacks).
+    pub fn prefetch(&self, experts: &[usize]) -> HipResult<()> {
+        let ExpertStack::Paged(p) = self else {
+            return Ok(());
+        };
+        let pager = p
+            .pager
+            .lock()
+            .map_err(|_| HipError::new(0, "qwen4_exp: expert pager mutex poisoned"))?;
+        let keys: Vec<_> = experts
+            .iter()
+            .map(|&e| hipfire_runtime::weight_pager::ExpertModuleKey {
+                layer: p.layer,
+                expert: e as u16,
+            })
+            .collect();
+        pager.prefetch_expert_modules(&keys);
+        Ok(())
+    }
+
+    /// The experts of `experts` that are not resident right now.
+    pub fn missing(&self, experts: &[usize]) -> HipResult<Vec<usize>> {
+        let ExpertStack::Paged(p) = self else {
+            return Ok(Vec::new());
+        };
+        let pager = p
+            .pager
+            .lock()
+            .map_err(|_| HipError::new(0, "qwen4_exp: expert pager mutex poisoned"))?;
+        Ok(experts
+            .iter()
+            .copied()
+            .filter(|&e| {
+                !pager.is_expert_module_resident(hipfire_runtime::weight_pager::ExpertModuleKey {
+                    layer: p.layer,
+                    expert: e as u16,
+                })
+            })
+            .collect())
+    }
+
+    /// After paging a SET of experts in, whether every one of them is still
+    /// resident: under a tight budget, admitting a later expert can evict an
+    /// earlier one, and a kernel that holds all their pointers at once must not
+    /// run then. Always true for resident stacks.
+    pub fn all_resident(&self, experts: &[usize]) -> HipResult<bool> {
+        let ExpertStack::Paged(p) = self else {
+            return Ok(true);
+        };
+        let pager = p
+            .pager
+            .lock()
+            .map_err(|_| HipError::new(0, "qwen4_exp: expert pager mutex poisoned"))?;
+        Ok(experts.iter().all(|&e| {
+            pager.is_expert_module_resident(hipfire_runtime::weight_pager::ExpertModuleKey {
+                layer: p.layer,
+                expert: e as u16,
+            })
+        }))
     }
 
     /// A `WeightTensor` view of expert `e`, paging it in first if needed.
@@ -130,7 +206,7 @@ impl ExpertStack {
                     ExpertRole::Down => views.down_rel,
                 };
                 let len = views.buf.numel().saturating_sub(rel);
-                (views.buf.sub_offset(rel, len), p.dtype, p.rows, p.cols)
+                (views.buf.sub_offset(rel, len), p.dtypes[e], p.rows, p.cols)
             }
         };
         let mut buf = buf;
@@ -223,12 +299,12 @@ impl ExpertStack {
             let rest = views.buf.numel().saturating_sub(rel);
             let len = if own_len > 0 { own_len.min(rest) } else { rest };
             let mut buf = views.buf.sub_offset(rel, len);
-            if p.dtype == DType::F32 {
+            if p.dtypes[e] == DType::F32 {
                 buf.shape = vec![p.rows, p.cols];
             }
             WeightTensor {
                 buf,
-                gpu_dtype: p.dtype,
+                gpu_dtype: p.dtypes[e],
                 m: p.rows,
                 k: p.cols,
                 row_stride: 0,
@@ -277,7 +353,10 @@ pub struct PagedExperts {
     pub pager: ExpertPager,
     pub layer: u16,
     pub role: hipfire_runtime::weight_pager::ExpertRole,
-    pub dtype: DType,
+    /// Per EXPERT: a mixed-precision artifact may store hot experts at 8 bits and
+    /// the rest at 4 within one stack (heretic plan, H0). Each comes from that
+    /// expert's own module entry.
+    pub dtypes: Vec<DType>,
     pub rows: usize,
     pub cols: usize,
 }
@@ -300,6 +379,9 @@ pub struct MoeWeights {
 
 pub struct MoeScratch {
     logits: GpuTensor,
+    /// `[topk_idx | topk_w]`, the trace record's layout, so staging the
+    /// router telemetry is one copy. The two fields below are views of it.
+    topk_both: GpuTensor,
     topk_idx: GpuTensor,
     topk_w: GpuTensor,
     gu: GpuTensor,
@@ -310,18 +392,50 @@ pub struct MoeScratch {
     sinter: GpuTensor,
     sout: GpuTensor,
     sgate: GpuTensor,
+    // Expert-slot decode (`moe_forward_slots`): every routed expert at once.
+    x_rot: GpuTensor,
+    slot_gu: GpuTensor,
+    slot_inter: GpuTensor,
+    slot_rot: GpuTensor,
+    slot_out: GpuTensor,
+    /// Per trunk layer: device tables of every expert's gate_up/down pointer,
+    /// once the layer is fully resident (see `moe_forward_table`).
+    tables: Vec<ExpertTables>,
+    /// `[layers][2k]` top-k ids then weights, staged on the device by the table
+    /// path so router telemetry needs one download per token, not one per layer.
+    trace_buf: GpuTensor,
+    trace_pending: Vec<usize>,
+    /// One layer's table may be built (paging its cold experts in) per decode
+    /// token, so the one-time warm-up is spread over the first ~layers tokens
+    /// instead of stalling one of them. Re-armed at the end of each token.
+    build_armed: bool,
+}
+
+/// One layer's device expert tables, valid while the pager has not evicted
+/// since they were built.
+#[derive(Default)]
+pub struct ExpertTables {
+    gu: Option<GpuTensor>,
+    dn: Option<GpuTensor>,
+    block_stride: usize,
+    evictions: u64,
+    /// Decode steps until the next build attempt after one failed.
+    retry_in: u32,
 }
 
 impl MoeScratch {
     pub fn new(gpu: &mut Gpu, cfg: &Qwen4ExpConfig) -> HipResult<Self> {
         let m = &cfg.moe;
         let z = |g: &mut Gpu, n: usize| g.zeros(&[n], DType::F32);
+        let k = m.experts_per_tok;
+        let topk_both = z(gpu, 2 * k)?;
         Ok(Self {
             logits: z(gpu, m.num_experts)?,
             // No I32 dtype in this tree: integer buffers ride f32 storage and are
             // read back through `to_bits`, the same convention the QSA slot list uses.
-            topk_idx: z(gpu, m.experts_per_tok)?,
-            topk_w: z(gpu, m.experts_per_tok)?,
+            topk_idx: topk_both.sub_offset(0, k),
+            topk_w: topk_both.sub_offset(k, k),
+            topk_both,
             gu: z(gpu, 2 * m.intermediate)?,
             inter: z(gpu, m.intermediate)?,
             expert_out: z(gpu, cfg.hidden)?,
@@ -330,6 +444,15 @@ impl MoeScratch {
             sinter: z(gpu, m.shared_intermediate)?,
             sout: z(gpu, cfg.hidden)?,
             sgate: z(gpu, 1)?,
+            x_rot: z(gpu, cfg.hidden)?,
+            slot_gu: z(gpu, m.experts_per_tok * 2 * m.intermediate)?,
+            slot_inter: z(gpu, m.experts_per_tok * m.intermediate)?,
+            slot_rot: z(gpu, m.experts_per_tok * m.intermediate)?,
+            slot_out: z(gpu, m.experts_per_tok * cfg.hidden)?,
+            tables: (0..cfg.layers).map(|_| ExpertTables::default()).collect(),
+            trace_buf: z(gpu, cfg.layers * 2 * m.experts_per_tok)?,
+            trace_pending: Vec::new(),
+            build_armed: true,
         })
     }
 }
@@ -356,6 +479,35 @@ pub struct RoutingTrace {
 /// next to a GPU download.
 pub static ROUTING_TRACE: std::sync::Mutex<Option<RoutingTrace>> = std::sync::Mutex::new(None);
 
+/// Feed one routed expert's input rows to an armed calibration collector, by NAME.
+///
+/// The `weight_gemv` tap keys on the weight's device pointer, which cannot name
+/// a PAGED expert: its pointer is a slot in the pager's rotating buffer, so the
+/// expert that lives there changes from call to call. Before this, every routed
+/// expert — 97% of this model — reached calibration with no data, and `oq4.25++`
+/// shipped them RTN. Naming them here at the call site, where the expert id is
+/// known, is what the pointer map could not do.
+///
+/// `leaf` is `gate_up_proj` (input `[n, hidden]`) or `down_proj` (input
+/// `[n, moe_intermediate]`); the name is the quantizer's per-expert split name,
+/// which is the key `imatrix_weights_for` looks up first. A no-op unless a
+/// collector is armed, so serving pays one `Option` check per expert.
+pub(crate) fn capture_routed_input(
+    gpu: &mut Gpu,
+    layer: Option<usize>,
+    expert: usize,
+    leaf: &str,
+    input: &GpuTensor,
+    n: usize,
+    k: usize,
+) {
+    let (Some(l), Some(cap)) = (layer, gpu.active_capture.clone()) else {
+        return;
+    };
+    let name = format!("model.language_model.layers.{l}.mlp.experts.{expert}.{leaf}.weight");
+    cap.capture(gpu, &name, input, n, k);
+}
+
 /// One token through the block. `x` and `out` are `[hidden]`. `layer` is the
 /// trunk layer the routing trace records it under; `None` (the MTP head) is
 /// not recorded.
@@ -369,7 +521,6 @@ pub fn moe_forward(
     layer: Option<usize>,
 ) -> HipResult<()> {
     let m = &cfg.moe;
-    let (hidden, mi) = (cfg.hidden, m.intermediate);
 
     weight_gemv(gpu, &w.router, x, &s.logits)?;
     gpu.moe_softmax_topk_renorm(
@@ -380,6 +531,9 @@ pub fn moe_forward(
         m.norm_topk_prob,
         m.experts_per_tok,
     )?;
+    if moe_forward_table(gpu, cfg, w, s, x, out, layer)? {
+        return moe_shared_tail(gpu, cfg, w, s, x, out, m.experts_per_tok);
+    }
     let idx: Vec<i32> = gpu
         .download_f32(&s.topk_idx)?
         .iter()
@@ -397,11 +551,314 @@ pub fn moe_forward(
         t.ids.extend(idx.iter().map(|&e| e as u16));
         t.logits.extend(gpu.download_f32(&s.logits)?);
     }
+    if !moe_forward_slots(gpu, cfg, w, s, x, out, &idx)? {
+        moe_forward_per_expert(gpu, cfg, w, s, x, out, &idx, layer)?;
+    }
+
+    moe_shared_tail(gpu, cfg, w, s, x, out, idx.len())
+}
+
+/// The always-on shared expert (gated by a scalar sigmoid), added into `out`.
+fn moe_shared_tail(
+    gpu: &mut Gpu,
+    cfg: &Qwen4ExpConfig,
+    w: &MoeWeights,
+    s: &mut MoeScratch,
+    x: &GpuTensor,
+    out: &GpuTensor,
+    n_routed: usize,
+) -> HipResult<()> {
+    let hidden = cfg.hidden;
+    weight_gemv_shared_x(gpu, x, &[(&w.shared_gate, &s.sg), (&w.shared_up, &s.su)])?;
+    gpu.silu_mul_f32(&s.sg, &s.su, &s.sinter)?;
+    weight_gemv(gpu, &w.shared_down, &s.sinter, &s.sout)?;
+    weight_gemv(gpu, &w.shared_expert_gate, x, &s.sgate)?;
+    gpu.moe_shared_gate(&s.sout, &s.sgate, &s.sout, hidden as i32)?;
+    let r = gpu.add_inplace_f32(out, &s.sout);
+    // One "admission" per layer, matching qwen35's cadence, so the shared dump
+    // threshold means the same thing on both paths.
+    hipfire_runtime::weight_pager::page_timing::admission(n_routed);
+    r
+}
+
+/// Decode's routed MoE with NO host round trip: the slot GEMVs read the
+/// router's top-k ids on the GPU and index a per-layer device table of expert
+/// pointers. Valid only while every expert of the layer is resident and the
+/// pager has evicted nothing since the table was built (with the whole expert
+/// table held, never). A layer builds once at most `MISSING_MAX` of its experts
+/// are cold (paging those in, ~0.5 ms each); at most one layer per decode token. Returns false, having launched
+/// nothing, when it does not apply; the caller then downloads the ids as before.
+fn moe_forward_table(
+    gpu: &mut Gpu,
+    cfg: &Qwen4ExpConfig,
+    w: &MoeWeights,
+    s: &mut MoeScratch,
+    x: &GpuTensor,
+    out: &GpuTensor,
+    layer: Option<usize>,
+) -> HipResult<bool> {
+    use hipfire_runtime::dispatch::moe_telemetry as telemetry;
+    let Some(l) = layer else { return Ok(false) };
+    let m = &cfg.moe;
+    let (hidden, mi, ne, k) = (cfg.hidden, m.intermediate, m.num_experts, m.experts_per_tok);
+    if !moe_slots_enabled()
+        || std::env::var("HIPFIRE_QWEN4EXP_MOE_TABLE").as_deref() == Ok("0")
+        || gpu.active_capture.is_some()
+        || ROUTING_TRACE.lock().unwrap().is_some()
+        || k > 16
+        || l >= s.tables.len()
+    {
+        return Ok(false);
+    }
+    let evictions = w.gate_up.evictions()?;
+    let t = &mut s.tables[l];
+    if t.gu.is_some() && t.evictions != evictions {
+        for b in [t.gu.take(), t.dn.take()].into_iter().flatten() {
+            gpu.free_tensor(b)?;
+        }
+    }
+    if t.gu.is_none() {
+        if t.retry_in > 0 {
+            t.retry_in -= 1;
+            return Ok(false);
+        }
+        if !s.build_armed {
+            return Ok(false);
+        }
+        let all: Vec<usize> = (0..ne).collect();
+        // Only a layer that traffic has mostly warmed: paging hundreds of
+        // never-routed experts in would stall decode for experts nobody uses.
+        // Checked before spending this token's build, and re-checked soon.
+        const MISSING_MAX: usize = 128;
+        if w.gate_up.missing(&all)?.len() > MISSING_MAX {
+            t.retry_in = 16;
+            return Ok(false);
+        }
+        s.build_armed = false;
+        let t = &mut s.tables[l];
+        t.retry_in = 64;
+        let mut gu_ptrs = Vec::with_capacity(ne);
+        let mut dn_ptrs = Vec::with_capacity(ne);
+        let mut stride = None;
+        for e in 0..ne {
+            let (gu, dn) = ExpertStack::expert_pair(&w.gate_up, &w.down, gpu, e)?;
+            let blocks = dn.m * (dn.k / 128);
+            let bs = (blocks > 0 && dn.buf.byte_size() % blocks == 0)
+                .then(|| dn.buf.byte_size() / blocks);
+            let ok = gu.gpu_dtype == DType::Oq4G256
+                && gu.awq_scale.is_none()
+                && (gu.m, gu.k) == (2 * mi, hidden)
+                && dn.gpu_dtype == DType::OqCompactG128
+                && dn.awq_scale.is_none()
+                && (dn.m, dn.k) == (hidden, mi)
+                && bs.is_some()
+                && (stride.is_none() || stride == bs);
+            if !ok {
+                t.retry_in = u32::MAX;
+                return Ok(false);
+            }
+            stride = bs;
+            gu_ptrs.push(gu.buf.buf.as_ptr() as u64);
+            dn_ptrs.push(dn.buf.buf.as_ptr() as u64);
+        }
+        // Paging the cold ones in must not have evicted any of the others.
+        if !w.gate_up.missing(&all)?.is_empty() || w.gate_up.evictions()? != evictions {
+            return Ok(false);
+        }
+        let up = |gpu: &mut Gpu, v: &[u64]| -> HipResult<GpuTensor> {
+            let bytes: Vec<u8> = v.iter().flat_map(|p| p.to_le_bytes()).collect();
+            gpu.upload_raw(&bytes, &[bytes.len()])
+        };
+        t.gu = Some(up(gpu, &gu_ptrs)?);
+        t.dn = Some(up(gpu, &dn_ptrs)?);
+        t.block_stride = stride.unwrap();
+        t.evictions = evictions;
+    }
+    let t = &s.tables[l];
+    let (gu_t, dn_t, bs) = (
+        t.gu.as_ref().unwrap(),
+        t.dn.as_ref().unwrap(),
+        t.block_stride,
+    );
+    gpu.ensure_mq_signs()?;
+    gpu.ensure_mq_signs_128()?;
+    gpu.rotate_x_mq(x, &s.x_rot, hidden)?;
+    let gu_out = s.slot_gu.sub_offset(0, k * 2 * mi);
+    let ids = &s.topk_idx;
+    gpu.gemv_oq4_grouped_slots(
+        hipfire_rdna::SlotWeights::Table {
+            table: gu_t,
+            ids,
+            n_slots: k,
+        },
+        &s.x_rot,
+        0,
+        &gu_out,
+        2 * mi,
+        hidden,
+        256,
+    )?;
+    let inter = s.slot_inter.sub_offset(0, k * mi);
+    gpu.zaya_silu_mul_gate_up_f32(&inter, &gu_out, mi, k * mi)?;
+    let rot = s.slot_rot.sub_offset(0, k * mi);
+    gpu.rotate_x_mq_128(&inter, &rot, k * mi)?;
+    let eo = s.slot_out.sub_offset(0, k * hidden);
+    gpu.gemv_oq_compact_grouped_slots(
+        hipfire_rdna::SlotWeights::Table {
+            table: dn_t,
+            ids,
+            n_slots: k,
+        },
+        &rot,
+        mi,
+        &eo,
+        hidden,
+        mi,
+        128,
+        bs,
+    )?;
+    gpu.moe_combine_slots(out, &eo, &s.topk_w, hidden, k)?;
+    if telemetry::moe_router_histogram_active() {
+        // Recorded by `moe_flush_trace` at the end of the token.
+        let off = l * 2 * k * 4;
+        gpu.memcpy_dtod_at_auto(&s.trace_buf.buf, off, &s.topk_both.buf, 0, 2 * k * 4)?;
+        s.trace_pending.push(l);
+    }
+    Ok(true)
+}
+
+/// Record the routing the table path staged on the device this token (one
+/// download for every layer). A no-op when nothing is pending.
+pub fn moe_flush_trace(gpu: &mut Gpu, cfg: &Qwen4ExpConfig, s: &mut MoeScratch) -> HipResult<()> {
+    use hipfire_runtime::dispatch::moe_telemetry as telemetry;
+    s.build_armed = true;
+    if s.trace_pending.is_empty() {
+        return Ok(());
+    }
+    let k = cfg.moe.experts_per_tok;
+    let buf = gpu.download_f32(&s.trace_buf)?;
+    for l in std::mem::take(&mut s.trace_pending) {
+        let row = &buf[l * 2 * k..(l + 1) * 2 * k];
+        let picks: Vec<usize> = row[..k]
+            .iter()
+            .map(|v| telemetry::router_index_i32_to_usize(v.to_bits() as i32))
+            .collect();
+        telemetry::record_moe_router_selection(l, 0, &picks, &row[k..]);
+    }
+    Ok(())
+}
+
+/// `HIPFIRE_QWEN4EXP_MOE_SLOTS=0` forces the one-expert-at-a-time decode loop.
+fn moe_slots_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("HIPFIRE_QWEN4EXP_MOE_SLOTS").ok().as_deref() != Some("0"))
+}
+
+/// Every routed expert of this token in five launches: one gate_up rotation
+/// (the input is shared), gate_up for all slots, SwiGLU, one rotation of all
+/// slots' hidden rows, down for all slots, and the weighted combine. Each
+/// expert's arithmetic is the single-expert kernels' (bit-identical output).
+/// Returns false, having launched nothing, when the experts are not the shapes
+/// it covers (Oq4G256 gate_up + compact G128 down, no AWQ sidecar) or a
+/// calibration capture needs per-expert taps.
+fn moe_forward_slots(
+    gpu: &mut Gpu,
+    cfg: &Qwen4ExpConfig,
+    w: &MoeWeights,
+    s: &mut MoeScratch,
+    x: &GpuTensor,
+    out: &GpuTensor,
+    idx: &[i32],
+) -> HipResult<bool> {
+    let m = &cfg.moe;
+    let (hidden, mi, n) = (cfg.hidden, m.intermediate, idx.len());
+    if !moe_slots_enabled() || gpu.active_capture.is_some() || n == 0 || n > 16 {
+        return Ok(false);
+    }
+    let mut pairs = Vec::with_capacity(n);
+    for &e in idx {
+        pairs.push(ExpertStack::expert_pair(
+            &w.gate_up,
+            &w.down,
+            gpu,
+            e.max(0) as usize,
+        )?);
+    }
+    const G_DOWN: usize = 128;
+    let stride = |t: &WeightTensor| {
+        let blocks = t.m * (t.k / G_DOWN);
+        (blocks > 0 && t.buf.byte_size() % blocks == 0).then(|| t.buf.byte_size() / blocks)
+    };
+    let bs = stride(&pairs[0].1);
+    let fits = bs.is_some()
+        && pairs.iter().all(|(gu, dn)| {
+            gu.gpu_dtype == DType::Oq4G256
+                && gu.awq_scale.is_none()
+                && (gu.m, gu.k) == (2 * mi, hidden)
+                && dn.gpu_dtype == DType::OqCompactG128
+                && dn.awq_scale.is_none()
+                && (dn.m, dn.k) == (hidden, mi)
+                && stride(dn) == bs
+        });
+    if !fits {
+        return Ok(false);
+    }
+    gpu.ensure_mq_signs()?;
+    gpu.ensure_mq_signs_128()?;
+    let gus: Vec<&GpuTensor> = pairs.iter().map(|(gu, _)| &gu.buf).collect();
+    let dns: Vec<&GpuTensor> = pairs.iter().map(|(_, dn)| &dn.buf).collect();
+    gpu.rotate_x_mq(x, &s.x_rot, hidden)?;
+    let gu_out = s.slot_gu.sub_offset(0, n * 2 * mi);
+    gpu.gemv_oq4_grouped_slots(
+        hipfire_rdna::SlotWeights::List(&gus),
+        &s.x_rot,
+        0,
+        &gu_out,
+        2 * mi,
+        hidden,
+        256,
+    )?;
+    let inter = s.slot_inter.sub_offset(0, n * mi);
+    gpu.zaya_silu_mul_gate_up_f32(&inter, &gu_out, mi, n * mi)?;
+    // FWHT-128 signs index within each 128-group and mi % 128 == 0, so one
+    // rotation over all slots equals one per slot.
+    let rot = s.slot_rot.sub_offset(0, n * mi);
+    gpu.rotate_x_mq_128(&inter, &rot, n * mi)?;
+    let eo = s.slot_out.sub_offset(0, n * hidden);
+    gpu.gemv_oq_compact_grouped_slots(
+        hipfire_rdna::SlotWeights::List(&dns),
+        &rot,
+        mi,
+        &eo,
+        hidden,
+        mi,
+        G_DOWN,
+        bs.unwrap(),
+    )?;
+    gpu.moe_combine_slots(out, &eo, &s.topk_w, hidden, n)?;
+    Ok(true)
+}
+
+/// The one-expert-at-a-time decode loop (any dtype, AWQ, calibration taps).
+#[allow(clippy::too_many_arguments)]
+fn moe_forward_per_expert(
+    gpu: &mut Gpu,
+    cfg: &Qwen4ExpConfig,
+    w: &MoeWeights,
+    s: &mut MoeScratch,
+    x: &GpuTensor,
+    out: &GpuTensor,
+    idx: &[i32],
+    layer: Option<usize>,
+) -> HipResult<()> {
+    let m = &cfg.moe;
+    let (hidden, mi) = (cfg.hidden, m.intermediate);
     for (slot, &e) in idx.iter().enumerate() {
         let e = e.max(0) as usize;
         // `weight_gemv` dispatches on the stack's dtype, so a quantised expert
         // runs its own kernel rather than being dequantised into scratch.
         let (gu, dn) = ExpertStack::expert_pair(&w.gate_up, &w.down, gpu, e)?;
+        capture_routed_input(gpu, layer, e, "gate_up_proj", x, 1, hidden);
         hipfire_runtime::weight_pager::page_timing::timed(
             hipfire_runtime::weight_pager::page_timing::Phase::ExpertGemv,
             || weight_gemv(gpu, &gu, x, &s.gu),
@@ -410,6 +867,7 @@ pub fn moe_forward(
         let gate = s.gu.sub_offset(0, mi);
         let up = s.gu.sub_offset(mi, mi);
         gpu.silu_mul_f32(&gate, &up, &s.inter)?;
+        capture_routed_input(gpu, layer, e, "down_proj", &s.inter, 1, mi);
         hipfire_runtime::weight_pager::page_timing::timed(
             hipfire_runtime::weight_pager::page_timing::Phase::ExpertGemv,
             || weight_gemv(gpu, &dn, &s.inter, &s.expert_out),
@@ -425,19 +883,7 @@ pub fn moe_forward(
             slot > 0,
         )?;
     }
-
-    // The shared expert is always on, gated by a scalar sigmoid.
-    weight_gemv(gpu, &w.shared_gate, x, &s.sg)?;
-    weight_gemv(gpu, &w.shared_up, x, &s.su)?;
-    gpu.silu_mul_f32(&s.sg, &s.su, &s.sinter)?;
-    weight_gemv(gpu, &w.shared_down, &s.sinter, &s.sout)?;
-    weight_gemv(gpu, &w.shared_expert_gate, x, &s.sgate)?;
-    gpu.moe_shared_gate(&s.sout, &s.sgate, &s.sout, hidden as i32)?;
-    let r = gpu.add_inplace_f32(out, &s.sout);
-    // One "admission" per layer, matching qwen35's cadence, so the shared dump
-    // threshold means the same thing on both paths.
-    hipfire_runtime::weight_pager::page_timing::admission(idx.len());
-    r
+    Ok(())
 }
 
 // ── GPU teardown ────────────────────────────────────────────────────────────
@@ -477,8 +923,9 @@ impl MoeScratch {
     pub fn free(self, gpu: &mut Gpu) {
         let Self {
             logits,
-            topk_idx,
-            topk_w,
+            topk_both,
+            topk_idx: _,
+            topk_w: _,
             gu,
             inter,
             expert_out,
@@ -487,9 +934,25 @@ impl MoeScratch {
             sinter,
             sout,
             sgate,
+            x_rot,
+            slot_gu,
+            slot_inter,
+            slot_rot,
+            slot_out,
+            tables,
+            trace_buf,
+            trace_pending: _,
+            build_armed: _,
         } = self;
+        let _ = gpu.free_tensor(trace_buf);
+        for t in tables {
+            for b in [t.gu, t.dn].into_iter().flatten() {
+                let _ = gpu.free_tensor(b);
+            }
+        }
         for t in [
-            logits, topk_idx, topk_w, gu, inter, expert_out, sg, su, sinter, sout, sgate,
+            logits, topk_both, gu, inter, expert_out, sg, su, sinter, sout, sgate, x_rot, slot_gu,
+            slot_inter, slot_rot, slot_out,
         ] {
             let _ = gpu.free_tensor(t);
         }

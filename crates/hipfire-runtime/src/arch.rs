@@ -469,10 +469,30 @@ pub trait ServingBackend: Send {
         None
     }
 
+    /// The backend's own multi-session surface, when it owns its session
+    /// pages. The daemon's session ops try this before any per-arch registry,
+    /// so a family gets sessions by implementing the trait, not by adding an
+    /// `arch_id` arm to the daemon.
+    fn session_backend(&mut self) -> Option<&mut dyn SessionServingBackend> {
+        None
+    }
+
+    /// Read-only form of [`Self::session_backend`] (counts, descriptors).
+    fn session_backend_ref(&self) -> Option<&dyn SessionServingBackend> {
+        None
+    }
+
     /// Routed-expert pager counters, for per-request statistics; `None` when
     /// the model's experts are not paged.
     fn expert_pager_stats(&self) -> Option<crate::weight_pager::ModulePagerStats> {
         None
+    }
+
+    /// One short slice of background work, run by the daemon only while it has
+    /// no request to serve (e.g. paging routed experts in ahead of first use).
+    /// Returns whether more remains; the daemon stops calling once it is false.
+    fn idle_work(&mut self, _gpu: &mut Gpu) -> bool {
+        false
     }
 }
 
@@ -537,6 +557,10 @@ pub struct ServingFactoryOptions<'a> {
     pub cask_budget: usize,
     pub cask_beta: usize,
     pub physical_cap: Option<usize>,
+    /// The resolved `mtp_mode` setting (`auto` / `off` / `on`). A family that
+    /// ships an MTP sidecar decides attachment from it: `off` never loads one,
+    /// `on` refuses to load without one, `auto` uses one when present.
+    pub mtp_mode: &'a str,
 }
 
 /// Object-safe architecture construction seam. Implementations live beside

@@ -187,6 +187,8 @@ pub struct AppState {
     pub access: AccessRuntime,
     pub rate_limiter: RateLimiter,
     pub usage_writer: Option<UsageWriter>,
+    /// The host's thermal and memory levels, as heatguard last published them.
+    pub heatguard: crate::heatguard::Heatguard,
 }
 
 impl AppState {
@@ -401,6 +403,7 @@ impl AppState {
             access,
             rate_limiter: RateLimiter::with_base(rate_limiter_base),
             usage_writer,
+            heatguard: Default::default(),
         })
     }
 

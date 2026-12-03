@@ -21,7 +21,7 @@
 
 use crate::config::Qwen4ExpConfig;
 use hipfire_rdna::{DType, Gpu, GpuTensor, HipResult};
-use hipfire_runtime::weights::{weight_gemv, WeightTensor};
+use hipfire_runtime::weights::{weight_gemv, weight_gemv_shared_x, WeightTensor};
 
 /// Per-layer weights, already resident.
 pub struct GdnWeights {
@@ -129,15 +129,20 @@ pub fn gdn_decode_step(
     let d = &cfg.deltanet;
     let hd = d.key_head_dim;
 
-    weight_gemv(gpu, &w.in_proj_qkv, x, &s.qkv)?;
-    weight_gemv(gpu, &w.in_proj_z, x, &s.z)?;
-    weight_gemv(gpu, &w.in_proj_a, x, &s.a)?;
-    weight_gemv(gpu, &w.in_proj_b, x, &s.b)?;
+    weight_gemv_shared_x(
+        gpu,
+        x,
+        &[
+            (&w.in_proj_qkv, &s.qkv),
+            (&w.in_proj_z, &s.z),
+            // a and b land straight in alpha/beta, which the gate kernel
+            // rewrites in place.
+            (&w.in_proj_a, &s.alpha),
+            (&w.in_proj_b, &s.beta),
+        ],
+    )?;
 
     // beta = sigmoid(b); alpha = softplus(a + dt_bias) * -exp(A_log).
-    // The kernel reads `a`/`b` in place through the alpha/beta buffers.
-    gpu.memcpy_dtod_auto(&s.beta.buf, &s.b.buf, d.value_heads * 4)?;
-    gpu.memcpy_dtod_auto(&s.alpha.buf, &s.a.buf, d.value_heads * 4)?;
     gpu.fused_sigmoid_alpha_gate_f32(&s.beta, &s.alpha, &w.dt_bias, &w.a_log, d.value_heads)?;
 
     // Causal depthwise conv + SiLU, splitting the fused projection into Q, K at
@@ -247,6 +252,16 @@ impl GdnWeights {
 }
 
 impl GdnState {
+    /// Make this state a copy of `src` (a session fork).
+    pub fn copy_from(&self, gpu: &mut Gpu, src: &GdnState) -> hipfire_rdna::HipResult<()> {
+        for (d, s) in [(&self.recurrent, &src.recurrent), (&self.conv, &src.conv)] {
+            // Pool buffers can be larger than their tensor, and differ between
+            // two tensors of one shape; both hold the content, so copy the min.
+            gpu.memcpy_dtod_auto(&d.buf, &s.buf, d.buf.size().min(s.buf.size()))?;
+        }
+        Ok(())
+    }
+
     /// Zero the recurrent state and the conv ring. A new sequence must not
     /// inherit the previous one's history — this is the whole state a GDN layer
     /// carries between tokens.

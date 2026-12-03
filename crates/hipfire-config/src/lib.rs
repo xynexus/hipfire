@@ -111,6 +111,9 @@ fn default_sampler_rng() -> String {
 fn default_model_residency_mode() -> String {
     "auto".to_string()
 }
+fn default_heatguard() -> String {
+    "auto".to_string()
+}
 fn default_kv_cache() -> String {
     "auto".to_string()
 }
@@ -173,6 +176,9 @@ fn default_spec_adaptive_block() -> bool {
 }
 fn default_moe_trace() -> bool {
     false
+}
+fn default_expert_warmup() -> bool {
+    true
 }
 fn default_spec_block() -> u32 {
     0
@@ -403,6 +409,9 @@ pub struct HipfireConfig {
     pub scheduler_vram_budget_bytes: u64,
     #[serde(default = "default_scheduler_memory_budget_bytes")]
     pub scheduler_vram_headroom_bytes: u64,
+    /// `auto` follows heatguard's memory and thermal levels; `off` ignores them.
+    #[serde(default = "default_heatguard")]
+    pub heatguard: String,
     #[serde(default = "default_model_residency_mode")]
     pub model_residency_mode: String,
     /// Sampler RNG seeding: `"fixed"` (reproducible) or `"random"` (per stream).
@@ -455,6 +464,8 @@ pub struct HipfireConfig {
     pub spec_block: u32,
     #[serde(default = "default_moe_trace")]
     pub moe_trace: bool,
+    #[serde(default = "default_expert_warmup")]
+    pub expert_warmup: bool,
     #[serde(default = "default_dflash_no_repeat_ngram")]
     pub dflash_no_repeat_ngram: serde_json::Value,
     /// Opt-in drafter-free n-gram speculative decode. Drafts from token
@@ -696,6 +707,7 @@ impl Default for HipfireConfig {
             scheduler_system_memory_headroom_bytes: default_scheduler_memory_budget_bytes(),
             scheduler_vram_budget_bytes: default_scheduler_memory_budget_bytes(),
             scheduler_vram_headroom_bytes: default_scheduler_memory_budget_bytes(),
+            heatguard: default_heatguard(),
             model_residency_mode: default_model_residency_mode(),
             kv_cache: default_kv_cache(),
             kv_adaptive: default_kv_adaptive(),
@@ -714,6 +726,7 @@ impl Default for HipfireConfig {
             spec_adaptive_block: default_spec_adaptive_block(),
             spec_block: default_spec_block(),
             moe_trace: default_moe_trace(),
+            expert_warmup: default_expert_warmup(),
             ngram_spec: default_ngram_spec(),
             ngram_spec_store_root: default_ngram_spec_store_root(),
             ngram_spec_scope: default_ngram_spec_scope(),

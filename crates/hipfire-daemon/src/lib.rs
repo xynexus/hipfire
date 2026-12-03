@@ -1897,11 +1897,28 @@ pub fn main() {
         // live stream mid-generation an unconditional `recv` would park the
         // executor forever waiting on a client that is waiting on us.
         if pending.is_empty() && daemon_state.streams.runnable().is_empty() {
-            // Nothing in hand: block until something arrives, and stop when every
-            // reader has hung up (stdin EOF, or the listener shutting down).
-            match inbound.recv() {
-                Ok(frame) => pending.push(frame),
-                Err(_) => break,
+            // Idle: do one slice of the model's background work (expert warm-up)
+            // per pass while nothing is waiting, then poll instead of blocking.
+            if daemon_state.idle_work {
+                // A short wait, not a poll: a backend backing off (memory
+                // pressure) returns at once, and this keeps that from spinning.
+                if let Ok(frame) = inbound.recv_timeout(std::time::Duration::from_millis(10)) {
+                    pending.push(frame);
+                } else {
+                    let state::DaemonState { model, gpu, .. } = &mut daemon_state;
+                    daemon_state.idle_work = model
+                        .as_mut()
+                        .and_then(|m| m.registered_backend.as_mut())
+                        .is_some_and(|rb| rb.backend.idle_work(gpu));
+                    continue;
+                }
+            } else {
+                // Nothing in hand: block until something arrives, and stop when every
+                // reader has hung up (stdin EOF, or the listener shutting down).
+                match inbound.recv() {
+                    Ok(frame) => pending.push(frame),
+                    Err(_) => break,
+                }
             }
         }
         // Take everything else already queued so the choice is over the whole

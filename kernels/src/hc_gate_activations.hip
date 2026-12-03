@@ -58,9 +58,11 @@ extern "C" __global__ void hc_residual_inject(
     const int d = blockIdx.x * BLOCK + threadIdx.x;
     if (d >= hidden) return;
     const int s = blockIdx.y;
-    const float g = inject[s];
-    const long long i = (long long)s * hidden + d;
-    streams[i] = fmaf(g, block_out[d], streams[i]);
+    // grid.z = row of a batch (inject holds gridDim.y gates per row).
+    const long long r = blockIdx.z;
+    const float g = inject[r * gridDim.y + s];
+    const long long i = (r * gridDim.y + s) * hidden + d;
+    streams[i] = fmaf(g, block_out[r * hidden + d], streams[i]);
 }
 
 // The write-side gate: `2 * sigmoid(x / hc_count)`, one value per stream.
@@ -77,4 +79,22 @@ extern "C" __global__ void hc_inject_gate(
     const int i = blockIdx.x * BLOCK + threadIdx.x;
     if (i >= n) return;
     out[i] = 2.0f / (1.0f + __expf(-x[i] * inv_scale));
+}
+
+// hc_inject_gate fused into hc_residual_inject: `inject` holds the RAW
+// block_inject projection and each thread applies the gate (same expression)
+// to its stream's scalar. Decode only (no batch rows). Grid as hc_residual_inject.
+extern "C" __global__ void hc_residual_inject_gate(
+    float*       __restrict__ streams,    // [hc_mult, hidden], updated in place
+    const float* __restrict__ block_out,  // [hidden]
+    const float* __restrict__ inject,     // [hc_mult], before the gate
+    int hidden,
+    float inv_scale
+) {
+    const int d = blockIdx.x * BLOCK + threadIdx.x;
+    if (d >= hidden) return;
+    const int s = blockIdx.y;
+    const float g = 2.0f / (1.0f + __expf(-inject[s] * inv_scale));
+    const long long i = (long long)s * hidden + d;
+    streams[i] = fmaf(g, block_out[d], streams[i]);
 }

@@ -205,6 +205,11 @@ async fn post_responses_inner(
         .unwrap_or_default();
     let owner = ResponsesOwner::from_principal(principal);
     if body.stream {
+        if let Some(refused) =
+            crate::heatguard::refuse_unloaded_model(&state, body.model.as_deref()).await
+        {
+            return refused;
+        }
         return stream_responses(state, body, owner, scheduler_owner, accounting)
             .await
             .into_response();
@@ -266,10 +271,13 @@ pub(crate) fn fail_body(kind: crate::batch_runner::FailKind, message: &str) -> V
 
 /// The error body for a failed `ensure_model_loaded`: a model that does not
 /// exist is the caller's mistake (404); a load that failed -- the worker would not
-/// start, ran out of memory, died -- is worth retrying (503).
+/// start, ran out of memory, died -- or that heatguard's memory level refused is
+/// worth retrying (503).
 pub(crate) fn load_error_body(message: &str) -> Value {
     if message.starts_with("model not found") {
         json!({"error": {"message": message, "type": "invalid_request_error", "code": "model_not_found"}})
+    } else if message.starts_with("memory pressure") {
+        json!({"error": {"message": message, "type": "service_unavailable", "code": "memory_pressure"}})
     } else {
         json!({"error": {"message": message, "type": "service_unavailable", "code": "model_load_failed"}})
     }
@@ -372,7 +380,17 @@ async fn execute_responses_owned(
         };
     // Split the marked text: a `</think>` the answer quotes is not the end of
     // the reasoning. Then the marks come off.
-    let (reasoning, visible) = split_thinking(&generated.marked, true);
+    // A reply the token cap cut off inside the template's open think block has
+    // no marker at all; `split_thinking` would read it as the answer.
+    let (reasoning, visible) = if super::chat::cut_off_in_think(
+        &generated.marked,
+        generated.opened_think,
+        generated.done.finish_reason.as_deref(),
+    ) {
+        (generated.marked.trim().to_string(), String::new())
+    } else {
+        split_thinking(&generated.marked, true)
+    };
     let unmark = |s: String| hipfire_model::tokenizer::unmark_literal(&s).into_owned();
     let (reasoning, visible) = (unmark(reasoning), unmark(visible));
     let text = if client_preserve {
@@ -1501,7 +1519,10 @@ mod tests {
         assert!(r.is_empty());
         assert_eq!(v, "just an answer");
 
-        // unterminated block (budget/limit cut it): keep it as reasoning, not as answer
+        // No closer and no opener: `split_thinking` alone cannot tell a cut-off
+        // thought from a model that did not think, so it keeps the text as the
+        // answer. The route decides the cut-off case first, from the finish
+        // reason (`chat::cut_off_in_think`).
         let (r, v) = split_thinking("still reasoning when the cap hit", true);
         assert!(r.is_empty(), "no closer and no opener -> not reasoning");
         assert_eq!(v, "still reasoning when the cap hit");

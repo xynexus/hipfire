@@ -235,6 +235,77 @@ else
   fail=1
 fi
 
+step "GPU: BATCHED prefill vs per-token, at int8 activations"
+# serve_fixture differences the batched layer-major prefill (one chunk, and
+# chunks of 3 so a boundary falls inside the prompt) against the per-token decode
+# step, under the strict 2% bound (qwen4exp asks for A16 on Oq4). Repeated at
+# ACT_BITS=8 (the debug override) so a wrong row, state hand-off or
+# chunk boundary cannot hide behind activation-quantisation noise.
+if [ -f "$TMP/fx.oq4.hfq" ]; then
+  a8="$(HIPFIRE_OQ4_PREFILL_ACT_BITS=8 \
+        ./target/release/examples/serve_fixture "$TMP/fx.oq4.hfq" 2>&1 || true)"
+  echo "$a8" | grep -E "vs per-token" | sed 's/^/  /'
+  case "$a8" in
+    *"serve_fixture: OK"*) ;;
+    *) echo "qwen4exp-gate: batched prefill diverges from per-token at A8"
+       echo "$a8" | tail -3 | sed 's/^/    /'; fail=1 ;;
+  esac
+  if [ "$(echo "$a8" | grep -c 'vs per-token')" -lt 2 ]; then
+    echo "qwen4exp-gate: the batched-vs-per-token comparison did not run"
+    fail=1
+  fi
+else
+  echo "qwen4exp-gate: no oq4 artifact for the batched-prefill check"
+  fail=1
+fi
+
+step "GPU: MTP speculation inside decode_step, vs plain decode"
+# A synthetic head is attached to the oq4 fixture and the decode is
+# teacher-forced against a plain run three ways: a scripted all-hit drafter
+# (row 1 of every verify is reused), a scripted all-miss drafter (every step
+# restores the row-0 checkpoint), and the head itself. The hit/miss counters
+# must show each path actually ran — a pass where nothing hit would be vacuous.
+if ! cargo build --quiet --release -p hipfire-arch-qwen4exp \
+     --example mtp_serve_fixture 2>&1 | tail -5; then
+  echo "qwen4exp-gate: mtp_serve_fixture build FAILED"
+  exit 2
+fi
+# The prompt ends just short of a 128-token KVarN block, so speculation crosses
+# the boundary. Run under f32 KV (the logic, strictly) and KVarN-8 (the same
+# block close / re-quantise / rollback code, inside the bound); KVarN-4's own
+# cache is checked byte-level by parity_qsa_kvarn below.
+if [ -f "$TMP/fx.oq4.hfq" ]; then
+  for kv in f32 kvarn8; do
+    mt="$(./target/release/examples/mtp_serve_fixture "$TMP/fx.oq4.hfq" "$kv" 2>&1 || true)"
+    echo "$mt" | grep -E "argmax agree|skipped" | sed "s/^/  [$kv] /"
+    case "$mt" in
+      *"mtp_serve_fixture: OK"*|*skipped*) ;;
+      *) echo "qwen4exp-gate: MTP speculation FAILED under kv=$kv"
+         echo "$mt" | tail -3 | sed 's/^/    /'; fail=1 ;;
+    esac
+  done
+else
+  echo "qwen4exp-gate: no oq4 artifact for the MTP check"
+  fail=1
+fi
+
+step "GPU: KVarN sparse-attention cache, write + gather"
+# Writes 300 and 4100 positions at the shipped geometry and gathers them back:
+# open block exact, closed blocks cosine >= 0.98 with an off-by-one negative
+# control, V within its Q8 bound, scattered gathers equal to the sweep.
+if ! cargo build --quiet --release -p hipfire-arch-qwen4exp --example parity_qsa_kvarn 2>&1 | tail -5; then
+  echo "qwen4exp-gate: parity_qsa_kvarn build FAILED"
+  exit 2
+fi
+for n in 300 4100; do
+  kq="$(./target/release/examples/parity_qsa_kvarn "$n" 2>&1 || true)"
+  echo "$kq" | grep -E "positions|skipped" | sed 's/^/  /'
+  case "$kq" in
+    *"parity_qsa_kvarn: OK"*|*skipped*) ;;
+    *) echo "qwen4exp-gate: KVarN QSA cache FAILED at n=$n"; fail=1 ;;
+  esac
+done
+
 step "GPU: PAGED routed experts vs resident, on the same artifact"
 # Routed experts are 97.3% of this trunk, so paging them is what decides whether
 # the shipped model loads at all. Both arms read the SAME file: the only
@@ -270,6 +341,27 @@ if [ -f "$TMP/fx.oq4.hfq" ]; then
   fi
 else
   echo "qwen4exp-gate: no oq4 artifact to page"
+  fail=1
+fi
+
+step "GPU: device-side expert repack vs host, byte for byte"
+# The pager builds each paged module's device form with kernels
+# (`kernels/src/pager_repack.hip`) instead of on the host. The paged arm above
+# only proves the logits agree; this requires every repacked byte to match the
+# host transform, and fails if no module took the device path at all.
+if ! cargo build --quiet --release -p hipfire-runtime --example pager_repack_parity 2>&1 | tail -5; then
+  echo "qwen4exp-gate: pager_repack_parity build FAILED"
+  exit 2
+fi
+if [ -f "$TMP/fx.oq4.hfq" ]; then
+  rp="$(./target/release/examples/pager_repack_parity "$TMP/fx.oq4.hfq" 64 2>&1 || true)"
+  echo "$rp" | grep -E "bytes compared|skipped" | sed 's/^/  /'
+  case "$rp" in
+    *"pager_repack_parity: OK"*|*skipped*) ;;
+    *) echo "qwen4exp-gate: device repack differs from host"; fail=1 ;;
+  esac
+else
+  echo "qwen4exp-gate: no oq4 artifact for the repack parity check"
   fail=1
 fi
 

@@ -179,6 +179,18 @@ secret = false
 restart_impact = "none"
 
 [[field]]
+key = "expert_warmup"
+type = "bool"
+requirement = "optional"
+default = "true"
+scopes = ["global", "model", "runtime"]
+mutability = "load_time"
+owner = "hipfire-config"
+description = "Page a paged-expert model's routed experts in while the daemon is idle after load, 64 modules at a time between requests, so the first requests do not pay for it. Only fills the expert cache's free space; it never evicts. qwen4_exp only. On Qwen3.8-Flash-Next-180B--oq4 the whole table (58.6 GiB) is resident after load and a cold 4.5K-token prefill spends ~22 s paging experts without it. A request that arrives mid-warm waits for at most one 64-module step."
+secret = false
+restart_impact = "none"
+
+[[field]]
 key = "flash_mode"
 type = "enum(auto|always|never)"
 requirement = "optional"
@@ -199,6 +211,18 @@ scopes = ["global", "model", "runtime"]
 mutability = "load_time"
 owner = "hipfire-config"
 description = "GPU slab loading policy for model weights."
+secret = false
+restart_impact = "none"
+
+[[field]]
+key = "heatguard"
+type = "enum(auto|off)"
+requirement = "optional"
+default = "auto"
+scopes = ["global", "runtime"]
+mutability = "static"
+owner = "hipfire-config"
+description = "Cooperate with heatguard, the host's thermal and memory guard (/run/heatguard). `auto` follows it whenever it publishes: as host memory runs short the server drops prefix checkpoints, then unloads idle model workers and answers new model loads with 503 + Retry-After, instead of being killed; while the host runs hot it defers low-priority, training and image work. A missing or stale heatguard means no pressure. `off` ignores it. See docs/HEATGUARD.md."
 secret = false
 restart_impact = "none"
 

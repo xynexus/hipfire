@@ -5814,6 +5814,29 @@ impl Gpu {
         let mi = m as i32;
         let ki = k as i32;
         let gi = group as i32;
+        // Split K over waves when the row is long (32+ groups): the one-wave form
+        // is latency-bound from DRAM (~70 GB/s at 320 x 10240).
+        static SK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let sk = *SK.get_or_init(|| std::env::var("HIPFIRE_OQ4_GEMV_SK").as_deref() != Ok("0"));
+        let ng = k / group;
+        // 4 waves per row measured best at 320 x 10240 (24.0 -> 13.5 us from
+        // DRAM); short rows (640 x 2560) are fastest on the one-wave kernel.
+        if sk && ng >= 32 {
+            let split: usize = 4;
+            self.ensure_kernel(
+                "gemv_oq4_grouped",
+                kernels::GEMV_OQ4_GROUPED_SRC,
+                "gemv_oq4_grouped_sk",
+            )?;
+            let rows_per_wg = 8 / split;
+            return self.launch_kernargs(
+                "gemv_oq4_grouped_sk",
+                [m.div_ceil(rows_per_wg) as u32, 1, 1],
+                [256, 1, 1],
+                0,
+                &kernargs![ptr wp, ptr wsp, ptr xp, ptr yp, i32 mi, i32 ki, i32 gi, i32 split as i32],
+            );
+        }
         self.launch_kernargs(
             "gemv_oq4_grouped",
             [m as u32, 1, 1],
@@ -5875,6 +5898,144 @@ impl Gpu {
             [32, 1, 1],
             0,
             &kernargs![ptr wp, ptr xp, ptr yp, i32 mi, i32 ki, i32 gi, i32 bs],
+        )
+    }
+
+    /// Expert-slot GEMV launch: `weights[s]` is slot s's expert, `y` is
+    /// `[weights.len()][m]`, slot s reads `x + s * x_stride`. One launch for
+    /// all of a token's routed experts (`kernels/src/gemv_moe_slots.hip`).
+    #[allow(clippy::too_many_arguments)]
+    fn gemv_slots_launch(
+        &mut self,
+        func: &str,
+        weights: SlotWeights<'_>,
+        x: &GpuTensor,
+        x_stride: usize,
+        y: &GpuTensor,
+        m: usize,
+        tail: &[hip_bridge::KernArg],
+    ) -> HipResult<()> {
+        let n_slots = weights.len();
+        assert!((1..=16).contains(&n_slots), "{func}: 1..=16 expert slots");
+        self.bind_thread()?;
+        self.ensure_kernel("gemv_moe_slots", kernels::GEMV_MOE_SLOTS_SRC, func)?;
+        let (list, table, ids) = match weights {
+            SlotWeights::List(w) => (w, std::ptr::null_mut(), std::ptr::null_mut()),
+            SlotWeights::Table { table, ids, .. } => {
+                (&[][..], table.buf.as_ptr(), ids.buf.as_ptr())
+            }
+        };
+        let mut args: Vec<hip_bridge::KernArg> = (0..16)
+            .map(|s| {
+                hip_bridge::KernArg::Ptr(
+                    list.get(s)
+                        .map_or(std::ptr::null(), |w| w.buf.as_ptr() as *const c_void),
+                )
+            })
+            .collect();
+        args.extend(kernargs![ptr table, ptr ids]);
+        args.extend(kernargs![ptr x.buf.as_ptr(), i32 x_stride as i32, ptr y.buf.as_ptr()]);
+        args.extend_from_slice(tail);
+        self.launch_kernargs(
+            func,
+            // 8 waves per workgroup; the G128 down kernel does 4 rows per wave.
+            [
+                m.div_ceil(if func == "gemv_oq_compact_g128s4_slots" {
+                    32
+                } else {
+                    8
+                }) as u32,
+                weights.len() as u32,
+                1,
+            ],
+            [256, 1, 1],
+            0,
+            &args,
+        )
+    }
+
+    /// [`Self::gemv_oq4_grouped`] for every expert slot in one launch (`x` is
+    /// already rotated; weight scales follow each expert's nibbles).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_oq4_grouped_slots(
+        &mut self,
+        weights: SlotWeights<'_>,
+        x: &GpuTensor,
+        x_stride: usize,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        group: usize,
+    ) -> HipResult<()> {
+        let tail = kernargs![i32 m as i32, i32 k as i32, i32 group as i32];
+        self.gemv_slots_launch("gemv_oq4_grouped_slots", weights, x, x_stride, y, m, &tail)
+    }
+
+    /// [`Self::gemv_oq_compact_grouped`] (v1 body) for every expert slot in one
+    /// launch. All slots share `block_stride`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_oq_compact_grouped_slots(
+        &mut self,
+        weights: SlotWeights<'_>,
+        x: &GpuTensor,
+        x_stride: usize,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        group: usize,
+        block_stride: usize,
+    ) -> HipResult<()> {
+        // G128 with a 4-byte side record (one overlay entry): vector loads.
+        if group == 128
+            && block_stride == 64 + 4
+            && std::env::var("HIPFIRE_SLOTS_G128S4").as_deref() != Ok("0")
+        {
+            let tail = kernargs![i32 m as i32, i32 k as i32];
+            return self.gemv_slots_launch(
+                "gemv_oq_compact_g128s4_slots",
+                weights,
+                x,
+                x_stride,
+                y,
+                m,
+                &tail,
+            );
+        }
+        let tail = kernargs![i32 m as i32, i32 k as i32, i32 group as i32, i32 block_stride as i32];
+        self.gemv_slots_launch(
+            "gemv_oq_compact_grouped_slots",
+            weights,
+            x,
+            x_stride,
+            y,
+            m,
+            &tail,
+        )
+    }
+
+    /// `out = sum_s weights[s] * src[s]` over `n_slots` rows of `n` (slot order,
+    /// as repeated `moe_accum_scaled`).
+    pub fn moe_combine_slots(
+        &mut self,
+        out: &GpuTensor,
+        src: &GpuTensor,
+        weights: &GpuTensor,
+        n: usize,
+        n_slots: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        self.ensure_kernel(
+            "gemv_moe_slots",
+            kernels::GEMV_MOE_SLOTS_SRC,
+            "moe_combine_slots",
+        )?;
+        self.launch_kernargs(
+            "moe_combine_slots",
+            [n.div_ceil(256) as u32, 1, 1],
+            [256, 1, 1],
+            0,
+            &kernargs![ptr out.buf.as_ptr(), ptr src.buf.as_ptr(), ptr weights.buf.as_ptr(),
+                       i32 n as i32, i32 n_slots as i32],
         )
     }
 
@@ -6268,6 +6429,31 @@ impl Gpu {
         // v2 is G256-ONLY — it hard-requires `group == 256` for its 128-bit load
         // shape, so a G128 weight must take v1 even when K % 512 == 0.
         if group == 256 && k % 512 == 0 {
+            // Waves per row, measured from DRAM on gfx1151: 2560 x 6144 98 -> 69 us
+            // at 4 (16+ groups); K = 2560 rows ~3% faster at 2, slower at 4.
+            static SK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let sk = *SK.get_or_init(|| std::env::var("HIPFIRE_OQ8_GEMV_SK").as_deref() != Ok("0"));
+            let ng = k / 256;
+            let split: usize = match ng {
+                _ if !sk => 1,
+                16.. => 4,
+                8..=15 => 2,
+                _ => 1,
+            };
+            if split > 1 {
+                self.ensure_kernel(
+                    "gemv_oq8_grouped_v2",
+                    kernels::GEMV_OQ8_GROUPED_V2_SRC,
+                    "gemv_oq8_grouped_v2_sk",
+                )?;
+                return self.launch_kernargs(
+                    "gemv_oq8_grouped_v2_sk",
+                    [m.div_ceil(8 / split) as u32, 1, 1],
+                    [256, 1, 1],
+                    0,
+                    &kernargs![ptr wp, ptr wsp, ptr xp, ptr yp, i32 mi, i32 ki, i32 split as i32],
+                );
+            }
             self.ensure_kernel(
                 "gemv_oq8_grouped_v2",
                 kernels::GEMV_OQ8_GROUPED_V2_SRC,
@@ -6492,6 +6678,31 @@ impl Gpu {
         self.maybe_capture_activation(weight, x, 1, k);
         r
     }
+    /// [`Self::gemv_f16_xf32`] for a few long rows: one 256-thread workgroup
+    /// per row instead of one wave (`gemv_f16_xf32_wide`).
+    pub fn gemv_f16_xf32_wide(
+        &mut self,
+        weight: &GpuTensor,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        self.ensure_kernel(
+            "gemv_f16_xf32",
+            kernels::GEMV_F16_XF32_SRC,
+            "gemv_f16_xf32_wide",
+        )?;
+        self.launch_kernargs(
+            "gemv_f16_xf32_wide",
+            [m as u32, 1, 1],
+            [256, 1, 1],
+            0,
+            &kernargs![ptr weight.buf.as_ptr(), ptr x.buf.as_ptr(), ptr y.buf.as_ptr(),
+                       i32 m as i32, i32 k as i32],
+        )
+    }
     /// F16-weight × F32-input GEMV with fused residual add.
     pub fn gemv_f16_xf32_residual(
         &mut self,
@@ -6553,5 +6764,28 @@ impl Gpu {
             0,
             &kernargs![ptr w_ptr, ptr x_ptr, ptr y_ptr, i32 m_val, i32 k_val, i32 b_val],
         )
+    }
+}
+
+/// Where an expert-slot GEMV finds its experts' weights.
+#[derive(Clone, Copy)]
+pub enum SlotWeights<'a> {
+    /// Slot s is `list[s]` (up to 16, passed as kernel arguments).
+    List(&'a [&'a GpuTensor]),
+    /// Slot s is `table[ids[s]]`: a device u64 table of expert base pointers
+    /// and the router's i32 top-k ids, both on the GPU.
+    Table {
+        table: &'a GpuTensor,
+        ids: &'a GpuTensor,
+        n_slots: usize,
+    },
+}
+
+impl SlotWeights<'_> {
+    fn len(&self) -> usize {
+        match self {
+            SlotWeights::List(w) => w.len(),
+            SlotWeights::Table { n_slots, .. } => *n_slots,
+        }
     }
 }

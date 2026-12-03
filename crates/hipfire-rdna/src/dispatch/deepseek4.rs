@@ -981,12 +981,14 @@ impl Gpu {
         eps: f32,
     ) -> HipResult<()> {
         self.bind_thread()?;
-        self.ensure_kernel(
-            "qsa_pool_norm_blocks",
-            kernels::QSA_BLOCK_PREPARE_SRC,
-            "qsa_pool_norm_blocks",
-        )?;
-        let func = &self.functions["qsa_pool_norm_blocks"];
+        // Raw keys may be stored f16 (the qwen4exp indexer cache); same math.
+        let name = if keys.dtype == DType::F16 {
+            "qsa_pool_norm_blocks_f16"
+        } else {
+            "qsa_pool_norm_blocks"
+        };
+        self.ensure_kernel(name, kernels::QSA_BLOCK_PREPARE_SRC, name)?;
+        let func = &self.functions[name];
         let (kp, vp, wp, op, sp) = (
             keys.buf.as_ptr(),
             visible.buf.as_ptr(),
@@ -1395,12 +1397,14 @@ impl Gpu {
         max_seq: i32,
     ) -> HipResult<()> {
         self.bind_thread()?;
-        self.ensure_kernel(
-            "qsa_cache_write",
-            kernels::QSA_ATTN_PREP_SRC,
-            "qsa_cache_write",
-        )?;
-        let func = &self.functions["qsa_cache_write"];
+        // An f16 cache narrows on store (the qwen4exp indexer keys).
+        let name = if cache.dtype == DType::F16 {
+            "qsa_cache_write_f16"
+        } else {
+            "qsa_cache_write"
+        };
+        self.ensure_kernel(name, kernels::QSA_ATTN_PREP_SRC, name)?;
+        let func = &self.functions[name];
         let (sp, cp) = (src.buf.as_ptr(), cache.buf.as_ptr());
         let (mut p, mut nk, mut hd, mut ms) = (pos, n_kv, head_dim, max_seq);
         let mut params: Vec<*mut c_void> = vec![
@@ -4126,5 +4130,263 @@ impl Gpu {
             t.finish(&self.hip);
         }
         result
+    }
+}
+
+/// Row-batched launches of the qwen4_exp per-row kernels (batched prefill used
+/// to call each once per token row). Each kernel takes its row from a spare
+/// grid dimension, so the single-row entry points above are unchanged.
+impl Gpu {
+    /// [`Self::hc_grouped_rmsnorm`] over `rows` rows of `n_groups` groups.
+    pub fn hc_grouped_rmsnorm_rows(
+        &mut self,
+        x: &GpuTensor,
+        weight: &GpuTensor,
+        out: &GpuTensor,
+        group: i32,
+        n_groups: i32,
+        eps: f32,
+        rows: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        self.ensure_kernel(
+            "hc_grouped_rmsnorm",
+            kernels::HC_GROUPED_RMSNORM_SRC,
+            "hc_grouped_rmsnorm",
+        )?;
+        self.launch_kernargs(
+            "hc_grouped_rmsnorm",
+            [n_groups as u32, rows as u32, 1],
+            [256, 1, 1],
+            0,
+            &kernargs![ptr x.buf.as_ptr(), ptr weight.buf.as_ptr(), ptr out.buf.as_ptr(),
+                       i32 group, i32 n_groups, f32 eps],
+        )
+    }
+
+    /// [`Self::hc_input_map_perchannel`] over `rows` rows.
+    pub fn hc_input_map_perchannel_rows(
+        &mut self,
+        mix: &GpuTensor,
+        streams: &GpuTensor,
+        x_out: &GpuTensor,
+        hidden: i32,
+        hc_mult: i32,
+        rows: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        self.ensure_kernel(
+            "hc_input_map_perchannel",
+            kernels::HC_INPUT_MAP_PERCHANNEL_SRC,
+            "hc_input_map_perchannel",
+        )?;
+        self.launch_kernargs(
+            "hc_input_map_perchannel",
+            [((hidden + 255) / 256) as u32, rows as u32, 1],
+            [256, 1, 1],
+            0,
+            &kernargs![ptr mix.buf.as_ptr(), ptr streams.buf.as_ptr(), ptr x_out.buf.as_ptr(),
+                       i32 hidden, i32 hc_mult],
+        )
+    }
+
+    /// [`Self::hc_residual_inject`] over `rows` rows.
+    pub fn hc_residual_inject_rows(
+        &mut self,
+        streams: &GpuTensor,
+        block_out: &GpuTensor,
+        inject: &GpuTensor,
+        hidden: i32,
+        hc_mult: i32,
+        rows: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        self.ensure_kernel(
+            "hc_residual_inject",
+            kernels::HC_GATE_ACTIVATIONS_SRC,
+            "hc_residual_inject",
+        )?;
+        self.launch_kernargs(
+            "hc_residual_inject",
+            [((hidden + 255) / 256) as u32, hc_mult as u32, rows as u32],
+            [256, 1, 1],
+            0,
+            &kernargs![ptr streams.buf.as_ptr(), ptr block_out.buf.as_ptr(),
+                       ptr inject.buf.as_ptr(), i32 hidden],
+        )
+    }
+
+    /// [`Self::moe_shared_gate`] over `rows` rows (`g` holds one gate per row).
+    pub fn moe_shared_gate_rows(
+        &mut self,
+        a: &GpuTensor,
+        g: &GpuTensor,
+        out: &GpuTensor,
+        n: i32,
+        rows: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        self.ensure_kernel(
+            "moe_shared_gate",
+            kernels::QSA_ATTN_PREP_SRC,
+            "moe_shared_gate",
+        )?;
+        self.launch_kernargs(
+            "moe_shared_gate",
+            [((n + 255) / 256) as u32, rows as u32, 1],
+            [256, 1, 1],
+            0,
+            &kernargs![ptr a.buf.as_ptr(), ptr g.buf.as_ptr(), ptr out.buf.as_ptr(), i32 n],
+        )
+    }
+
+    /// [`Self::qsa_split_query_gate`] over `rows` rows.
+    pub fn qsa_split_query_gate_rows(
+        &mut self,
+        qg: &GpuTensor,
+        query: &GpuTensor,
+        gate: &GpuTensor,
+        n_heads: i32,
+        head_dim: i32,
+        rows: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        self.ensure_kernel(
+            "qsa_split_query_gate",
+            kernels::QSA_ATTN_PREP_SRC,
+            "qsa_split_query_gate",
+        )?;
+        self.launch_kernargs(
+            "qsa_split_query_gate",
+            [((n_heads * head_dim + 255) / 256) as u32, rows as u32, 1],
+            [256, 1, 1],
+            0,
+            &kernargs![ptr qg.buf.as_ptr(), ptr query.buf.as_ptr(), ptr gate.buf.as_ptr(),
+                       i32 n_heads, i32 head_dim],
+        )
+    }
+
+    /// [`Self::qsa_cache_write`] for `rows` consecutive positions from `pos0`;
+    /// source rows are `src_stride` floats apart.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_cache_write_rows(
+        &mut self,
+        src: &GpuTensor,
+        src_stride: usize,
+        cache: &GpuTensor,
+        pos0: usize,
+        rows: usize,
+        n_kv: usize,
+        head_dim: usize,
+        max_seq: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        let name = if cache.dtype == DType::F16 {
+            "qsa_cache_write_rows_f16"
+        } else {
+            "qsa_cache_write_rows"
+        };
+        self.ensure_kernel(name, kernels::QSA_ATTN_PREP_SRC, name)?;
+        self.launch_kernargs(
+            name,
+            [(n_kv * head_dim).div_ceil(256) as u32, rows as u32, 1],
+            [256, 1, 1],
+            0,
+            &kernargs![ptr src.buf.as_ptr(), i32 src_stride as i32, ptr cache.buf.as_ptr(),
+                       i32 pos0 as i32, i32 n_kv as i32, i32 head_dim as i32, i32 max_seq as i32],
+        )
+    }
+
+    /// Every prefill row's QSA block selection as a bitmask (see
+    /// `qsa_select_rows.hip`). `n_blocks_max` sizes the score LDS.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_select_rows_mask(
+        &mut self,
+        ix_q: &GpuTensor,
+        block_keys: &GpuTensor,
+        mask: &GpuTensor,
+        rows: usize,
+        pos0: usize,
+        ratio: usize,
+        k_max: usize,
+        n_heads: usize,
+        head_dim: usize,
+        words: usize,
+        n_blocks_max: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        assert!(words <= 512 && n_heads * head_dim <= 1024);
+        self.ensure_kernel(
+            "qsa_select_rows",
+            kernels::QSA_SELECT_ROWS_SRC,
+            "qsa_select_rows_mask",
+        )?;
+        self.launch_kernargs(
+            "qsa_select_rows_mask",
+            [rows as u32, 1, 1],
+            [256, 1, 1],
+            (n_blocks_max.max(1) * 4) as u32,
+            &kernargs![ptr ix_q.buf.as_ptr(), ptr block_keys.buf.as_ptr(), ptr mask.buf.as_ptr(),
+                       i32 pos0 as i32, i32 ratio as i32, i32 k_max as i32, i32 n_heads as i32,
+                       i32 head_dim as i32, i32 words as i32],
+        )
+    }
+
+    /// [`Self::rms_norm_heads_shared_w`] over `rows` strided rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rms_norm_heads_shared_w_rows(
+        &mut self,
+        x: &GpuTensor,
+        x_stride: usize,
+        weight: &GpuTensor,
+        out: &GpuTensor,
+        out_stride: usize,
+        head_dim: usize,
+        n_heads: usize,
+        eps: f32,
+        rows: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        self.ensure_kernel(
+            "rms_norm_heads_shared_w_rows",
+            kernels::QSA_ATTN_PREP_SRC,
+            "rms_norm_heads_shared_w_rows",
+        )?;
+        self.launch_kernargs(
+            "rms_norm_heads_shared_w_rows",
+            [n_heads as u32, rows as u32, 1],
+            [256, 1, 1],
+            0,
+            &kernargs![ptr x.buf.as_ptr(), i32 x_stride as i32, ptr weight.buf.as_ptr(),
+                       ptr out.buf.as_ptr(), i32 out_stride as i32, i32 head_dim as i32,
+                       i32 n_heads as i32, f32 eps],
+        )
+    }
+
+    /// [`Self::hc_residual_inject`] taking the RAW inject projection and
+    /// applying `hc_inject_gate` itself (one launch fewer per HC write).
+    pub fn hc_residual_inject_gate(
+        &mut self,
+        streams: &GpuTensor,
+        block_out: &GpuTensor,
+        inject_raw: &GpuTensor,
+        hidden: usize,
+        hc_mult: usize,
+        inv_scale: f32,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        self.ensure_kernel(
+            "hc_residual_inject_gate",
+            kernels::HC_GATE_ACTIVATIONS_SRC,
+            "hc_residual_inject_gate",
+        )?;
+        self.launch_kernargs(
+            "hc_residual_inject_gate",
+            [hidden.div_ceil(256) as u32, hc_mult as u32, 1],
+            [256, 1, 1],
+            0,
+            &kernargs![ptr streams.buf.as_ptr(), ptr block_out.buf.as_ptr(),
+                       ptr inject_raw.buf.as_ptr(), i32 hidden as i32, f32 inv_scale],
+        )
     }
 }

@@ -39,9 +39,11 @@ extern "C" __global__ void hc_grouped_rmsnorm(
     const int g = blockIdx.x;
     if (g >= n_groups) return;
 
-    const long long base = (long long)g * group;
+    // grid.y = row of a batch: each row is n_groups groups and the weight spans
+    // exactly one row's groups.
+    const long long base = ((long long)blockIdx.y * n_groups + g) * group;
     const float* __restrict__ xg = x + base;
-    const float* __restrict__ wg = weight + base;
+    const float* __restrict__ wg = weight + (long long)g * group;
     float*       __restrict__ og = out + base;
 
     float acc = 0.0f;

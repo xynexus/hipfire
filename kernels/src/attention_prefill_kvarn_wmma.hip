@@ -87,11 +87,24 @@ extern "C" __launch_bounds__(128, 1) __global__ void attention_prefill_kvarn_wmm
     int n_full_blocks,
     int rec_bytes,
     int bits,
-    int window_f16
+    int window_f16,
+    // Whole-chunk mode (chunk_k non-null): the launch covers every row of a
+    // prefill chunk that starts at absolute position start_pos (positions are
+    // start_pos + row). Workgroup y owns the 64 positions from
+    // (start_pos & ~63) + 64*y, so all its rows sit in ONE 128-token block b:
+    // blocks < b come from the records (the caller quantized the chunk's
+    // completed blocks first), block b's tokens before start_pos from the
+    // window and the rest from chunk_k (the chunk's f32 K, [B x kv_dim]). That
+    // is exactly what each row saw when this ran once per 128-row segment.
+    const float* __restrict__ chunk_k,
+    int start_pos
 ) {
     const int h = blockIdx.x;
-    const int q_start = blockIdx.y * MQ;
+    const bool whole = chunk_k != nullptr;
+    const int q_start = whole ? (start_pos & ~(MQ - 1)) + (int)blockIdx.y * MQ - start_pos
+                              : (int)blockIdx.y * MQ;
     if (h >= n_heads || q_start >= B) return;
+    if (whole) n_full_blocks = (start_pos + max(q_start, 0)) / GROUP;
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
     const int lane = tid & 31;
@@ -117,10 +130,11 @@ extern "C" __launch_bounds__(128, 1) __global__ void attention_prefill_kvarn_wmm
         const int r = i / HD;
         const int d = i - r * HD;
         const int gq = q_start + r;
-        const float v = (gq < B) ? q[(size_t)gq * q_dim + h * HD + d] * qscale : 0.0f;
+        const float v = (gq >= 0 && gq < B) ? q[(size_t)gq * q_dim + h * HD + d] * qscale : 0.0f;
         Q_lds[r * QS + d] = (_Float16)v;
     }
-    if (tid < MQ && q_start + tid < B) atomicMax(s_maxpos, positions[q_start + tid]);
+    if (tid < MQ && q_start + tid >= 0 && q_start + tid < B)
+        atomicMax(s_maxpos, positions[q_start + tid]);
     __syncthreads();
     const int kv_len = *s_maxpos + 1;
 
@@ -130,7 +144,7 @@ extern "C" __launch_bounds__(128, 1) __global__ void attention_prefill_kvarn_wmm
 #pragma unroll
     for (int j = 0; j < 8; j++) {
         const int gq = q_start + wave * 16 + 2 * j + half_id;
-        rpos[j] = (gq < B) ? positions[gq] : -1;
+        rpos[j] = (gq >= 0 && gq < B) ? positions[gq] : -1;
         m_row[j] = -INFINITY;
         l_row[j] = 0.0f;
     }
@@ -248,7 +262,9 @@ extern "C" __launch_bounds__(128, 1) __global__ void attention_prefill_kvarn_wmm
                 const int d = i - t * HD;
                 const int tok = kt + t;
                 float v = 0.0f;
-                if (tok < kv_len) {
+                if (whole && tok >= start_pos && tok < kv_len) {
+                    v = chunk_k[(size_t)(tok - start_pos) * kv_dim + kv_h * HD + d];
+                } else if (tok < kv_len) {
                     const size_t off = (size_t)(tok - win_base) * kv_dim + kv_h * HD + d;
                     v = window_f16 ? (float)((const _Float16*)window)[off]
                                    : ((const float*)window)[off];
@@ -340,7 +356,7 @@ extern "C" __launch_bounds__(128, 1) __global__ void attention_prefill_kvarn_wmm
 #pragma unroll
     for (int j = 0; j < 8; j++) {
         const int gq = q_start + wave * 16 + 2 * j + half_id;
-        if (gq >= B) continue;
+        if (gq < 0 || gq >= B) continue;
         const float inv_l = (l_row[j] > 0.0f) ? 1.0f / l_row[j] : 0.0f;
         float* orow = out + (size_t)gq * q_dim + h * HD;
 #pragma unroll

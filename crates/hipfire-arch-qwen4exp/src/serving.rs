@@ -32,12 +32,15 @@
 //! quantised behind `hipfire_runtime::weights::WeightTensor`.
 
 use crate::arch::{load_ngram_table, HfqTensorReader, Qwen4Exp};
+use crate::attn_gpu::QsaKvMode;
 use crate::config::Qwen4ExpConfig;
 use crate::ngram::NgramHasher;
 use crate::ngram_rows::{HfqShardRows, NgramRows, ResidentRows};
+use crate::prefill_gpu::{prefill_chunk_into, BatchScratch};
 use crate::trunk_gpu::{decode_step_into, TensorReader, TrunkScratch, TrunkState, TrunkWeights};
 use hipfire_arch_api::ARCH_ID_QWEN4EXP;
 use hipfire_rdna::{Gpu, GpuTensor};
+use hipfire_runtime::arch::SessionServingBackend;
 use hipfire_runtime::arch::{
     run_simple_ar, ArchCaps, Architecture, FactoryLoadedBackend, GenerateCtx, ModelShapeProfile,
     OutputProtocol, PromptGenerationProfile, ServeOutcome, ServingBackend, ServingFactory,
@@ -45,6 +48,13 @@ use hipfire_runtime::arch::{
 };
 use hipfire_runtime::hfq::HfqFile;
 use hipfire_runtime::tokenizer::Tokenizer;
+use hipfire_state::{
+    validate_checkpoint_logical_position, validate_checkpoint_prefix_hash,
+    validate_checkpoint_source_resident, SequenceStateArenaBackend, SequenceStateCheckpointRequest,
+    SequenceStateForkRequest, SequenceStateHandle, SequenceStatePageDescriptor,
+    SequenceStatePageKind, SequenceStatePrefixHash,
+};
+use std::collections::HashMap;
 
 /// Above this, n-gram rows are STREAMED from the artifact instead of held.
 ///
@@ -53,6 +63,28 @@ use hipfire_runtime::tokenizer::Tokenizer;
 /// performance choice, not a correctness one: both paths are differenced and
 /// produce identical rows.
 const NGRAM_HOST_BUDGET_BYTES: u64 = 8 << 30;
+
+const GIB: f64 = (1u64 << 30) as f64;
+
+/// Memory the expert cache leaves for the rest of a load: the dense trunk
+/// (~10 GB at oq4), KV and scratch at max_seq, and the host page cache the
+/// on-drive n-gram reads go through.
+const EXPERT_CACHE_RESERVE_BYTES: u64 = 24 << 30;
+
+/// Expert-cache budget: the whole module table when it fits in `free` minus
+/// [`EXPERT_CACHE_RESERVE_BYTES`], else as much of it as does, never below the
+/// pager's 8 GiB LRU default. An LRU that holds the table never evicts.
+///
+/// The old fixed 8 GiB assumed "~160 GB of experts on a 124 GB box". At oq4
+/// the table is 58 GiB, and with the fragment allocator off it costs about
+/// that — so the default held ~14% of the experts and missed ~25% of accesses
+/// forever, where holding all of them decays to ~2% (pager profile, 2026-09).
+fn fit_expert_budget(need: u64, free: u64) -> u64 {
+    let floor = hipfire_runtime::weight_pager::ResidencyPolicy::DEFAULT_EXPERT_LRU_BYTES;
+    free.saturating_sub(EXPERT_CACHE_RESERVE_BYTES)
+        .min(need)
+        .max(floor)
+}
 
 /// How this backend gets n-gram embedding rows.
 ///
@@ -98,14 +130,172 @@ pub struct Qwen4ExpBackend {
     /// own `Arc` clones, so this is not what keeps it alive — it is the handle
     /// for the teardown the stacks deliberately do not do.
     pager: Option<crate::moe_gpu::ExpertPager>,
+    /// Expert warm-up is backing off memory pressure until then (`idle_work`).
+    warm_resume: Option<std::time::Instant>,
+    /// Chunk-wide scratch for the batched prefill, allocated on first use so a
+    /// backend that only ever decodes never pays for it.
+    batch: Option<BatchScratch>,
+    /// Upper bound on a prefill chunk (`PREFILL_CHUNK`, capped by `max_seq`).
+    chunk_rows: usize,
+    /// Sequence capacity the state was built for (KV caches, positions).
+    max_seq: usize,
+    /// MTP speculative decode, when a head is attached (`attach_mtp`).
+    mtp: Option<Box<MtpState>>,
+    /// How every sparse-attention layer (and the MTP head's) stores K/V.
+    kv_mode: QsaKvMode,
+    /// Every resident session. `state` / `history` / the scratch logits above are
+    /// the ACTIVE session's slot; the rest are parked here (batching plan, P1).
+    sessions: Sessions,
+}
+
+/// The session the single-session serving path runs in, and the one a slot falls
+/// back to when every other session is released. Never released itself.
+pub const DEFAULT_SESSION: &str = "__legacy_generate__";
+
+/// A session out of the slot: everything a later `activate` must restore.
+struct ParkedSession {
+    state: TrunkState,
+    history: Vec<u32>,
+    /// `[vocab]` — the slot's last-row logits when it was parked, so a request
+    /// that prefilled earlier can decode without re-running the forward.
+    logits: GpuTensor,
+    prefix_hash: Option<SequenceStatePrefixHash>,
+    epoch: u64,
+}
+
+#[derive(Default)]
+struct Sessions {
+    parked: HashMap<String, ParkedSession>,
+    /// The session in the slot, if any: `(id, prefix_hash, allocation epoch)`.
+    active: Option<(String, Option<SequenceStatePrefixHash>, u64)>,
+    next_epoch: u64,
+}
+
+impl Sessions {
+    fn epoch(&mut self) -> u64 {
+        self.next_epoch += 1;
+        self.next_epoch
+    }
+}
+
+/// Counters for MTP speculation. A `verify` is one 2-row trunk forward; each
+/// one is followed by exactly one `hit` (the draft was the next token, so that
+/// step cost no forward) or one `miss` (rolled back), except a verify still
+/// pending when generation stopped.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MtpStats {
+    pub verifies: u64,
+    pub hits: u64,
+    pub misses: u64,
+}
+
+/// A verify's second row: the trunk has already run `draft` at `pos`.
+struct Pending {
+    pos: usize,
+    draft: u32,
+}
+
+/// Everything MTP speculation holds. Boxed: it is ~3 GB of head on the GPU and
+/// a backend without one should not carry the fields.
+struct MtpState {
+    head: crate::mtp_gpu::MtpWeightsGpu,
+    scratch: crate::mtp_gpu::MtpScratchGpu,
+    /// The head's OWN attention cache — it is a full QSA layer.
+    cache: crate::attn_gpu::QsaCache,
+    /// `[vocab]` — the head's draft logits through the shared `lm_head`.
+    logits: GpuTensor,
+    /// Chunk-wide scratch for writing the head cache over a prompt.
+    hb: BatchScratch,
+    /// Two-row scratch for verifies (a separate one: the prefill scratch's
+    /// all-position logits would be 512 x vocab for a 2-row forward).
+    vb: BatchScratch,
+    ckpt: crate::prefill_gpu::Row0Checkpoint,
+    pending: Option<Pending>,
+    /// Test hook: drafts by absolute position instead of the head's.
+    script: Option<Vec<u32>>,
+    stats: MtpStats,
+}
+
+impl MtpState {
+    fn free(self, gpu: &mut Gpu) {
+        let Self {
+            head,
+            scratch,
+            cache,
+            logits,
+            hb,
+            vb,
+            ckpt,
+            pending: _,
+            script: _,
+            stats: _,
+        } = self;
+        head.free(gpu);
+        scratch.free(gpu);
+        cache.free(gpu);
+        let _ = gpu.free_tensor(logits);
+        hb.free(gpu);
+        vb.free(gpu);
+        ckpt.free(gpu);
+    }
+}
+
+/// Which forward a step takes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rows {
+    /// The rows go through the batched prefill scratch.
+    Batch { all_logits: bool },
+    /// `[token, draft]` through the verify scratch, with a row-0 checkpoint.
+    Verify,
+}
+
+/// Tokens per batched prefill chunk. Every routed expert hit in a chunk is read
+/// once for the whole chunk, so bigger amortises the expert sweep further. With
+/// the MoE, QSA attention and cache writes batched over the chunk, 2048 beats
+/// 512 on a 4.5K-token prompt (warm 23.5 -> 21.8 s, cold 50.4 -> 44.6 s on
+/// gfx1151); the scratch is then ~0.7 GB, sized for every routed row.
+const PREFILL_CHUNK: usize = 2048;
+
+/// [`PREFILL_CHUNK`], or `HIPFIRE_QWEN4EXP_PREFILL_CHUNK` (debug override, for
+/// sweeping the chunk size).
+fn prefill_chunk() -> usize {
+    static C: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *C.get_or_init(|| {
+        std::env::var("HIPFIRE_QWEN4EXP_PREFILL_CHUNK")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&v: &usize| v >= 16)
+            .unwrap_or(PREFILL_CHUNK)
+    })
+}
+
+/// How the head folds the token embedding into the trunk's streams: the
+/// reading that measured 60.9% acceptance on the shipped 180B.
+const MTP_FUSION: crate::mtp::Fusion = crate::mtp::Fusion::BroadcastAllStreams;
+
+/// `HIPFIRE_QWEN4EXP_PER_TOKEN_PREFILL=1` — DEBUG A/B only: prefill through the
+/// per-token decode step, the pre-batching path, to difference against it.
+fn per_token_prefill() -> bool {
+    std::env::var("HIPFIRE_QWEN4EXP_PER_TOKEN_PREFILL").as_deref() == Ok("1")
 }
 
 impl Qwen4ExpBackend {
     /// Build a backend from an artifact. The [`ServingFactory`] below is a thin
     /// wrapper over this, so the daemon path and any direct driver construct the
     /// SAME object — a test that exercises one is exercising the other.
+    /// Load with the family's default KV (`kv_cache=auto` = KVarN-8).
     pub fn load(gpu: &mut Gpu, hfq: &mut HfqFile, max_seq: usize) -> Result<Self, String> {
-        Self::load_with_ngram_budget(gpu, hfq, max_seq, NGRAM_HOST_BUDGET_BYTES)
+        Self::load_with_kv(gpu, hfq, max_seq, QsaKvMode::from_setting("auto"))
+    }
+
+    /// [`Self::load`] with the sparse-attention KV storage chosen explicitly.
+    pub fn load_with_kv(
+        gpu: &mut Gpu,
+        hfq: &mut HfqFile,
+        max_seq: usize,
+        kv: QsaKvMode,
+    ) -> Result<Self, String> {
+        Self::load_inner(gpu, hfq, max_seq, NGRAM_HOST_BUDGET_BYTES, kv)
     }
 
     /// [`Self::load`] with the resident/streamed threshold overridden.
@@ -139,7 +329,10 @@ impl Qwen4ExpBackend {
     /// `moe_forward` calls `weight_gemv` once per routed expert with a
     /// `WeightTensor`, so it needs each expert in the layout that dispatch reads
     /// — not the block-interleaved form the indexed kernels want.
-    fn build_expert_pager(hfq: &HfqFile) -> Result<Option<crate::moe_gpu::ExpertPager>, String> {
+    fn build_expert_pager(
+        gpu: &Gpu,
+        hfq: &HfqFile,
+    ) -> Result<Option<crate::moe_gpu::ExpertPager>, String> {
         use hipfire_runtime::weight_pager::{
             ExpertResidentLayout, PagerConfig, ResidencyPolicy, WeightPager,
         };
@@ -158,15 +351,30 @@ impl Qwen4ExpBackend {
         ) {
             return Ok(None);
         }
-        // LRU eviction by default: the routed experts outsize host memory, so
-        // pinning on first touch OOMs mid-conversation. The env var is a debug
-        // override of the budget.
-        let residency = ResidencyPolicy::expert_lru(
+        // The env var is a debug override of the budget; otherwise hold every
+        // routed expert when they fit (`fit_expert_budget`).
+        let residency = ResidencyPolicy::expert_lru(Some(
             std::env::var("HIPFIRE_QWEN4EXP_EXPERT_CACHE_BYTES")
                 .ok()
                 .and_then(|v| v.parse::<u64>().ok())
-                .filter(|b| *b > 0),
-        );
+                .filter(|b| *b > 0)
+                .unwrap_or_else(|| {
+                    let need = hipfire_runtime::weight_pager::module_table_resident_bytes(
+                        hfq,
+                        ExpertResidentLayout::PerExpertNative,
+                    );
+                    let free = hipfire_rdna::pool::admissible_free(&gpu.hip, gpu.integrated)
+                        .map_or(0, |f| f as u64);
+                    let b = fit_expert_budget(need, free);
+                    eprintln!(
+                        "qwen4_exp: expert cache {:.1} GiB (table {:.1} GiB, admissible {:.1} GiB)",
+                        b as f64 / GIB,
+                        need as f64 / GIB,
+                        free as f64 / GIB
+                    );
+                    b
+                }),
+        ));
         let mut pager = WeightPager::with_env_transport(
             hfq.path(),
             PagerConfig {
@@ -200,21 +408,37 @@ impl Qwen4ExpBackend {
         max_seq: usize,
         ngram_host_budget: u64,
     ) -> Result<Self, String> {
+        Self::load_inner(
+            gpu,
+            hfq,
+            max_seq,
+            ngram_host_budget,
+            QsaKvMode::from_setting("auto"),
+        )
+    }
+
+    fn load_inner(
+        gpu: &mut Gpu,
+        hfq: &mut HfqFile,
+        max_seq: usize,
+        ngram_host_budget: u64,
+        kv_mode: QsaKvMode,
+    ) -> Result<Self, String> {
         let cfg = Qwen4Exp::config_from_hfq(hfq)?;
         // PAGED ROUTED EXPERTS, when the artifact was repacked with a module
         // table. Presence of the table IS the switch: routed experts are 97.3%
         // of this trunk, so an artifact that carries the table was repacked in
         // order to be paged, and one that does not cannot be. There is nothing
         // for a flag to choose between.
-        let pager = Self::build_expert_pager(hfq)?;
+        let pager = Self::build_expert_pager(gpu, hfq)?;
         let weights = {
             let reader = HfqTensorReader { hfq };
             TrunkWeights::upload_paged(gpu, &cfg, &reader, pager.as_ref())
                 .map_err(|e| format!("qwen4_exp: {e:?}"))?
         };
         let max_seq = max_seq.min(cfg.max_position).max(1);
-        let state =
-            TrunkState::new(gpu, &cfg, max_seq).map_err(|e| format!("qwen4_exp state: {e:?}"))?;
+        let state = TrunkState::with_kv(gpu, &cfg, max_seq, kv_mode)
+            .map_err(|e| format!("qwen4_exp state: {e:?}"))?;
         let scratch = TrunkScratch::new(gpu, &cfg, max_seq)
             .map_err(|e| format!("qwen4_exp scratch: {e:?}"))?;
 
@@ -259,6 +483,16 @@ impl Qwen4ExpBackend {
             history: Vec::new(),
             eos,
             pager,
+            warm_resume: None,
+            batch: None,
+            chunk_rows: prefill_chunk().min(max_seq),
+            max_seq,
+            mtp: None,
+            kv_mode,
+            sessions: Sessions {
+                active: Some((DEFAULT_SESSION.to_string(), None, 0)),
+                ..Sessions::default()
+            },
         })
     }
 
@@ -331,11 +565,19 @@ impl Qwen4ExpBackend {
         self.weights.layers.first().map(|l| l.moe.gate_up.dtype())
     }
 
-    /// One trunk step at absolute position `pos`, leaving logits on the GPU.
+    /// Run `history[pos0..]` through the trunk, leaving the last position's
+    /// logits on the GPU. One row takes the decode step; more take the batched
+    /// layer-major forward (`prefill_gpu`). `all_logits` forces the batched path
+    /// and also keeps every row's logits in the batch scratch.
     ///
     /// `self` is destructured so the n-gram provider (which borrows `ngram`) and
     /// the mutable trunk state are disjoint borrows rather than two of `self`.
-    fn step(&mut self, gpu: &mut Gpu, pos: usize) -> Result<(), String> {
+    fn forward(&mut self, gpu: &mut Gpu, pos0: usize, all_logits: bool) -> Result<(), String> {
+        self.run_rows(gpu, pos0, Rows::Batch { all_logits })
+    }
+
+    fn run_rows(&mut self, gpu: &mut Gpu, pos0: usize, mode: Rows) -> Result<(), String> {
+        let all_logits = matches!(mode, Rows::Batch { all_logits: true } | Rows::Verify);
         let Self {
             cfg,
             weights,
@@ -347,6 +589,13 @@ impl Qwen4ExpBackend {
             eos,
             // Reached through the expert stacks, not from here.
             pager: _,
+            warm_resume: _,
+            batch,
+            chunk_rows,
+            max_seq: _,
+            mtp,
+            kv_mode: _,
+            sessions: _,
         } = self;
         let resident;
         let streamed;
@@ -361,36 +610,374 @@ impl Qwen4ExpBackend {
                 Some(&streamed)
             }
         };
-        let _trace_rows = hipfire_runtime::dispatch::moe_telemetry::trace_rows([pos]);
-        decode_step_into(
-            gpu, cfg, weights, state, scratch, embed, rows, history, pos, *eos,
+        let n = history.len() - pos0;
+        let _trace_rows = hipfire_runtime::dispatch::moe_telemetry::trace_rows(pos0..pos0 + n);
+        if mode == Rows::Verify {
+            let m = mtp.as_mut().ok_or("qwen4_exp verify without an MTP head")?;
+            return prefill_chunk_into(
+                gpu,
+                cfg,
+                weights,
+                state,
+                scratch,
+                &mut m.vb,
+                embed,
+                rows,
+                history,
+                pos0,
+                *eos,
+                true,
+                Some(&m.ckpt),
+            )
+            .map_err(|e| format!("qwen4_exp verify: {e:?}"));
+        }
+        if n == 1 && !all_logits {
+            return decode_step_into(
+                gpu, cfg, weights, state, scratch, embed, rows, history, pos0, *eos,
+            )
+            .map_err(|e| format!("qwen4_exp decode: {e:?}"));
+        }
+        if batch.is_none() {
+            *batch = Some(
+                BatchScratch::new(gpu, cfg, *chunk_rows)
+                    .map_err(|e| format!("qwen4_exp prefill scratch: {e:?}"))?,
+            );
+        }
+        let b = batch.as_mut().expect("just allocated");
+        prefill_chunk_into(
+            gpu, cfg, weights, state, scratch, b, embed, rows, history, pos0, *eos, all_logits,
+            None,
         )
-        .map_err(|e| format!("qwen4_exp decode: {e:?}"))
+        .map_err(|e| format!("qwen4_exp prefill: {e:?}"))
+    }
+
+    /// Attach an MTP head (read from `sidecar`, a `<Model>--mtp.<quant>.hfq`).
+    /// From then on `decode_step` speculates: see [`Self::spec_decode_step`].
+    pub fn attach_mtp(&mut self, gpu: &mut Gpu, sidecar: &std::path::Path) -> Result<(), String> {
+        let mut hfq = HfqFile::open(sidecar)
+            .map_err(|e| format!("qwen4_exp mtp: open {}: {e}", sidecar.display()))?;
+        let head = {
+            let reader = HfqTensorReader { hfq: &mut hfq };
+            crate::mtp_gpu::MtpWeightsGpu::upload(gpu, &self.cfg, &reader)
+                .map_err(|e| format!("qwen4_exp mtp: upload head: {e:?}"))?
+        };
+        self.attach_mtp_weights(gpu, head)
+    }
+
+    /// [`Self::attach_mtp`] for a head already on the GPU (tests build one from
+    /// synthetic weights).
+    pub fn attach_mtp_weights(
+        &mut self,
+        gpu: &mut Gpu,
+        head: crate::mtp_gpu::MtpWeightsGpu,
+    ) -> Result<(), String> {
+        let e = |e: hipfire_rdna::HipError| format!("qwen4_exp mtp state: {e:?}");
+        let cfg = &self.cfg;
+        let state = MtpState {
+            head,
+            scratch: crate::mtp_gpu::MtpScratchGpu::new(gpu, cfg, self.max_seq).map_err(e)?,
+            cache: crate::attn_gpu::QsaCache::with_kv(gpu, cfg, self.max_seq, self.kv_mode)
+                .map_err(e)?,
+            logits: gpu
+                .zeros(&[cfg.vocab], hipfire_rdna::DType::F32)
+                .map_err(e)?,
+            hb: BatchScratch::new(gpu, cfg, self.chunk_rows).map_err(e)?,
+            vb: BatchScratch::new(gpu, cfg, crate::prefill_gpu::Row0Checkpoint::ROWS).map_err(e)?,
+            ckpt: crate::prefill_gpu::Row0Checkpoint::new(gpu, cfg, &self.state).map_err(e)?,
+            pending: None,
+            script: None,
+            stats: MtpStats::default(),
+        };
+        if let Some(old) = self.mtp.replace(Box::new(state)) {
+            old.free(gpu);
+        }
+        Ok(())
+    }
+
+    /// Speculation counters, when a head is attached.
+    pub fn mtp_stats(&self) -> Option<MtpStats> {
+        self.mtp.as_ref().map(|m| m.stats)
+    }
+
+    /// TEST HOOK: draft `script[pos]` for absolute position `pos` instead of
+    /// asking the head. A script of the true continuation makes every verify a
+    /// hit, a wrong one makes every verify a miss — the two paths a random
+    /// test head would otherwise exercise only by chance.
+    #[doc(hidden)]
+    pub fn set_draft_script(&mut self, script: Option<Vec<u32>>) {
+        if let Some(m) = self.mtp.as_mut() {
+            m.script = script;
+        }
+    }
+
+    /// Write the head's cache over the prompt rows `pos0 .. pos0+n` of the
+    /// chunk just run. Row t pairs the trunk's wide state at t with the
+    /// embedding of token t+1, so the LAST prompt row is left for the first
+    /// draft, which is the first point that token is known.
+    fn mtp_prefill_rows(&mut self, gpu: &mut Gpu, pos0: usize, n: usize) -> Result<(), String> {
+        let total = self.history.len();
+        let k = n.min(total.saturating_sub(1).saturating_sub(pos0));
+        let Some(m) = self.mtp.as_mut() else {
+            return Ok(());
+        };
+        if k == 0 {
+            return Ok(());
+        }
+        let width = self.cfg.gated_residual.count * self.cfg.hidden;
+        // A one-row chunk took the decode path, which leaves its wide state in
+        // the trunk scratch rather than the batch scratch.
+        let wide = match (n, self.batch.as_ref()) {
+            (1, _) | (_, None) => self.scratch.wide().sub_offset(0, width),
+            (_, Some(b)) => b.wide_rows(&self.cfg, k),
+        };
+        let mut embeds = Vec::with_capacity(k * self.cfg.hidden);
+        for &t in &self.history[pos0 + 1..pos0 + 1 + k] {
+            let h = self.cfg.hidden;
+            embeds.extend_from_slice(&self.embed[t as usize * h..(t as usize + 1) * h]);
+        }
+        crate::prefill_gpu::mtp_cache_rows(
+            gpu,
+            &self.cfg,
+            &m.head,
+            &m.hb,
+            &mut m.cache,
+            &wide,
+            &embeds,
+            pos0,
+            k,
+            MTP_FUSION,
+        )
+        .map_err(|e| format!("qwen4_exp mtp prefill: {e:?}"))
+    }
+
+    /// One generated token with speculation. Exact under ANY sampler: every
+    /// logit row the caller sees comes from the trunk over the true history.
+    ///
+    /// * VERIFY — draft `d` for `pos+1` from the head, run `[token, d]` as one
+    ///   2-row forward, hand back row 0's logits, keep row 1 pending.
+    /// * HIT — the caller's next token IS `d`: row 1 already ran, so its logits
+    ///   are ready and this step costs no trunk forward at all.
+    /// * MISS — restore the state checkpointed after row 0, then verify the
+    ///   real token.
+    fn spec_decode_step(&mut self, gpu: &mut Gpu, token: u32, pos: usize) -> Result<(), String> {
+        let vocab = self.cfg.vocab;
+        let width = self.cfg.gated_residual.count * self.cfg.hidden;
+        let hidden = self.cfg.hidden;
+        let ge = |e: hipfire_rdna::HipError| format!("qwen4_exp mtp: {e:?}");
+        let m = self.mtp.as_mut().expect("spec_decode_step needs a head");
+
+        if let Some(p) = m.pending.take() {
+            if p.pos == pos && p.draft == token {
+                m.stats.hits += 1;
+                let lg = m.vb.all_logits().expect("a verify leaves logits");
+                gpu.memcpy_dtod_auto(
+                    &self.scratch.logits().buf,
+                    &lg.sub_offset(vocab, vocab).buf,
+                    vocab * 4,
+                )
+                .map_err(ge)?;
+                // The head never drafted from row 0's position; fill its cache
+                // there so the head's attention stays complete.
+                let row0 = m.vb.wide_row(&self.cfg, 0);
+                let e = self.embed[token as usize * hidden..(token as usize + 1) * hidden].to_vec();
+                return crate::prefill_gpu::mtp_cache_rows(
+                    gpu,
+                    &self.cfg,
+                    &m.head,
+                    &m.hb,
+                    &mut m.cache,
+                    &row0,
+                    &e,
+                    pos - 1,
+                    1,
+                    MTP_FUSION,
+                )
+                .map_err(|e| format!("qwen4_exp mtp fill: {e:?}"));
+            }
+            m.stats.misses += 1;
+            m.ckpt.restore(gpu, &mut self.state, pos).map_err(ge)?;
+            self.history.truncate(pos);
+            gpu.memcpy_dtod_auto(
+                &self.scratch.wide().buf,
+                &m.vb.wide_row(&self.cfg, 0).buf,
+                width * 4,
+            )
+            .map_err(ge)?;
+        }
+
+        // Draft pos+1 from the head at pos-1: the trunk's wide state there plus
+        // the embedding of `token`, exactly the pairing the head was trained on.
+        let draft = match m.script.as_ref() {
+            Some(s) => s.get(pos + 1).copied().unwrap_or(0),
+            None => {
+                let g_emb = gpu
+                    .upload_f32(
+                        &self.embed[token as usize * hidden..(token as usize + 1) * hidden],
+                        &[hidden],
+                    )
+                    .map_err(ge)?;
+                let r = crate::mtp_gpu::mtp_decode_step(
+                    gpu,
+                    &self.cfg,
+                    &m.head,
+                    &mut m.cache,
+                    &mut m.scratch,
+                    self.scratch.wide(),
+                    &g_emb,
+                    pos - 1,
+                    MTP_FUSION,
+                );
+                gpu.free_tensor(g_emb).map_err(ge)?;
+                r.map_err(ge)?;
+                hipfire_runtime::weights::weight_gemv(
+                    gpu,
+                    &self.weights.lm_head,
+                    &m.scratch.collapsed,
+                    &m.logits,
+                )
+                .map_err(ge)?;
+                let lg = gpu.download_f32(&m.logits).map_err(ge)?;
+                lg.iter()
+                    .enumerate()
+                    .fold((0usize, f32::NEG_INFINITY), |(bi, bv), (i, &v)| {
+                        if v > bv {
+                            (i, v)
+                        } else {
+                            (bi, bv)
+                        }
+                    })
+                    .0 as u32
+            }
+        };
+        if m.script.is_some() {
+            // The scripted path skips the head, so keep its cache complete here.
+            let e = self.embed[token as usize * hidden..(token as usize + 1) * hidden].to_vec();
+            let wide = self.scratch.wide().sub_offset(0, width);
+            crate::prefill_gpu::mtp_cache_rows(
+                gpu,
+                &self.cfg,
+                &m.head,
+                &m.hb,
+                &mut m.cache,
+                &wide,
+                &e,
+                pos - 1,
+                1,
+                MTP_FUSION,
+            )
+            .map_err(|e| format!("qwen4_exp mtp fill: {e:?}"))?;
+        }
+        m.stats.verifies += 1;
+        m.pending = Some(Pending {
+            pos: pos + 1,
+            draft,
+        });
+        self.history.push(token);
+        self.history.push(draft);
+        self.run_rows(gpu, pos, Rows::Verify)?;
+        // The caller wants THIS position's logits: row 0.
+        let m = self.mtp.as_ref().expect("still attached");
+        let lg = m.vb.all_logits().expect("a verify leaves logits");
+        gpu.memcpy_dtod_auto(
+            &self.scratch.logits().buf,
+            &lg.sub_offset(0, vocab).buf,
+            vocab * 4,
+        )
+        .map_err(ge)
+    }
+
+    /// Drop speculation state at a sequence boundary.
+    fn mtp_reset(&mut self) {
+        if let Some(m) = self.mtp.as_mut() {
+            m.pending = None;
+            m.cache.reset();
+        }
+    }
+
+    /// Override the prefill chunk size (capped at `PREFILL_CHUNK`). For tests: a
+    /// small chunk puts a chunk boundary inside a short prompt.
+    pub fn set_prefill_chunk(&mut self, gpu: &mut Gpu, rows: usize) {
+        self.chunk_rows = rows.clamp(1, prefill_chunk());
+        if let Some(b) = self.batch.take() {
+            b.free(gpu);
+        }
+    }
+
+    /// Restart the sequence and run `tokens` from position 0, in chunks.
+    /// `at_chunk(pos0, n, backend)` runs after each chunk — the scorer reads the
+    /// chunk's logits there, before the next chunk overwrites them.
+    fn prefill_chunks(
+        &mut self,
+        gpu: &mut Gpu,
+        tokens: &[u32],
+        all_logits: bool,
+        at_chunk: &mut dyn FnMut(&mut Gpu, usize, usize, &Self) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if tokens.is_empty() {
+            return Err("qwen4_exp prefill: empty prompt".to_string());
+        }
+        self.ensure_active(gpu)?;
+        // Replay from scratch: the recurrent state is a function of the whole
+        // prefix, so a prefill must start from a reset trunk, not from whatever
+        // the previous request left behind.
+        self.history.clear();
+        self.mtp_reset();
+        self.state
+            .reset(gpu)
+            .map_err(|e| format!("qwen4_exp reset: {e:?}"))?;
+        let chunk = if per_token_prefill() && !all_logits {
+            1
+        } else {
+            self.chunk_rows
+        };
+        // The head's prompt cache pairs row t with token t+1, so the whole
+        // prompt must be in `history` before a chunk's head rows are written.
+        self.history.extend_from_slice(tokens);
+        for (c, part) in tokens.chunks(chunk).enumerate() {
+            let pos0 = c * chunk;
+            let end = pos0 + part.len();
+            // The trunk sees exactly the history up to this chunk's end.
+            let rest = self.history.split_off(end);
+            let r = self.forward(gpu, pos0, all_logits);
+            self.history.extend(rest);
+            r?;
+            if !all_logits {
+                self.mtp_prefill_rows(gpu, pos0, part.len())?;
+            }
+            at_chunk(gpu, pos0, part.len(), self)?;
+        }
+        Ok(())
     }
 }
 
 impl SimpleAr for Qwen4ExpBackend {
     fn prefill(&mut self, gpu: &mut Gpu, tokens: &[u32]) -> Result<(), String> {
-        if tokens.is_empty() {
-            return Err("qwen4_exp prefill: empty prompt".to_string());
-        }
-        // Replay from scratch: the recurrent state is a function of the whole
-        // prefix, so a prefill must start from a reset trunk, not from whatever
-        // the previous request left behind.
-        self.history.clear();
-        self.state
-            .reset(gpu)
-            .map_err(|e| format!("qwen4_exp reset: {e:?}"))?;
-        for (pos, &tok) in tokens.iter().enumerate() {
-            self.history.push(tok);
-            self.step(gpu, pos)?;
-        }
-        Ok(())
+        self.prefill_chunks(gpu, tokens, false, &mut |_, _, _, _| Ok(()))
     }
 
     fn decode_step(&mut self, gpu: &mut Gpu, token: u32, pos: usize) -> Result<(), String> {
+        self.ensure_active(gpu)?;
+        // Speculate when a head is attached and the verify's second row fits.
+        if self.mtp.is_some() && pos >= 1 && pos + 1 < self.max_seq {
+            return self.spec_decode_step(gpu, token, pos);
+        }
+        if let Some(m) = self.mtp.as_mut() {
+            // Out of room to speculate: a pending draft can no longer be
+            // honoured, so undo it before taking the plain step.
+            if let Some(p) = m.pending.take() {
+                m.ckpt
+                    .restore(gpu, &mut self.state, p.pos)
+                    .map_err(|e| format!("qwen4_exp mtp: {e:?}"))?;
+                self.history.truncate(p.pos);
+                if !(p.pos == pos && p.draft == token) {
+                    m.stats.misses += 1;
+                } else {
+                    m.stats.hits += 1;
+                }
+            }
+        }
         self.history.push(token);
-        self.step(gpu, pos)
+        self.forward(gpu, pos, false)
     }
 
     fn logits(&self) -> &GpuTensor {
@@ -408,11 +995,16 @@ impl ServingBackend for Qwen4ExpBackend {
     }
 
     fn caps(&self) -> ArchCaps {
-        // Everything off by design: no batched prefill, no DFlash drafter, no
-        // CASK, no VL wiring yet. `docs/model-support.toml` says the same, and a
+        // Everything off by design: no DFlash drafter, no CASK, no VL or MTP
+        // serving yet. Prefill IS batched, but inside `SimpleAr::prefill` — the
+        // arch-api `batched_prefill` seam (cross-request batching) is not
+        // implemented, so it is not claimed. `docs/model-support.toml` says the same, and a
         // capability claimed here that the trunk cannot honour is worse than one
         // that is simply absent.
-        ArchCaps::default()
+        ArchCaps {
+            mtp: self.mtp.is_some(),
+            ..ArchCaps::default()
+        }
     }
 
     fn eos_token(&self) -> u32 {
@@ -433,8 +1025,79 @@ impl ServingBackend for Qwen4ExpBackend {
         Qwen4ExpBackend::expert_pager_stats(self)
     }
 
+    /// Page routed experts in while idle, 64 modules (~0.1 s) per call, never
+    /// evicting: a cold 4.5K prefill otherwise spends ~22 s paging them.
+    ///
+    /// Paced by memory pressure: pinning ~58 GiB of GTT makes the kernel reclaim
+    /// page cache, and filling it flat out stalled tasks enough (PSI) for the
+    /// host's memory guard to unload the model. A step that stalls anything
+    /// more than 2% of its wall time pauses the warm-up for 2 s.
+    fn idle_work(&mut self, gpu: &mut Gpu) -> bool {
+        use hipfire_runtime::weight_pager::memory_stall_us;
+        use std::time::{Duration, Instant};
+        if self.expert_pager_stats().is_none() {
+            return false;
+        }
+        if self.warm_resume.is_some_and(|t| Instant::now() < t) {
+            return true;
+        }
+        let Some(pager) = self.pager.as_ref() else {
+            return false;
+        };
+        let Ok(mut p) = pager.lock() else {
+            return false;
+        };
+        let (t0, stall0) = (Instant::now(), memory_stall_us());
+        match p.warm_step(gpu, 64) {
+            Ok(0) => {
+                eprintln!(
+                    "qwen4_exp: expert warm-up done, {} of {} modules resident",
+                    p.resident_module_count(),
+                    p.registered_module_count()
+                );
+                false
+            }
+            Ok(_) => {
+                if let (Some(a), Some(b)) = (stall0, memory_stall_us()) {
+                    let wall = t0.elapsed().as_micros().max(1) as u64;
+                    if b.saturating_sub(a) * 50 > wall {
+                        self.warm_resume = Some(Instant::now() + Duration::from_secs(2));
+                    }
+                }
+                true
+            }
+            Err(e) => {
+                eprintln!("qwen4_exp: expert warm-up stopped: {e}");
+                false
+            }
+        }
+    }
+
+    /// Makes arch 26 scorable by the daemon's `kld_eval` (the multi-arch PPL/KLD
+    /// path `hipfire eval` drives). Without this the daemon reported "this
+    /// architecture cannot produce logits" for a model that decodes fine.
+    fn kld_forward(&mut self) -> Option<&mut dyn hipfire_runtime::kld_eval::ChunkScoredForward> {
+        if per_token_prefill() {
+            // The blanket `SimpleAr` walk: one decode step per position. Kept as
+            // the A/B reference for the batched scorer below.
+            return Some(self);
+        }
+        // SAFETY: `BatchedScorer` is `#[repr(transparent)]` over this exact type,
+        // so the two references have the same layout and the same lifetime.
+        Some(unsafe { &mut *(self as *mut Self as *mut BatchedScorer) })
+    }
+
+    fn session_backend(&mut self) -> Option<&mut dyn SessionServingBackend> {
+        Some(self)
+    }
+
+    fn session_backend_ref(&self) -> Option<&dyn SessionServingBackend> {
+        Some(self)
+    }
+
     fn reset_session(&mut self, gpu: &mut Gpu, _session_id: &str) -> Result<(), String> {
         self.history.clear();
+        self.mtp_reset();
         self.state
             .reset(gpu)
             .map_err(|e| format!("qwen4_exp reset: {e:?}"))
@@ -444,7 +1107,17 @@ impl ServingBackend for Qwen4ExpBackend {
         let m = *self;
         m.weights.free(gpu);
         m.state.free(gpu);
+        for (_, p) in m.sessions.parked {
+            p.state.free(gpu);
+            let _ = gpu.free_tensor(p.logits);
+        }
         m.scratch.free(gpu);
+        if let Some(b) = m.batch {
+            b.free(gpu);
+        }
+        if let Some(s) = m.mtp {
+            s.free(gpu);
+        }
         // The expert stacks deliberately free nothing — the pager owns those
         // buffers, and it outlives any one of them.
         if let Some(pager) = m.pager {
@@ -453,6 +1126,86 @@ impl ServingBackend for Qwen4ExpBackend {
             }
         }
     }
+}
+
+/// Teacher-forced scoring through the BATCHED forward: every row's logits from
+/// one layer-major pass per chunk, instead of the blanket `SimpleAr` walk's one
+/// decode step per position.
+///
+/// A newtype because the blanket `impl<T: SimpleAr> ChunkScoredForward for T`
+/// already covers the backend itself and cannot be specialised.
+#[repr(transparent)]
+pub struct BatchedScorer(Qwen4ExpBackend);
+
+impl hipfire_runtime::kld_eval::ChunkScoredForward for BatchedScorer {
+    fn forward_chunk_scored(
+        &mut self,
+        gpu: &mut Gpu,
+        chunk: &[u32],
+        scoring_start: usize,
+        at_scored: &mut dyn FnMut(&hipfire_runtime::kld_eval::ScoredWindow<'_>),
+    ) -> Result<(), String> {
+        let n = chunk.len();
+        if n < 2 {
+            return Ok(());
+        }
+        let vocab = self.0.cfg.vocab;
+        // Row p predicts chunk[p + 1], so the last token is a label only.
+        self.0
+            .prefill_chunks(gpu, &chunk[..n - 1], true, &mut |gpu, pos0, rows, be| {
+                let (lo, hi) = (scoring_start.max(pos0), pos0 + rows);
+                if lo >= hi {
+                    return Ok(());
+                }
+                let all = be
+                    .batch
+                    .as_ref()
+                    .and_then(|b| b.all_logits())
+                    .ok_or("qwen4_exp scorer: batched forward left no logits")?;
+                let view = all.sub_offset((lo - pos0) * vocab, (hi - lo) * vocab);
+                let logits = gpu
+                    .download_f32(&view)
+                    .map_err(|e| format!("qwen4_exp scorer: download logits: {e:?}"))?;
+                at_scored(&hipfire_runtime::kld_eval::ScoredWindow {
+                    j0: lo - scoring_start,
+                    logits: &logits,
+                    vocab,
+                    nexts: &chunk[lo + 1..hi + 1],
+                });
+                Ok(())
+            })
+    }
+
+    fn kld_vocab_size(&self) -> usize {
+        self.0.cfg.vocab
+    }
+
+    fn final_position_logits(&mut self, gpu: &mut Gpu, tokens: &[u32]) -> Result<Vec<f32>, String> {
+        self.0.prefill(gpu, tokens)?;
+        gpu.download_f32(self.0.logits())
+            .map_err(|e| format!("qwen4_exp final logits: {e:?}"))
+    }
+}
+
+/// The MTP sidecar for `model`: a sibling `<Model>--mtp.<quant>.hfq`, where
+/// `<Model>` is the model's human-readable name (left of its `--`). Several
+/// quants of the head resolve to the lexically first, so the pick is stable.
+pub fn mtp_sidecar(model: &std::path::Path) -> Option<std::path::PathBuf> {
+    let name = model.file_name()?.to_str()?;
+    let stem = name.split_once("--")?.0;
+    let prefix = format!("{stem}--mtp.");
+    let mut found: Vec<std::path::PathBuf> = std::fs::read_dir(model.parent()?)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".hfq"))
+        })
+        .collect();
+    found.sort();
+    found.into_iter().next()
 }
 
 pub struct Qwen4ExpServingFactory;
@@ -475,7 +1228,35 @@ impl ServingFactory for Qwen4ExpServingFactory {
         options: &ServingFactoryOptions<'_>,
     ) -> Result<FactoryLoadedBackend, String> {
         let max_seq = options.max_seq;
-        let backend = Qwen4ExpBackend::load(gpu, hfq, max_seq)?;
+        let kv = QsaKvMode::from_setting(options.kv_mode);
+        let mut backend = Qwen4ExpBackend::load_with_kv(gpu, hfq, max_seq, kv)?;
+        eprintln!(
+            "qwen4_exp: sparse-attention KV = {kv:?} (kv_cache={})",
+            options.kv_mode
+        );
+        // `auto` does NOT attach a found head here: speculation is exact but
+        // measured SLOWER on gfx1151 (2026-11-27, 180B oq4: 70.7% acceptance,
+        // 1.71 tokens/verify, yet 7.24 -> 5.95 tok/s) because a 2-row verify
+        // costs 2.08 decode steps. Only an explicit `on` opts in until the
+        // verify is cheaper than the 1.71x break-even.
+        match (options.mtp_mode, mtp_sidecar(hfq.path())) {
+            ("on", Some(side)) => {
+                backend.attach_mtp(gpu, &side)?;
+                eprintln!("qwen4_exp: MTP speculative decode ON ({})", side.display());
+            }
+            ("on", None) => {
+                return Err(format!(
+                    "mtp_mode=on but no MTP sidecar next to {} (expected <Model>--mtp.<quant>.hfq)",
+                    hfq.path().display()
+                ));
+            }
+            ("auto", Some(side)) => eprintln!(
+                "qwen4_exp: MTP sidecar {} found but NOT enabled under mtp_mode=auto \
+                 (measured slower than plain decode on this family); set mtp_mode=on to use it",
+                side.display()
+            ),
+            _ => {}
+        }
         let cfg = backend.config();
         let shape = ModelShapeProfile {
             hidden_size: cfg.hidden,
@@ -488,7 +1269,7 @@ impl ServingFactory for Qwen4ExpServingFactory {
             ..Default::default()
         };
         let physical_cap = max_seq.min(cfg.max_position).max(1);
-        let _ = (options.kv_mode, options.triattn);
+        let _ = options.triattn;
         Ok(FactoryLoadedBackend {
             backend: Box::new(backend),
             family: self.family(),
@@ -500,3 +1281,326 @@ impl ServingFactory for Qwen4ExpServingFactory {
 }
 
 hipfire_runtime::register_serving_factory!(QWEN4EXP_SERVING_FACTORY);
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn expert_budget_holds_the_table_when_it_fits_else_what_fits() {
+        const G: u64 = 1 << 30;
+        // oq4 on halo: 58 GiB table, ~105 GiB admissible -> all of it.
+        assert_eq!(super::fit_expert_budget(58 * G, 105 * G), 58 * G);
+        // A table bigger than free-minus-reserve gets what fits.
+        assert_eq!(super::fit_expert_budget(95 * G, 105 * G), 81 * G);
+        // Never below the 8 GiB LRU default, even with nothing reported free.
+        assert_eq!(super::fit_expert_budget(58 * G, 0), 8 * G);
+    }
+
+    use super::mtp_sidecar;
+
+    #[test]
+    fn mtp_sidecar_is_the_canonical_role_sibling() {
+        let dir = std::env::temp_dir().join(format!("q4x-mtp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let touch = |n: &str| std::fs::write(dir.join(n), b"").unwrap();
+        touch("Flash-180B--oq4.hfq");
+        touch("Flash-180B--oq4.25++.hfq");
+        touch("Other-9B--mtp.oq8.hfq"); // another model's head
+        touch("Flash-180B.mtp.hfq"); // legacy dotted form: not ours to read
+        let base = dir.join("Flash-180B--oq4.hfq");
+        assert_eq!(mtp_sidecar(&base), None, "no canonical sidecar yet");
+        touch("Flash-180B--mtp.oq8.hfq");
+        touch("Flash-180B--mtp.oq4.hfq");
+        assert_eq!(
+            mtp_sidecar(&base),
+            Some(dir.join("Flash-180B--mtp.oq4.hfq"))
+        );
+        // A dotted-name model has no `--` boundary, so nothing is guessed.
+        assert_eq!(mtp_sidecar(&dir.join("Flash-180B.oq4.hfq")), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+// ── Sessions (batching plan P1) ─────────────────────────────────────────────
+//
+// The slot (`state`, `history`, the scratch logits) holds the ACTIVE session;
+// every other resident session is a `ParkedSession`. Activating swaps buffers by
+// ownership — nothing is copied but the [vocab] logits row — so a swap costs
+// microseconds and each session keeps its own GPU allocation.
+//
+// `save_active_session` PARKS the active session and leaves the slot empty,
+// matching lfm2's semantics the daemon is written against (save, then fork or
+// release, then re-activate). A slot left empty is refilled with
+// `DEFAULT_SESSION` by the next prefill/decode rather than forwarded through.
+
+fn err<E: std::fmt::Debug>(what: &str) -> impl FnOnce(E) -> String + '_ {
+    move |e| format!("qwen4_exp {what}: {e:?}")
+}
+
+impl Qwen4ExpBackend {
+    fn new_state(&self, gpu: &mut Gpu) -> Result<TrunkState, String> {
+        TrunkState::with_kv(gpu, &self.cfg, self.max_seq, self.kv_mode).map_err(err("state"))
+    }
+
+    fn snapshot_logits(&self, gpu: &mut Gpu) -> Result<GpuTensor, String> {
+        let src = self.scratch.logits();
+        let t = gpu
+            .alloc_tensor(&[self.cfg.vocab], hipfire_rdna::DType::F32)
+            .map_err(err("logits snapshot"))?;
+        gpu.memcpy_dtod_auto(&t.buf, &src.buf, self.cfg.vocab * 4)
+            .map_err(err("logits snapshot"))?;
+        Ok(t)
+    }
+
+    /// Move the active session out of the slot into `parked`.
+    fn park_active(&mut self, gpu: &mut Gpu) -> Result<(), String> {
+        let Some((id, prefix_hash, epoch)) = self.sessions.active.take() else {
+            return Ok(());
+        };
+        let logits = self.snapshot_logits(gpu)?;
+        self.mtp_reset();
+        let parked = ParkedSession {
+            state: std::mem::replace(&mut self.state, TrunkState::parked()),
+            history: std::mem::take(&mut self.history),
+            logits,
+            prefix_hash,
+            epoch,
+        };
+        if let Some(old) = self.sessions.parked.insert(id, parked) {
+            old.state.free(gpu);
+            let _ = gpu.free_tensor(old.logits);
+        }
+        Ok(())
+    }
+
+    /// Fill an empty slot with `DEFAULT_SESSION` (the single-session path).
+    fn ensure_active(&mut self, gpu: &mut Gpu) -> Result<(), String> {
+        if self.sessions.active.is_none() {
+            self.activate_session(gpu, DEFAULT_SESSION)?;
+        }
+        Ok(())
+    }
+
+    fn free_parked(gpu: &mut Gpu, p: ParkedSession) {
+        p.state.free(gpu);
+        let _ = gpu.free_tensor(p.logits);
+    }
+
+    fn page_descriptors_for(
+        &self,
+        id: &str,
+        state: &TrunkState,
+        position: usize,
+        epoch: u64,
+        role: &str,
+    ) -> Vec<SequenceStatePageDescriptor> {
+        let (kv, recurrent) = state.resident_bytes();
+        let handle = SequenceStateHandle {
+            id: id.to_string(),
+            kind: "backend_owned_session".to_string(),
+            generation: epoch,
+        };
+        let page = |kind, label: &str, bytes| SequenceStatePageDescriptor {
+            session_id: id.to_string(),
+            handle: handle.clone(),
+            kind,
+            label: label.to_string(),
+            logical_position: position,
+            resident_bytes: bytes,
+            allocation_epoch: epoch,
+            owns_pages: true,
+            shape: vec![self.max_seq],
+            placement: format!("hip:arch{ARCH_ID_QWEN4EXP}:device0"),
+            role: role.to_string(),
+        };
+        vec![
+            page(SequenceStatePageKind::Kv, "qwen4_exp.qsa_kv", kv),
+            page(
+                SequenceStatePageKind::DeltaNet,
+                "qwen4_exp.gdn_ple",
+                recurrent,
+            ),
+            page(
+                SequenceStatePageKind::Logits,
+                "qwen4_exp.logits",
+                self.cfg.vocab * 4,
+            ),
+        ]
+    }
+}
+
+impl SessionServingBackend for Qwen4ExpBackend {
+    fn state_arena_backend(&self) -> SequenceStateArenaBackend {
+        SequenceStateArenaBackend::BackendOwned
+    }
+
+    fn state_page_descriptors(&self) -> Vec<SequenceStatePageDescriptor> {
+        let mut out = Vec::new();
+        if let Some((id, _, epoch)) = self.sessions.active.as_ref() {
+            out.extend(self.page_descriptors_for(
+                id,
+                &self.state,
+                self.history.len(),
+                *epoch,
+                "active",
+            ));
+        }
+        for (id, p) in &self.sessions.parked {
+            out.extend(self.page_descriptors_for(id, &p.state, p.history.len(), p.epoch, "parked"));
+        }
+        out
+    }
+
+    fn request_session_count(&self) -> usize {
+        self.sessions.parked.len() + usize::from(self.sessions.active.is_some())
+    }
+
+    fn active_logical_position(&self) -> Result<usize, String> {
+        match self.sessions.active {
+            Some(_) => Ok(self.history.len()),
+            None => Err("qwen4_exp: no active session".to_string()),
+        }
+    }
+
+    fn activate_session(&mut self, gpu: &mut Gpu, session_id: &str) -> Result<bool, String> {
+        if self
+            .sessions
+            .active
+            .as_ref()
+            .is_some_and(|a| a.0 == session_id)
+        {
+            return Ok(false);
+        }
+        self.park_active(gpu)?;
+        let (created, prefix_hash, epoch) = match self.sessions.parked.remove(session_id) {
+            Some(p) => {
+                self.state = p.state;
+                self.history = p.history;
+                let dst = self.scratch.logits();
+                gpu.memcpy_dtod_auto(&dst.buf, &p.logits.buf, self.cfg.vocab * 4)
+                    .map_err(err("logits restore"))?;
+                let _ = gpu.free_tensor(p.logits);
+                (false, p.prefix_hash, p.epoch)
+            }
+            None => {
+                self.state = self.new_state(gpu)?;
+                self.history.clear();
+                (true, None, self.sessions.epoch())
+            }
+        };
+        // The MTP head's prompt cache belongs to the parked sequence; verify is
+        // exact, so a cold head only costs acceptance until it refills.
+        self.mtp_reset();
+        self.sessions.active = Some((session_id.to_string(), prefix_hash, epoch));
+        Ok(created)
+    }
+
+    fn save_active_session(&mut self, gpu: &mut Gpu) -> Result<(), String> {
+        self.park_active(gpu)
+    }
+
+    fn reset_active_session(&mut self, gpu: &mut Gpu) -> Result<(), String> {
+        self.ensure_active(gpu)?;
+        self.history.clear();
+        self.mtp_reset();
+        if let Some(a) = self.sessions.active.as_mut() {
+            a.1 = None;
+        }
+        self.state.reset(gpu).map_err(err("reset"))
+    }
+
+    fn release_sessions(&mut self, gpu: &mut Gpu, session_ids: &[String]) -> Result<usize, String> {
+        let mut released = 0;
+        for id in session_ids {
+            if id == DEFAULT_SESSION {
+                continue;
+            }
+            if self.sessions.active.as_ref().is_some_and(|a| &a.0 == id) {
+                self.park_active(gpu)?;
+            }
+            if let Some(p) = self.sessions.parked.remove(id) {
+                Self::free_parked(gpu, p);
+                released += 1;
+            }
+        }
+        if self.sessions.active.is_none() && self.activate_session(gpu, DEFAULT_SESSION)? {
+            self.reset_active_session(gpu)?;
+        }
+        Ok(released)
+    }
+
+    fn fork_session_state(
+        &mut self,
+        gpu: &mut Gpu,
+        request: SequenceStateForkRequest<'_>,
+    ) -> Result<(), String> {
+        self.park_active(gpu)?;
+        let src_id = request.source_session_id;
+        validate_checkpoint_source_resident(src_id, self.sessions.parked.contains_key(src_id))?;
+        let src = &self.sessions.parked[src_id];
+        validate_checkpoint_prefix_hash(
+            src_id,
+            src.prefix_hash.as_ref(),
+            request.requested_prefix_hash,
+        )?;
+        if src_id == request.dest_session_id {
+            return Ok(());
+        }
+        let mut state = self.new_state(gpu)?;
+        let src = &self.sessions.parked[src_id];
+        state.copy_from(gpu, &src.state).map_err(err("fork"))?;
+        let logits = gpu
+            .alloc_tensor(&[self.cfg.vocab], hipfire_rdna::DType::F32)
+            .map_err(err("fork logits"))?;
+        gpu.memcpy_dtod_auto(&logits.buf, &src.logits.buf, self.cfg.vocab * 4)
+            .map_err(err("fork logits"))?;
+        let forked = ParkedSession {
+            state,
+            history: src.history.clone(),
+            logits,
+            prefix_hash: src.prefix_hash.clone(),
+            epoch: self.sessions.epoch(),
+        };
+        if let Some(old) = self
+            .sessions
+            .parked
+            .insert(request.dest_session_id.to_string(), forked)
+        {
+            Self::free_parked(gpu, old);
+        }
+        Ok(())
+    }
+
+    fn checkpoint_session_state(
+        &mut self,
+        gpu: &mut Gpu,
+        request: SequenceStateCheckpointRequest<'_>,
+    ) -> Result<(), String> {
+        if request.source_session_id == request.dest_session_id {
+            return Ok(());
+        }
+        self.park_active(gpu)?;
+        let src_id = request.source_session_id;
+        validate_checkpoint_source_resident(src_id, self.sessions.parked.contains_key(src_id))?;
+        let src = self
+            .sessions
+            .parked
+            .get_mut(src_id)
+            .expect("residency was validated");
+        validate_checkpoint_logical_position(
+            src_id,
+            request.expected_logical_position,
+            src.history.len(),
+        )?;
+        if let Some(h) = request.checkpoint_prefix_hash {
+            src.prefix_hash = Some(h.clone());
+        }
+        self.fork_session_state(
+            gpu,
+            SequenceStateForkRequest {
+                source_session_id: src_id,
+                dest_session_id: request.dest_session_id,
+                requested_prefix_hash: request.requested_prefix_hash,
+            },
+        )
+    }
+}

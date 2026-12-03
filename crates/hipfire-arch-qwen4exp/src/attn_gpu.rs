@@ -15,7 +15,7 @@
 
 use crate::config::Qwen4ExpConfig;
 use hipfire_rdna::{DType, Gpu, GpuTensor, HipResult};
-use hipfire_runtime::weights::{weight_gemv, WeightTensor};
+use hipfire_runtime::weights::{weight_gemv, weight_gemv_shared_x, WeightTensor};
 
 pub struct QsaWeights {
     /// `[n_heads * head_dim * 2, hidden]` — query AND output gate.
@@ -37,25 +37,351 @@ pub struct QsaWeights {
 
 /// Per-sequence cache and scratch. `max_seq` bounds the whole thing.
 pub struct QsaCache {
-    pub k: GpuTensor,
-    pub v: GpuTensor,
+    kv: QsaKv,
     /// `[max_seq, ix_head_dim]` — the indexer's own RAW keys (un-normed,
     /// un-rotated; both are applied to the POOLED key, not the per-token one).
+    /// Stored f16 (pooled and normed in f32): they decide WHICH slots are
+    /// attended, so the narrowing was measured, not assumed — see the
+    /// continuous-batching plan's P0a log.
     pub ix_keys: GpuTensor,
     pub len: usize,
     max_seq: usize,
 }
 
+/// Tokens per KVarN K block (one `kvarn_quantize_tile` tile per KV head).
+const KVARN_GROUP: usize = 128;
+
+/// How a sparse-attention layer stores its K and V.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QsaKvMode {
+    /// Full f32 K and V — the reference.
+    F32,
+    /// KVarN K (`bits`-bit variance-normalised tiles of 128 tokens, an f32
+    /// window for the open tile) + Q8_0 V: the tree's asymmetric KVarN scheme.
+    Kvarn { bits: usize },
+}
+
+impl QsaKvMode {
+    /// The `kv_cache` setting for this family. `auto` is **KVarN-8**; `f32`
+    /// keeps the reference for A/B; `kvarn`/`kvarn4` mean 4-bit, as they do for
+    /// every other family.
+    ///
+    /// Measured on the 180B oq4, held-out wikitext2 (2026-11-27):
+    ///
+    /// | KV | 4K PPL | 32K PPL |
+    /// |---|---|---|
+    /// | f32 | 4.0550 | 4.4188 |
+    /// | KVarN-4, un-rotated | 4.0880 (+0.81%) | — |
+    /// | KVarN-4, rotated | 4.0411 | 4.4341 (+0.35%) |
+    /// | KVarN-8, un-rotated | 4.0345 | 4.4135 |
+    /// | KVarN-8, rotated (this default) | 4.0306 | — |
+    ///
+    /// The Hadamard rotation is what un-rotated KVarN-4 was missing. Rotated
+    /// 4-bit passes the 0.5% bar at 32K too, but its error GROWS with context
+    /// (−0.34% at 4K, +0.35% at 32K) while 8-bit stays flat, and once K is
+    /// quantised the Q8 V and indexer keys dominate, so 8-bit costs only
+    /// ~100 MB per 32K session over 4-bit. 8 stays the default.
+    ///
+    /// The deprecated single-tier modes are not implemented here, so they are
+    /// NAMED and served as the default rather than silently honoured or refused.
+    pub fn from_setting(mode: &str) -> Self {
+        match mode {
+            "f32" | "fp32" => Self::F32,
+            "kvarn2" => Self::Kvarn { bits: 2 },
+            "kvarn" | "kvarn4" => Self::Kvarn { bits: 4 },
+            "auto" | "kvarn8" => Self::Kvarn { bits: 8 },
+            other => {
+                eprintln!(
+                    "qwen4_exp: kv_cache={other} is not implemented for this family; \
+                     using kvarn8 (set kv_cache=kvarn8, or f32 for the reference)"
+                );
+                Self::Kvarn { bits: 8 }
+            }
+        }
+    }
+}
+
+enum QsaKv {
+    F32 {
+        /// `[n_kv, max_seq, head_dim]`
+        k: GpuTensor,
+        v: GpuTensor,
+    },
+    Kvarn {
+        /// `[n_blocks, n_kv, record_bytes]` — completed 128-token K blocks.
+        recs: GpuTensor,
+        /// `[KVARN_GROUP, n_kv * head_dim]` f32 — the open block (slot = pos % 128).
+        window: GpuTensor,
+        /// `[max_seq, kv_dim/32, 34]` — Q8_0 V by position.
+        v_q8: GpuTensor,
+        /// `[n_kv, head_dim * KVARN_GROUP]` f32 scratch for a closing block.
+        tiles: GpuTensor,
+        bits: usize,
+        record_bytes: usize,
+        /// K is stored in the Hadamard-rotated frame (`rotate_x_mq`, orthonormal
+        /// per 256 channels), and the query is rotated the same way at attention
+        /// time, so scores are unchanged. This is the first half of the KVarN
+        /// method — "a Hadamard rotation followed by a dual-scaling variance
+        /// normalization" (2606.03458) — which the GPU KVarN path had never
+        /// implemented (see `hipfire_kvquant::kvarn::hadamard_rows`).
+        rotated: bool,
+    },
+}
+
+/// `HIPFIRE_QSA_KVARN_NO_ROTATE=1` — DEBUG A/B only: store KVarN K un-rotated
+/// (the pre-2026-11-27 behaviour) to measure what the rotation buys.
+fn kvarn_rotate() -> bool {
+    std::env::var("HIPFIRE_QSA_KVARN_NO_ROTATE").as_deref() != Ok("1")
+}
+
 impl QsaCache {
+    pub fn max_seq(&self) -> usize {
+        self.max_seq
+    }
+
+    /// An f32 cache — the reference the CPU-parity examples compare against.
     pub fn new(gpu: &mut Gpu, cfg: &Qwen4ExpConfig, max_seq: usize) -> HipResult<Self> {
+        Self::with_kv(gpu, cfg, max_seq, QsaKvMode::F32)
+    }
+
+    pub fn with_kv(
+        gpu: &mut Gpu,
+        cfg: &Qwen4ExpConfig,
+        max_seq: usize,
+        mode: QsaKvMode,
+    ) -> HipResult<Self> {
         let ix = &cfg.indexer;
+        let (nkv, hd) = (cfg.n_kv_heads, cfg.head_dim);
+        let kv = match mode {
+            QsaKvMode::F32 => QsaKv::F32 {
+                k: gpu.zeros(&[nkv * max_seq * hd], DType::F32)?,
+                v: gpu.zeros(&[nkv * max_seq * hd], DType::F32)?,
+            },
+            QsaKvMode::Kvarn { bits } => {
+                let record_bytes =
+                    hipfire_kvquant::kvarn::kvarn_record_bytes_bits(hd, KVARN_GROUP, bits);
+                let n_blocks = max_seq.div_ceil(KVARN_GROUP);
+                QsaKv::Kvarn {
+                    recs: gpu.zeros(&[n_blocks * nkv * record_bytes], DType::Raw)?,
+                    window: gpu.zeros(&[KVARN_GROUP * nkv * hd], DType::F32)?,
+                    v_q8: gpu.zeros(&[max_seq * (nkv * hd / 32) * 34], DType::Raw)?,
+                    tiles: gpu.zeros(&[nkv * hd * KVARN_GROUP], DType::F32)?,
+                    bits,
+                    record_bytes,
+                    // The MQ FWHT works in 256-wide groups; a head that is not a
+                    // whole number of them cannot be rotated per head.
+                    rotated: kvarn_rotate() && hd % 256 == 0,
+                }
+            }
+        };
         Ok(Self {
-            k: gpu.zeros(&[cfg.n_kv_heads * max_seq * cfg.head_dim], DType::F32)?,
-            v: gpu.zeros(&[cfg.n_kv_heads * max_seq * cfg.head_dim], DType::F32)?,
-            ix_keys: gpu.zeros(&[max_seq * ix.head_dim], DType::F32)?,
+            kv,
+            ix_keys: gpu.zeros(&[max_seq * ix.head_dim], DType::F16)?,
             len: 0,
             max_seq,
         })
+    }
+
+    /// The query as attention must see it: `qn` itself, or `qn` rotated into
+    /// `scratch` when K is stored rotated. `qn` is `[n_heads * head_dim]`.
+    pub fn query_for_attention<'a>(
+        &self,
+        gpu: &mut Gpu,
+        cfg: &Qwen4ExpConfig,
+        qn: &'a GpuTensor,
+        scratch: &'a GpuTensor,
+    ) -> HipResult<&'a GpuTensor> {
+        match &self.kv {
+            QsaKv::Kvarn { rotated: true, .. } => {
+                gpu.rotate_x_mq(qn, scratch, cfg.n_heads * cfg.head_dim)?;
+                Ok(scratch)
+            }
+            _ => Ok(qn),
+        }
+    }
+
+    /// Whether K is held in the Hadamard-rotated frame (KVarN with rotation).
+    pub fn k_rotated(&self) -> bool {
+        matches!(&self.kv, QsaKv::Kvarn { rotated: true, .. })
+    }
+
+    pub fn kv_mode(&self) -> QsaKvMode {
+        match &self.kv {
+            QsaKv::F32 { .. } => QsaKvMode::F32,
+            QsaKv::Kvarn { bits, .. } => QsaKvMode::Kvarn { bits: *bits },
+        }
+    }
+
+    /// Store position `pos`'s K and V rows (`[n_kv * head_dim]` each, K normed
+    /// and rotated). `pos_dev` is the same position as a device i32 (the
+    /// f32-bit-cast encoding the RoPE and slot lists use). Does NOT advance
+    /// `len` — callers do, after the whole row set is written.
+    ///
+    /// KVarN: the row lands in the open-block window; when it is the block's
+    /// last slot the whole block is quantised into its record. A block can be
+    /// closed more than once (a rolled-back speculative row re-written at the
+    /// same position) — the record is simply rebuilt from the window, which
+    /// still holds every row of the block until the next block starts.
+    pub fn write(
+        &mut self,
+        gpu: &mut Gpu,
+        cfg: &Qwen4ExpConfig,
+        k_row: &GpuTensor,
+        v_row: &GpuTensor,
+        pos: usize,
+        pos_dev: &GpuTensor,
+    ) -> HipResult<()> {
+        let (nkv, hd, ms) = (cfg.n_kv_heads, cfg.head_dim, self.max_seq);
+        let kv_dim = nkv * hd;
+        match &self.kv {
+            QsaKv::F32 { k, v } => {
+                gpu.qsa_cache_write(k_row, k, pos as i32, nkv as i32, hd as i32, ms as i32)?;
+                gpu.qsa_cache_write(v_row, v, pos as i32, nkv as i32, hd as i32, ms as i32)
+            }
+            QsaKv::Kvarn {
+                recs,
+                window,
+                v_q8,
+                tiles,
+                bits,
+                record_bytes,
+                rotated,
+            } => {
+                let slot = window.sub_offset((pos % KVARN_GROUP) * kv_dim, kv_dim);
+                if *rotated {
+                    gpu.rotate_x_mq(k_row, &slot, kv_dim)?;
+                } else {
+                    gpu.memcpy_dtod_auto(&slot.buf, &k_row.buf, kv_dim * 4)?;
+                }
+                gpu.kv_cache_write_q8_0(v_q8, v_row, &pos_dev.buf, nkv, hd)?;
+                if pos % KVARN_GROUP == KVARN_GROUP - 1 {
+                    let blk = pos / KVARN_GROUP;
+                    gpu.kvarn_gather_k_tiles(window, tiles, 1, nkv, hd, KVARN_GROUP)?;
+                    let rec = recs.sub_offset(blk * nkv * record_bytes, nkv * record_bytes);
+                    gpu.kvarn_quantize_tile(
+                        tiles,
+                        &rec,
+                        nkv,
+                        hd,
+                        KVARN_GROUP,
+                        *record_bytes,
+                        *bits,
+                    )?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// [`Self::write`] for rows `pos0 .. pos0 + n` in a handful of launches:
+    /// K rotated (or copied) into the window a 128-token segment at a time, V
+    /// in one batched Q8 write, each block quantized as it closes. Same kernels
+    /// and the same order of block closes as `n` single-row writes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_rows(
+        &mut self,
+        gpu: &mut Gpu,
+        cfg: &Qwen4ExpConfig,
+        k_rows: &GpuTensor,
+        v_rows: &GpuTensor,
+        pos0: usize,
+        n: usize,
+        pos_dev: &GpuTensor,
+    ) -> HipResult<()> {
+        let (nkv, hd) = (cfg.n_kv_heads, cfg.head_dim);
+        let kv_dim = nkv * hd;
+        let QsaKv::Kvarn {
+            recs,
+            window,
+            v_q8,
+            tiles,
+            bits,
+            record_bytes,
+            rotated,
+        } = &self.kv
+        else {
+            for t in 0..n {
+                let k = k_rows.sub_offset(t * kv_dim, kv_dim);
+                let v = v_rows.sub_offset(t * kv_dim, kv_dim);
+                self.write(gpu, cfg, &k, &v, pos0 + t, &pos_dev.sub_offset(t, 1))?;
+            }
+            return Ok(());
+        };
+        gpu.kv_cache_write_q8_0_batched(v_q8, v_rows, pos_dev, nkv, hd, n)?;
+        let mut t = 0;
+        while t < n {
+            let pos = pos0 + t;
+            let slot = pos % KVARN_GROUP;
+            let take = (KVARN_GROUP - slot).min(n - t);
+            let src = k_rows.sub_offset(t * kv_dim, take * kv_dim);
+            let dst = window.sub_offset(slot * kv_dim, take * kv_dim);
+            if *rotated {
+                gpu.rotate_x_mq_batched(&src, &dst, kv_dim, take)?;
+            } else {
+                gpu.memcpy_dtod_auto(&dst.buf, &src.buf, take * kv_dim * 4)?;
+            }
+            if slot + take == KVARN_GROUP {
+                let blk = pos / KVARN_GROUP;
+                gpu.kvarn_gather_k_tiles(window, tiles, 1, nkv, hd, KVARN_GROUP)?;
+                let rec = recs.sub_offset(blk * nkv * record_bytes, nkv * record_bytes);
+                gpu.kvarn_quantize_tile(tiles, &rec, nkv, hd, KVARN_GROUP, *record_bytes, *bits)?;
+            }
+            t += take;
+        }
+        Ok(())
+    }
+
+    /// Gather the `n_sel` positions in `slots` into `out_k`/`out_v`
+    /// (`[n_kv, n_sel, head_dim]` f32), dequantising in KVarN mode.
+    pub fn gather(
+        &self,
+        gpu: &mut Gpu,
+        cfg: &Qwen4ExpConfig,
+        slots: &GpuTensor,
+        n_sel: usize,
+        out_k: &GpuTensor,
+        out_v: &GpuTensor,
+    ) -> HipResult<()> {
+        let (nkv, hd, ms) = (cfg.n_kv_heads, cfg.head_dim, self.max_seq);
+        match &self.kv {
+            QsaKv::F32 { k, v } => {
+                for (src, dst) in [(k, out_k), (v, out_v)] {
+                    gpu.qsa_gather_kv(
+                        src,
+                        slots,
+                        dst,
+                        nkv as i32,
+                        n_sel as i32,
+                        hd as i32,
+                        ms as i32,
+                    )?;
+                }
+                Ok(())
+            }
+            QsaKv::Kvarn {
+                recs,
+                window,
+                v_q8,
+                bits,
+                record_bytes,
+                ..
+            } => gpu.qsa_gather_kvarn(
+                recs,
+                window,
+                v_q8,
+                slots,
+                out_k,
+                out_v,
+                nkv,
+                n_sel,
+                hd,
+                KVARN_GROUP,
+                *record_bytes,
+                *bits,
+                // Only CLOSED blocks have records; the open one is the window.
+                self.len / KVARN_GROUP,
+            ),
+        }
     }
 }
 
@@ -69,18 +395,28 @@ pub struct QsaScratch {
     v: GpuTensor,
     ix_qk: GpuTensor,
     ix_q: GpuTensor,
-    block_keys: GpuTensor,
-    starts: GpuTensor,
+    pub(crate) block_keys: GpuTensor,
+    pub(crate) starts: GpuTensor,
     scores: GpuTensor,
     block_mask: GpuTensor,
     slots: GpuTensor,
     count: GpuTensor,
-    gath_k: GpuTensor,
-    gath_v: GpuTensor,
+    pub(crate) gath_k: GpuTensor,
+    pub(crate) gath_v: GpuTensor,
+    /// f16 copies of the gathered prefix for the batched prefill attention.
+    pub(crate) gath_k16: GpuTensor,
+    pub(crate) gath_v16: GpuTensor,
     ctx: GpuTensor,
     gated: GpuTensor,
+    /// `[n_heads * head_dim]` — the rotated query, when K is stored rotated.
+    q_rot: GpuTensor,
     m: GpuTensor,
     l: GpuTensor,
+    /// Split-K partials for the decode attention (`attention_slots_splitk`).
+    part: GpuTensor,
+    /// Positions `0..max_seq` (i32 bits): decode's `pos` and its causal
+    /// `visible` list are views of this instead of two uploads per layer.
+    iota: GpuTensor,
 }
 
 impl QsaScratch {
@@ -107,10 +443,20 @@ impl QsaScratch {
             count: z(gpu, 1)?,
             gath_k: z(gpu, nkv * max_seq * hd)?,
             gath_v: z(gpu, nkv * max_seq * hd)?,
+            gath_k16: z(gpu, nkv * max_seq * hd / 2)?,
+            gath_v16: z(gpu, nkv * max_seq * hd / 2)?,
             ctx: z(gpu, nh * hd)?,
             gated: z(gpu, nh * hd)?,
+            q_rot: z(gpu, nh * hd)?,
             m: z(gpu, nh)?,
             l: z(gpu, nh)?,
+            part: z(gpu, nh * 32 * (hd + 2))?,
+            iota: {
+                let v: Vec<f32> = (0..max_seq.max(1))
+                    .map(|i| f32::from_bits(i as u32))
+                    .collect();
+                gpu.upload_f32(&v, &[v.len()])?
+            },
         })
     }
 }
@@ -137,14 +483,32 @@ pub fn qsa_decode_step(
     let ms = cache.max_seq;
 
     // Query and its output gate share one doubled projection, per head.
-    weight_gemv(gpu, &w.q_proj, x, &s.qg)?;
+    // q, k, v and the indexer read the same x: one rotation for all four.
+    weight_gemv_shared_x(
+        gpu,
+        x,
+        &[
+            (&w.q_proj, &s.qg),
+            (&w.k_proj, &s.k),
+            (&w.v_proj, &s.v),
+            (&w.ix_qk_proj, &s.ix_qk),
+        ],
+    )?;
     gpu.qsa_split_query_gate(&s.qg, &s.query, &s.gate, nh as i32, hd as i32)?;
     gpu.rms_norm_heads_shared_w(&s.query, &w.q_norm, &s.qn, hd as i32, nh as i32, eps)?;
-    weight_gemv(gpu, &w.k_proj, x, &s.k)?;
     gpu.rms_norm_heads_shared_w(&s.k, &w.k_norm, &s.kn, hd as i32, nkv as i32, eps)?;
-    weight_gemv(gpu, &w.v_proj, x, &s.v)?;
 
-    let pos_buf = gpu.upload_f32(&[f32::from_bits(pos as u32)], &[1])?;
+    // The trunk and MTP pass the causal view 0..=pos; that is a prefix of
+    // `iota`. Anything else is uploaded.
+    let n_vis = visible_positions.len();
+    let causal = pos < s.iota.buf.size() / 4
+        && n_vis == pos + 1
+        && visible_positions.iter().enumerate().all(|(i, &v)| i == v);
+    let pos_buf = if causal {
+        s.iota.sub_offset(pos, 1)
+    } else {
+        gpu.upload_f32(&[f32::from_bits(pos as u32)], &[1])?
+    };
     gpu.rope_partial_interleaved_f32_batched(
         &s.qn,
         &s.kn,
@@ -158,14 +522,10 @@ pub fn qsa_decode_step(
         1,
         0,
     )?;
-    gpu.qsa_cache_write(
-        &s.kn, &cache.k, pos as i32, nkv as i32, hd as i32, ms as i32,
-    )?;
-    gpu.qsa_cache_write(&s.v, &cache.v, pos as i32, nkv as i32, hd as i32, ms as i32)?;
+    cache.write(gpu, cfg, &s.kn, &s.v, pos, &pos_buf)?;
     cache.len = cache.len.max(pos + 1);
 
     // ── indexer ─────────────────────────────────────────────────────────────
-    weight_gemv(gpu, &w.ix_qk_proj, x, &s.ix_qk)?;
     // The indexer's key is stored RAW; norm and rotation apply to the pooled
     // block key, not to the per-token one.
     let ix_key = s.ix_qk.sub_offset(ix.n_heads * ix.head_dim, ix.head_dim);
@@ -199,19 +559,58 @@ pub fn qsa_decode_step(
         0,
     )?;
 
-    let vis_f: Vec<f32> = visible_positions
-        .iter()
-        .map(|v| f32::from_bits(*v as u32))
-        .collect();
-    let n_vis = vis_f.len();
-    // ponytail: fresh upload per step. The list is `n_vis` i32s and this is the
-    // correctness path; a persistent buffer is the obvious win once it matters.
-    let visible = gpu.upload_f32(&vis_f, &[n_vis])?;
+    let visible = if causal {
+        s.iota.sub_offset(0, n_vis)
+    } else {
+        let vis_f: Vec<f32> = visible_positions
+            .iter()
+            .map(|v| f32::from_bits(*v as u32))
+            .collect();
+        gpu.upload_f32(&vis_f, &[n_vis])?
+    };
+    let r = qsa_select_attend(
+        gpu, cfg, w, s, cache, &s.qn, &s.ix_q, &s.gate, &visible, n_vis, &s.gated,
+    );
+    // Uploads are pooled with no Drop. `visible` is `pos+1` entries, so
+    // leaking it cost O(context^2) device memory over a generation.
+    if !causal {
+        gpu.free_tensor(visible)?;
+        gpu.free_tensor(pos_buf)?;
+    }
+    r?;
+    weight_gemv(gpu, &w.o_proj, &s.gated, out)
+}
+
+/// Block selection, gather, and attention for ONE query row, leaving the gated
+/// context (the `o_proj` input) in `gated`.
+///
+/// `qn` is the normed+rotated query `[n_heads * head_dim]`, `ix_q` the indexer
+/// query `[ix_heads * ix_head_dim]`, `gate` the output gate. `visible` holds
+/// `n_vis` positions (f32-bit-cast i32). The cache must already hold every
+/// visible position — the batched prefill writes the whole chunk first, which
+/// is exact because the causal `visible` list never names a later position.
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_select_attend(
+    gpu: &mut Gpu,
+    cfg: &Qwen4ExpConfig,
+    w: &QsaWeights,
+    s: &QsaScratch,
+    cache: &QsaCache,
+    qn: &GpuTensor,
+    ix_q: &GpuTensor,
+    gate: &GpuTensor,
+    visible: &GpuTensor,
+    n_vis: usize,
+    gated: &GpuTensor,
+) -> HipResult<()> {
+    let (nh, nkv, hd) = (cfg.n_heads, cfg.n_kv_heads, cfg.head_dim);
+    let ix = &cfg.indexer;
+    let eps = cfg.rms_norm_eps;
     let n_blocks = n_vis / ix.compress_ratio;
     if n_blocks > 0 {
         gpu.qsa_pool_norm_blocks(
             &cache.ix_keys,
-            &visible,
+            visible,
             &w.ix_k_norm,
             &s.block_keys,
             &s.starts,
@@ -235,7 +634,7 @@ pub fn qsa_decode_step(
             0,
         )?;
         gpu.qsa_score_prepared(
-            &s.ix_q,
+            ix_q,
             &s.block_keys,
             &s.scores,
             ix.n_heads as i32,
@@ -251,7 +650,7 @@ pub fn qsa_decode_step(
     }
     gpu.qsa_select_indices(
         &s.block_mask,
-        &visible,
+        visible,
         &s.slots,
         &s.count,
         n_vis as i32,
@@ -261,36 +660,46 @@ pub fn qsa_decode_step(
     let n_sel = gpu.download_f32(&s.count)?[0].to_bits() as usize;
 
     // ── gather + attend ─────────────────────────────────────────────────────
-    for (src, dst) in [(&cache.k, &s.gath_k), (&cache.v, &s.gath_v)] {
-        gpu.qsa_gather_kv(
-            src,
-            &s.slots,
-            dst,
-            nkv as i32,
-            n_sel as i32,
-            hd as i32,
-            ms as i32,
+    cache.gather(gpu, cfg, &s.slots, n_sel, &s.gath_k, &s.gath_v)?;
+    let qn = cache.query_for_attention(gpu, cfg, qn, &s.q_rot)?;
+    // The one-wave-per-head kernel walks every selected slot serially (~750 us
+    // at 2K slots); split over slices it is latency-bound no longer.
+    if hd == 256
+        && n_sel >= 64
+        && std::env::var("HIPFIRE_QWEN4EXP_SPLITK_ATTN").as_deref() != Ok("0")
+    {
+        gpu.attention_slots_splitk(
+            qn,
+            &s.gath_k,
+            &s.gath_v,
+            &s.ctx,
+            &s.part,
+            nh,
+            nkv,
+            n_sel,
+            1.0 / (hd as f32).sqrt(),
+        )?;
+    } else {
+        gpu.attention_cold_slots(
+            qn,
+            &s.gath_k,
+            &s.gath_v,
+            &s.ctx,
+            &s.m,
+            &s.l,
+            nh,
+            nkv,
+            n_sel,
+            1.0 / (hd as f32).sqrt(),
+            0,
+            0,
+            0,
+            None,
+            hd,
         )?;
     }
-    gpu.attention_cold_slots(
-        &s.qn,
-        &s.gath_k,
-        &s.gath_v,
-        &s.ctx,
-        &s.m,
-        &s.l,
-        nh,
-        nkv,
-        n_sel,
-        1.0 / (hd as f32).sqrt(),
-        0,
-        0,
-        0,
-        None,
-        hd,
-    )?;
-    gpu.qsa_apply_output_gate(&s.ctx, &s.gate, &s.gated, (nh * hd) as i32)?;
-    weight_gemv(gpu, &w.o_proj, &s.gated, out)
+    gpu.qsa_apply_output_gate(&s.ctx, gate, gated, (nh * hd) as i32)?;
+    Ok(())
 }
 
 // ── GPU teardown ────────────────────────────────────────────────────────────
@@ -321,6 +730,61 @@ impl QsaWeights {
 }
 
 impl QsaCache {
+    /// Make this cache a copy of `src` (a session fork). Both must come from the
+    /// same `with_kv` geometry; only the buffers that persist across positions
+    /// are copied (KVarN's `tiles` is per-step scratch).
+    ///
+    /// ponytail: copies whole buffers, not just `0..len`; a fork of a short
+    /// session pays for the full `max_seq` capacity. Copy per head up to `len`
+    /// if fork latency ever shows up.
+    pub fn copy_from(&mut self, gpu: &mut Gpu, src: &QsaCache) -> HipResult<()> {
+        // Pool buffers can exceed their tensor; both hold the content.
+        let cp = |gpu: &mut Gpu, d: &GpuTensor, s: &GpuTensor| {
+            gpu.memcpy_dtod_auto(&d.buf, &s.buf, d.buf.size().min(s.buf.size()))
+        };
+        cp(gpu, &self.ix_keys, &src.ix_keys)?;
+        match (&self.kv, &src.kv) {
+            (QsaKv::F32 { k, v }, QsaKv::F32 { k: sk, v: sv }) => {
+                cp(gpu, k, sk)?;
+                cp(gpu, v, sv)?;
+            }
+            (
+                QsaKv::Kvarn {
+                    recs, window, v_q8, ..
+                },
+                QsaKv::Kvarn {
+                    recs: sr,
+                    window: sw,
+                    v_q8: sv,
+                    ..
+                },
+            ) => {
+                cp(gpu, recs, sr)?;
+                cp(gpu, window, sw)?;
+                cp(gpu, v_q8, sv)?;
+            }
+            _ => {
+                return Err(hipfire_rdna::HipError::new(
+                    0,
+                    "qwen4_exp: session fork across different KV modes",
+                ))
+            }
+        }
+        self.len = src.len;
+        Ok(())
+    }
+
+    /// Device bytes this cache holds across positions (K/V + indexer keys).
+    pub fn resident_bytes(&self) -> usize {
+        self.ix_keys.buf.size()
+            + match &self.kv {
+                QsaKv::F32 { k, v } => k.buf.size() + v.buf.size(),
+                QsaKv::Kvarn {
+                    recs, window, v_q8, ..
+                } => recs.buf.size() + window.buf.size() + v_q8.buf.size(),
+            }
+    }
+
     /// Rewind to an empty cache. Only `len` needs clearing — the K/V and indexer
     /// key buffers are written before they are read at every position < len, so
     /// stale bytes past the cursor are never visible.
@@ -330,14 +794,30 @@ impl QsaCache {
 
     pub fn free(self, gpu: &mut Gpu) {
         let Self {
-            k,
-            v,
+            kv,
             ix_keys,
             len: _,
             max_seq: _,
         } = self;
-        for t in [k, v, ix_keys] {
-            let _ = gpu.free_tensor(t);
+        let _ = gpu.free_tensor(ix_keys);
+        match kv {
+            QsaKv::F32 { k, v } => {
+                let _ = gpu.free_tensor(k);
+                let _ = gpu.free_tensor(v);
+            }
+            QsaKv::Kvarn {
+                recs,
+                window,
+                v_q8,
+                tiles,
+                bits: _,
+                record_bytes: _,
+                rotated: _,
+            } => {
+                for t in [recs, window, v_q8, tiles] {
+                    let _ = gpu.free_tensor(t);
+                }
+            }
         }
     }
 }
@@ -362,14 +842,19 @@ impl QsaScratch {
             count,
             gath_k,
             gath_v,
+            gath_k16,
+            gath_v16,
             ctx,
             gated,
+            q_rot,
             m,
             l,
+            part,
+            iota,
         } = self;
         for t in [
             qg, query, gate, qn, k, kn, v, ix_qk, ix_q, block_keys, starts, scores, block_mask,
-            slots, count, gath_k, gath_v, ctx, gated, m, l,
+            slots, count, gath_k, gath_v, gath_k16, gath_v16, ctx, gated, q_rot, m, l, part, iota,
         ] {
             let _ = gpu.free_tensor(t);
         }

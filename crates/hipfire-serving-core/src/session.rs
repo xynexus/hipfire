@@ -1342,7 +1342,21 @@ pub fn loaded_model_worker_id(m: &LoadedModel) -> ModelWorkerId {
 }
 
 pub fn loaded_model_state_arena_backend(m: &LoadedModel) -> SequenceStateArenaBackend {
+    if let Some(s) = registered_sessions_ref(m) {
+        return s.state_arena_backend();
+    }
     SequenceStateArenaBackend::for_worker_parts(m.arch_id, m.pp)
+}
+
+/// A registered backend that owns its sessions (`ServingBackend::session_backend`).
+/// Every session op below asks it FIRST, so a family that implements
+/// `SessionServingBackend` on its backend needs no `arch_id` arm here.
+fn registered_sessions(m: &mut LoadedModel) -> Option<&mut dyn SessionServingBackend> {
+    m.registered_backend.as_mut()?.backend.session_backend()
+}
+
+fn registered_sessions_ref(m: &LoadedModel) -> Option<&dyn SessionServingBackend> {
+    m.registered_backend.as_ref()?.backend.session_backend_ref()
 }
 
 /// Assemble the full runtime view the daemon reports for the active worker:
@@ -1374,8 +1388,7 @@ fn loaded_model_state_arena_operations(
     state_arena_backend: SequenceStateArenaBackend,
 ) -> &'static [SequenceStateArenaOperation] {
     if state_arena_backend == SequenceStateArenaBackend::BackendOwned
-        && m.arch_id == ARCH_ID_LFM2_MOE
-        && m.pp == 1
+        && ((m.arch_id == ARCH_ID_LFM2_MOE && m.pp == 1) || registered_sessions_ref(m).is_some())
     {
         &[
             SequenceStateArenaOperation::AttachCheckpoint,
@@ -2777,6 +2790,9 @@ pub fn sequence_state_arena_resident_session_count(
     arena_backend: SequenceStateArenaBackend,
     m: &LoadedModel,
 ) -> usize {
+    if let Some(s) = registered_sessions_ref(m) {
+        return s.request_session_count();
+    }
     match arena_backend {
         SequenceStateArenaBackend::Qwen35Wrapped => qwen35_request_session_count(m),
         SequenceStateArenaBackend::BackendOwned => {
@@ -2797,6 +2813,9 @@ pub fn sequence_state_arena_page_descriptors(
     arena_backend: SequenceStateArenaBackend,
     m: &LoadedModel,
 ) -> Vec<SequenceStatePageDescriptor> {
+    if let Some(s) = registered_sessions_ref(m) {
+        return s.state_page_descriptors();
+    }
     match arena_backend {
         SequenceStateArenaBackend::Qwen35Wrapped => qwen35_state_page_descriptors(m),
         SequenceStateArenaBackend::BackendOwned => {
@@ -2815,6 +2834,12 @@ pub fn sequence_state_arena_is_session_resident(
     m: &LoadedModel,
     session_id: &str,
 ) -> bool {
+    if let Some(s) = registered_sessions_ref(m) {
+        return s
+            .state_page_descriptors()
+            .iter()
+            .any(|d| d.session_id == session_id);
+    }
     match arena_backend {
         SequenceStateArenaBackend::Qwen35Wrapped => qwen35_session_resident(m, session_id),
         SequenceStateArenaBackend::BackendOwned => {
@@ -2834,6 +2859,9 @@ pub fn sequence_state_arena_release_sessions(
     gpu: &mut hipfire_rdna::Gpu,
     session_ids: &[String],
 ) -> Result<usize, String> {
+    if let Some(s) = registered_sessions(m) {
+        return s.release_sessions(gpu, session_ids);
+    }
     #[cfg(feature = "arch-lfm2moe")]
     if arena_backend == SequenceStateArenaBackend::BackendOwned && m.arch_id == ARCH_ID_LFM2_MOE {
         return lfm2_release_sessions(m, gpu, session_ids);
@@ -2854,6 +2882,9 @@ pub fn sequence_state_arena_activate_session(
     gpu: &mut hipfire_rdna::Gpu,
     session_id: &str,
 ) -> Result<bool, String> {
+    if let Some(s) = registered_sessions(m) {
+        return s.activate_session(gpu, session_id);
+    }
     ensure_sequence_state_arena_backend_supported(arena_backend, m, "activate_session")?;
     match arena_backend {
         SequenceStateArenaBackend::Qwen35Wrapped => qwen35_activate_session(m, gpu, session_id),
@@ -2869,6 +2900,9 @@ pub fn sequence_state_arena_reset_active_session(
     m: &mut LoadedModel,
     gpu: &mut hipfire_rdna::Gpu,
 ) -> Result<(), String> {
+    if let Some(s) = registered_sessions(m) {
+        return s.reset_active_session(gpu);
+    }
     ensure_sequence_state_arena_backend_supported(arena_backend, m, "reset_active_session")?;
     match arena_backend {
         SequenceStateArenaBackend::Qwen35Wrapped => qwen35_reset_active_session(m, gpu),
@@ -2883,6 +2917,9 @@ pub fn sequence_state_arena_active_logical_position(
     arena_backend: SequenceStateArenaBackend,
     m: &LoadedModel,
 ) -> Result<usize, String> {
+    if let Some(s) = registered_sessions_ref(m) {
+        return s.active_logical_position();
+    }
     ensure_sequence_state_arena_backend_supported(arena_backend, m, "active_logical_position")?;
     match arena_backend {
         SequenceStateArenaBackend::Qwen35Wrapped => qwen35_active_logical_position(m),
@@ -2899,6 +2936,9 @@ pub fn sequence_state_arena_fork_session_state(
     gpu: &mut hipfire_rdna::Gpu,
     request: SequenceStateForkRequest<'_>,
 ) -> Result<(), String> {
+    if let Some(s) = registered_sessions(m) {
+        return s.fork_session_state(gpu, request);
+    }
     #[cfg(feature = "arch-lfm2moe")]
     if arena_backend == SequenceStateArenaBackend::BackendOwned && m.arch_id == ARCH_ID_LFM2_MOE {
         return lfm2_fork_session_state(m, gpu, request);
@@ -2919,6 +2959,9 @@ pub fn sequence_state_arena_checkpoint_session_state(
     gpu: &mut hipfire_rdna::Gpu,
     request: SequenceStateCheckpointRequest<'_>,
 ) -> Result<(), String> {
+    if let Some(s) = registered_sessions(m) {
+        return s.checkpoint_session_state(gpu, request);
+    }
     #[cfg(feature = "arch-lfm2moe")]
     if arena_backend == SequenceStateArenaBackend::BackendOwned && m.arch_id == ARCH_ID_LFM2_MOE {
         return lfm2_checkpoint_session_state(m, gpu, request);
@@ -2990,6 +3033,9 @@ impl SessionServingBackend for LoadedModel {
     }
 
     fn request_session_count(&self) -> usize {
+        if let Some(s) = registered_sessions_ref(self) {
+            return s.request_session_count();
+        }
         if is_qwen35_family_arch_id(self.arch_id) {
             return qwen35_request_session_count(self);
         }
@@ -3001,6 +3047,9 @@ impl SessionServingBackend for LoadedModel {
     }
 
     fn active_logical_position(&self) -> Result<usize, String> {
+        if let Some(s) = registered_sessions_ref(self) {
+            return s.active_logical_position();
+        }
         if is_qwen35_family_arch_id(self.arch_id) {
             return qwen35_active_logical_position(self);
         }
@@ -3019,6 +3068,9 @@ impl SessionServingBackend for LoadedModel {
         gpu: &mut hipfire_rdna::Gpu,
         session_id: &str,
     ) -> Result<bool, String> {
+        if let Some(s) = registered_sessions(self) {
+            return s.activate_session(gpu, session_id);
+        }
         if is_qwen35_family_arch_id(self.arch_id) {
             return qwen35_activate_session(self, gpu, session_id);
         }
@@ -3030,6 +3082,9 @@ impl SessionServingBackend for LoadedModel {
     }
 
     fn save_active_session(&mut self, gpu: &mut hipfire_rdna::Gpu) -> Result<(), String> {
+        if let Some(s) = registered_sessions(self) {
+            return s.save_active_session(gpu);
+        }
         if is_qwen35_family_arch_id(self.arch_id) {
             return qwen35_save_active_session(self, gpu);
         }
@@ -3042,6 +3097,9 @@ impl SessionServingBackend for LoadedModel {
     }
 
     fn reset_active_session(&mut self, gpu: &mut hipfire_rdna::Gpu) -> Result<(), String> {
+        if let Some(s) = registered_sessions(self) {
+            return s.reset_active_session(gpu);
+        }
         if is_qwen35_family_arch_id(self.arch_id) {
             return qwen35_reset_active_session(self, gpu);
         }
@@ -3057,6 +3115,9 @@ impl SessionServingBackend for LoadedModel {
         gpu: &mut hipfire_rdna::Gpu,
         session_ids: &[String],
     ) -> Result<usize, String> {
+        if let Some(s) = registered_sessions(self) {
+            return s.release_sessions(gpu, session_ids);
+        }
         if is_qwen35_family_arch_id(self.arch_id) {
             return qwen35_release_sessions(self, gpu, session_ids);
         }
@@ -3072,6 +3133,9 @@ impl SessionServingBackend for LoadedModel {
         gpu: &mut hipfire_rdna::Gpu,
         request: SequenceStateForkRequest<'_>,
     ) -> Result<(), String> {
+        if let Some(s) = registered_sessions(self) {
+            return s.fork_session_state(gpu, request);
+        }
         if is_qwen35_family_arch_id(self.arch_id) {
             return qwen35_fork_session_state(self, gpu, request);
         }
@@ -3087,6 +3151,9 @@ impl SessionServingBackend for LoadedModel {
         gpu: &mut hipfire_rdna::Gpu,
         request: SequenceStateCheckpointRequest<'_>,
     ) -> Result<(), String> {
+        if let Some(s) = registered_sessions(self) {
+            return s.checkpoint_session_state(gpu, request);
+        }
         if is_qwen35_family_arch_id(self.arch_id) {
             return qwen35_checkpoint_session_state(self, gpu, request);
         }

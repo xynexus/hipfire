@@ -174,6 +174,15 @@ pub trait Transport: Send {
     /// canonical routed OQ module takes the explicit host-repack path.
     fn read_host(&mut self, hfq_offset: usize, len: usize, gpu: &mut Gpu) -> HipResult<Vec<u8>>;
 
+    /// Hint that `[hfq_offset, hfq_offset + len)` will be read soon, so the
+    /// kernel can start fetching it while earlier reads are processed. Default:
+    /// nothing (a transport that bypasses the page cache gains nothing).
+    fn prefetch(&self, _hfq_offset: usize, _len: usize) {}
+
+    /// Hint that `[hfq_offset, hfq_offset + len)` will not be read again, so its
+    /// page cache can go. Default: nothing.
+    fn drop_cache(&self, _hfq_offset: usize, _len: usize) {}
+
     /// Block until every handle in `handles` has completed. v0.1 no-op
     /// because `fetch` is synchronous; defined for forward compatibility.
     fn wait(&mut self, handles: &[TransferHandle]) -> HipResult<()>;
@@ -495,6 +504,14 @@ impl Transport for DirectH2DTransport {
 }
 
 impl Transport for PreadH2DTransport {
+    fn prefetch(&self, hfq_offset: usize, len: usize) {
+        fadvise_willneed(&self.file, hfq_offset, len);
+    }
+
+    fn drop_cache(&self, hfq_offset: usize, len: usize) {
+        fadvise_dontneed(&self.file, hfq_offset, len);
+    }
+
     fn fetch(
         &mut self,
         hfq_offset: usize,
@@ -533,6 +550,14 @@ impl Transport for PreadH2DTransport {
 }
 
 impl Transport for PinnedH2DTransport {
+    fn prefetch(&self, hfq_offset: usize, len: usize) {
+        fadvise_willneed(&self.file, hfq_offset, len);
+    }
+
+    fn drop_cache(&self, hfq_offset: usize, len: usize) {
+        fadvise_dontneed(&self.file, hfq_offset, len);
+    }
+
     fn fetch(
         &mut self,
         hfq_offset: usize,
@@ -648,7 +673,19 @@ pub fn per_expert_native_form(
     if crate::oq4_arch::oq4_arch_unsupported_reason(m, k).is_some() {
         return None;
     }
-    crate::oq4_arch::oq4_arch_load(qt, source, m, k).map(|(b, d)| (b.into_owned(), d))
+    // Canonical OQ4 keeps only the SPLIT prefix of the arch combined layout.
+    // The per-expert consumers (`weight_gemv` / `weight_gemm` on one expert:
+    // qwen4_exp, the only `PerExpertNative` user) read nothing else; the
+    // interleaved tail is the `hipfire-dispatch` fused-decode pipeline's, which
+    // no paged expert reaches. Uploading it doubled every routed gate_up
+    // (1.66 → 3.38 MB) and made Flash-Next's expert table 97 GiB instead of 59.
+    crate::oq4_arch::oq4_arch_load(qt, source, m, k).map(|(b, d)| {
+        let mut b = b.into_owned();
+        if qt == QuantType::Oq4G256.code() {
+            b.truncate(crate::oq4_arch::oq4_arch_split_len(m, k));
+        }
+        (b, d)
+    })
 }
 
 /// Byte length [`per_expert_native_form`] produces, without producing it.
@@ -665,7 +702,7 @@ fn per_expert_native_len(qt: QuantType, m: usize, k: usize) -> Option<usize> {
         QuantType::OqPlusCompact | QuantType::OqPlusCompactG128 => None,
         QuantType::Oq8G256 | QuantType::OqPlusG256 | QuantType::Oq3G256 => Some(combined(256)),
         QuantType::Oq8G128 => Some(combined(128)),
-        QuantType::Oq4G256 => Some(crate::oq4_arch::oq4_arch_combined_len(m, k)),
+        QuantType::Oq4G256 => Some(crate::oq4_arch::oq4_arch_split_len(m, k)),
         _ => None,
     }
 }
@@ -1002,7 +1039,32 @@ fn module_requires_host_repack(module: &HfqModuleRecord, layout: ExpertResidentL
     })
 }
 
-/// Round a device allocation to what it actually costs in GTT.
+/// What a device allocation actually costs in GTT, for THIS process's allocator.
+///
+/// The 2 MiB granule below is ROCr's FRAGMENT allocator: small requests are
+/// carved from 2 MiB blocks. With `HSA_DISABLE_FRAGMENT_ALLOCATOR=1` (set by
+/// the daemon adapter and by `Gpu::init`) each request is its own buffer object
+/// and the rounding is gone — the 2026-10-02 two-model replay lost exactly the
+/// weights' rounding (40.8 → 36.2 GiB loaded). Charging the fragmented cost
+/// then under-fills an expert budget by up to 1.64x on Qwen3.8-Flash-Next.
+pub fn gtt_alloc_cost(bytes: usize) -> usize {
+    if fragment_allocator_disabled() {
+        bytes.div_ceil(4 << 10) * (4 << 10)
+    } else {
+        gtt_alloc_cost_fragmented(bytes)
+    }
+}
+
+/// `HSA_DISABLE_FRAGMENT_ALLOCATOR=1` in this process. Read once: ROCr reads it
+/// once too, at init, so a later change would not describe the live allocator.
+pub fn fragment_allocator_disabled() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| {
+        std::env::var("HSA_DISABLE_FRAGMENT_ALLOCATOR").is_ok_and(|v| v.trim() == "1")
+    })
+}
+
+/// Round a device allocation to what it costs under ROCr's fragment allocator.
 ///
 /// MEASURED on gfx1151 (`examples/gtt_granularity`), not assumed. Three regimes:
 ///
@@ -1026,7 +1088,7 @@ fn module_requires_host_repack(module: &HfqModuleRecord, layout: ExpertResidentL
 /// under-estimates by ~12% there. It does not matter for the callers -- routed
 /// expert tensors are >= 1 MiB -- and over-estimating small allocations is the
 /// worse error, since it was charging a 32 KiB scale block a full MiB.
-pub fn gtt_alloc_cost(bytes: usize) -> usize {
+pub fn gtt_alloc_cost_fragmented(bytes: usize) -> usize {
     const KIB: usize = 1 << 10;
     const MIB: usize = 1 << 20;
     if bytes == 0 {
@@ -1043,7 +1105,31 @@ pub fn gtt_alloc_cost(bytes: usize) -> usize {
 
 #[cfg(test)]
 mod gtt_granularity_agreement_tests {
-    use super::gtt_alloc_cost;
+    use super::gtt_alloc_cost_fragmented;
+
+    /// A paged Oq4G256 expert keeps exactly the split prefix of the arch
+    /// combined layout — the bytes `weight_gemv`/`weight_gemm` read — and its
+    /// reserved length agrees, so the pager neither drops data it reads nor
+    /// budgets for the interleaved tail it no longer uploads.
+    #[test]
+    fn per_expert_oq4_is_the_split_prefix_of_the_combined_layout() {
+        use hipfire_quant_format::QuantType;
+        let (m, k) = (32usize, 512usize);
+        let canon: Vec<u8> = (0..m * (k / 256) * 130)
+            .map(|i| (i * 37 % 251) as u8)
+            .collect();
+        let (form, _) =
+            super::per_expert_native_form(QuantType::Oq4G256.code(), &canon, m, k).unwrap();
+        let split = crate::oq4_arch::oq4_arch_split_len(m, k);
+        assert_eq!(form.len(), split);
+        assert_eq!(
+            super::per_expert_native_len(QuantType::Oq4G256, m, k),
+            Some(split)
+        );
+        let full = crate::oq4_arch::oq4_pack_arch_combined(&canon, m, k);
+        assert_eq!(full.len(), crate::oq4_arch::oq4_arch_combined_len(m, k));
+        assert_eq!(&full[..split], &form[..]);
+    }
 
     /// `estimated_module_resident_bytes` rounds PER TENSOR (`for tensor in
     /// &module.tensors { resident += gtt_alloc_cost(len) }`) while
@@ -1070,8 +1156,8 @@ mod gtt_granularity_agreement_tests {
         // 2560, down Oq4G128 over K=mi 640.
         let gate_up = 1_689_600usize;
         let down = 870_400usize;
-        let per_tensor = gtt_alloc_cost(gate_up) + gtt_alloc_cost(down);
-        let per_module = gtt_alloc_cost(gate_up + down);
+        let per_tensor = gtt_alloc_cost_fragmented(gate_up) + gtt_alloc_cost_fragmented(down);
+        let per_module = gtt_alloc_cost_fragmented(gate_up + down);
         assert_eq!(
             per_tensor, per_module,
             "admission ({per_tensor}) must not under-count the pager ({per_module})"
@@ -1084,10 +1170,18 @@ mod gtt_granularity_agreement_tests {
     #[test]
     fn divergence_is_exactly_three_mib_versus_four() {
         let (gate_up, down) = (1_689_600usize, 870_400usize);
-        assert_eq!(gtt_alloc_cost(gate_up), 2 << 20, "gate_up rounds to 2 MiB");
-        assert_eq!(gtt_alloc_cost(down), 1 << 20, "down rounds to 1 MiB");
         assert_eq!(
-            gtt_alloc_cost(gate_up + down),
+            gtt_alloc_cost_fragmented(gate_up),
+            2 << 20,
+            "gate_up rounds to 2 MiB"
+        );
+        assert_eq!(
+            gtt_alloc_cost_fragmented(down),
+            1 << 20,
+            "down rounds to 1 MiB"
+        );
+        assert_eq!(
+            gtt_alloc_cost_fragmented(gate_up + down),
             4 << 20,
             "module rounds to 4 MiB"
         );
@@ -1101,8 +1195,8 @@ mod gtt_granularity_agreement_tests {
             fx_gu + fx_dn <= 512 << 10,
             "fixture module is page-granular"
         );
-        let fx_per_tensor = gtt_alloc_cost(fx_gu) + gtt_alloc_cost(fx_dn);
-        let fx_per_module = gtt_alloc_cost(fx_gu + fx_dn);
+        let fx_per_tensor = gtt_alloc_cost_fragmented(fx_gu) + gtt_alloc_cost_fragmented(fx_dn);
+        let fx_per_module = gtt_alloc_cost_fragmented(fx_gu + fx_dn);
         assert!(
             fx_per_tensor.abs_diff(fx_per_module) * 100 / fx_per_module < 2,
             "fixture-sized modules agree to within page alignment \
@@ -1182,6 +1276,19 @@ pub fn estimated_module_resident_bytes(hfq: &HfqFile) -> (u64, u64) {
     (resident, on_disk)
 }
 
+/// GTT bytes every routed-expert module of `hfq` would cost resident in
+/// `layout` — what a pager needs to hold the whole table without evicting.
+pub fn module_table_resident_bytes(hfq: &HfqFile, layout: ExpertResidentLayout) -> u64 {
+    hfq.modules()
+        .iter()
+        .map(|m| {
+            module_resident_len(m, layout)
+                .map(|len| gtt_alloc_cost(len) as u64)
+                .unwrap_or(m.data_size as u64)
+        })
+        .sum()
+}
+
 /// Bytes that are NEVER resident: read from drive during the forward pass
 /// rather than uploaded at load.
 ///
@@ -1236,6 +1343,210 @@ fn module_resident_len(
             })?;
     }
     Ok(len)
+}
+
+/// One tensor's device-side repack (see `kernels/src/pager_repack.hip`).
+#[derive(Clone, Copy, Debug)]
+enum DeviceRepack {
+    /// Canonical `Oq4G256` -> arch combined layout.
+    Oq4Combined { m: usize, k: usize },
+    /// `OqPlusCompact*` interleaved blocks -> normalised split planes.
+    CompactSplit {
+        n_groups: usize,
+        block_bytes: usize,
+        group: usize,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DeviceRepackStep {
+    src_rel: usize,
+    src_len: usize,
+    dst_rel: usize,
+    dst_len: usize,
+    op: DeviceRepack,
+}
+
+/// How a module's DISK bytes become its per-expert device form on the GPU:
+/// the same tensor order, alignment and offsets as [`prepare_expert_module`],
+/// with each transform done by a kernel instead of the host.
+#[derive(Clone, Debug)]
+struct DeviceRepackPlan {
+    steps: Vec<DeviceRepackStep>,
+    total: usize,
+    gate_up_rel: usize,
+    down_rel: usize,
+    gate_up_len: usize,
+    down_len: usize,
+}
+
+/// `HIPFIRE_PAGER_CPU_REPACK=1` — DEBUG A/B only: page in through the host
+/// repack (the pre-device path) instead of the device kernels.
+fn device_repack_enabled() -> bool {
+    std::env::var("HIPFIRE_PAGER_CPU_REPACK").as_deref() != Ok("1")
+}
+
+/// The device plan for `module`, or `None` when any tensor needs a transform
+/// the kernels do not implement — the caller then takes the host path for the
+/// WHOLE module, so a module is never half device-, half host-repacked.
+fn device_repack_plan(
+    module: &HfqModuleRecord,
+    layout: ExpertResidentLayout,
+) -> Option<DeviceRepackPlan> {
+    if layout != ExpertResidentLayout::PerExpertNative {
+        return None;
+    }
+    let mut tensors = module.tensors.iter().collect::<Vec<_>>();
+    tensors.sort_by_key(|t| t.rel_offset);
+    let (mut steps, mut cursor) = (Vec::new(), 0usize);
+    let (mut gate_up, mut down) = (None, None);
+    for t in tensors {
+        let (m, k) = module_tensor_shape(t).ok()?;
+        let op = match QuantType::from_code(t.quant_type)? {
+            QuantType::Oq4G256 if crate::oq4_arch::oq4_arch_unsupported_reason(m, k).is_none() => {
+                DeviceRepack::Oq4Combined { m, k }
+            }
+            qt @ (QuantType::OqPlusCompact | QuantType::OqPlusCompactG128)
+                if crate::oq8_arch::compact_kept_resident(m, k) =>
+            {
+                let group = if qt == QuantType::OqPlusCompactG128 {
+                    128
+                } else {
+                    256
+                };
+                let n_groups = m * (k / group);
+                if n_groups == 0 || t.data_size % n_groups != 0 {
+                    return None;
+                }
+                let block_bytes = t.data_size / n_groups;
+                let header = 2 + group / 2;
+                // The host transforms pass a malformed block through untouched;
+                // leave that case to them rather than reproduce it.
+                if block_bytes < header + 2 || (block_bytes - header) % 2 != 0 {
+                    return None;
+                }
+                DeviceRepack::CompactSplit {
+                    n_groups,
+                    block_bytes,
+                    group,
+                }
+            }
+            _ => return None,
+        };
+        let dst_len = match op {
+            DeviceRepack::Oq4Combined { m, k } => crate::oq4_arch::oq4_arch_combined_len(m, k),
+            DeviceRepack::CompactSplit { .. } => t.data_size,
+        };
+        let dst_rel = align_up(cursor, MODULE_TENSOR_ALIGN);
+        cursor = dst_rel + dst_len;
+        match expert_module_tensor_role(&t.name) {
+            Some(ExpertRole::GateUp) => gate_up = Some((dst_rel, dst_len)),
+            Some(ExpertRole::Down) => down = Some((dst_rel, dst_len)),
+            None => {}
+        }
+        steps.push(DeviceRepackStep {
+            src_rel: t.rel_offset,
+            src_len: t.data_size,
+            dst_rel,
+            dst_len,
+            op,
+        });
+    }
+    // The pager budgets from `module_resident_len` before reading; a plan
+    // that disagrees with it would mis-account every eviction.
+    if module_resident_len(module, layout).ok()? != cursor {
+        return None;
+    }
+    let ((gate_up_rel, gate_up_len), (down_rel, down_len)) = (gate_up?, down?);
+    Some(DeviceRepackPlan {
+        steps,
+        total: cursor,
+        gate_up_rel,
+        down_rel,
+        gate_up_len,
+        down_len,
+    })
+}
+
+/// Upload `disk` (the module's on-disk bytes) and repack it into a fresh
+/// POOLED device tensor of `plan.total` bytes. Alignment padding between
+/// tensors is left unwritten; nothing reads it.
+fn device_repack(gpu: &mut Gpu, plan: &DeviceRepackPlan, disk: &[u8]) -> HipResult<GpuTensor> {
+    let staging = gpu.upload_raw_pooled(disk, &[disk.len()])?;
+    let run = |gpu: &mut Gpu| -> HipResult<GpuTensor> {
+        let dst = gpu.alloc_tensor(&[plan.total], hipfire_rdna::DType::Raw)?;
+        for st in &plan.steps {
+            let src = staging.sub_offset(st.src_rel, st.src_len);
+            let out = dst.sub_offset(st.dst_rel, st.dst_len);
+            let r = match st.op {
+                DeviceRepack::Oq4Combined { m, k } => gpu.pager_oq4_combined(&src, &out, m, k),
+                DeviceRepack::CompactSplit {
+                    n_groups,
+                    block_bytes,
+                    group,
+                } => gpu.pager_compact_split(&src, &out, n_groups, block_bytes, group),
+            };
+            if let Err(e) = r {
+                let _ = gpu.free_tensor(dst);
+                return Err(e);
+            }
+        }
+        Ok(dst)
+    };
+    let r = run(gpu);
+    // Same stream: the kernels above are ordered before any later reuse of
+    // the staging buffer, including a synchronous upload into it.
+    gpu.free_tensor(staging)?;
+    r
+}
+
+/// PARITY HOOK: repack `module` (whose on-disk bytes are `disk`) both ways and
+/// compare every tensor's bytes. `Ok(None)` when the device path declines the
+/// module; otherwise `(bytes_compared, bytes_differing)`.
+pub fn device_repack_parity(
+    gpu: &mut Gpu,
+    module: &HfqModuleRecord,
+    disk: &[u8],
+) -> Result<Option<(usize, usize)>, String> {
+    let layout = ExpertResidentLayout::PerExpertNative;
+    let Some(plan) = device_repack_plan(module, layout) else {
+        return Ok(None);
+    };
+    let host = prepare_expert_module(module, disk, layout).map_err(|e| format!("{e:?}"))?;
+    if (
+        host.gate_up_rel,
+        host.down_rel,
+        host.gate_up_len,
+        host.down_len,
+    ) != (
+        plan.gate_up_rel,
+        plan.down_rel,
+        plan.gate_up_len,
+        plan.down_len,
+    ) || host.bytes.len() != plan.total
+    {
+        return Err(format!(
+            "module {}: device plan layout differs from host",
+            module.module_id
+        ));
+    }
+    let dev = device_repack(gpu, &plan, disk).map_err(|e| format!("{e:?}"))?;
+    let got = gpu
+        .download_raw(&dev, plan.total)
+        .map_err(|e| format!("{e:?}"));
+    gpu.free_tensor(dev).map_err(|e| format!("{e:?}"))?;
+    let got = got?;
+    let (mut compared, mut differ) = (0usize, 0usize);
+    for st in &plan.steps {
+        let r = st.dst_rel..st.dst_rel + st.dst_len;
+        compared += st.dst_len;
+        differ += host.bytes[r.clone()]
+            .iter()
+            .zip(&got[r])
+            .filter(|(a, b)| a != b)
+            .count();
+    }
+    Ok(Some((compared, differ)))
 }
 
 fn prepare_expert_module(
@@ -1586,7 +1897,7 @@ pub struct WeightPager {
     /// Resident routed expert modules. Separate from `resident` so module LRU
     /// frees whole expert slabs instead of individual tensor slices.
     resident_modules: HashMap<ExpertModuleKey, ResidentModule>,
-    module_lru: VecDeque<ExpertModuleKey>,
+    module_lru: ModuleLru,
     module_stats: ModulePagerStats,
     /// Device expert-pointer tables, registered once per layer at load and then
     /// maintained by the pager itself on every residency transition (push model).
@@ -1705,7 +2016,7 @@ impl WeightPager {
             module_catalog: HashMap::new(),
             resident_modules: HashMap::new(),
             expert_ptr_tables: HashMap::new(),
-            module_lru: VecDeque::new(),
+            module_lru: ModuleLru::default(),
             module_stats: ModulePagerStats::default(),
             transport,
             config,
@@ -1952,6 +2263,53 @@ impl WeightPager {
         self.resident_modules.contains_key(&key)
     }
 
+    /// Hint the transport to start reading every non-resident module of
+    /// `keys` (cold paging reads them one blocking pread at a time; with the
+    /// hint the device serves them in parallel and the preads hit page cache).
+    pub fn prefetch_expert_modules(&self, keys: &[ExpertModuleKey]) {
+        for key in keys {
+            if self.resident_modules.contains_key(key) {
+                continue;
+            }
+            if let Some(m) = self.module_catalog.get(key) {
+                self.transport.prefetch(m.data_offset, m.data_size);
+            }
+        }
+    }
+
+    /// Page in up to `max` routed-expert modules that are not resident yet, in
+    /// (layer, expert) order, WITHOUT evicting: it stops at the first module that
+    /// would not fit in the budget's free space. Returns how many it paged in; 0
+    /// means there is nothing left to warm (everything resident, or full).
+    pub fn warm_step(&mut self, gpu: &mut Gpu, max: usize) -> Result<usize, WeightPagerError> {
+        let mut keys: Vec<ExpertModuleKey> = self
+            .module_catalog
+            .keys()
+            .filter(|k| !self.resident_modules.contains_key(k))
+            .copied()
+            .collect();
+        keys.sort_unstable();
+        keys.truncate(max);
+        self.prefetch_expert_modules(&keys);
+        let budget = self.config.eviction_budget();
+        let mut n = 0;
+        for key in keys {
+            let module = &self.module_catalog[&key];
+            let need =
+                gtt_alloc_cost(module_resident_len(module, self.config.expert_layout)?) as u64;
+            if budget.is_some_and(|b| self.vram_used_bytes.saturating_add(need) > b) {
+                break;
+            }
+            self.ensure_expert_module_resident(key, gpu)?;
+            // Read once into the device copy; leaving it cached would double the
+            // memory the kernel has to reclaim while the table fills.
+            let m = &self.module_catalog[&key];
+            self.transport.drop_cache(m.data_offset, m.data_size);
+            n += 1;
+        }
+        Ok(n)
+    }
+
     pub fn ensure_expert_module_resident(
         &mut self,
         key: ExpertModuleKey,
@@ -1991,63 +2349,85 @@ impl WeightPager {
             self.evict_lru_until(need, gpu)?;
         }
         let layout = self.config.expert_layout;
-        let (tensor, gate_up_rel, down_rel, gate_up_len, down_len) =
-            if module_requires_host_repack(&module, layout) {
-                let disk_bytes = page_timing::timed(page_timing::Phase::ColdRead, || {
-                    self.transport
-                        .read_host(module.data_offset, module.data_size, gpu)
-                })?;
-                let prepared = page_timing::timed(page_timing::Phase::ColdRepack, || {
-                    prepare_expert_module(&module, &disk_bytes, layout)
-                })?;
-                // POOLED, not `upload_raw`. Eviction returns the buffer via
-                // `free_tensor` -> `pool.free`, so allocating outside the pool means
-                // every cold load takes fresh GTT while every eviction piles into a
-                // free-list nothing draws from. `upload_raw_pooled` exists for this
-                // call site and its doc says so; the pager just never used it.
-                //
-                // This is the host-repack branch, and `module_requires_host_repack`
-                // is true for exactly Oq4G256 / Oq8G256 / OqPlusCompact — every Opus
-                // artifact — so it is the branch a paging Opus MoE actually takes.
-                // Its sibling `else` was already pooled, which is why the bug needed
-                // a paging Opus model to show up at all.
-                //
-                // Found twice independently, so both measurements are kept:
-                //   * paged 122B: ~9.6 MB leaked per page-in, system memory climbing
-                //     ~1.1 GB/s to 116 GB, then OOM on a 9 MiB allocation — while the
-                //     pager's own accounting sat correctly at its 8 GiB budget and
-                //     the daemon's RSS stayed at 0 (it is GTT, so it never shows in
-                //     RSS).
-                //   * 32768-token KLD of Qwen3.6-35B-A3B--oq4 at a 6144 MB expert
-                //     cache: died at ~1 min before, runs 1h49m to completion after,
-                //     returning a KLD bit-identical to the same score with paging
-                //     disabled. A SMALLER cache died FASTER — backwards for a budget,
-                //     and the signature of a leak proportional to eviction count.
-                // `cargo run -p hipfire-rdna --example pool_churn_upload_raw` bounds
-                // it: 200 unpooled cycles strand 400 MiB, 4000 pooled cycles strand
-                // nothing.
-                let tensor = page_timing::timed(page_timing::Phase::ColdUpload, || {
-                    gpu.upload_raw_pooled(&prepared.bytes, &[prepared.bytes.len()])
-                })?;
-                (
-                    tensor,
-                    prepared.gate_up_rel,
-                    prepared.down_rel,
-                    prepared.gate_up_len,
-                    prepared.down_len,
-                )
-            } else {
-                let (tensor, _handle) =
-                    self.transport
-                        .fetch(module.data_offset, module.data_size, gpu)?;
-                let gate_up_rel = find_module_tensor_rel_ptr(&module, ExpertRole::GateUp)
-                    .ok_or_else(|| WeightPagerError::InvalidModule(module.module_id.clone()))?;
-                let down_rel = find_module_tensor_rel_ptr(&module, ExpertRole::Down)
-                    .ok_or_else(|| WeightPagerError::InvalidModule(module.module_id.clone()))?;
-                let gate_up_len = find_module_tensor_len(&module, ExpertRole::GateUp).unwrap_or(0);
-                let down_len = find_module_tensor_len(&module, ExpertRole::Down).unwrap_or(0);
-                (tensor, gate_up_rel, down_rel, gate_up_len, down_len)
-            };
+        let device_plan = (device_repack_enabled() && module_requires_host_repack(&module, layout))
+            .then(|| device_repack_plan(&module, layout))
+            .flatten();
+        let (tensor, gate_up_rel, down_rel, gate_up_len, down_len) = if let Some(plan) = device_plan
+        {
+            // DEVICE repack: the host reads the disk bytes and uploads them as
+            // they are; kernels write the per-expert form on the GPU. Saves the
+            // host transform (~196 us/module on the 180B) and uploads the disk
+            // size instead of the ~2.4x larger device form.
+            let disk_bytes = page_timing::timed(page_timing::Phase::ColdRead, || {
+                self.transport
+                    .read_host(module.data_offset, module.data_size, gpu)
+            })?;
+            let tensor = page_timing::timed(page_timing::Phase::ColdUpload, || {
+                device_repack(gpu, &plan, &disk_bytes)
+            })?;
+            (
+                tensor,
+                plan.gate_up_rel,
+                plan.down_rel,
+                plan.gate_up_len,
+                plan.down_len,
+            )
+        } else if module_requires_host_repack(&module, layout) {
+            let disk_bytes = page_timing::timed(page_timing::Phase::ColdRead, || {
+                self.transport
+                    .read_host(module.data_offset, module.data_size, gpu)
+            })?;
+            let prepared = page_timing::timed(page_timing::Phase::ColdRepack, || {
+                prepare_expert_module(&module, &disk_bytes, layout)
+            })?;
+            // POOLED, not `upload_raw`. Eviction returns the buffer via
+            // `free_tensor` -> `pool.free`, so allocating outside the pool means
+            // every cold load takes fresh GTT while every eviction piles into a
+            // free-list nothing draws from. `upload_raw_pooled` exists for this
+            // call site and its doc says so; the pager just never used it.
+            //
+            // This is the host-repack branch, and `module_requires_host_repack`
+            // is true for exactly Oq4G256 / Oq8G256 / OqPlusCompact — every Opus
+            // artifact — so it is the branch a paging Opus MoE actually takes.
+            // Its sibling `else` was already pooled, which is why the bug needed
+            // a paging Opus model to show up at all.
+            //
+            // Found twice independently, so both measurements are kept:
+            //   * paged 122B: ~9.6 MB leaked per page-in, system memory climbing
+            //     ~1.1 GB/s to 116 GB, then OOM on a 9 MiB allocation — while the
+            //     pager's own accounting sat correctly at its 8 GiB budget and
+            //     the daemon's RSS stayed at 0 (it is GTT, so it never shows in
+            //     RSS).
+            //   * 32768-token KLD of Qwen3.6-35B-A3B--oq4 at a 6144 MB expert
+            //     cache: died at ~1 min before, runs 1h49m to completion after,
+            //     returning a KLD bit-identical to the same score with paging
+            //     disabled. A SMALLER cache died FASTER — backwards for a budget,
+            //     and the signature of a leak proportional to eviction count.
+            // `cargo run -p hipfire-rdna --example pool_churn_upload_raw` bounds
+            // it: 200 unpooled cycles strand 400 MiB, 4000 pooled cycles strand
+            // nothing.
+            let tensor = page_timing::timed(page_timing::Phase::ColdUpload, || {
+                gpu.upload_raw_pooled(&prepared.bytes, &[prepared.bytes.len()])
+            })?;
+            (
+                tensor,
+                prepared.gate_up_rel,
+                prepared.down_rel,
+                prepared.gate_up_len,
+                prepared.down_len,
+            )
+        } else {
+            let (tensor, _handle) =
+                self.transport
+                    .fetch(module.data_offset, module.data_size, gpu)?;
+            let gate_up_rel = find_module_tensor_rel_ptr(&module, ExpertRole::GateUp)
+                .ok_or_else(|| WeightPagerError::InvalidModule(module.module_id.clone()))?;
+            let down_rel = find_module_tensor_rel_ptr(&module, ExpertRole::Down)
+                .ok_or_else(|| WeightPagerError::InvalidModule(module.module_id.clone()))?;
+            let gate_up_len = find_module_tensor_len(&module, ExpertRole::GateUp).unwrap_or(0);
+            let down_len = find_module_tensor_len(&module, ExpertRole::Down).unwrap_or(0);
+            (tensor, gate_up_rel, down_rel, gate_up_len, down_len)
+        };
         let base = tensor.buf.as_ptr() as usize;
         self.vram_used_bytes = self.vram_used_bytes.saturating_add(need);
         let gate_up_ptr = base.saturating_add(gate_up_rel) as u64;
@@ -2448,10 +2828,7 @@ impl WeightPager {
     }
 
     pub fn touch_module_lru(&mut self, key: ExpertModuleKey) {
-        if let Some(pos) = self.module_lru.iter().position(|x| *x == key) {
-            self.module_lru.remove(pos);
-            self.module_lru.push_back(key);
-        }
+        self.module_lru.touch(key);
     }
 
     /// Bytes currently held resident. Cheap (cached, not a sum).
@@ -3325,7 +3702,7 @@ mod tests {
 
 #[cfg(test)]
 mod gtt_cost_tests {
-    use super::gtt_alloc_cost;
+    use super::gtt_alloc_cost_fragmented;
 
     const KIB: usize = 1 << 10;
     const MIB: usize = 1 << 20;
@@ -3357,9 +3734,9 @@ mod gtt_cost_tests {
         ];
         for &(request, expect) in measured {
             assert_eq!(
-                gtt_alloc_cost(request),
+                gtt_alloc_cost_fragmented(request),
                 expect,
-                "gtt_alloc_cost({request}) should be {expect}"
+                "gtt_alloc_cost_fragmented({request}) should be {expect}"
             );
         }
     }
@@ -3367,8 +3744,8 @@ mod gtt_cost_tests {
     #[test]
     fn the_two_routed_expert_sizes_pay_the_tax() {
         // What a 35B-A3B load actually requests per expert, today.
-        assert_eq!(gtt_alloc_cost(1_064_960), 2 * MIB);
-        assert_eq!(gtt_alloc_cost(2_129_920), 4 * MIB);
+        assert_eq!(gtt_alloc_cost_fragmented(1_064_960), 2 * MIB);
+        assert_eq!(gtt_alloc_cost_fragmented(2_129_920), 4 * MIB);
     }
 
     #[test]
@@ -3377,12 +3754,13 @@ mod gtt_cost_tests {
         // two (1 byte per weight, and weight counts are powers of two), so it
         // pays nothing -- and the scales, grouped per layer, are one clean
         // allocation instead of 128 boundary-crossing ones.
-        assert_eq!(gtt_alloc_cost(2 * MIB), 2 * MIB);
-        assert_eq!(gtt_alloc_cost(MIB), MIB);
-        assert_eq!(gtt_alloc_cost(6 * MIB), 6 * MIB);
+        assert_eq!(gtt_alloc_cost_fragmented(2 * MIB), 2 * MIB);
+        assert_eq!(gtt_alloc_cost_fragmented(MIB), MIB);
+        assert_eq!(gtt_alloc_cost_fragmented(6 * MIB), 6 * MIB);
         // Same weights, same scales, 1.969x less GTT.
-        let split = gtt_alloc_cost(2 * MIB) + gtt_alloc_cost(MIB);
-        let interleaved = gtt_alloc_cost(2_129_920) + gtt_alloc_cost(1_064_960);
+        let split = gtt_alloc_cost_fragmented(2 * MIB) + gtt_alloc_cost_fragmented(MIB);
+        let interleaved =
+            gtt_alloc_cost_fragmented(2_129_920) + gtt_alloc_cost_fragmented(1_064_960);
         assert_eq!(interleaved, 6 * MIB);
         assert_eq!(split, 3 * MIB);
     }
@@ -3391,12 +3769,123 @@ mod gtt_cost_tests {
     fn a_small_scale_block_is_not_charged_a_whole_mib() {
         // The bug this replaced: charging a 1 MiB granule below 2 MiB made a
         // 32 KiB scale block cost 32x what it does.
-        assert_eq!(gtt_alloc_cost(32 * KIB), 32 * KIB);
-        assert_eq!(gtt_alloc_cost(49_152), 49_152);
+        assert_eq!(gtt_alloc_cost_fragmented(32 * KIB), 32 * KIB);
+        assert_eq!(gtt_alloc_cost_fragmented(49_152), 49_152);
     }
 
     #[test]
     fn zero_is_free() {
-        assert_eq!(gtt_alloc_cost(0), 0);
+        assert_eq!(gtt_alloc_cost_fragmented(0), 0);
     }
+}
+
+/// Least-recently-used order over resident expert modules, O(log n) per touch.
+///
+/// It was a `VecDeque` searched with `position()` on every hit: once a model's
+/// whole expert table is resident (Flash-Next: 24,576 modules) that scan ran
+/// 480 times per decode token and was the single largest CPU stall between the
+/// MoE layers. Each key carries the stamp of its last use; the map orders
+/// stamps, so the front is the least recently used key, exactly as before.
+#[derive(Default)]
+struct ModuleLru {
+    by_stamp: std::collections::BTreeMap<u64, ExpertModuleKey>,
+    stamp: HashMap<ExpertModuleKey, u64>,
+    clock: u64,
+}
+
+impl ModuleLru {
+    fn push_back(&mut self, key: ExpertModuleKey) {
+        self.clock += 1;
+        if let Some(old) = self.stamp.insert(key, self.clock) {
+            self.by_stamp.remove(&old);
+        }
+        self.by_stamp.insert(self.clock, key);
+    }
+
+    /// Move `key` to the back if present (a hit); absent keys are ignored.
+    fn touch(&mut self, key: ExpertModuleKey) {
+        if self.stamp.contains_key(&key) {
+            self.push_back(key);
+        }
+    }
+
+    fn pop_front(&mut self) -> Option<ExpertModuleKey> {
+        let (_, key) = self.by_stamp.pop_first()?;
+        self.stamp.remove(&key);
+        Some(key)
+    }
+
+    fn clear(&mut self) {
+        self.by_stamp.clear();
+        self.stamp.clear();
+    }
+}
+
+#[cfg(test)]
+mod module_lru_tests {
+    use super::{ExpertModuleKey, ModuleLru};
+
+    fn k(e: u16) -> ExpertModuleKey {
+        ExpertModuleKey {
+            layer: 0,
+            expert: e,
+        }
+    }
+
+    #[test]
+    fn evicts_least_recently_used_first() {
+        let mut lru = ModuleLru::default();
+        for e in 0..4 {
+            lru.push_back(k(e));
+        }
+        lru.touch(k(0)); // 1 2 3 0
+        lru.touch(k(9)); // absent: no-op
+        lru.touch(k(2)); // 1 3 0 2
+        let order: Vec<u16> = std::iter::from_fn(|| lru.pop_front())
+            .map(|x| x.expert)
+            .collect();
+        assert_eq!(order, vec![1, 3, 0, 2]);
+        assert!(lru.pop_front().is_none());
+    }
+}
+
+/// `POSIX_FADV_WILLNEED` on a byte range of `file`: start reading it into the
+/// page cache without waiting.
+fn fadvise_willneed(file: &File, offset: usize, len: usize) {
+    #[cfg(unix)]
+    fadvise(file, offset, len, libc::POSIX_FADV_WILLNEED);
+    #[cfg(not(unix))]
+    let _ = (file, offset, len);
+}
+
+fn fadvise_dontneed(file: &File, offset: usize, len: usize) {
+    #[cfg(unix)]
+    fadvise(file, offset, len, libc::POSIX_FADV_DONTNEED);
+    #[cfg(not(unix))]
+    let _ = (file, offset, len);
+}
+
+#[cfg(unix)]
+fn fadvise(file: &File, offset: usize, len: usize, advice: libc::c_int) {
+    use std::os::unix::io::AsRawFd;
+    unsafe {
+        libc::posix_fadvise(
+            file.as_raw_fd(),
+            offset as libc::off_t,
+            len as libc::off_t,
+            advice,
+        );
+    }
+}
+
+/// Cumulative microseconds some task stalled on memory (`/proc/pressure/memory`
+/// `some total=`), or `None` without PSI.
+pub fn memory_stall_us() -> Option<u64> {
+    let s = std::fs::read_to_string("/proc/pressure/memory").ok()?;
+    s.lines()
+        .find(|l| l.starts_with("some"))?
+        .split_whitespace()
+        .find_map(|f| f.strip_prefix("total="))?
+        .parse()
+        .ok()
 }
