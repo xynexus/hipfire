@@ -112,6 +112,9 @@ async fn post_chat_completions_inner(
         .map(|accounting| scheduler_owner_from_principal(&accounting.principal()))
         .unwrap_or_default();
     maybe_dump_request(&body);
+    if let Some((status, error)) = document_model_without_image(&state, &body).await {
+        return (status, Json(error)).into_response();
+    }
     if body.stream {
         if let Some(refused) =
             crate::heatguard::refuse_unloaded_model(&state, body.model.as_deref()).await
@@ -2877,6 +2880,39 @@ async fn blocking_chat(
         .unwrap_or_else(|_| Response::new(Body::from("{}")))
 }
 
+/// A document-conversion model (Granite-Docling) reads a page image; asked
+/// without one it invents a page. Refuse that before loading anything.
+async fn document_model_without_image(
+    state: &SharedState,
+    body: &ChatRequest,
+) -> Option<(StatusCode, Value)> {
+    let model_arg = {
+        let cfg = state.config.lock().await;
+        body.model.clone().or(cfg.default_model.clone())
+    }?;
+    let path = find_model(
+        &model_arg,
+        &state.models_dir,
+        state.models_network_dir.as_deref(),
+    )?;
+    let kind = hipfire_archs::artifact_kind(hipfire_model::read_hfq_arch_id(&path)?);
+    if kind != hipfire_archs::ArtifactKind::DocumentConvert
+        || matches!(extract_request_image_base64(&body.messages), Ok(Some(_)))
+    {
+        return None;
+    }
+    Some((
+        StatusCode::BAD_REQUEST,
+        json!({"error": {
+            "message": format!(
+                "{model_arg} converts document pages: send the page as an image_url content part"
+            ),
+            "type": "invalid_request_error",
+            "code": "image_required"
+        }}),
+    ))
+}
+
 async fn blocking_chat_preflight_error(
     state: &SharedState,
     body: &ChatRequest,
@@ -4224,6 +4260,43 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("model not found"));
+    }
+
+    #[tokio::test]
+    async fn document_model_requires_a_page_image() {
+        let dir = std::env::temp_dir().join(format!("hipfire-docmodel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut header = b"HFQM".to_vec();
+        header.extend_from_slice(&1u32.to_le_bytes());
+        header.extend_from_slice(&hipfire_arch_api::ARCH_ID_IDEFICS3.to_le_bytes());
+        std::fs::write(dir.join("Granite-Docling-258M--bf16.hfq"), &header).unwrap();
+        let cfg = HipfireConfig {
+            models_dir: Some(dir.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let state = crate::state::AppState::new(cfg);
+        let ask = |content: Value| ChatRequest {
+            model: Some("Granite-Docling-258M--bf16".to_string()),
+            messages: vec![ChatMessage {
+                role: "user".to_string(),
+                content: Some(content),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let (status, body) = document_model_without_image(&state, &ask(json!("hello")))
+            .await
+            .expect("text-only request to a document model is refused");
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["code"], "image_required");
+
+        let page = ask(json!([
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+            {"type": "text", "text": "Convert this page to docling."}
+        ]));
+        assert!(document_model_without_image(&state, &page).await.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // Requests asking for what the batched path drops are routed away from it;

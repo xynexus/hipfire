@@ -11,7 +11,8 @@ use crate::state::SharedState;
 /// header's arch id decides both. Non-HFQ files, drafter sidecars and
 /// diffusion checkpoints (served by `/sdapi/v1/*`, listed by
 /// `/sdapi/v1/sd-models`) are left out; the rest carry `capabilities`
-/// (`chat` or `embeddings`) so a chat client can skip what it cannot drive.
+/// (`chat`, `embeddings`, or `document`: page image in, DocTags out) so a chat
+/// client can skip what it cannot drive.
 pub async fn get_models(State(state): State<SharedState>) -> Json<Value> {
     use hipfire_archs::ArtifactKind;
     let models = hipfire_model::list_local_models_in(&state.models_dir)
@@ -20,6 +21,7 @@ pub async fn get_models(State(state): State<SharedState>) -> Json<Value> {
             let cap = match hipfire_archs::artifact_kind(hipfire_model::read_hfq_arch_id(&p)?) {
                 ArtifactKind::TextGen => "chat",
                 ArtifactKind::TextEmbed => "embeddings",
+                ArtifactKind::DocumentConvert => "document",
                 ArtifactKind::ImageGen | ArtifactKind::Draft => return None,
             };
             Some((p, cap))
