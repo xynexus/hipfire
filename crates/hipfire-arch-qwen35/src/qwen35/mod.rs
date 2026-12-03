@@ -760,7 +760,12 @@ impl Qwen35Scratch {
                 // error). Idempotent if already computed.
                 gpu.ensure_mq_signs()?;
             }
-            if std::env::var("HIPFIRE_PREFILL_REUSE_PBS").ok().as_deref() == Some("1") {
+            // Resident by default: without it every batched prefill allocated
+            // (and freed) the whole chunk scratch, ~270 ms of GTT allocation
+            // before a short prompt's first kernel on Qwen3.8-27B (TTFT 486 ->
+            // 199 ms at 35 tokens). Peak memory is the same either way.
+            // HIPFIRE_PREFILL_REUSE_PBS=0 restores per-call allocation.
+            if std::env::var("HIPFIRE_PREFILL_REUSE_PBS").ok().as_deref() != Some("0") {
                 let max_batch = std::env::var("HIPFIRE_PREFILL_MAX_BATCH")
                     .ok()
                     .and_then(|v| v.parse::<usize>().ok())
