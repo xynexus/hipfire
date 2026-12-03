@@ -872,7 +872,21 @@ pub(crate) fn load(
             // can hold output constant, not a measured verdict against it.
             if let Some(df) = m.dflash.as_mut() {
                 df.adaptive_b = spec_adaptive_block;
-                df.spec_block = spec_block;
+                // Every draft/verify scratch is sized to the trained block, and a
+                // wider pin asserted deep in the drafter ("block_size > scratch
+                // max") and then faulted the GPU, killing the daemon.
+                df.spec_block = spec_block.map(|b| {
+                    if b > df.block_size && df.block_size > 0 {
+                        tracing::warn!(
+                            "spec_block={b} is wider than the drafter's trained block {}; using {}",
+                            df.block_size,
+                            df.block_size
+                        );
+                        df.block_size
+                    } else {
+                        b
+                    }
+                });
             }
             let moe_trace = msg
                 .get("params")
