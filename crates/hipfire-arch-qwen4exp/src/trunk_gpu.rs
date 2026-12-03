@@ -150,6 +150,33 @@ fn load_linear(
             if dtype == DType::BF16 {
                 buf.dtype = DType::BF16;
             }
+            // AWQ sidecar (`<stem>.awq_scale.weight`, F16 [k]): the shared
+            // rotation divides x by it before the FWHT (`rotate_x_mq*_for`).
+            // Without it an AWQ-quantised projection runs on undivided
+            // activations: Flash-Next's 4-bit GDN trunk measured KLD 0.43 that way.
+            let awq_scale = match dtype {
+                DType::Oq4G256 | DType::Oq8G256 | DType::OqCompactG256 => {
+                    let side = match name.strip_suffix(".weight") {
+                        Some(stem) => format!("{stem}.awq_scale.weight"),
+                        None => format!("{name}.awq_scale.weight"),
+                    };
+                    match w.read_raw(&side) {
+                        Some((1, sb)) if sb.len() == 2 * k => {
+                            let f: Vec<f32> = sb
+                                .chunks_exact(2)
+                                .map(|c| {
+                                    hipfire_runtime::quant::f16_to_f32(u16::from_le_bytes([
+                                        c[0], c[1],
+                                    ]))
+                                })
+                                .collect();
+                            Some(gpu.upload_f32(&f, &[k])?)
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
             return Ok(WeightTensor {
                 buf,
                 gpu_dtype: dtype,
@@ -157,7 +184,7 @@ fn load_linear(
                 k,
                 row_stride: 0,
                 paro: None,
-                awq_scale: None,
+                awq_scale,
             });
         }
     }

@@ -4694,6 +4694,32 @@ fn pad_opus_hessian(hessian: &[f32], k: usize, padded_k: usize) -> Vec<f32> {
     padded
 }
 
+/// Emit the AWQ sidecar if the Oq4 arm produced SmoothQuant scales for `name`
+/// (`<weight>.awq_scale.weight`, 1D F16, length K), consuming them.
+fn emit_oq4_awq_sidecar(hfq_tensors: &mut Vec<HfqTensor>, name: &str) {
+    let Some(scales) = OQ4_AWQ_SIDECAR.with(|c| c.borrow_mut().take()) else {
+        return;
+    };
+    let sidecar_name = match name.strip_suffix(".weight") {
+        Some(stem) => format!("{stem}.awq_scale.weight"),
+        None => format!("{name}.awq_scale.weight"),
+    };
+    let bytes = awq_scales_to_f16_bytes(&scales);
+    eprintln!(
+        "    AWQ:    {sidecar_name} [{}] (1D F16, {} B)",
+        scales.len(),
+        bytes.len()
+    );
+    hfq_tensors.push(HfqTensor {
+        name: sidecar_name,
+        quant_type: QuantType::F16,
+        shape: vec![scales.len() as u32],
+        group_size: 0,
+        data: bytes,
+        spilled_len: 0,
+    });
+}
+
 fn quantize_hfq_source_tensor(
     name: &str,
     arch_id: u32,
@@ -6881,6 +6907,9 @@ fn run_hfq_source_pipeline(
                 data,
                 spilled_len: 0,
             });
+            // The weights were AWQ-smoothed (W·s) here too: without the sidecar
+            // the runtime never divides x by s.
+            emit_oq4_awq_sidecar(&mut hfq_tensors, &t.name);
             continue;
         }
         if tensor_override.is_none() && (surgical || !is_source_precision) {
@@ -6933,28 +6962,7 @@ fn run_hfq_source_pipeline(
             data,
             spilled_len: 0,
         });
-        // Emit the AWQ sidecar if the Oq4 arm produced SmoothQuant scales for
-        // this tensor (`<weight>.awq_scale.weight`, 1D F16, length K).
-        if let Some(scales) = OQ4_AWQ_SIDECAR.with(|c| c.borrow_mut().take()) {
-            let sidecar_name = match t.name.strip_suffix(".weight") {
-                Some(stem) => format!("{stem}.awq_scale.weight"),
-                None => format!("{}.awq_scale.weight", t.name),
-            };
-            let bytes = awq_scales_to_f16_bytes(&scales);
-            eprintln!(
-                "    AWQ:    {sidecar_name} [{}] (1D F16, {} B)",
-                scales.len(),
-                bytes.len()
-            );
-            hfq_tensors.push(HfqTensor {
-                name: sidecar_name,
-                quant_type: QuantType::F16,
-                shape: vec![scales.len() as u32],
-                group_size: 0,
-                data: bytes,
-                spilled_len: 0,
-            });
-        }
+        emit_oq4_awq_sidecar(&mut hfq_tensors, &t.name);
         emit_coarse_sidecar(&mut hfq_tensors, &t.name, &t.shape);
         // Recode what this iteration produced, so bytes accumulating toward the
         // spill threshold are already compressed. Only the new tail is touched:
