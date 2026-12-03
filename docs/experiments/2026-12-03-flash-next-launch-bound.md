@@ -85,6 +85,24 @@ prompt ran on a W4A8 dp4a GEMM at ~19 ms a call, ~1.3 s per 4.5K request billed
 to decode). 27B prefill (9.0 s at 4.5K) is ~60% hipBLASLt at ~45 TFLOPS and its
 AR decode GEMVs run at ~238 GB/s: neither has a cheap lever left.
 
+## Expert warm-up (`expert_warmup`, default on)
+
+A cold 4.5K prefill spent ~22 s of its 30 s paging experts. The daemon now
+pages the table in while idle (64 modules per slice, never evicting), so the
+first long request after a load prefills in 9.4 s (vs 30.3 s cold, 7.8 s
+warm). The whole table is resident ~40 s after load.
+
+The first version filled the table flat out (~1.5 GB/s) and the service lost
+the model twice: pinning ~58 GiB of GTT forced page-cache reclaim inside the
+daemon's allocations, memory PSI `full` avg10 reached 25%, and heatguard's
+memory guard unloaded the model. Dropping each warmed module's file range
+from the page cache (`POSIX_FADV_DONTNEED`), with a 2 s pause after any step
+whose PSI stall exceeds 2% of its wall time, kept PSI under 0.6% at the same
+~40 s fill. This was the first deploy with the whole-table expert cache:
+before it the service ran the 8 GiB LRU. A cold long prefill that pages the
+table in on demand reads through the page cache the same way and may still
+trip the guard; the warm-up keeps the first requests from having to.
+
 ## Things that went wrong on the way (kept so nobody repeats them)
 
 - The batched QSA attention first gave **8K PPL 5.07** (per-row 3.74) while 2K
@@ -144,8 +162,5 @@ AR decode GEMVs run at ~238 GB/s: neither has a cheap lever left.
   ~170-210 GB/s. HC mix_up (Q8_0, K = 320) is the worst GEMV at ~136 GB/s.
 - Prefill: rotation + bf16 conversion run once per projection even where
   projections share an input (GDN qkv/z/a/b, QSA q/k/v/indexer): ~0.2 s.
-- Cold start: ~22 s of a cold 4.5K prefill is expert page-in (synchronous
-  per-module read + host repack + upload). A post-load background warm of the
-  whole table (it fits) would take it off the first requests.
 - 27B DFlash: `attention_dflash_wmma_f32` falls back to the scalar kernel on
   gfx1151 ("not launch-stable on RDNA3.5"); ~6 ms of a ~133 ms cycle at 4.5K.
