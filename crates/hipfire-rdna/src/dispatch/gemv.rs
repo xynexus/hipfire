@@ -6444,6 +6444,35 @@ impl Gpu {
     /// weight byte once: `kernel` is `gemv_oq8_rows` / `gemv_oq4_rows` (weight +
     /// scales views, group 256, x pre-rotated) or `gemv_q8_0_rows` (`ws` unused).
     #[allow(clippy::too_many_arguments)]
+    /// `y[r] = W x[r]` for `nr <= GEMV_ROWS_MAX` rows of a BF16 `[m, k]` weight
+    /// (`k % 256 == 0`), the weight read once for all rows.
+    pub fn gemv_bf16_rows(
+        &mut self,
+        w: &GpuTensor,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        nr: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        assert!((1..=Self::GEMV_ROWS_MAX).contains(&nr) && k % 256 == 0);
+        self.ensure_kernel("gemv_bf16_rows", kernels::GEMV_ROWS_SRC, "gemv_bf16_rows")?;
+        let split: usize = match k / 256 {
+            16.. => 4,
+            8..=15 => 2,
+            _ => 1,
+        };
+        self.launch_kernargs(
+            "gemv_bf16_rows",
+            [m.div_ceil(8 / split) as u32, 1, 1],
+            [256, 1, 1],
+            0,
+            &kernargs![ptr w.buf.as_ptr(), ptr x.buf.as_ptr(), ptr y.buf.as_ptr(),
+                       i32 m as i32, i32 k as i32, i32 nr as i32, i32 split as i32],
+        )
+    }
+
     pub fn gemv_rows(
         &mut self,
         kernel: &'static str,

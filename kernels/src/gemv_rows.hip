@@ -194,3 +194,41 @@ extern "C" __global__ void gemv_q8_0_rows(
         }
     }
 }
+
+// BF16 W [M][K] (raw u16, K % 256 == 0): the Opus-kernel shape without scales.
+// qwen4_exp's routers ([512, 2560] BF16) ran one decode GEMV per verify row.
+__launch_bounds__(256)
+extern "C" __global__ void gemv_bf16_rows(
+    const uint16_t* __restrict__ W, const float* __restrict__ X, float* __restrict__ Y,
+    int M, int K, int nr, int S
+) {
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.x * (8 / S) + wave / S;
+    const int j = wave % S;
+    const int ng = K >> 8;
+    const int elt = (lane & 15) * 16;
+    float acc[GR_MAXR];
+    #pragma unroll
+    for (int r = 0; r < GR_MAXR; ++r) acc[r] = 0.0f;
+    if (row < M) {
+        const uint16_t* w_row = W + (long long)row * K;
+        for (int g = 2 * j; g < ng; g += 2 * S) {
+            const int gi = g + (lane >> 4);
+            if (gi >= ng) continue;
+            const int off = gi * 256 + elt;
+            const uint4 a = *(const uint4*)(w_row + off);
+            const uint4 b = *(const uint4*)(w_row + off + 8);
+            const uint32_t wd[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+            float q[16];
+            #pragma unroll
+            for (int n = 0; n < 8; ++n) {
+                q[2 * n] = __uint_as_float(wd[n] << 16);
+                q[2 * n + 1] = __uint_as_float(wd[n] & 0xffff0000u);
+            }
+            #pragma unroll
+            for (int r = 0; r < GR_MAXR; ++r)
+                if (r < nr) acc[r] += gr_dot16(q, X + (long long)r * K + off);
+        }
+    }
+    gr_store(acc, Y, M, nr, row, wave, lane, j, S);
+}

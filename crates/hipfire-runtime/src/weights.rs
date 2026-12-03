@@ -1678,7 +1678,11 @@ fn weight_gemm_small(
         DType::Q8_0 if w.k % 32 == 0 => {
             gpu.gemv_rows("gemv_q8_0_rows", &w.buf, None, x, y, w.m, w.k, n)
         }
-        // Small weights (gated-residual inject, routers): the decode GEMV per row.
+        // Routers: one pass over the weight for every row.
+        DType::BF16 if w.k % GROUP == 0 && w.m > 16 && w.awq_scale.is_none() => {
+            gpu.gemv_bf16_rows(&w.buf, x, y, w.m, w.k, n)
+        }
+        // Small weights (gated-residual inject): the decode GEMV per row.
         // A few long F16 rows take the wide GEMV: `weight_gemv`'s generic F16
         // route is a 16-row WMMA tile even at one row.
         DType::F16 | DType::BF16 => (|| {
