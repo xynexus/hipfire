@@ -742,7 +742,25 @@ pub fn normalize_tag_stem(tag: &str) -> String {
 /// Return whether a filename is a role sidecar rather than a primary model.
 pub fn is_role_sidecar_name(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
-    name.ends_with(".triattn.hfq")
+    // Canonical `Model--<role>.<quant>.hfq`: a role followed directly by the
+    // quant. `+mtp` (embedded) names a model that CARRIES the role, and a role
+    // followed by another feature (`--mtp.vl.mq2l`, the pre-`+` spelling of
+    // embedded features) is a model too.
+    let canonical_role = name.split_once("--").is_some_and(|(_, machine)| {
+        let mut groups = machine.split('.');
+        let role = groups.next().unwrap_or_default();
+        let next = groups.next().unwrap_or_default();
+        matches!(
+            role.trim_end_matches(|c: char| c.is_ascii_digit()),
+            "mtp" | "dflash" | "triattn"
+        ) && !next.starts_with('+')
+            && !matches!(
+                next,
+                "mtp" | "vl" | "dflash" | "triattn" | "jinja" | "hessian" | "npu"
+            )
+    });
+    canonical_role
+        || name.ends_with(".triattn.hfq")
         || name.ends_with(".dflash.hfq")
         || name.ends_with(".mtp.hfq")
         || name.ends_with(".hfqm2.hfq")
@@ -3243,6 +3261,16 @@ mod tests {
         assert!(is_role_sidecar_name("qwen3.5-9b-mq4.triattn.hfq"));
         assert!(is_role_sidecar_name("Qwen3.5-397B-A17B.dflash.hfq"));
         assert!(!is_role_sidecar_name("qwen3.5-9b-mq4.hfq"));
+        assert!(is_role_sidecar_name("Qwen3.8-Flash-Next-180B--mtp.oq8.hfq"));
+        assert!(is_role_sidecar_name("Qwen3.8-27B--dflash2.oq4+.hfq"));
+        assert!(is_role_sidecar_name("Qwen3.5-9B--dflash.bf16.hfq"));
+        assert!(!is_role_sidecar_name(
+            "Qwen3.5-122B-A10B--+mtp.+vl.mq2l.hfq"
+        ));
+        assert!(!is_role_sidecar_name("Qwen3.8-Flash-Next-180B--oq4.hfq"));
+        assert!(!is_role_sidecar_name(
+            "Qwen3.8-Flash-Next-180B-probe-gateup8--oq6.7.hfq"
+        ));
         assert!(!draft_matches_model(
             "Qwen3.5-397B-A17B.dflash.hfq",
             "Qwen3.5-397B-A17B.oq4++.hfq"
