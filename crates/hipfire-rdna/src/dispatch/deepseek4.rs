@@ -4237,6 +4237,77 @@ impl Gpu {
         )
     }
 
+    /// The front half of a batched residual read in one pass per row: per-stream
+    /// RMS `scale [rows, hc]`, the raw inject dots `inject [rows, hc]` (when
+    /// `inject_w`, F16 `[hc, hc*group]`, is given) and the FWHT-rotated normed
+    /// row as bf16 `xrot16 [rows, hc*group]` for an Oq4 mix_down GEMM. The normed
+    /// row itself is not written: [`Self::hc_input_map_norm_sig_rows`] rebuilds it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_norm_read_rows(
+        &mut self,
+        x: &GpuTensor,
+        weight: &GpuTensor,
+        inject_w: Option<&GpuTensor>,
+        scale: &GpuTensor,
+        xrot16: &GpuTensor,
+        inject: &GpuTensor,
+        group: usize,
+        hc: usize,
+        eps: f32,
+        rows: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        self.ensure_mq_signs()?;
+        self.ensure_kernel(
+            "hc_grouped_rmsnorm",
+            kernels::HC_GROUPED_RMSNORM_SRC,
+            "hc_norm_read_rows",
+        )?;
+        let s1 = self.mq_signs1.as_ref().unwrap().buf.as_ptr();
+        let s2 = self.mq_signs2.as_ref().unwrap().buf.as_ptr();
+        let iw = inject_w.map_or(std::ptr::null_mut(), |t| t.buf.as_ptr());
+        let lds = ((group * hc + 256) * 4) as u32;
+        self.launch_kernargs(
+            "hc_norm_read_rows",
+            [rows as u32, 1, 1],
+            [256, 1, 1],
+            lds,
+            &kernargs![ptr x.buf.as_ptr(), ptr weight.buf.as_ptr(), ptr s1, ptr s2, ptr iw,
+                       ptr scale.buf.as_ptr(), ptr xrot16.buf.as_ptr(), ptr inject.buf.as_ptr(),
+                       i32 group as i32, i32 hc as i32, f32 eps],
+        )
+    }
+
+    /// [`Self::hc_input_map_perchannel_rows`] after [`Self::hc_norm_read_rows`]:
+    /// `mix` is pre-sigmoid and `streams` raw; `scale`/`weight` renormalise them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_input_map_norm_sig_rows(
+        &mut self,
+        mix: &GpuTensor,
+        streams: &GpuTensor,
+        scale: &GpuTensor,
+        weight: &GpuTensor,
+        x_out: &GpuTensor,
+        hidden: i32,
+        hc_mult: i32,
+        rows: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        self.ensure_kernel(
+            "hc_input_map_perchannel",
+            kernels::HC_INPUT_MAP_PERCHANNEL_SRC,
+            "hc_input_map_norm_sig",
+        )?;
+        self.launch_kernargs(
+            "hc_input_map_norm_sig",
+            [((hidden + 255) / 256) as u32, rows as u32, 1],
+            [256, 1, 1],
+            0,
+            &kernargs![ptr mix.buf.as_ptr(), ptr streams.buf.as_ptr(), ptr scale.buf.as_ptr(),
+                       ptr weight.buf.as_ptr(), ptr x_out.buf.as_ptr(), i32 hidden, i32 hc_mult],
+        )
+    }
+
     /// [`Self::hc_input_map_perchannel`] over `rows` rows.
     pub fn hc_input_map_perchannel_rows(
         &mut self,

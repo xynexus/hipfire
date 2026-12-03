@@ -78,6 +78,8 @@ pub struct BatchScratch {
     hc_lowrank: GpuTensor,
     hc_mix: GpuTensor,
     hc_inject: GpuTensor,
+    /// `[rows, hc]` per-stream RMS scales of the fused read.
+    hc_scale: GpuTensor,
     // PLE
     ple_key: GpuTensor,
     ple_value: GpuTensor,
@@ -152,6 +154,7 @@ impl BatchScratch {
             hc_lowrank: z(gpu, cfg.gated_residual.lowrank)?,
             hc_mix: z(gpu, width)?,
             hc_inject: z(gpu, hc)?,
+            hc_scale: z(gpu, hc)?,
             ple_key: z(gpu, width)?,
             ple_value: z(gpu, cfg.hidden)?,
             ple_out: z(gpu, width)?,
@@ -236,6 +239,7 @@ impl BatchScratch {
             hc_lowrank,
             hc_mix,
             hc_inject,
+            hc_scale,
             ple_key,
             ple_value,
             ple_out,
@@ -282,11 +286,11 @@ impl BatchScratch {
             logits,
         } = self;
         for t in [
-            wide, mixed, block_out, collapsed, hc_normed, hc_lowrank, hc_mix, hc_inject, ple_key,
-            ple_value, ple_out, g_qkv, g_z, g_a, g_b, g_alpha, g_beta, g_q_raw, g_k_raw, g_v, g_q,
-            g_k, g_attn, g_gated, q_qg, q_query, q_gate, q_qn, q_k, q_kn, q_v, q_ix_qk, q_ix_q,
-            q_gated, m_logits, m_idx, m_w, m_rows, m_scale, m_x, m_gu, m_inter, m_eo, m_sg, m_su,
-            m_sinter, m_sgate, m_x16, m_inv, m_tiles_gu, m_tiles_dn,
+            wide, mixed, block_out, collapsed, hc_normed, hc_lowrank, hc_mix, hc_inject, hc_scale,
+            ple_key, ple_value, ple_out, g_qkv, g_z, g_a, g_b, g_alpha, g_beta, g_q_raw, g_k_raw,
+            g_v, g_q, g_k, g_attn, g_gated, q_qg, q_query, q_gate, q_qn, q_k, q_kn, q_v, q_ix_qk,
+            q_ix_q, q_gated, m_logits, m_idx, m_w, m_rows, m_scale, m_x, m_gu, m_inter, m_eo, m_sg,
+            m_su, m_sinter, m_sgate, m_x16, m_inv, m_tiles_gu, m_tiles_dn,
         ]
         .into_iter()
         .chain(logits)
@@ -294,6 +298,24 @@ impl BatchScratch {
             let _ = gpu.free_tensor(t);
         }
     }
+}
+
+/// Whether [`hc_read_rows`] can take the fused read: an unscaled Oq4 mix_down
+/// on the bf16 hipBLASLt route, an F16 (or absent) inject projection, and FWHT
+/// groups that tile the row. `HIPFIRE_QWEN4EXP_HC_FUSED=0` is the debug A/B.
+fn hc_read_fused_ok(gpu: &mut Gpu, w: &HcWeights, n: usize, hidden: usize, hc: usize) -> bool {
+    let width = hc * hidden;
+    let md = &w.mix_down;
+    std::env::var("HIPFIRE_QWEN4EXP_HC_FUSED").as_deref() != Ok("0")
+        && hidden % 256 == 0
+        && md.gpu_dtype == DType::Oq4G256
+        && md.awq_scale.is_none()
+        && md.k == width
+        && n > Gpu::GEMV_ROWS_MAX
+        && w.block_inject.as_ref().map_or(true, |bi| {
+            bi.gpu_dtype == DType::F16 && (bi.m, bi.k) == (hc, width)
+        })
+        && gpu.opus_dense_bf16_route(n, width)
 }
 
 /// Batched [`crate::hc_gpu::hc_read`] over `n` rows of `streams`.
@@ -310,6 +332,48 @@ fn hc_read_rows(
     let hidden = cfg.hidden;
     let width = hc * hidden;
     let inv = 1.0 / hc as f32;
+
+    if hc_read_fused_ok(gpu, w, n, hidden, hc) {
+        // Norm, inject dots and the rotated bf16 mix_down operand in one pass;
+        // the f32 normed row is never written (input_map rebuilds it) and the
+        // sigmoid runs on read. The bf16 operand borrows `hc_normed`.
+        let x16 = b.hc_normed.sub_offset(0, n * width / 2);
+        gpu.hc_norm_read_rows(
+            &rows(streams, n, width),
+            &w.hc_norm,
+            w.block_inject.as_ref().map(|bi| &bi.buf),
+            &rows(&b.hc_scale, n, hc),
+            &x16,
+            &rows(&b.hc_inject, n, hc),
+            hidden,
+            hc,
+            cfg.rms_norm_eps,
+            n,
+        )?;
+        gpu.gemm_oq4_bf16x_hipblaslt(
+            &w.mix_down.buf,
+            &x16,
+            &b.hc_lowrank,
+            w.mix_down.m,
+            w.mix_down.k,
+            n,
+        )?;
+        w.mix_rows_presigmoid(gpu, &b.hc_lowrank, &b.hc_mix, n, inv)?;
+        gpu.hc_input_map_norm_sig_rows(
+            &rows(&b.hc_mix, n, width),
+            &rows(streams, n, width),
+            &rows(&b.hc_scale, n, hc),
+            &w.hc_norm,
+            &rows(mixed_out, n, hidden),
+            hidden as i32,
+            hc as i32,
+            n,
+        )?;
+        if w.block_inject.is_some() {
+            gpu.hc_inject_gate(&b.hc_inject, &b.hc_inject, (n * hc) as i32, inv)?;
+        }
+        return Ok(());
+    }
 
     // The norm weight spans ONE row's hc streams; the row-batched launch reads
     // it per row (grid.y = row), not as n*hc groups.

@@ -51,3 +51,36 @@ extern "C" __global__ void hc_input_map_perchannel(
     // MEAN, not sum — see the header.
     x_out[d] = acc / (float)hc_mult;
 }
+
+// hc_input_map_perchannel fed by hc_norm_read_rows: the mix arrives RAW (the
+// sigmoid is applied here) and the normed streams are recomputed from the raw
+// ones and the per-stream scale. Both with the unfused kernels' expressions, so
+// the result is bit-identical while two full-width passes go away.
+// Grid: (ceil(hidden / BLOCK_HIDDEN), rows).
+__launch_bounds__(BLOCK_HIDDEN)
+extern "C" __global__ void hc_input_map_norm_sig(
+    const float* __restrict__ mix,      // [rows, hc_mult, hidden] pre-sigmoid
+    const float* __restrict__ streams,  // [rows, hc_mult, hidden] raw
+    const float* __restrict__ scale,    // [rows, hc_mult]
+    const float* __restrict__ weight,   // [hc_mult, hidden] norm weight
+    float*       __restrict__ x_out,    // [rows, hidden]
+    int hidden,
+    int hc_mult
+) {
+    const int d = blockIdx.x * BLOCK_HIDDEN + threadIdx.x;
+    if (d >= hidden) return;
+    const long long r = blockIdx.y;
+    mix += r * hc_mult * hidden;
+    streams += r * hc_mult * hidden;
+    scale += r * hc_mult;
+    x_out += r * hidden;
+
+    float acc = 0.0f;
+    for (int s = 0; s < hc_mult; ++s) {
+        const long long i = (long long)s * hidden + d;
+        const float m = 1.0f / (1.0f + __expf(-mix[i]));
+        const float nv = streams[i] * scale[s] * (1.0f + weight[i]);
+        acc = fmaf(m, nv, acc);
+    }
+    x_out[d] = acc / (float)hc_mult;
+}

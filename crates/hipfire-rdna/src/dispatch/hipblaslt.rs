@@ -293,6 +293,20 @@ impl Gpu {
         self.gemm_opus_bf16_hipblaslt(w, OpusBf16::Oq4, x_rot, y, m, k, n)
     }
 
+    /// [`Self::gemm_oq4_bf16_hipblaslt`] with the activation already rotated
+    /// AND narrowed: `x16` is bf16 `[n, k]` (e.g. from `hc_norm_read_rows`).
+    pub fn gemm_oq4_bf16x_hipblaslt(
+        &mut self,
+        w: &GpuTensor,
+        x16: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> HipResult<()> {
+        self.gemm_opus_bf16_hipblaslt_x(w, OpusBf16::Oq4, Bf16Act::Ready(x16), y, m, k, n)
+    }
+
     /// DFlash drafter plain Opus blocks (`block_stride` 130 = int4, 258 = int8)
     /// times an f32 activation through hipBLASLt bf16 (prefill widths: the
     /// drafter's pass over the whole context). Callers gate on
@@ -322,8 +336,27 @@ impl Gpu {
         k: usize,
         n: usize,
     ) -> HipResult<()> {
+        self.gemm_opus_bf16_hipblaslt_x(w, fmt, Bf16Act::Convert(x_rot), y, m, k, n)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_opus_bf16_hipblaslt_x(
+        &mut self,
+        w: &GpuTensor,
+        fmt: OpusBf16,
+        x: Bf16Act<'_>,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> HipResult<()> {
         self.bind_thread()?;
-        let x16 = self.hblt_x16(x_rot.buf.as_ptr() as *const c_void, n, k, None)?;
+        let x16 = match x {
+            Bf16Act::Convert(x_rot) => {
+                self.hblt_x16(x_rot.buf.as_ptr() as *const c_void, n, k, None)?
+            }
+            Bf16Act::Ready(x16) => x16.buf.as_ptr(),
+        };
         let y16 = Self::grow_scratch(
             &mut self.hblt_y_bf16,
             &mut self.hblt_y_bytes,
@@ -527,6 +560,12 @@ impl Gpu {
         self.hblt_store_f32(y16, resid, n * m, true)?;
         Ok(true)
     }
+}
+
+/// An f32 activation to convert, or one already in bf16.
+enum Bf16Act<'a> {
+    Convert(&'a GpuTensor),
+    Ready(&'a GpuTensor),
 }
 
 /// Weight formats [`Gpu::gemm_opus_bf16_hipblaslt`] expands to bf16.
