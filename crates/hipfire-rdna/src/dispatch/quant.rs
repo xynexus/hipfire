@@ -517,6 +517,20 @@ impl Gpu {
         n: usize,
         block_stride: usize,
     ) -> HipResult<()> {
+        if self.oq_compact_bf16_route(n, k) {
+            let xp = x_rot.buf.as_ptr();
+            return self.gemm_oq_compact_bf16_hipblaslt(
+                w_blocks,
+                xp,
+                residual,
+                m,
+                k,
+                n,
+                block_stride,
+                true,
+                None,
+            );
+        }
         self.ensure_oq8_scratch_batched(n, k, m)?;
         let tmp = GpuTensor {
             buf: unsafe { self.oq8_ytmp_batch.as_ref().unwrap().buf.alias() },
@@ -736,6 +750,20 @@ impl Gpu {
         block_stride: usize,
     ) -> HipResult<()> {
         const GROUP: usize = 256;
+        if self.oq_compact_bf16_route(n, k) {
+            let xp = x_rot.buf.as_ptr();
+            return self.gemm_oq_compact_bf16_hipblaslt(
+                w_blocks,
+                xp,
+                y,
+                m,
+                k,
+                n,
+                block_stride,
+                false,
+                None,
+            );
+        }
         // Wide batches go in 512-row chunks. Past ~1K rows the int8 activation
         // outgrows the 32 MB MALL (down_proj: 2048 x 17408 = 36 MB), so the GEMM
         // re-reads it from DRAM for every M-block and the overlay correction's
@@ -2635,6 +2663,7 @@ impl Gpu {
     ) -> HipResult<()> {
         // Any re-quantize invalidates the k-major twin above.
         self.oq_act_gen = self.oq_act_gen.wrapping_add(1);
+        self.oq_last_x_rot = Some((x_rot.buf.as_ptr() as *const c_void, n, k));
         let group_sz = group;
         self.ensure_oq8_scratch_batched_g(n, k, m_max, group_sz)?;
         let ng = k / group_sz;
@@ -2671,6 +2700,22 @@ impl Gpu {
         block_stride: usize,
     ) -> HipResult<()> {
         const GROUP: usize = 256;
+        if let Some((xp, xn, xk)) = self.oq_last_x_rot {
+            if xn == n && xk == k && self.oq_compact_bf16_route(n, k) {
+                let gen = Some(self.oq_act_gen);
+                return self.gemm_oq_compact_bf16_hipblaslt(
+                    w_blocks,
+                    xp,
+                    y,
+                    m,
+                    k,
+                    n,
+                    block_stride,
+                    false,
+                    gen,
+                );
+            }
+        }
         self.ensure_oq8_scratch_batched(n, k, m)?;
         let ng = k / GROUP;
         let xq = GpuTensor {

@@ -16,6 +16,7 @@
 
 mod error;
 mod ffi;
+mod hipblaslt;
 mod kernarg;
 mod rccl;
 mod rocblas;
@@ -31,6 +32,7 @@ pub use ffi::{
     Event, Function, Graph, GraphExec, HipPointerAttribute, HipRuntime, HostBuffer, ImportedBuffer,
     Module, Stream,
 };
+pub use hipblaslt::{HipDataType, HipblasLt, HipblasLtError, HipblasLtResult};
 pub use kernarg::{KernArg, KernargBlob};
 pub use rccl::{RcclComms, RcclDataType, RcclError, RcclRedOp, RcclResult, NCCL_SUCCESS};
 pub use rocblas::{Rocblas, RocblasDatatype, RocblasError, RocblasOperation, RocblasResult};

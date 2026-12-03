@@ -2125,6 +2125,7 @@ impl Gpu {
                 n_full_blocks,
                 rec_bytes,
                 bits,
+                None,
             );
         }
         // Decode / verify widths: the KV head's whole query group and every row on
@@ -2286,6 +2287,7 @@ impl Gpu {
         n_full_blocks: usize,
         rec_bytes: usize,
         bits: usize,
+        whole_chunk: Option<(&GpuTensor, usize)>,
     ) -> HipResult<()> {
         self.bind_thread()?;
         assert!(n_heads % n_kv_heads == 0);
@@ -2324,14 +2326,25 @@ impl Gpu {
         );
         let (b, nh, nkv) = (batch_size as i32, n_heads as i32, n_kv_heads as i32);
         let (nfb, rb, bt) = (n_full_blocks as i32, rec_bytes as i32, bits as i32);
+        // Whole-chunk mode: workgroups own 64-position-aligned row groups (so
+        // each sits in one 128-token block); see the kernel's chunk_k note.
+        let (ckp, sp, groups) = match whole_chunk {
+            Some((ck, start)) => (
+                ck.buf.as_ptr(),
+                start as i32,
+                (start + batch_size).div_ceil(64) - start / 64,
+            ),
+            None => (std::ptr::null_mut(), 0, batch_size.div_ceil(64)),
+        };
         self.launch_kernargs(
             kernel,
-            [n_heads as u32, batch_size.div_ceil(64) as u32, 1],
+            [n_heads as u32, groups as u32, 1],
             [128, 1, 1],
             lds as u32,
             &kernargs![
                 ptr qp, ptr rp, ptr wp, ptr vp, ptr op, ptr pp,
-                i32 b, i32 nh, i32 nkv, f32 scale, i32 nfb, i32 rb, i32 bt, i32 win_f16
+                i32 b, i32 nh, i32 nkv, f32 scale, i32 nfb, i32 rb, i32 bt, i32 win_f16,
+                ptr ckp, i32 sp
             ],
         )
     }

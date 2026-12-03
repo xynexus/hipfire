@@ -391,6 +391,7 @@ fn run_case(
                 n_full_blocks,
                 record_bytes,
                 bits,
+                None,
             )
             .unwrap();
         } else {
