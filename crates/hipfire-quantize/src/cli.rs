@@ -6453,6 +6453,10 @@ fn run_hfq_source_pipeline(
     // precision. Without it a surgical pass can only re-encode tensors the .hfq
     // still holds unquantized, which excludes exactly the ones worth replacing —
     // an already-quantized tensor has no path back to source.
+    // (stack name, (bytes, dtype, shape)) of the last 3D expert stack read for a
+    // per-expert `--tensor-source` target.
+    type StackedEntry = (String, (Vec<u8>, String, Vec<usize>));
+    let stacked_cache: std::cell::RefCell<Option<StackedEntry>> = std::cell::RefCell::new(None);
     let source_archive = match tensor_source {
         Some(path) => {
             let archive = hipfire_quantize::hfa::HfaArchive::open(path)
@@ -6800,16 +6804,53 @@ fn run_hfq_source_pipeline(
                     t.name, t.quant_type
                 ));
             };
-            let shard = index.get(&t.name).ok_or_else(|| {
-                format!(
-                    "--tensor-source has no tensor {} (checked {} names)",
-                    t.name,
-                    index.len()
+            // A per-expert module (`…mlp.experts.<X>.<proj>.weight`) whose source
+            // is the HF 3D stack (`…mlp.experts.<proj>`, [E, rows, cols]): slice
+            // expert X, as the import split does. The stack is read once per
+            // (layer, proj) and kept while that layer's experts stream past.
+            let stacked = if index.contains_key(&t.name) {
+                None
+            } else {
+                t.name.split_once(".mlp.experts.").and_then(|(pre, rest)| {
+                    let (x, tail) = rest.split_once('.')?;
+                    let x: usize = x.parse().ok()?;
+                    let proj = tail.strip_suffix(".weight")?;
+                    let parent = format!("{pre}.mlp.experts.{proj}");
+                    index.contains_key(&parent).then_some((parent, x))
+                })
+            };
+            let (src_bytes, src_dtype, src_shape) = if let Some((parent, x)) = stacked {
+                let mut cache = stacked_cache.borrow_mut();
+                if cache.as_ref().map(|c| &c.0) != Some(&parent) {
+                    let got = archive
+                        .tensor_bytes(&index[&parent], &parent)
+                        .map_err(|e| format!("read {parent} from --tensor-source: {e}"))?;
+                    *cache = Some((parent.clone(), got));
+                }
+                let (_, (all, dtype, shape)) = cache.as_ref().expect("just filled");
+                if shape.len() != 3 || x >= shape[0] {
+                    return Err(format!(
+                        "--tensor-source {parent}: shape {shape:?}, expert {x}"
+                    ));
+                }
+                let per = all.len() / shape[0];
+                (
+                    all[x * per..(x + 1) * per].to_vec(),
+                    dtype.clone(),
+                    shape[1..].to_vec(),
                 )
-            })?;
-            let (src_bytes, src_dtype, src_shape) = archive
-                .tensor_bytes(shard, &t.name)
-                .map_err(|e| format!("read {} from --tensor-source: {e}", t.name))?;
+            } else {
+                let shard = index.get(&t.name).ok_or_else(|| {
+                    format!(
+                        "--tensor-source has no tensor {} (checked {} names)",
+                        t.name,
+                        index.len()
+                    )
+                })?;
+                archive
+                    .tensor_bytes(shard, &t.name)
+                    .map_err(|e| format!("read {} from --tensor-source: {e}", t.name))?
+            };
             // DeepSeek V4 and MiniMax-M2 ship FP8 natively, so the .hfa holds
             // E4M3 bytes plus a sibling scale — the safetensors reader already
             // dequantizes that pair, but this path used to refuse it, which made
