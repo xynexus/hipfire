@@ -366,6 +366,7 @@ impl Gpu {
     }
     /// `HIPFIRE_GDN_ROWS_REG=0` keeps multi-token f32 GDN on the LDS-tiled
     /// one-wave kernel instead of `gated_delta_net_f32_rows`.
+    #[cfg(feature = "deltanet")]
     fn gdn_rows_reg() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var("HIPFIRE_GDN_ROWS_REG").as_deref() != Ok("0"))
@@ -374,6 +375,7 @@ impl Gpu {
     /// Multi-token f32 GDN with S in registers (`gated_delta_net_f32_rows`);
     /// `tape` is the optional checkpoint tape (null for none). Bit-identical to
     /// `gated_delta_net_f32`. head_dim is 128 (checked by the callers).
+    #[cfg(feature = "deltanet")]
     #[allow(clippy::too_many_arguments)]
     fn gdn_f32_rows(
         &mut self,
