@@ -742,6 +742,7 @@ mod tests {
                 max_seq: 4096,
                 arch: None,
                 batch_prefill_capable: None,
+                thinks: None,
                 has_draft_model: false,
                 last_used,
             },

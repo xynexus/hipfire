@@ -2562,7 +2562,7 @@ where
             .get("prompt_tokens")
             .and_then(Value::as_u64)
             .map(|n| n as u32);
-        let opened_think = controls.assistant_prefix.as_deref() != Some("closed_think");
+        let opened_think = opens_think(&controls, loaded.thinks);
         let final_text = if !preserve_thinking
             && cut_off_in_think(&text, opened_think, Some(finish_reason.as_str()))
         {
@@ -2635,7 +2635,7 @@ where
             body.presence_penalty,
             body.frequency_penalty,
         );
-        let opened_think = controls.assistant_prefix.as_deref() != Some("closed_think");
+        let opened_think = opens_think(&controls, loaded.thinks);
         let req = generate_request_from_chat(
             req_id.clone(),
             &body.messages,
