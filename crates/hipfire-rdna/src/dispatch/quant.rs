@@ -941,7 +941,20 @@ impl Gpu {
             } else {
                 2
             };
-            let grid = ((m as u32).div_ceil(rw_w * 8)).clamp(1, 2048);
+            let mut grid = ((m as u32).div_ceil(rw_w * 8)).clamp(1, 2048);
+            // BALANCED GRID for verify-width calls on short matrices: size the
+            // grid for ~60 resident workgroups and an equal trip count per wave,
+            // instead of one 3-row block per wave. At M = 5120 the one-shot grid
+            // is 214 workgroups, ~3.6 rounds of what fits, and the last round
+            // runs mostly empty. Cold, B=8, % of 233 GB/s: 27B down 86 -> 96,
+            // out (K=6144) 78 -> 83, wo (K=4096) 48 -> 63. Taller matrices lose
+            // 2-3% with it (qkv/z/q at M >= 6144), so they keep the one-shot
+            // grid. Rows and arithmetic per wave are unchanged: bit-identical.
+            if !r1 && batch_size >= 8 && m <= 5120 {
+                let blocks = (m as u32).div_ceil(rw_w);
+                let trips = blocks.div_ceil(8 * 60);
+                grid = blocks.div_ceil(8 * trips);
+            }
             return self.launch_kernargs(
                 entry,
                 [grid, 1, 1],
