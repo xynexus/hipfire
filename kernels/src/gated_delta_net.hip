@@ -173,21 +173,26 @@ extern "C" __launch_bounds__(256) __global__ void gated_delta_net_f32_ckpt_resto
     int n_heads,
     int steps
 ) {
-    const int idx = blockIdx.x * 256 + threadIdx.x;
+    // Four columns a thread, 16-byte loads and stores (was one scalar element a
+    // thread at ~120 GB/s). Same per-element expression: bit-identical.
+    const int idx = (blockIdx.x * 256 + threadIdx.x) * 4;
     if (idx >= n_heads * HD * HD) return;
     const int h = idx / (HD * HD);
     const int row = (idx / HD) % HD;
     const int col = idx % HD;
     const size_t nh = (size_t)n_tokens * n_heads * HD;
-    float s = S0[idx];
+    float4 s = *(const float4*)(S0 + idx);
     for (int t = 0; t < steps; t++) {
         const size_t th = (size_t)t * n_heads + h;
         const float alpha = tape[2 * nh + th];
-        const float kk = tape[nh + th * HD + col];
+        const float4 kk = *(const float4*)(tape + nh + th * HD + col);
         const float delta = tape[th * HD + row];
-        s = alpha * s + kk * delta;
+        s.x = alpha * s.x + kk.x * delta;
+        s.y = alpha * s.y + kk.y * delta;
+        s.z = alpha * s.z + kk.z * delta;
+        s.w = alpha * s.w + kk.w * delta;
     }
-    S[idx] = s;
+    *(float4*)(S + idx) = s;
 }
 
 // One-token decode step of gated_delta_net_f32 (no checkpoint tape). The
@@ -256,4 +261,108 @@ extern "C" __launch_bounds__(256) __global__ void gated_delta_net_f32_decode(
     for (int j = 0; j < 4; ++j)
         S[j] = make_float4(sreg[4 * j], sreg[4 * j + 1], sreg[4 * j + 2], sreg[4 * j + 3]);
     if (l == 0) output[h * HD + row] = out_v;
+}
+
+// Multi-token twin of gated_delta_net_f32_decode, with the checkpoint tape of
+// gated_delta_net_f32: S stays in registers across all n_tokens (one load and
+// one store of the state per call) and the NEXT token's q/k/v/gate/beta are in
+// flight while this token's step runs. The general kernel stages each 4-row
+// tile through LDS in a one-wave workgroup and issues every token's operand
+// loads after the previous step: ~59 us a layer for an 8-token DFlash verify on
+// Qwen3.8-27B, latency on the token chain rather than traffic. Same per-token
+// arithmetic in the same order as the decode kernel (itself bit-identical to
+// the general one), so the outputs, final state and tape match bit for bit.
+// Grid: [n_heads, HD / 32]. Block: [256].
+extern "C" __launch_bounds__(256) __global__ void gated_delta_net_f32_rows(
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    const float* __restrict__ gate,
+    const float* __restrict__ beta,
+    float* __restrict__ state,
+    float* __restrict__ output,
+    int n_tokens,
+    int n_heads,
+    float* __restrict__ ckpt_tape
+) {
+    const int h = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int l = tid & 7;
+    const int col = l * 16;
+    const int row = blockIdx.y * 32 + (tid >> 3);
+    const int stride = n_heads * HD;
+    float4* S = (float4*)(state + ((long long)h * HD + row) * HD + col);
+    float sreg[16], kk[16], qq[16], kn[16], qn[16];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float4 s4 = S[j];
+        sreg[4 * j] = s4.x; sreg[4 * j + 1] = s4.y; sreg[4 * j + 2] = s4.z; sreg[4 * j + 3] = s4.w;
+    }
+    auto load_tok = [&](int t, float* kd, float* qd) {
+        const float4* k4 = (const float4*)(k + (long long)t * stride + h * HD + col);
+        const float4* q4 = (const float4*)(q + (long long)t * stride + h * HD + col);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float4 a4 = k4[j], b4 = q4[j];
+            kd[4 * j] = a4.x; kd[4 * j + 1] = a4.y; kd[4 * j + 2] = a4.z; kd[4 * j + 3] = a4.w;
+            qd[4 * j] = b4.x; qd[4 * j + 1] = b4.y; qd[4 * j + 2] = b4.z; qd[4 * j + 3] = b4.w;
+        }
+    };
+    load_tok(0, kk, qq);
+    float vr = v[h * HD + row], gt = gate[h], bt = beta[h];
+    const size_t nh = (size_t)n_tokens * n_heads * HD;
+
+    for (int t = 0; t < n_tokens; ++t) {
+        float vr_n = 0.0f, gt_n = 0.0f, bt_n = 0.0f;
+        if (t + 1 < n_tokens) {
+            load_tok(t + 1, kn, qn);
+            vr_n = v[(long long)(t + 1) * stride + h * HD + row];
+            gt_n = gate[(t + 1) * n_heads + h];
+            bt_n = beta[(t + 1) * n_heads + h];
+        }
+        const float alpha = expf(gt);
+        const float beta_v = bt;
+
+        float part[16];
+        #pragma unroll
+        for (int i = 0; i < 16; i++) part[i] = sreg[i] * kk[i];
+        #pragma unroll
+        for (int w = 8; w > 0; w >>= 1)
+            #pragma unroll
+            for (int i = 0; i < w; i++) part[i] += part[i + w];
+        float kv = part[0];
+        #pragma unroll
+        for (int o = 4; o > 0; o >>= 1) kv += __shfl_down(kv, o, 8);
+        kv = __shfl(kv, 0, 8);
+
+        const float delta = (vr - alpha * kv) * beta_v;
+        #pragma unroll
+        for (int i = 0; i < 16; i++) sreg[i] = alpha * sreg[i] + kk[i] * delta;
+        #pragma unroll
+        for (int i = 0; i < 16; i++) part[i] = sreg[i] * qq[i];
+        #pragma unroll
+        for (int w = 8; w > 0; w >>= 1)
+            #pragma unroll
+            for (int i = 0; i < w; i++) part[i] += part[i + w];
+        float out_v = part[0];
+        #pragma unroll
+        for (int o = 4; o > 0; o >>= 1) out_v += __shfl_down(out_v, o, 8);
+        if (l == 0) output[(long long)t * stride + h * HD + row] = out_v;
+
+        if (ckpt_tape != nullptr) {
+            const size_t th = (size_t)t * n_heads + h;
+            if (l == 0) ckpt_tape[th * HD + row] = delta;
+            if (blockIdx.y == 0 && (tid >> 3) == 0) {
+                #pragma unroll
+                for (int i = 0; i < 16; i++) ckpt_tape[nh + th * HD + col + i] = kk[i];
+            }
+            if (blockIdx.y == 0 && tid == 0) ckpt_tape[2 * nh + th] = alpha;
+        }
+        #pragma unroll
+        for (int i = 0; i < 16; i++) { kk[i] = kn[i]; qq[i] = qn[i]; }
+        vr = vr_n; gt = gt_n; bt = bt_n;
+    }
+    #pragma unroll
+    for (int j = 0; j < 4; ++j)
+        S[j] = make_float4(sreg[4 * j], sreg[4 * j + 1], sreg[4 * j + 2], sreg[4 * j + 3]);
 }

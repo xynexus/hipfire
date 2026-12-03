@@ -154,6 +154,20 @@ impl Gpu {
                            ptr output.buf.as_ptr(), i32 n_heads as i32],
             );
         }
+        if n_tokens > 1 && Self::gdn_rows_reg() {
+            return self.gdn_f32_rows(
+                q,
+                k,
+                v,
+                gate,
+                beta,
+                state,
+                output,
+                n_tokens,
+                n_heads,
+                std::ptr::null_mut(),
+            );
+        }
         self.ensure_kernel(
             "gated_delta_net",
             kernels::GATED_DELTA_NET_SRC,
@@ -328,6 +342,15 @@ impl Gpu {
             "gated_delta_net_f32_batch_seq",
             bytes,
         );
+        if !f64_oracle && n_tokens > 1 && Self::gdn_rows_reg() {
+            let result = self.gdn_f32_rows(
+                q, k, v, gate, beta, state, output, n_tokens, n_heads, snap_null,
+            );
+            if let Some(t) = timer {
+                t.finish(&self.hip);
+            }
+            return result;
+        }
         let n_tiles = (128 / 4) as u32;
         let result = self.launch_kernargs(
             entry,
@@ -341,6 +364,46 @@ impl Gpu {
         }
         result
     }
+    /// `HIPFIRE_GDN_ROWS_REG=0` keeps multi-token f32 GDN on the LDS-tiled
+    /// one-wave kernel instead of `gated_delta_net_f32_rows`.
+    fn gdn_rows_reg() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("HIPFIRE_GDN_ROWS_REG").as_deref() != Ok("0"))
+    }
+
+    /// Multi-token f32 GDN with S in registers (`gated_delta_net_f32_rows`);
+    /// `tape` is the optional checkpoint tape (null for none). Bit-identical to
+    /// `gated_delta_net_f32`. head_dim is 128 (checked by the callers).
+    #[allow(clippy::too_many_arguments)]
+    fn gdn_f32_rows(
+        &mut self,
+        q: &GpuTensor,
+        k: &GpuTensor,
+        v: &GpuTensor,
+        gate: &GpuTensor,
+        beta: &GpuTensor,
+        state: &GpuTensor,
+        output: &GpuTensor,
+        n_tokens: usize,
+        n_heads: usize,
+        tape: *mut std::ffi::c_void,
+    ) -> HipResult<()> {
+        self.ensure_kernel(
+            "gated_delta_net",
+            kernels::GATED_DELTA_NET_SRC,
+            "gated_delta_net_f32_rows",
+        )?;
+        self.launch_kernargs(
+            "gated_delta_net_f32_rows",
+            [n_heads as u32, 4, 1],
+            [256, 1, 1],
+            0,
+            &kernargs![ptr q.buf.as_ptr(), ptr k.buf.as_ptr(), ptr v.buf.as_ptr(),
+                       ptr gate.buf.as_ptr(), ptr beta.buf.as_ptr(), ptr state.buf.as_ptr(),
+                       ptr output.buf.as_ptr(), i32 n_tokens as i32, i32 n_heads as i32, ptr tape],
+        )
+    }
+
     /// Rebuild a DeltaNet layer's state after `steps` tokens of a checkpointed
     /// `gated_delta_net_f32_batch_seq_opts` call of `n_tokens` tokens, from the
     /// pre-call state `s0` and that call's tape. Bit-identical to the state the
@@ -370,7 +433,8 @@ impl Gpu {
         )?;
         let (s0p, sp, tp) = (s0.as_ptr(), state.buf.as_ptr(), tape.buf.as_ptr());
         let (nt, nh, st) = (n_tokens as i32, n_heads as i32, steps as i32);
-        let grid = ((n_heads * head_dim * head_dim) as u32).div_ceil(256);
+        // Four elements a thread (float4); n_heads * 128 * 128 is a multiple of 4.
+        let grid = ((n_heads * head_dim * head_dim / 4) as u32).div_ceil(256);
         self.launch_kernargs(
             "gated_delta_net_f32_ckpt_restore",
             [grid, 1, 1],

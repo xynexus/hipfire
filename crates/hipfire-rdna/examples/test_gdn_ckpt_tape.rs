@@ -61,6 +61,19 @@ fn main() {
         Some(&tape),
     )
     .unwrap();
+    // Kernel fingerprint: outputs, final state and tape. HIPFIRE_GDN_ROWS_REG=0
+    // and the default must print the same three hashes.
+    let fnv = |v: Vec<f32>| {
+        v.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, x| {
+            (h ^ x.to_bits() as u64).wrapping_mul(0x100_0000_01b3)
+        })
+    };
+    println!(
+        "  hashes out {:016x} state {:016x} tape {:016x}",
+        fnv(gpu.download_f32(&out).unwrap()),
+        fnv(gpu.download_f32(&sfull).unwrap()),
+        fnv(gpu.download_f32(&tape).unwrap())
+    );
 
     let mut ok = true;
     for steps in 1..=NT {

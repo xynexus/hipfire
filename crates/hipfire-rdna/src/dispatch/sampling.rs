@@ -91,7 +91,8 @@ impl Gpu {
         let rp = result.buf.as_ptr();
         let nn = n as i32;
 
-        let block_size = 256u32;
+        // 1024 threads for the generic kernel (16-byte loads, see argmax_batched.hip).
+        let block_size = if wave_reduced { 256u32 } else { 1024 };
         // f32 + i32 per thread (generic) vs 2 words per wave (gfx1103)
         let shared = if wave_reduced {
             block_size.div_ceil(32) * 8
