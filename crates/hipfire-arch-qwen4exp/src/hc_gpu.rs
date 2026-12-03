@@ -92,16 +92,10 @@ pub fn hc_read(
     gpu.hc_sigmoid(&s.mix, &s.mix, width as i32)?;
     // MEAN over streams of the per-channel-gated normed streams.
     gpu.hc_input_map_perchannel(&s.mix, &s.normed, mixed_out, cfg.hidden as i32, hc as i32)?;
-    hc_inject(gpu, w, s, hc, inv)
+    hc_inject(gpu, w, s, inv)
 }
 
-fn hc_inject(
-    gpu: &mut Gpu,
-    w: &HcWeights,
-    s: &mut HcScratch,
-    hc: usize,
-    inv: f32,
-) -> HipResult<()> {
+fn hc_inject(gpu: &mut Gpu, w: &HcWeights, s: &mut HcScratch, inv: f32) -> HipResult<()> {
     s.inject_raw_inv = None;
     if let Some(bi) = w.block_inject.as_ref() {
         // F16 [hc, hc*hidden]: a handful of very long rows, which the generic F16

@@ -884,6 +884,11 @@ pub(crate) fn load(
             } else {
                 daemon_state.moe_trace.models.remove(&m.model_path);
             }
+            daemon_state.idle_work = msg
+                .get("params")
+                .and_then(|p| p.get("expert_warmup"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(ngram_cfg.expert_warmup);
             daemon_state
                 .resource_reservations
                 .set_worker_usage(requested_worker_id.clone(), planned_resource_usage);

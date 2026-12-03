@@ -2265,6 +2265,35 @@ impl WeightPager {
         }
     }
 
+    /// Page in up to `max` routed-expert modules that are not resident yet, in
+    /// (layer, expert) order, WITHOUT evicting: it stops at the first module that
+    /// would not fit in the budget's free space. Returns how many it paged in; 0
+    /// means there is nothing left to warm (everything resident, or full).
+    pub fn warm_step(&mut self, gpu: &mut Gpu, max: usize) -> Result<usize, WeightPagerError> {
+        let mut keys: Vec<ExpertModuleKey> = self
+            .module_catalog
+            .keys()
+            .filter(|k| !self.resident_modules.contains_key(k))
+            .copied()
+            .collect();
+        keys.sort_unstable();
+        keys.truncate(max);
+        self.prefetch_expert_modules(&keys);
+        let budget = self.config.eviction_budget();
+        let mut n = 0;
+        for key in keys {
+            let module = &self.module_catalog[&key];
+            let need =
+                gtt_alloc_cost(module_resident_len(module, self.config.expert_layout)?) as u64;
+            if budget.is_some_and(|b| self.vram_used_bytes.saturating_add(need) > b) {
+                break;
+            }
+            self.ensure_expert_module_resident(key, gpu)?;
+            n += 1;
+        }
+        Ok(n)
+    }
+
     pub fn ensure_expert_module_resident(
         &mut self,
         key: ExpertModuleKey,

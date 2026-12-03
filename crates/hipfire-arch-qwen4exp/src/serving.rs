@@ -1021,6 +1021,27 @@ impl ServingBackend for Qwen4ExpBackend {
         Qwen4ExpBackend::expert_pager_stats(self)
     }
 
+    /// Page routed experts in while idle, 64 modules (~0.1 s) per call, never
+    /// evicting: a cold 4.5K prefill otherwise spends ~22 s paging them.
+    fn idle_work(&mut self, gpu: &mut Gpu) -> bool {
+        if self.expert_pager_stats().is_none() {
+            return false;
+        }
+        let Some(pager) = self.pager.as_ref() else {
+            return false;
+        };
+        let Ok(mut p) = pager.lock() else {
+            return false;
+        };
+        match p.warm_step(gpu, 64) {
+            Ok(n) => n > 0,
+            Err(e) => {
+                eprintln!("qwen4_exp: expert warm-up stopped: {e}");
+                false
+            }
+        }
+    }
+
     /// Makes arch 26 scorable by the daemon's `kld_eval` (the multi-arch PPL/KLD
     /// path `hipfire eval` drives). Without this the daemon reported "this
     /// architecture cannot produce logits" for a model that decodes fine.

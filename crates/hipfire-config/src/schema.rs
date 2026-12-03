@@ -827,6 +827,21 @@ pub static CONFIG_FIELDS: &[ConfigField] = &[
         validation: "0, or 2..=32"
     ),
     field!(
+        "expert_warmup",
+        ConfigType::Bool,
+        Requirement::Optional,
+        Some("true"),
+        GLOBAL_MODEL_RUNTIME,
+        ConfigMutability::LoadTime,
+        "Page a paged-expert model's routed experts in while the daemon is idle \
+         after load, 64 modules at a time between requests, so the first requests \
+         do not pay for it. Only fills the expert cache's free space; it never \
+         evicts. qwen4_exp only. On Qwen3.8-Flash-Next-180B--oq4 the whole table \
+         (58.6 GiB) is resident after load and a cold 4.5K-token prefill spends \
+         ~22 s paging experts without it. A request that arrives mid-warm waits \
+         for at most one 64-module step."
+    ),
+    field!(
         "moe_trace",
         ConfigType::Bool,
         Requirement::Optional,

@@ -487,6 +487,13 @@ pub trait ServingBackend: Send {
     fn expert_pager_stats(&self) -> Option<crate::weight_pager::ModulePagerStats> {
         None
     }
+
+    /// One short slice of background work, run by the daemon only while it has
+    /// no request to serve (e.g. paging routed experts in ahead of first use).
+    /// Returns whether more remains; the daemon stops calling once it is false.
+    fn idle_work(&mut self, _gpu: &mut Gpu) -> bool {
+        false
+    }
 }
 
 /// Shape metadata returned alongside a boxed backend. This is deliberately

@@ -353,6 +353,28 @@
     "env": []
   },
   {
+    "key": "expert_warmup",
+    "type": {
+      "kind": "bool"
+    },
+    "requirement": {
+      "kind": "optional"
+    },
+    "default": "true",
+    "scopes": [
+      "global",
+      "model",
+      "runtime"
+    ],
+    "mutability": "load_time",
+    "owner": "hipfire-config",
+    "description": "Page a paged-expert model's routed experts in while the daemon is idle after load, 64 modules at a time between requests, so the first requests do not pay for it. Only fills the expert cache's free space; it never evicts. qwen4_exp only. On Qwen3.8-Flash-Next-180B--oq4 the whole table (58.6 GiB) is resident after load and a cold 4.5K-token prefill spends ~22 s paging experts without it. A request that arrives mid-warm waits for at most one 64-module step.",
+    "validation": null,
+    "secret": false,
+    "restart_impact": "none",
+    "env": []
+  },
+  {
     "key": "flash_mode",
     "type": {
       "kind": "enum",
