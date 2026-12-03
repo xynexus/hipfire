@@ -1900,7 +1900,9 @@ pub fn main() {
             // Idle: do one slice of the model's background work (expert warm-up)
             // per pass while nothing is waiting, then poll instead of blocking.
             if daemon_state.idle_work {
-                if let Ok(frame) = inbound.try_recv() {
+                // A short wait, not a poll: a backend backing off (memory
+                // pressure) returns at once, and this keeps that from spinning.
+                if let Ok(frame) = inbound.recv_timeout(std::time::Duration::from_millis(10)) {
                     pending.push(frame);
                 } else {
                     let state::DaemonState { model, gpu, .. } = &mut daemon_state;

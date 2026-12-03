@@ -130,6 +130,8 @@ pub struct Qwen4ExpBackend {
     /// own `Arc` clones, so this is not what keeps it alive — it is the handle
     /// for the teardown the stacks deliberately do not do.
     pager: Option<crate::moe_gpu::ExpertPager>,
+    /// Expert warm-up is backing off memory pressure until then (`idle_work`).
+    warm_resume: Option<std::time::Instant>,
     /// Chunk-wide scratch for the batched prefill, allocated on first use so a
     /// backend that only ever decodes never pays for it.
     batch: Option<BatchScratch>,
@@ -481,6 +483,7 @@ impl Qwen4ExpBackend {
             history: Vec::new(),
             eos,
             pager,
+            warm_resume: None,
             batch: None,
             chunk_rows: prefill_chunk().min(max_seq),
             max_seq,
@@ -586,6 +589,7 @@ impl Qwen4ExpBackend {
             eos,
             // Reached through the expert stacks, not from here.
             pager: _,
+            warm_resume: _,
             batch,
             chunk_rows,
             max_seq: _,
@@ -1023,9 +1027,19 @@ impl ServingBackend for Qwen4ExpBackend {
 
     /// Page routed experts in while idle, 64 modules (~0.1 s) per call, never
     /// evicting: a cold 4.5K prefill otherwise spends ~22 s paging them.
+    ///
+    /// Paced by memory pressure: pinning ~58 GiB of GTT makes the kernel reclaim
+    /// page cache, and filling it flat out stalled tasks enough (PSI) for the
+    /// host's memory guard to unload the model. A step that stalls anything
+    /// more than 2% of its wall time pauses the warm-up for 2 s.
     fn idle_work(&mut self, gpu: &mut Gpu) -> bool {
+        use hipfire_runtime::weight_pager::memory_stall_us;
+        use std::time::{Duration, Instant};
         if self.expert_pager_stats().is_none() {
             return false;
+        }
+        if self.warm_resume.is_some_and(|t| Instant::now() < t) {
+            return true;
         }
         let Some(pager) = self.pager.as_ref() else {
             return false;
@@ -1033,8 +1047,25 @@ impl ServingBackend for Qwen4ExpBackend {
         let Ok(mut p) = pager.lock() else {
             return false;
         };
+        let (t0, stall0) = (Instant::now(), memory_stall_us());
         match p.warm_step(gpu, 64) {
-            Ok(n) => n > 0,
+            Ok(0) => {
+                eprintln!(
+                    "qwen4_exp: expert warm-up done, {} of {} modules resident",
+                    p.resident_module_count(),
+                    p.registered_module_count()
+                );
+                false
+            }
+            Ok(_) => {
+                if let (Some(a), Some(b)) = (stall0, memory_stall_us()) {
+                    let wall = t0.elapsed().as_micros().max(1) as u64;
+                    if b.saturating_sub(a) * 50 > wall {
+                        self.warm_resume = Some(Instant::now() + Duration::from_secs(2));
+                    }
+                }
+                true
+            }
             Err(e) => {
                 eprintln!("qwen4_exp: expert warm-up stopped: {e}");
                 false

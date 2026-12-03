@@ -179,6 +179,10 @@ pub trait Transport: Send {
     /// nothing (a transport that bypasses the page cache gains nothing).
     fn prefetch(&self, _hfq_offset: usize, _len: usize) {}
 
+    /// Hint that `[hfq_offset, hfq_offset + len)` will not be read again, so its
+    /// page cache can go. Default: nothing.
+    fn drop_cache(&self, _hfq_offset: usize, _len: usize) {}
+
     /// Block until every handle in `handles` has completed. v0.1 no-op
     /// because `fetch` is synchronous; defined for forward compatibility.
     fn wait(&mut self, handles: &[TransferHandle]) -> HipResult<()>;
@@ -504,6 +508,10 @@ impl Transport for PreadH2DTransport {
         fadvise_willneed(&self.file, hfq_offset, len);
     }
 
+    fn drop_cache(&self, hfq_offset: usize, len: usize) {
+        fadvise_dontneed(&self.file, hfq_offset, len);
+    }
+
     fn fetch(
         &mut self,
         hfq_offset: usize,
@@ -544,6 +552,10 @@ impl Transport for PreadH2DTransport {
 impl Transport for PinnedH2DTransport {
     fn prefetch(&self, hfq_offset: usize, len: usize) {
         fadvise_willneed(&self.file, hfq_offset, len);
+    }
+
+    fn drop_cache(&self, hfq_offset: usize, len: usize) {
+        fadvise_dontneed(&self.file, hfq_offset, len);
     }
 
     fn fetch(
@@ -2289,6 +2301,10 @@ impl WeightPager {
                 break;
             }
             self.ensure_expert_module_resident(key, gpu)?;
+            // Read once into the device copy; leaving it cached would double the
+            // memory the kernel has to reclaim while the table fills.
+            let m = &self.module_catalog[&key];
+            self.transport.drop_cache(m.data_offset, m.data_size);
             n += 1;
         }
         Ok(n)
@@ -3837,17 +3853,39 @@ mod module_lru_tests {
 /// page cache without waiting.
 fn fadvise_willneed(file: &File, offset: usize, len: usize) {
     #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        unsafe {
-            libc::posix_fadvise(
-                file.as_raw_fd(),
-                offset as libc::off_t,
-                len as libc::off_t,
-                libc::POSIX_FADV_WILLNEED,
-            );
-        }
-    }
+    fadvise(file, offset, len, libc::POSIX_FADV_WILLNEED);
     #[cfg(not(unix))]
     let _ = (file, offset, len);
+}
+
+fn fadvise_dontneed(file: &File, offset: usize, len: usize) {
+    #[cfg(unix)]
+    fadvise(file, offset, len, libc::POSIX_FADV_DONTNEED);
+    #[cfg(not(unix))]
+    let _ = (file, offset, len);
+}
+
+#[cfg(unix)]
+fn fadvise(file: &File, offset: usize, len: usize, advice: libc::c_int) {
+    use std::os::unix::io::AsRawFd;
+    unsafe {
+        libc::posix_fadvise(
+            file.as_raw_fd(),
+            offset as libc::off_t,
+            len as libc::off_t,
+            advice,
+        );
+    }
+}
+
+/// Cumulative microseconds some task stalled on memory (`/proc/pressure/memory`
+/// `some total=`), or `None` without PSI.
+pub fn memory_stall_us() -> Option<u64> {
+    let s = std::fs::read_to_string("/proc/pressure/memory").ok()?;
+    s.lines()
+        .find(|l| l.starts_with("some"))?
+        .split_whitespace()
+        .find_map(|f| f.strip_prefix("total="))?
+        .parse()
+        .ok()
 }
