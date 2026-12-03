@@ -240,6 +240,26 @@ async fn estimate_request(
     ))
 }
 
+/// Admission estimate for one inline image: a full document page on
+/// Idefics3 (4x4 tiles + global) is ~1.1K tokens, Gemma 3 256.
+const IMAGE_TOKEN_ESTIMATE: usize = 2048;
+
+/// Total length and count of the `data:image/...` strings anywhere in `value`.
+fn inline_image_bytes(value: &serde_json::Value) -> (usize, usize) {
+    match value {
+        serde_json::Value::String(s) if s.starts_with("data:image/") => (s.len(), 1),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .map(inline_image_bytes)
+            .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1)),
+        serde_json::Value::Object(map) => map
+            .values()
+            .map(inline_image_bytes)
+            .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1)),
+        _ => (0, 0),
+    }
+}
+
 fn estimate_json_cost(
     workload: WorkloadClass,
     body_bytes: usize,
@@ -249,7 +269,13 @@ fn estimate_json_cost(
     let mut estimated_images = 0;
     match workload {
         WorkloadClass::Text => {
-            let input_estimate = (body_bytes as f64 / 4.0).ceil();
+            // Bytes / 4 for text; an inline image is its base64 length, which
+            // is no measure of tokens (a 700 KB page scan read as 175K tokens and
+            // tripped the 120K/min default on its own), so each counts as
+            // IMAGE_TOKEN_ESTIMATE instead.
+            let (image_bytes, n_images) = value.map_or((0, 0), inline_image_bytes);
+            let input_estimate = (body_bytes.saturating_sub(image_bytes) as f64 / 4.0).ceil()
+                + (n_images * IMAGE_TOKEN_ESTIMATE) as f64;
             let output_estimate = value
                 .and_then(|value| {
                     value
@@ -810,6 +836,18 @@ mod tests {
         let (text_cost, images) = estimate_json_cost(WorkloadClass::Text, 40, Some(&text));
         assert_eq!(text_cost.text_tokens, 74.0);
         assert_eq!(images, 0);
+
+        let url = format!("data:image/png;base64,{}", "A".repeat(700_000));
+        let vision = json!({"max_tokens": 64, "messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": url}},
+            {"type": "text", "text": "Convert this page to docling."}]}]});
+        let body = serde_json::to_vec(&vision).unwrap().len();
+        let (vision_cost, _) = estimate_json_cost(WorkloadClass::Text, body, Some(&vision));
+        let rest = ((body - url.len()) as f64 / 4.0).ceil();
+        assert_eq!(
+            vision_cost.text_tokens,
+            rest + IMAGE_TOKEN_ESTIMATE as f64 + 64.0
+        );
 
         let image = json!({
             "width": 1024,
