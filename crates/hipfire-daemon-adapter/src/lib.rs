@@ -2283,6 +2283,7 @@ mod tests {
                 model_worker: None,
                 response_id: Some("stale".to_string()),
                 batch_prefill_capable: None,
+                thinks: None,
                 has_draft_model: None,
             }),
             DaemonResponse::Loaded(ModelLoadedResponse {
@@ -2295,6 +2296,7 @@ mod tests {
                 model_worker: None,
                 response_id: None,
                 batch_prefill_capable: None,
+                thinks: None,
                 has_draft_model: None,
             }),
         ]);

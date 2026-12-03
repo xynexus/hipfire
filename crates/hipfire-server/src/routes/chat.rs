@@ -346,6 +346,9 @@ pub(crate) struct LoadedModelContext {
     /// The daemon's probe of the LOADED model: can it take the fused batch
     /// prefill? `None` from a daemon that does not report it.
     pub(crate) batch_prefill_capable: Option<bool>,
+    /// The model's tokenizer has `<think>` (daemon `thinks`). `Some(false)`: no
+    /// prompt opens a think block, so no reply starts as reasoning.
+    pub(crate) thinks: Option<bool>,
     /// A DFlash drafter is loaded — the model can speculate on the legacy path, so the
     /// batch-vs-speculation choice applies to it.
     pub(crate) has_draft_model: bool,
@@ -580,6 +583,7 @@ pub(crate) async fn ensure_model_loaded(
                 cache_capable: loaded.cache_capable,
                 arch: loaded.arch,
                 batch_prefill_capable: loaded.batch_prefill_capable,
+                thinks: loaded.thinks,
                 has_draft_model: loaded.has_draft_model,
             });
         }
@@ -601,6 +605,7 @@ pub(crate) async fn ensure_model_loaded(
                             cache_capable: loaded.cache_capable,
                             arch: loaded.arch,
                             batch_prefill_capable: loaded.batch_prefill_capable,
+                            thinks: loaded.thinks,
                             has_draft_model: loaded.has_draft_model,
                         });
                     }
@@ -623,6 +628,7 @@ pub(crate) async fn ensure_model_loaded(
                 let cache_capable = loaded_response_cache_capable(&loaded);
                 let arch = loaded.arch.clone();
                 let batch_prefill_capable = loaded.batch_prefill_capable;
+                let thinks = loaded.thinks;
                 let has_draft_model = loaded.has_draft_model.unwrap_or(false);
                 let worker_key_id = Some(loaded.worker_key_id);
                 set_loaded_model_state(
@@ -634,6 +640,7 @@ pub(crate) async fn ensure_model_loaded(
                         max_seq: params.max_seq,
                         arch: arch.clone(),
                         batch_prefill_capable,
+                        thinks,
                         has_draft_model,
                         last_used: crate::state::next_use_stamp(),
                     },
@@ -645,6 +652,7 @@ pub(crate) async fn ensure_model_loaded(
                     cache_capable,
                     arch,
                     batch_prefill_capable,
+                    thinks,
                     has_draft_model,
                 });
             }
@@ -678,6 +686,7 @@ pub(crate) async fn ensure_model_loaded(
     let cache_capable = loaded_response_cache_capable(&loaded);
     let arch = loaded.arch.clone();
     let batch_prefill_capable = loaded.batch_prefill_capable;
+    let thinks = loaded.thinks;
     let has_draft_model = loaded.has_draft_model.unwrap_or(false);
     let worker_key_id = Some(loaded.worker_key_id);
     set_loaded_model_state(
@@ -689,6 +698,7 @@ pub(crate) async fn ensure_model_loaded(
             max_seq: params.max_seq,
             arch: arch.clone(),
             batch_prefill_capable,
+            thinks,
             has_draft_model,
             last_used: crate::state::next_use_stamp(),
         },
@@ -701,6 +711,7 @@ pub(crate) async fn ensure_model_loaded(
         cache_capable,
         arch,
         batch_prefill_capable,
+        thinks,
         has_draft_model,
     })
 }
@@ -1116,6 +1127,12 @@ fn include_stream_usage(body: &ChatRequest) -> bool {
         .as_ref()
         .and_then(|options| options.include_usage)
         .unwrap_or(false)
+}
+
+/// Whether the rendered prompt opened a think block: the request left thinking
+/// on AND the model can think at all.
+pub(crate) fn opens_think(controls: &RequestGenerationControls, thinks: Option<bool>) -> bool {
+    controls.assistant_prefix.as_deref() != Some("closed_think") && thinks != Some(false)
 }
 
 pub(crate) fn request_generation_controls(
@@ -1890,8 +1907,12 @@ impl ThinkStreamFilter {
     /// template closed it (`closed_think`: thinking off, effort `none`). Taking
     /// either for every request sent a thinking-off reply out whole as
     /// reasoning, or a thinking reply's reasoning out as the answer.
-    pub(crate) fn for_controls(controls: &RequestGenerationControls) -> Self {
-        if controls.assistant_prefix.as_deref() == Some("closed_think") {
+    ///
+    /// A model whose tokenizer has no `<think>` (`thinks == Some(false)`, e.g.
+    /// Granite-Docling) never opens one: its reply is content whatever the
+    /// request's thinking setting.
+    pub(crate) fn for_controls(controls: &RequestGenerationControls, thinks: Option<bool>) -> Self {
+        if !opens_think(controls, thinks) {
             Self::default()
         } else {
             Self::started_in_think()
@@ -2937,7 +2958,7 @@ async fn stream_chat(
                 body.presence_penalty,
                 body.frequency_penalty,
             );
-            let think_filter = ThinkStreamFilter::for_controls(&controls);
+            let think_filter = ThinkStreamFilter::for_controls(&controls, loaded.thinks);
             (
                 generate_request_from_chat(
                     req_id.clone(),
@@ -3402,10 +3423,15 @@ mod tests {
             assistant_prefix: Some(prefix.to_string()),
             max_think_tokens: None,
         };
-        let closed =
-            ThinkStreamFilter::for_controls(&controls("closed_think")).observe("Hello", false);
+        let closed = ThinkStreamFilter::for_controls(&controls("closed_think"), None)
+            .observe("Hello", false);
         assert!(matches!(closed.as_slice(), [AssistantDelta::Content(s)] if s == "Hello"));
-        let open = ThinkStreamFilter::for_controls(&controls("open_think")).observe("hmm", false);
+        let open =
+            ThinkStreamFilter::for_controls(&controls("open_think"), None).observe("hmm", false);
+        // A model that cannot think (no `<think>` token) never starts in one.
+        let no_think = ThinkStreamFilter::for_controls(&controls("open_think"), Some(false))
+            .observe("<doctag>", false);
+        assert!(matches!(no_think.as_slice(), [AssistantDelta::Content(s)] if s == "<doctag>"));
         assert!(matches!(open.as_slice(), [AssistantDelta::Reasoning(s)] if s == "hmm"));
     }
 
@@ -4471,6 +4497,7 @@ mod tests {
                 max_seq: 1024,
                 arch: None,
                 batch_prefill_capable: None,
+                thinks: None,
                 has_draft_model: false,
                 last_used: 1,
             },
@@ -4496,6 +4523,7 @@ mod tests {
                 max_seq: 4096,
                 arch: None,
                 batch_prefill_capable: None,
+                thinks: None,
                 has_draft_model: false,
                 last_used: 7,
             },
@@ -4550,6 +4578,7 @@ mod tests {
                 max_seq: 2048,
                 arch: None,
                 batch_prefill_capable: None,
+                thinks: None,
                 has_draft_model: false,
                 last_used: 9,
             },
@@ -4644,6 +4673,7 @@ mod tests {
             vocab: None,
             model_worker: None,
             batch_prefill_capable: None,
+            thinks: None,
             has_draft_model: None,
             response_id: None,
         };
