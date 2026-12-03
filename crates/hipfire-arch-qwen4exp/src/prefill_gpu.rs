@@ -325,7 +325,7 @@ fn hc_read_rows(
     )?;
     weight_gemm(gpu, &w.mix_down, &b.hc_normed, &b.hc_lowrank, n)?;
     gpu.hc_scaled_silu(&b.hc_lowrank, &b.hc_lowrank, (n * lr) as i32, inv)?;
-    weight_gemm(gpu, &w.mix_up, &b.hc_lowrank, &b.hc_mix, n)?;
+    w.mix_up_rows(gpu, &b.hc_lowrank, &b.hc_mix, n)?;
     gpu.hc_sigmoid(&b.hc_mix, &b.hc_mix, (n * width) as i32)?;
     gpu.hc_input_map_perchannel_rows(
         &rows(&b.hc_mix, n, width),

@@ -462,7 +462,8 @@ impl TrunkWeights {
         let ix = &cfg.indexer;
 
         let hcw = |gpu: &mut Gpu, base: &str, inject: bool| -> HipResult<HcWeights> {
-            Ok(HcWeights {
+            HcWeights {
+                mix_up_bm: None,
                 hc_norm: up1(gpu, w, &format!("{base}.hc_norm.weight"))?,
                 mix_down: load_linear(
                     gpu,
@@ -489,7 +490,8 @@ impl TrunkWeights {
                 } else {
                     None
                 },
-            })
+            }
+            .repack(gpu)
         };
 
         let mut layers = Vec::with_capacity(cfg.layers);
@@ -908,7 +910,8 @@ pub fn upload_mtp_head(
     let mp = format!("{lp}.mlp");
 
     let hcw = |gpu: &mut Gpu, base: &str, inject: bool| -> HipResult<HcWeights> {
-        Ok(HcWeights {
+        HcWeights {
+            mix_up_bm: None,
             hc_norm: up1(gpu, w, &format!("{base}.hc_norm.weight"))?,
             mix_down: load_linear(
                 gpu,
@@ -934,7 +937,8 @@ pub fn upload_mtp_head(
                 )?),
                 false => None,
             },
-        })
+        }
+        .repack(gpu)
     };
 
     Ok(crate::mtp_gpu::MtpWeightsGpu {

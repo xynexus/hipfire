@@ -6471,6 +6471,37 @@ impl Gpu {
     /// weight byte once: `kernel` is `gemv_oq8_rows` / `gemv_oq4_rows` (weight +
     /// scales views, group 256, x pre-rotated) or `gemv_q8_0_rows` (`ws` unused).
     #[allow(clippy::too_many_arguments)]
+    /// Short-K Q8_0 GEMV over a block-major repack (`q` = [k/32][m][32] int8,
+    /// `s` = [k/32][m] f32) for `nr <= GEMV_ROWS_MAX` rows: x `[nr, k]`, y
+    /// `[nr, m]`. Built for K <= ~1K (the activations sit in LDS).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_q8_0_bm_rows(
+        &mut self,
+        q: &GpuTensor,
+        s: &GpuTensor,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        nr: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        assert!((1..=Self::GEMV_ROWS_MAX).contains(&nr) && k % 32 == 0);
+        self.ensure_kernel(
+            "gemv_q8_0_bm_rows",
+            kernels::GEMV_ROWS_SRC,
+            "gemv_q8_0_bm_rows",
+        )?;
+        self.launch_kernargs(
+            "gemv_q8_0_bm_rows",
+            [m.div_ceil(256) as u32, 1, 1],
+            [256, 1, 1],
+            (nr * k * 4) as u32,
+            &kernargs![ptr q.buf.as_ptr(), ptr s.buf.as_ptr(), ptr x.buf.as_ptr(),
+                       ptr y.buf.as_ptr(), i32 m as i32, i32 k as i32, i32 nr as i32],
+        )
+    }
+
     /// `y[r] = W x[r]` for `nr <= GEMV_ROWS_MAX` rows of a BF16 `[m, k]` weight
     /// (`k % 256 == 0`), the weight read once for all rows.
     pub fn gemv_bf16_rows(

@@ -232,3 +232,52 @@ extern "C" __global__ void gemv_bf16_rows(
     }
     gr_store(acc, Y, M, nr, row, wave, lane, j, S);
 }
+
+// Short-K Q8_0 GEMV for 1..8 rows from a BLOCK-MAJOR repack of the weight:
+// Q [nb][M][32] int8, S [nb][M] f32 (block b of every output row contiguous).
+// Native Q8_0 rows are 34-byte blocks back to back, so at small K (qwen4_exp's
+// gated-residual mix_up, K = 320) a lane per row reads unaligned, uncoalesced
+// bytes (~140 GB/s single row, ~80 with 3 rows). Here a lane owns an output row
+// and each step reads its 32 weights as two aligned 16-byte loads that sit next
+// to its neighbours'; the <= 8 activation rows are broadcast from LDS.
+// grid [ceil(M/256)], block 256.
+__launch_bounds__(256)
+extern "C" __global__ void gemv_q8_0_bm_rows(
+    const int8_t* __restrict__ Q, const float* __restrict__ S,
+    const float* __restrict__ X, float* __restrict__ Y,
+    int M, int K, int nr
+) {
+    extern __shared__ float xl[]; // [nr][K]
+    for (int i = threadIdx.x; i < nr * K; i += 256) xl[i] = X[i];
+    __syncthreads();
+    const int row = blockIdx.x * 256 + threadIdx.x;
+    if (row >= M) return;
+    const int nb = K >> 5;
+    float acc[GR_MAXR];
+    #pragma unroll
+    for (int r = 0; r < GR_MAXR; ++r) acc[r] = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const int4* q4 = (const int4*)(Q + ((long long)b * M + row) * 32);
+        const int4 w0 = q4[0], w1 = q4[1];
+        const float sc = S[(long long)b * M + row];
+        const int wd[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+        float q[32];
+        #pragma unroll
+        for (int d = 0; d < 8; ++d)
+            #pragma unroll
+            for (int n = 0; n < 4; ++n) q[4 * d + n] = GR_SXT8(wd[d], n);
+        #pragma unroll
+        for (int r = 0; r < GR_MAXR; ++r) {
+            if (r < nr) {
+                const float* x = xl + r * K + b * 32;
+                float dot = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 32; ++i) dot += q[i] * x[i];
+                acc[r] += dot * sc;
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < GR_MAXR; ++r)
+        if (r < nr) Y[(long long)r * M + row] = acc[r];
+}

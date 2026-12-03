@@ -27,6 +27,57 @@ pub struct HcWeights {
     pub mix_up: WeightTensor,
     /// `[hc_count, hc_count * hidden]`, absent for the model-level mixer.
     pub block_inject: Option<WeightTensor>,
+    /// `mix_up` repacked block-major (`[K/32][M][32]` int8, `[K/32][M]` f32) for
+    /// the short-K GEMV (`gemv_q8_0_bm_rows`); set by [`HcWeights::repack`].
+    pub mix_up_bm: Option<(GpuTensor, GpuTensor)>,
+}
+
+impl HcWeights {
+    /// Build the block-major `mix_up` copy when it is Q8_0 with K <= 1024 (the
+    /// decode / small-verify GEMV reads it; large prefill chunks keep `mix_up`).
+    pub fn repack(mut self, gpu: &mut Gpu) -> HipResult<Self> {
+        let w = &self.mix_up;
+        if w.gpu_dtype != DType::Q8_0 || w.k % 32 != 0 || w.k > 1024 {
+            return Ok(self);
+        }
+        let (m, k, nb) = (w.m, w.k, w.k / 32);
+        let raw = gpu.download_raw(&w.buf, m * nb * 34)?;
+        let mut q = vec![0u8; nb * m * 32];
+        let mut sc = vec![0f32; nb * m];
+        for r in 0..m {
+            for b in 0..nb {
+                let blk = &raw[(r * nb + b) * 34..(r * nb + b + 1) * 34];
+                sc[b * m + r] =
+                    hipfire_runtime::quant::f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                q[(b * m + r) * 32..(b * m + r + 1) * 32].copy_from_slice(&blk[2..34]);
+            }
+        }
+        let qt = gpu.upload_raw(&q, &[q.len()])?;
+        let st = gpu.upload_f32(&sc, &[sc.len()])?;
+        self.mix_up_bm = Some((qt, st));
+        Ok(self)
+    }
+
+    /// `mix_up` over `n <= 8` rows: the block-major GEMV when built, else the
+    /// generic route.
+    pub fn mix_up_rows(
+        &self,
+        gpu: &mut Gpu,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        n: usize,
+    ) -> HipResult<()> {
+        match self.mix_up_bm.as_ref() {
+            Some((q, s))
+                if n <= Gpu::GEMV_ROWS_MAX
+                    && std::env::var("HIPFIRE_QWEN4EXP_HC_BM").as_deref() != Ok("0") =>
+            {
+                gpu.gemv_q8_0_bm_rows(q, s, x, y, self.mix_up.m, self.mix_up.k, n)
+            }
+            _ if n == 1 => weight_gemv(gpu, &self.mix_up, x, y),
+            _ => hipfire_runtime::weights::weight_gemm(gpu, &self.mix_up, x, y, n),
+        }
+    }
 }
 
 /// Scratch for one residual read. Sized off the config, reused across layers.
@@ -88,7 +139,7 @@ pub fn hc_read(
         cfg.gated_residual.lowrank as i32,
         inv,
     )?;
-    weight_gemv(gpu, &w.mix_up, &s.lowrank, &s.mix)?;
+    w.mix_up_rows(gpu, &s.lowrank, &s.mix, 1)?;
     gpu.hc_sigmoid(&s.mix, &s.mix, width as i32)?;
     // MEAN over streams of the per-channel-gated normed streams.
     gpu.hc_input_map_perchannel(&s.mix, &s.normed, mixed_out, cfg.hidden as i32, hc as i32)?;
@@ -156,7 +207,12 @@ impl HcWeights {
             mix_down,
             mix_up,
             block_inject,
+            mix_up_bm,
         } = self;
+        if let Some((q, s)) = mix_up_bm {
+            let _ = gpu.free_tensor(q);
+            let _ = gpu.free_tensor(s);
+        }
         let _ = gpu.free_tensor(hc_norm);
         for t in [Some(mix_down), Some(mix_up), block_inject]
             .into_iter()

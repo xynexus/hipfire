@@ -1678,8 +1678,9 @@ fn weight_gemm_small(
         DType::Q8_0 if w.k % 32 == 0 => {
             gpu.gemv_rows("gemv_q8_0_rows", &w.buf, None, x, y, w.m, w.k, n)
         }
-        // Routers: one pass over the weight for every row.
-        DType::BF16 if w.k % GROUP == 0 && w.m > 16 && w.awq_scale.is_none() => {
+        // Routers and the 1-row shared-expert gates: one pass over the weight
+        // for every row (one launch, not one GEMV per row).
+        DType::BF16 if w.k % GROUP == 0 && w.awq_scale.is_none() => {
             gpu.gemv_bf16_rows(&w.buf, x, y, w.m, w.k, n)
         }
         // Small weights (gated-residual inject): the decode GEMV per row.

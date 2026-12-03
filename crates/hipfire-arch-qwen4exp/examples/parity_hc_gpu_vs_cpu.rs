@@ -102,6 +102,7 @@ fn main() {
             let r = cpu.read(&streams);
 
             let w = HcWeights {
+                mix_up_bm: None,
                 hc_norm: gpu.upload_f32(&hn, &[width]).unwrap(),
                 mix_down: hipfire_arch_qwen4exp::trunk_gpu::f32_weight(&mut gpu, &md, &[lr, width])
                     .unwrap(),
