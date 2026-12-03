@@ -13,7 +13,7 @@ use clap::Args;
 use hipfire_config::{configured_models_dir, LoadedConfig};
 use hipfire_model::{
     build_llm_registry_in, model_card, ArchFeatures, FeatureSupport, LlmModelRegistry,
-    LlmModelRegistryEntry, ModelCard, Sidecars, ARCH_ID_EMBEDDINGGEMMA,
+    LlmModelRegistryEntry, ModelCard, Sidecars,
 };
 use hipfire_runtime::hfq::HfqFile;
 use hipfire_runtime::weight_pager::estimated_module_resident_bytes;
@@ -31,12 +31,6 @@ pub struct ListArgs {
     #[arg(long)]
     pub local: bool,
 }
-
-/// Drafter/role sidecar arch ids. Not loadable base architectures — a `.hfq`
-/// header only carries one of these when the file IS the sidecar.
-const ARCH_ID_DFLASH_DRAFT: u32 = 20;
-const ARCH_ID_MTP_HEAD: u32 = 21;
-const ARCH_ID_DSPARK_DRAFT: u32 = 22;
 
 /// Coarse model role, derived from the HFQ arch id. Drives both the `TYPE`
 /// column and which capability columns are applicable at all: asking whether a
@@ -80,17 +74,13 @@ fn model_type(card: &ModelCard) -> ModelType {
     let Some(arch_id) = card.arch_id else {
         return ModelType::Unknown;
     };
-    // `is_diffusion_arch` is the shared answer: it covers the per-family ids AND
-    // the legacy 0x3046_4944 marker, which does not fit the u16 the registry
-    // keys on and would otherwise truncate into some unrelated arch.
-    if hipfire_archs::is_diffusion_arch(arch_id) {
-        return ModelType::ImageGen;
-    }
-    match arch_id {
-        ARCH_ID_EMBEDDINGGEMMA => ModelType::TextEmbed,
-        ARCH_ID_DFLASH_DRAFT | ARCH_ID_MTP_HEAD | ARCH_ID_DSPARK_DRAFT => ModelType::Draft,
-        _ if card.features.vision.is_full() => ModelType::TextVl,
-        _ => ModelType::TextGen,
+    use hipfire_archs::ArtifactKind;
+    match hipfire_archs::artifact_kind(arch_id) {
+        ArtifactKind::ImageGen => ModelType::ImageGen,
+        ArtifactKind::TextEmbed => ModelType::TextEmbed,
+        ArtifactKind::Draft => ModelType::Draft,
+        ArtifactKind::TextGen if card.features.vision.is_full() => ModelType::TextVl,
+        ArtifactKind::TextGen => ModelType::TextGen,
     }
 }
 

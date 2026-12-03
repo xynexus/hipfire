@@ -66,6 +66,36 @@ pub fn is_diffusion_arch(arch_id: u32) -> bool {
             .is_some_and(|id| registry().is_diffusion(ArchId(id)))
 }
 
+/// What a model artifact is for, from its header arch id alone: the serving
+/// surface it belongs on. Vision is a refinement of `TextGen` callers make from
+/// the arch's feature row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArtifactKind {
+    TextGen,
+    TextEmbed,
+    ImageGen,
+    /// A drafter / head sidecar, not loadable on its own.
+    Draft,
+}
+
+/// Drafter/role sidecar arch ids: a header carries one only when the file IS
+/// the sidecar.
+const ARCH_ID_DFLASH_DRAFT: u32 = 20;
+const ARCH_ID_MTP_HEAD: u32 = 21;
+
+pub fn artifact_kind(arch_id: u32) -> ArtifactKind {
+    if is_diffusion_arch(arch_id) {
+        return ArtifactKind::ImageGen;
+    }
+    match arch_id {
+        hipfire_arch_api::ARCH_ID_EMBEDDINGGEMMA => ArtifactKind::TextEmbed,
+        ARCH_ID_DFLASH_DRAFT | ARCH_ID_MTP_HEAD | hipfire_arch_api::ARCH_ID_DSPARK_DRAFT => {
+            ArtifactKind::Draft
+        }
+        _ => ArtifactKind::TextGen,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
