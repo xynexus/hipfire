@@ -6484,6 +6484,8 @@ impl Gpu {
         m: usize,
         k: usize,
         nr: usize,
+        in_silu_scale: Option<f32>,
+        sigmoid_out: bool,
     ) -> HipResult<()> {
         self.bind_thread()?;
         assert!((1..=Self::GEMV_ROWS_MAX).contains(&nr) && k % 32 == 0);
@@ -6498,7 +6500,8 @@ impl Gpu {
             [256, 1, 1],
             (nr * k * 4) as u32,
             &kernargs![ptr q.buf.as_ptr(), ptr s.buf.as_ptr(), ptr x.buf.as_ptr(),
-                       ptr y.buf.as_ptr(), i32 m as i32, i32 k as i32, i32 nr as i32],
+                       ptr y.buf.as_ptr(), i32 m as i32, i32 k as i32, i32 nr as i32,
+                       f32 in_silu_scale.unwrap_or(0.0), i32 sigmoid_out as i32],
         )
     }
 

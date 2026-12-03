@@ -245,10 +245,16 @@ __launch_bounds__(256)
 extern "C" __global__ void gemv_q8_0_bm_rows(
     const int8_t* __restrict__ Q, const float* __restrict__ S,
     const float* __restrict__ X, float* __restrict__ Y,
-    int M, int K, int nr
+    int M, int K, int nr, float in_scale, int sig_out
 ) {
+    // Optional HC gate epilogues, the same arithmetic as hc_scaled_silu /
+    // hc_sigmoid: x -> silu(x * in_scale) when in_scale != 0, y -> sigmoid(y).
     extern __shared__ float xl[]; // [nr][K]
-    for (int i = threadIdx.x; i < nr * K; i += 256) xl[i] = X[i];
+    for (int i = threadIdx.x; i < nr * K; i += 256) {
+        float v = X[i];
+        if (in_scale != 0.0f) { v *= in_scale; v = v / (1.0f + __expf(-v)); }
+        xl[i] = v;
+    }
     __syncthreads();
     const int row = blockIdx.x * 256 + threadIdx.x;
     if (row >= M) return;
@@ -279,5 +285,5 @@ extern "C" __global__ void gemv_q8_0_bm_rows(
     }
     #pragma unroll
     for (int r = 0; r < GR_MAXR; ++r)
-        if (r < nr) Y[(long long)r * M + row] = acc[r];
+        if (r < nr) Y[(long long)r * M + row] = sig_out ? 1.0f / (1.0f + __expf(-acc[r])) : acc[r];
 }

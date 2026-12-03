@@ -309,7 +309,6 @@ fn hc_read_rows(
     let hc = cfg.gated_residual.count;
     let hidden = cfg.hidden;
     let width = hc * hidden;
-    let lr = cfg.gated_residual.lowrank;
     let inv = 1.0 / hc as f32;
 
     // The norm weight spans ONE row's hc streams; the row-batched launch reads
@@ -324,9 +323,7 @@ fn hc_read_rows(
         n,
     )?;
     weight_gemm(gpu, &w.mix_down, &b.hc_normed, &b.hc_lowrank, n)?;
-    gpu.hc_scaled_silu(&b.hc_lowrank, &b.hc_lowrank, (n * lr) as i32, inv)?;
-    w.mix_up_rows(gpu, &b.hc_lowrank, &b.hc_mix, n)?;
-    gpu.hc_sigmoid(&b.hc_mix, &b.hc_mix, (n * width) as i32)?;
+    w.mix_gate_rows(gpu, &b.hc_lowrank, &b.hc_mix, n, inv)?;
     gpu.hc_input_map_perchannel_rows(
         &rows(&b.hc_mix, n, width),
         &rows(&b.hc_normed, n, width),

@@ -58,25 +58,32 @@ impl HcWeights {
         Ok(self)
     }
 
-    /// `mix_up` over `n <= 8` rows: the block-major GEMV when built, else the
-    /// generic route.
-    pub fn mix_up_rows(
+    /// The low-rank gate's tail over `n` rows: `mix = sigmoid(mix_up(silu(lowrank
+    /// * inv)))`. One launch on the block-major GEMV (n <= 8), else three. Leaves
+    /// `lowrank` raw on the fused path, which nothing reads afterwards.
+    pub fn mix_gate_rows(
         &self,
         gpu: &mut Gpu,
-        x: &GpuTensor,
-        y: &GpuTensor,
+        lowrank: &GpuTensor,
+        mix: &GpuTensor,
         n: usize,
+        inv: f32,
     ) -> HipResult<()> {
-        match self.mix_up_bm.as_ref() {
-            Some((q, s))
-                if n <= Gpu::GEMV_ROWS_MAX
-                    && std::env::var("HIPFIRE_QWEN4EXP_HC_BM").as_deref() != Ok("0") =>
+        let (m, k) = (self.mix_up.m, self.mix_up.k);
+        if let Some((q, s)) = self.mix_up_bm.as_ref() {
+            if n <= Gpu::GEMV_ROWS_MAX
+                && std::env::var("HIPFIRE_QWEN4EXP_HC_BM").as_deref() != Ok("0")
             {
-                gpu.gemv_q8_0_bm_rows(q, s, x, y, self.mix_up.m, self.mix_up.k, n)
+                return gpu.gemv_q8_0_bm_rows(q, s, lowrank, mix, m, k, n, Some(inv), true);
             }
-            _ if n == 1 => weight_gemv(gpu, &self.mix_up, x, y),
-            _ => hipfire_runtime::weights::weight_gemm(gpu, &self.mix_up, x, y, n),
         }
+        gpu.hc_scaled_silu(lowrank, lowrank, (n * k) as i32, inv)?;
+        if n == 1 {
+            weight_gemv(gpu, &self.mix_up, lowrank, mix)?;
+        } else {
+            hipfire_runtime::weights::weight_gemm(gpu, &self.mix_up, lowrank, mix, n)?;
+        }
+        gpu.hc_sigmoid(mix, mix, (n * m) as i32)
     }
 }
 
@@ -119,7 +126,6 @@ pub fn hc_read(
     mixed_out: &GpuTensor,
 ) -> HipResult<()> {
     let hc = cfg.gated_residual.count;
-    let width = hc * cfg.hidden;
     let inv = 1.0 / hc as f32;
 
     gpu.hc_grouped_rmsnorm(
@@ -133,14 +139,7 @@ pub fn hc_read(
     // Low-rank gate: down -> /hc_count -> silu -> up -> sigmoid. The division is
     // INSIDE the silu, before the expand.
     weight_gemv(gpu, &w.mix_down, &s.normed, &s.lowrank)?;
-    gpu.hc_scaled_silu(
-        &s.lowrank,
-        &s.lowrank,
-        cfg.gated_residual.lowrank as i32,
-        inv,
-    )?;
-    w.mix_up_rows(gpu, &s.lowrank, &s.mix, 1)?;
-    gpu.hc_sigmoid(&s.mix, &s.mix, width as i32)?;
+    w.mix_gate_rows(gpu, &s.lowrank, &s.mix, 1, inv)?;
     // MEAN over streams of the per-channel-gated normed streams.
     gpu.hc_input_map_perchannel(&s.mix, &s.normed, mixed_out, cfg.hidden as i32, hc as i32)?;
     hc_inject(gpu, w, s, inv)
