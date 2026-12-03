@@ -1235,12 +1235,14 @@ impl HipRuntime {
     }
 
     /// Copy host data into GPU buffer at a byte offset.
+    #[track_caller]
     pub fn memcpy_htod_offset(
         &self,
         dst: &DeviceBuffer,
         offset: usize,
         src: &[u8],
     ) -> HipResult<()> {
+        crate::copy_census::record(std::panic::Location::caller(), src.len());
         assert!(
             offset + src.len() <= dst.size,
             "offset ({}) + source ({}) exceeds device buffer ({})",
@@ -1294,6 +1296,7 @@ impl HipRuntime {
     }
 
     /// Copy bytes from one GPU buffer at an offset to another GPU buffer.
+    #[track_caller]
     pub fn memcpy_dtod_offset(
         &self,
         dst: &DeviceBuffer,
@@ -1301,6 +1304,7 @@ impl HipRuntime {
         src_offset: usize,
         size: usize,
     ) -> HipResult<()> {
+        crate::copy_census::record(std::panic::Location::caller(), size);
         assert!(size <= dst.size, "size ({size}) exceeds dst ({})", dst.size);
         assert!(src_offset + size <= src.size, "src_offset+size exceeds src");
         let src_ptr = unsafe { (src.ptr as *const u8).add(src_offset) as *const c_void };
@@ -1336,6 +1340,7 @@ impl HipRuntime {
 
     #[track_caller]
     pub fn memcpy_dtoh(&self, dst: &mut [u8], src: &DeviceBuffer) -> HipResult<()> {
+        crate::copy_census::record(std::panic::Location::caller(), dst.len());
         assert!(
             dst.len() <= src.size,
             "destination ({}) exceeds device buffer ({})",
@@ -1378,6 +1383,7 @@ impl HipRuntime {
         src: &DeviceBuffer,
         src_offset: usize,
     ) -> HipResult<()> {
+        crate::copy_census::record(std::panic::Location::caller(), dst.len());
         assert!(
             src_offset + dst.len() <= src.size,
             "src_offset ({}) + dst len ({}) exceeds device buffer ({})",
@@ -1447,6 +1453,7 @@ impl HipRuntime {
 
     #[track_caller]
     pub fn memset(&self, buf: &DeviceBuffer, value: i32, size: usize) -> HipResult<()> {
+        crate::copy_census::record(std::panic::Location::caller(), size);
         assert!(size <= buf.size);
         let loc = std::panic::Location::caller();
         let t = std::time::Instant::now();

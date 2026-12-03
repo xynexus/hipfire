@@ -748,6 +748,28 @@ pub(crate) fn ensure_moe_table(
     Ok(true)
 }
 
+/// Build every layer's expert table now (the expert warm-up just made them all
+/// resident). Traffic alone arms one layer's build per forward pass, so the
+/// first ~48 passes after a load would otherwise route each MoE row through a
+/// host round trip. Returns how many layers have a table.
+pub fn build_all_moe_tables(
+    gpu: &mut Gpu,
+    cfg: &Qwen4ExpConfig,
+    layers: &[crate::trunk_gpu::LayerWeights],
+    s: &mut MoeScratch,
+) -> HipResult<usize> {
+    let mut built = 0;
+    for (l, lw) in layers.iter().enumerate() {
+        s.build_armed = true;
+        if l < s.tables.len() {
+            s.tables[l].retry_in = 0;
+        }
+        built += ensure_moe_table(gpu, cfg, &lw.moe, s, Some(l))? as usize;
+    }
+    s.build_armed = true;
+    Ok(built)
+}
+
 /// Record the routing the table path staged on the device this token (one
 /// download for every layer). A no-op when nothing is pending.
 pub fn moe_flush_trace(gpu: &mut Gpu, cfg: &Qwen4ExpConfig, s: &mut MoeScratch) -> HipResult<()> {

@@ -2299,6 +2299,7 @@ impl Gpu {
     }
 
     /// In-place constant fill of an existing F32 tensor (sync htod).
+    #[track_caller]
     pub fn fill_f32(&mut self, tensor: &GpuTensor, value: f32) -> HipResult<()> {
         self.bind_thread()?;
         // Zero fast-path: a device memset is capture-safe (no host→device copy on
@@ -2320,6 +2321,7 @@ impl Gpu {
         Ok(())
     }
 
+    #[track_caller]
     pub fn download_f32(&self, tensor: &GpuTensor) -> HipResult<Vec<f32>> {
         self.bind_thread()?;
         let numel = tensor.numel();

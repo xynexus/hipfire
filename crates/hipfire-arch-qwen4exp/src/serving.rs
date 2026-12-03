@@ -1203,6 +1203,16 @@ impl ServingBackend for Qwen4ExpBackend {
                     p.resident_module_count(),
                     p.registered_module_count()
                 );
+                drop(p);
+                match crate::moe_gpu::build_all_moe_tables(
+                    gpu,
+                    &self.cfg,
+                    &self.weights.layers,
+                    &mut self.scratch.moe,
+                ) {
+                    Ok(n) => eprintln!("qwen4_exp: expert tables built for {n} layers"),
+                    Err(e) => eprintln!("qwen4_exp: expert tables: {e:?}"),
+                }
                 false
             }
             Ok(_) => {
