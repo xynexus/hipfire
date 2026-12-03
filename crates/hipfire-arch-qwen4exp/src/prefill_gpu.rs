@@ -1221,12 +1221,16 @@ fn moe_rows_grouped(
 
     gpu.ensure_mq_signs()?;
     gpu.ensure_mq_signs_128()?;
-    let xg = rows(&b.m_x, total, hidden);
-    gpu.zaya_gather_rows_f32(&xg, x, &b.m_rows.buf, hidden, total * hidden)?;
-    let xr = rows(&b.m_eo, total, hidden);
-    gpu.rotate_x_mq_batched(&xg, &xr, hidden, total)?;
+    // Rotate and narrow the n token rows ONCE, then gather the f16 rows into
+    // sorted (token, slot) order: per-row ops commute with the gather, and the
+    // other order did both k times over. The f32 gather moves f16 rows as
+    // 32-bit words of half the width.
+    let xr = rows(&b.m_eo, n, hidden);
+    gpu.rotate_x_mq_batched(&x.sub_offset(0, n * hidden), &xr, hidden, n)?;
+    let xh = b.m_x.sub_offset(0, n * hidden / 2);
+    gpu.convert_f32_to_f16_into(&xr, &xh, n * hidden)?;
     let x16 = b.m_x16.sub_offset(0, total * hidden / 2);
-    gpu.convert_f32_to_f16_into(&xr, &x16, total * hidden)?;
+    gpu.zaya_gather_rows_f32(&x16, &xh, &b.m_rows.buf, hidden / 2, total * hidden / 2)?;
     let gu_out = rows(&b.m_gu, total, 2 * mi);
     gpu.gemm_moe_tiles_f16_wmma(
         hipfire_rdna::MoeTileWeights::Oq4G256,
