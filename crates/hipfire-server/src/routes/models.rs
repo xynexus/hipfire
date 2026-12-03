@@ -8,11 +8,15 @@ use crate::state::SharedState;
 
 /// Ids only, so no registry build: that reads every model's full metadata
 /// and tensor index, which made this endpoint take 5.5 s. A header check keeps
-/// non-HFQ files out, as the registry's failed parse used to.
+/// non-HFQ files out, as the registry's failed parse used to, and diffusion
+/// checkpoints too: they are served by `/sdapi/v1/*` (listed by
+/// `/sdapi/v1/sd-models`), and a chat client that picks one gets a load error.
 pub async fn get_models(State(state): State<SharedState>) -> Json<Value> {
     let models = hipfire_model::list_local_models_in(&state.models_dir)
         .into_iter()
-        .filter(|p| hipfire_model::read_hfq_arch_id(p).is_some());
+        .filter(|p| {
+            hipfire_model::read_hfq_arch_id(p).is_some_and(|a| !hipfire_archs::is_diffusion_arch(a))
+        });
     Json(bun_model_list_json(models))
 }
 
