@@ -243,7 +243,7 @@ fn main() {
 
     let head = MtpWeightsGpu::upload(&mut gpu, &cfg, &synthetic_head(&cfg))
         .unwrap_or_else(|e| fail(format!("head upload: {e:?}")));
-    m.attach_mtp_weights(&mut gpu, head)
+    m.attach_mtp_weights(&mut gpu, head, 1)
         .unwrap_or_else(|e| fail(format!("attach: {e}")));
 
     // Absolute-position scripts. Position L+s holds ref_toks[s] (the token the

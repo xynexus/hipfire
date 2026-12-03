@@ -863,6 +863,76 @@ fn qsa_project_write(
 /// then grouped by expert on the host, so each expert routed to at least once
 /// runs ONE gather → gate_up GEMM → SwiGLU → down GEMM → scaled scatter.
 #[allow(clippy::too_many_arguments)]
+/// A verify's (or tiny prompt's) MoE for `n <= MOE_SMALL_ROWS` rows in one
+/// pass: routing for all rows, every row's top-k as slots of the decode slot
+/// GEMVs (one launch per projection), the shared expert as row GEMVs. False,
+/// having launched nothing, while the layer's expert table is not built; the
+/// caller then runs decode's MoE per row. `HIPFIRE_QWEN4EXP_MOE_ROWS_SLOTS=0`
+/// keeps the per-row path.
+#[allow(clippy::too_many_arguments)]
+fn moe_small_rows(
+    gpu: &mut Gpu,
+    cfg: &Qwen4ExpConfig,
+    w: &MoeWeights,
+    sm: &mut crate::moe_gpu::MoeScratch,
+    b: &BatchScratch,
+    x: &GpuTensor,
+    out: &GpuTensor,
+    n: usize,
+    layer: usize,
+) -> HipResult<bool> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("HIPFIRE_QWEN4EXP_MOE_ROWS_SLOTS").as_deref() != Ok("0"))
+        || !crate::moe_gpu::ensure_moe_table(gpu, cfg, w, sm, Some(layer))?
+    {
+        return Ok(false);
+    }
+    let m = &cfg.moe;
+    let (hidden, ne, k, smi) = (
+        cfg.hidden,
+        m.num_experts,
+        m.experts_per_tok,
+        m.shared_intermediate,
+    );
+    weight_gemm(gpu, &w.router, x, &b.m_logits, n)?;
+    gpu.moe_softmax_topk_renorm_rows(
+        &rows(&b.m_logits, n, ne),
+        &rows(&b.m_idx, n, k),
+        &rows(&b.m_w, n, k),
+        ne,
+        m.norm_topk_prob,
+        k,
+        n,
+    )?;
+    crate::moe_gpu::moe_routed_rows_table(
+        gpu,
+        cfg,
+        sm,
+        layer,
+        x,
+        out,
+        n,
+        &b.m_idx,
+        &b.m_w,
+        [&b.m_x, &b.m_gu, &b.m_inter, &b.m_x16, &b.m_eo],
+    )?;
+    // Shared expert, as decode's tail: computed apart, then added in.
+    let sh = rows(&b.m_x, n, hidden);
+    weight_gemm(gpu, &w.shared_gate, x, &b.m_sg, n)?;
+    weight_gemm(gpu, &w.shared_up, x, &b.m_su, n)?;
+    gpu.silu_mul_f32(
+        &rows(&b.m_sg, n, smi),
+        &rows(&b.m_su, n, smi),
+        &rows(&b.m_sinter, n, smi),
+    )?;
+    weight_gemm(gpu, &w.shared_down, &b.m_sinter, &sh, n)?;
+    weight_gemm(gpu, &w.shared_expert_gate, x, &b.m_sgate, n)?;
+    gpu.moe_shared_gate_rows(&sh, &rows(&b.m_sgate, n, 1), &sh, hidden as i32, n)?;
+    gpu.add_inplace_f32(&rows(out, n, hidden), &sh)?;
+    page_timing::admission(n * k);
+    Ok(true)
+}
+
 fn moe_rows(
     gpu: &mut Gpu,
     cfg: &Qwen4ExpConfig,
@@ -1192,10 +1262,13 @@ pub fn prefill_chunk_into(
     ckpt: Option<&Row0Checkpoint>,
 ) -> HipResult<()> {
     let n = history.len().saturating_sub(pos0);
-    if ckpt.is_some() && n > Row0Checkpoint::ROWS {
+    if let Some(c) = ckpt.filter(|c| n > c.rows) {
         return Err(HipError::new(
             0,
-            "qwen4_exp: a row-0 checkpoint covers 2-row verifies only",
+            &format!(
+                "qwen4_exp: a {}-row checkpoint cannot cover a {n}-row verify",
+                c.rows
+            ),
         ));
     }
     if n == 0 || n > b.rows {
@@ -1286,11 +1359,17 @@ pub fn prefill_chunk_into(
                             &row(&b.ple_value, t, hidden),
                             &row(&b.ple_out, t, width),
                         )?;
-                        // The dilated ring is per row, so its row-0 checkpoint is
-                        // a copy taken right here.
-                        if let (0, Some(c)) = (t, ckpt.and_then(|c| c.ple[l].as_ref())) {
+                        // The dilated ring is per row, so its per-row checkpoint
+                        // is a copy taken right here (slot t = after row t).
+                        if let Some(c) = ckpt.and_then(|c| c.ple[l].as_ref()) {
                             let bytes = ps.conv_state.numel() * 4;
-                            gpu.memcpy_dtod_auto(&c.buf, &ps.conv_state.buf, bytes)?;
+                            gpu.memcpy_dtod_at_auto(
+                                &c.buf,
+                                t * bytes,
+                                &ps.conv_state.buf,
+                                0,
+                                bytes,
+                            )?;
                         }
                     }
                     gpu.add_inplace_f32(&wide, &rows(&b.ple_out, n, width))
@@ -1341,7 +1420,21 @@ pub fn prefill_chunk_into(
             hc_write_rows(gpu, cfg, b, &b.wide, &b.block_out, n)?;
 
             hc_read_rows(gpu, cfg, &lw.mlp_hc, b, &b.wide, &b.mixed, n)?;
-            if n <= MOE_SMALL_ROWS && moe_small_rows_enabled() {
+            if n <= MOE_SMALL_ROWS
+                && moe_small_rows_enabled()
+                && moe_small_rows(
+                    gpu,
+                    cfg,
+                    &lw.moe,
+                    &mut s.moe,
+                    b,
+                    &b.mixed,
+                    &b.block_out,
+                    n,
+                    l,
+                )?
+            {
+            } else if n <= MOE_SMALL_ROWS && moe_small_rows_enabled() {
                 // A speculative verify or tiny prompt: decode's MoE per row (slot
                 // GEMVs, router top-k on the GPU, no host round trip). The grouped
                 // prefill GEMMs tile 16 rows and download the routing per layer.
@@ -1382,7 +1475,12 @@ pub fn prefill_chunk_into(
         }
     })();
     gpu.free_tensor(visible)?;
-    result
+    result?;
+    // A verify is this path's "token": re-arm the MoE expert-table build (and
+    // flush any routing it staged), as the end of a decode step does. Without
+    // it a decode that only ever verifies (MTP) never builds the tables, and
+    // every verify row's MoE downloads its top-k ids to the host per layer.
+    crate::moe_gpu::moe_flush_trace(gpu, cfg, &mut s.moe)
 }
 
 /// The trunk's sequence state as it stood after ROW 0 of a 2-row verify, so a
@@ -1400,17 +1498,22 @@ pub struct Row0Checkpoint {
     /// The verify's delta tape (over-allocated at n x state size).
     rec: Vec<Option<GpuTensor>>,
     conv: Vec<Option<GpuTensor>>,
+    /// The PLE ring after each row (`rows` slots).
     ple: Vec<Option<GpuTensor>>,
     heads: usize,
     head_dim: usize,
+    /// Rows a checkpointed forward may carry: the token and its drafts.
+    pub rows: usize,
 }
 
 impl Row0Checkpoint {
-    /// Rows a checkpointed forward may carry: the token and one draft.
-    pub const ROWS: usize = 2;
-
-    pub fn new(gpu: &mut Gpu, cfg: &Qwen4ExpConfig, st: &TrunkState) -> HipResult<Self> {
-        let n = Self::ROWS;
+    pub fn new(
+        gpu: &mut Gpu,
+        cfg: &Qwen4ExpConfig,
+        st: &TrunkState,
+        rows: usize,
+    ) -> HipResult<Self> {
+        let n = rows;
         let (mut pre, mut rec, mut conv, mut ple) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for l in 0..cfg.layers {
@@ -1427,7 +1530,7 @@ impl Row0Checkpoint {
                 }
             }
             ple.push(match st.ple[l].as_ref() {
-                Some(p) => Some(gpu.zeros(&[p.conv_state.numel()], DType::F32)?),
+                Some(p) => Some(gpu.zeros(&[n * p.conv_state.numel()], DType::F32)?),
                 None => None,
             });
         }
@@ -1438,12 +1541,21 @@ impl Row0Checkpoint {
             ple,
             heads: cfg.deltanet.value_heads,
             head_dim: cfg.deltanet.value_head_dim,
+            rows,
         })
     }
 
-    /// Put `st` back to its state after row 0; `len` is the sequence length that
-    /// row 0 ended (its position + 1).
-    pub fn restore(&self, gpu: &mut Gpu, st: &mut TrunkState, len: usize) -> HipResult<()> {
+    /// Put `st` back to its state after the first `keep` rows of an `n`-row
+    /// verify; `len` is the sequence length row `keep - 1` ended (its position + 1).
+    pub fn restore(
+        &self,
+        gpu: &mut Gpu,
+        st: &mut TrunkState,
+        len: usize,
+        keep: usize,
+        n: usize,
+    ) -> HipResult<()> {
+        debug_assert!(keep >= 1 && keep <= n && n <= self.rows);
         for l in 0..st.gdn.len() {
             if let (Some(g), Some(p0), Some(r), Some(c)) = (
                 st.gdn[l].as_ref(),
@@ -1451,21 +1563,23 @@ impl Row0Checkpoint {
                 self.rec[l].as_ref(),
                 self.conv[l].as_ref(),
             ) {
-                // State after row 0: the pre-verify state plus the tape's first step.
+                // State after row keep-1: the pre-verify state plus `keep` tape steps.
                 gpu.gated_delta_net_f32_ckpt_restore(
                     &p0.buf,
                     &g.recurrent,
                     r,
-                    Self::ROWS,
+                    n,
                     self.heads,
                     self.head_dim,
-                    1,
+                    keep,
                 )?;
-                // The conv ring's snapshot is still per row: slot 0 is row 0's.
-                gpu.memcpy_dtod_auto(&g.conv.buf, &c.buf, g.conv.numel() * 4)?;
+                // The conv ring's snapshot is per row: slot keep-1.
+                let bytes = g.conv.numel() * 4;
+                gpu.memcpy_dtod_at_auto(&g.conv.buf, 0, &c.buf, (keep - 1) * bytes, bytes)?;
             }
             if let (Some(p), Some(c)) = (st.ple[l].as_ref(), self.ple[l].as_ref()) {
-                gpu.memcpy_dtod_auto(&p.conv_state.buf, &c.buf, p.conv_state.numel() * 4)?;
+                let bytes = p.conv_state.numel() * 4;
+                gpu.memcpy_dtod_at_auto(&p.conv_state.buf, 0, &c.buf, (keep - 1) * bytes, bytes)?;
             }
             if let Some(q) = st.qsa[l].as_mut() {
                 q.len = q.len.min(len);

@@ -72,6 +72,11 @@ pub struct MtpScratchGpu {
 }
 
 impl MtpScratchGpu {
+    /// The head's own wide stream after its layer: a chained draft step's input.
+    pub fn wide(&self) -> &GpuTensor {
+        &self.wide
+    }
+
     pub fn new(gpu: &mut Gpu, cfg: &Qwen4ExpConfig, max_seq: usize) -> HipResult<Self> {
         let (hidden, hc) = (cfg.hidden, cfg.gated_residual.count);
         let width = hc * hidden;

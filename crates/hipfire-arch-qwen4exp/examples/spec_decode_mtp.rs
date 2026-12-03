@@ -84,7 +84,8 @@ fn main() {
     let (plain, t_plain) = generate(&mut m, &mut gpu, prompt, n);
     let c_plain = colds(&m) - c0;
 
-    m.attach_mtp(&mut gpu, Path::new(mtp)).expect("attach mtp");
+    m.attach_mtp(&mut gpu, Path::new(mtp), 1)
+        .expect("attach mtp");
     let _ = generate(&mut m, &mut gpu, prompt, 4);
     let before = m.mtp_stats().expect("attached");
     let c1 = colds(&m);

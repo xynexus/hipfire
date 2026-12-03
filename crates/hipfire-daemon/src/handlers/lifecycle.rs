@@ -713,6 +713,7 @@ pub(crate) fn load(
         &cask,
         pp,
         &mtp_mode,
+        mtp_k,
         &mut daemon_state.gpu,
     );
     // Explicit, so progress stops at exactly the point the old `set_sink(None)`

@@ -307,6 +307,7 @@ fn main() {
                 &hipfire_serving_core::model::CaskConfig::default(),
                 1,
                 "auto",
+                2,
                 &mut gpu,
             )
             .unwrap_or_else(|e| {

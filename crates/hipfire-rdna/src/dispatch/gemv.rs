@@ -5916,7 +5916,19 @@ impl Gpu {
         tail: &[hip_bridge::KernArg],
     ) -> HipResult<()> {
         let n_slots = weights.len();
-        assert!((1..=16).contains(&n_slots), "{func}: 1..=16 expert slots");
+        let cap = if matches!(weights, SlotWeights::Table { .. }) {
+            128
+        } else {
+            16
+        };
+        assert!(
+            (1..=cap).contains(&n_slots),
+            "{func}: 1..={cap} expert slots"
+        );
+        let x_group = match weights {
+            SlotWeights::Table { x_group, .. } => x_group.max(1),
+            SlotWeights::List(_) => 1,
+        };
         self.bind_thread()?;
         self.ensure_kernel("gemv_moe_slots", kernels::GEMV_MOE_SLOTS_SRC, func)?;
         let (list, table, ids) = match weights {
@@ -5934,7 +5946,7 @@ impl Gpu {
             })
             .collect();
         args.extend(kernargs![ptr table, ptr ids]);
-        args.extend(kernargs![ptr x.buf.as_ptr(), i32 x_stride as i32, ptr y.buf.as_ptr()]);
+        args.extend(kernargs![ptr x.buf.as_ptr(), i32 x_stride as i32, i32 x_group as i32, ptr y.buf.as_ptr()]);
         args.extend_from_slice(tail);
         self.launch_kernargs(
             func,
@@ -6010,6 +6022,33 @@ impl Gpu {
             y,
             m,
             &tail,
+        )
+    }
+
+    /// [`Self::moe_combine_slots`] for `rows` rows in one launch: out
+    /// `[rows][n]`, src `[rows][n_slots][n]`, weights `[rows][n_slots]`.
+    pub fn moe_combine_slots_rows(
+        &mut self,
+        out: &GpuTensor,
+        src: &GpuTensor,
+        weights: &GpuTensor,
+        n: usize,
+        n_slots: usize,
+        rows: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        self.ensure_kernel(
+            "gemv_moe_slots",
+            kernels::GEMV_MOE_SLOTS_SRC,
+            "moe_combine_slots",
+        )?;
+        self.launch_kernargs(
+            "moe_combine_slots",
+            [n.div_ceil(256) as u32, rows as u32, 1],
+            [256, 1, 1],
+            0,
+            &kernargs![ptr out.buf.as_ptr(), ptr src.buf.as_ptr(), ptr weights.buf.as_ptr(),
+                       i32 n as i32, i32 n_slots as i32],
         )
     }
 
@@ -6836,6 +6875,9 @@ pub enum SlotWeights<'a> {
         table: &'a GpuTensor,
         ids: &'a GpuTensor,
         n_slots: usize,
+        /// Consecutive slots that read the same input row (1 = per `x_stride`
+        /// as before; a verify of n rows x top-k passes k, stride = hidden).
+        x_group: usize,
     },
 }
 

@@ -561,6 +561,9 @@ pub struct ServingFactoryOptions<'a> {
     /// ships an MTP sidecar decides attachment from it: `off` never loads one,
     /// `on` refuses to load without one, `auto` uses one when present.
     pub mtp_mode: &'a str,
+    /// The resolved `mtp_k` setting: MTP draft tokens per verify, for a family
+    /// whose head drafts a chain.
+    pub mtp_k: usize,
 }
 
 /// Object-safe architecture construction seam. Implementations live beside

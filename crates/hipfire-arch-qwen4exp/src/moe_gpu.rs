@@ -598,6 +598,77 @@ fn moe_forward_table(
     layer: Option<usize>,
 ) -> HipResult<bool> {
     use hipfire_runtime::dispatch::moe_telemetry as telemetry;
+    if !ensure_moe_table(gpu, cfg, w, s, layer)? {
+        return Ok(false);
+    }
+    let Some(l) = layer else { return Ok(false) };
+    let m = &cfg.moe;
+    let (hidden, mi, k) = (cfg.hidden, m.intermediate, m.experts_per_tok);
+    let t = &s.tables[l];
+    let (gu_t, dn_t, bs) = (
+        t.gu.as_ref().unwrap(),
+        t.dn.as_ref().unwrap(),
+        t.block_stride,
+    );
+    gpu.ensure_mq_signs()?;
+    gpu.ensure_mq_signs_128()?;
+    gpu.rotate_x_mq(x, &s.x_rot, hidden)?;
+    let gu_out = s.slot_gu.sub_offset(0, k * 2 * mi);
+    let ids = &s.topk_idx;
+    gpu.gemv_oq4_grouped_slots(
+        hipfire_rdna::SlotWeights::Table {
+            table: gu_t,
+            ids,
+            n_slots: k,
+            x_group: 1,
+        },
+        &s.x_rot,
+        0,
+        &gu_out,
+        2 * mi,
+        hidden,
+        256,
+    )?;
+    let inter = s.slot_inter.sub_offset(0, k * mi);
+    gpu.zaya_silu_mul_gate_up_f32(&inter, &gu_out, mi, k * mi)?;
+    let rot = s.slot_rot.sub_offset(0, k * mi);
+    gpu.rotate_x_mq_128(&inter, &rot, k * mi)?;
+    let eo = s.slot_out.sub_offset(0, k * hidden);
+    gpu.gemv_oq_compact_grouped_slots(
+        hipfire_rdna::SlotWeights::Table {
+            table: dn_t,
+            ids,
+            n_slots: k,
+            x_group: 1,
+        },
+        &rot,
+        mi,
+        &eo,
+        hidden,
+        mi,
+        128,
+        bs,
+    )?;
+    gpu.moe_combine_slots(out, &eo, &s.topk_w, hidden, k)?;
+    if telemetry::moe_router_histogram_active() {
+        // Recorded by `moe_flush_trace` at the end of the token.
+        let off = l * 2 * k * 4;
+        gpu.memcpy_dtod_at_auto(&s.trace_buf.buf, off, &s.topk_both.buf, 0, 2 * k * 4)?;
+        s.trace_pending.push(l);
+    }
+    Ok(true)
+}
+
+/// The layer's device table of expert pointers is built and current (every
+/// expert resident, nothing evicted since). Builds it when the layer is warm
+/// enough and this token's build is armed; false when it does not apply.
+pub(crate) fn ensure_moe_table(
+    gpu: &mut Gpu,
+    cfg: &Qwen4ExpConfig,
+    w: &MoeWeights,
+    s: &mut MoeScratch,
+    layer: Option<usize>,
+) -> HipResult<bool> {
     let Some(l) = layer else { return Ok(false) };
     let m = &cfg.moe;
     let (hidden, mi, ne, k) = (cfg.hidden, m.intermediate, m.num_experts, m.experts_per_tok);
@@ -673,56 +744,6 @@ fn moe_forward_table(
         t.dn = Some(up(gpu, &dn_ptrs)?);
         t.block_stride = stride.unwrap();
         t.evictions = evictions;
-    }
-    let t = &s.tables[l];
-    let (gu_t, dn_t, bs) = (
-        t.gu.as_ref().unwrap(),
-        t.dn.as_ref().unwrap(),
-        t.block_stride,
-    );
-    gpu.ensure_mq_signs()?;
-    gpu.ensure_mq_signs_128()?;
-    gpu.rotate_x_mq(x, &s.x_rot, hidden)?;
-    let gu_out = s.slot_gu.sub_offset(0, k * 2 * mi);
-    let ids = &s.topk_idx;
-    gpu.gemv_oq4_grouped_slots(
-        hipfire_rdna::SlotWeights::Table {
-            table: gu_t,
-            ids,
-            n_slots: k,
-        },
-        &s.x_rot,
-        0,
-        &gu_out,
-        2 * mi,
-        hidden,
-        256,
-    )?;
-    let inter = s.slot_inter.sub_offset(0, k * mi);
-    gpu.zaya_silu_mul_gate_up_f32(&inter, &gu_out, mi, k * mi)?;
-    let rot = s.slot_rot.sub_offset(0, k * mi);
-    gpu.rotate_x_mq_128(&inter, &rot, k * mi)?;
-    let eo = s.slot_out.sub_offset(0, k * hidden);
-    gpu.gemv_oq_compact_grouped_slots(
-        hipfire_rdna::SlotWeights::Table {
-            table: dn_t,
-            ids,
-            n_slots: k,
-        },
-        &rot,
-        mi,
-        &eo,
-        hidden,
-        mi,
-        128,
-        bs,
-    )?;
-    gpu.moe_combine_slots(out, &eo, &s.topk_w, hidden, k)?;
-    if telemetry::moe_router_histogram_active() {
-        // Recorded by `moe_flush_trace` at the end of the token.
-        let off = l * 2 * k * 4;
-        gpu.memcpy_dtod_at_auto(&s.trace_buf.buf, off, &s.topk_both.buf, 0, 2 * k * 4)?;
-        s.trace_pending.push(l);
     }
     Ok(true)
 }
@@ -957,4 +978,75 @@ impl MoeScratch {
             let _ = gpu.free_tensor(t);
         }
     }
+}
+
+/// Routed experts for `n` rows from the layer's device table (call
+/// [`ensure_moe_table`] first): every row's top-k as `n * k` slots, one launch
+/// per projection, where [`moe_forward`] ran each row's MoE on its own.
+/// `idx` / `wts` are the rows' top-k ids (i32) and weights, `[n * k]`; `x` the
+/// `[n, hidden]` input rows. Scratch: `xr` >= `n * hidden`, `gu` >= `n * k * 2mi`,
+/// `inter` / `rot` >= `n * k * mi`, `eo` >= `n * k * hidden`. Overwrites `out`
+/// rows with the routed sum.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn moe_routed_rows_table(
+    gpu: &mut Gpu,
+    cfg: &Qwen4ExpConfig,
+    s: &MoeScratch,
+    layer: usize,
+    x: &GpuTensor,
+    out: &GpuTensor,
+    n: usize,
+    idx: &GpuTensor,
+    wts: &GpuTensor,
+    [xr, gu, inter, rot, eo]: [&GpuTensor; 5],
+) -> HipResult<()> {
+    let m = &cfg.moe;
+    let (hidden, mi, k) = (cfg.hidden, m.intermediate, m.experts_per_tok);
+    let t = &s.tables[layer];
+    let (gu_t, dn_t, bs) = (
+        t.gu.as_ref().expect("ensure_moe_table first"),
+        t.dn.as_ref().expect("ensure_moe_table first"),
+        t.block_stride,
+    );
+    let slots = n * k;
+    gpu.ensure_mq_signs()?;
+    gpu.ensure_mq_signs_128()?;
+    let xr = xr.sub_offset(0, n * hidden);
+    gpu.rotate_x_mq(&x.sub_offset(0, n * hidden), &xr, n * hidden)?;
+    let gu = gu.sub_offset(0, slots * 2 * mi);
+    gpu.gemv_oq4_grouped_slots(
+        hipfire_rdna::SlotWeights::Table {
+            table: gu_t,
+            ids: idx,
+            n_slots: slots,
+            x_group: k,
+        },
+        &xr,
+        hidden,
+        &gu,
+        2 * mi,
+        hidden,
+        256,
+    )?;
+    let inter = inter.sub_offset(0, slots * mi);
+    gpu.zaya_silu_mul_gate_up_f32(&inter, &gu, mi, slots * mi)?;
+    let rot = rot.sub_offset(0, slots * mi);
+    gpu.rotate_x_mq_128(&inter, &rot, slots * mi)?;
+    let eo = eo.sub_offset(0, slots * hidden);
+    gpu.gemv_oq_compact_grouped_slots(
+        hipfire_rdna::SlotWeights::Table {
+            table: dn_t,
+            ids: idx,
+            n_slots: slots,
+            x_group: 1,
+        },
+        &rot,
+        mi,
+        &eo,
+        hidden,
+        mi,
+        128,
+        bs,
+    )?;
+    gpu.moe_combine_slots_rows(out, &eo, wts, hidden, k, n)
 }

@@ -191,8 +191,12 @@ pub struct MtpStats {
 
 /// A verify's second row: the trunk has already run `draft` at `pos`.
 struct Pending {
-    pos: usize,
-    draft: u32,
+    /// Position of the verify's row 0.
+    pos0: usize,
+    /// The chain verified as rows 1..=k.
+    drafts: Vec<u32>,
+    /// The row the next step should consume.
+    next: usize,
 }
 
 /// Everything MTP speculation holds. Boxed: it is ~3 GB of head on the GPU and
@@ -212,6 +216,8 @@ struct MtpState {
     /// all-position logits would be 512 x vocab for a 2-row forward).
     vb: BatchScratch,
     ckpt: crate::prefill_gpu::Row0Checkpoint,
+    /// The head's output stream, copied as the next chained step's input.
+    chain: GpuTensor,
     pending: Option<Pending>,
     /// Test hook: drafts by absolute position instead of the head's.
     script: Option<Vec<u32>>,
@@ -229,10 +235,12 @@ impl MtpState {
             hb,
             vb,
             ckpt,
+            chain,
             pending: _,
             script: _,
             stats: _,
         } = self;
+        let _ = gpu.free_tensor(chain);
         head.free(gpu);
         scratch.free(gpu);
         cache.free(gpu);
@@ -657,7 +665,13 @@ impl Qwen4ExpBackend {
 
     /// Attach an MTP head (read from `sidecar`, a `<Model>--mtp.<quant>.hfq`).
     /// From then on `decode_step` speculates: see [`Self::spec_decode_step`].
-    pub fn attach_mtp(&mut self, gpu: &mut Gpu, sidecar: &std::path::Path) -> Result<(), String> {
+    /// `drafts` (the `mtp_k` setting) is the chain each verify checks, 1..=7.
+    pub fn attach_mtp(
+        &mut self,
+        gpu: &mut Gpu,
+        sidecar: &std::path::Path,
+        drafts: usize,
+    ) -> Result<(), String> {
         let mut hfq = HfqFile::open(sidecar)
             .map_err(|e| format!("qwen4_exp mtp: open {}: {e}", sidecar.display()))?;
         let head = {
@@ -665,7 +679,7 @@ impl Qwen4ExpBackend {
             crate::mtp_gpu::MtpWeightsGpu::upload(gpu, &self.cfg, &reader)
                 .map_err(|e| format!("qwen4_exp mtp: upload head: {e:?}"))?
         };
-        self.attach_mtp_weights(gpu, head)
+        self.attach_mtp_weights(gpu, head, drafts)
     }
 
     /// [`Self::attach_mtp`] for a head already on the GPU (tests build one from
@@ -674,9 +688,13 @@ impl Qwen4ExpBackend {
         &mut self,
         gpu: &mut Gpu,
         head: crate::mtp_gpu::MtpWeightsGpu,
+        drafts: usize,
     ) -> Result<(), String> {
         let e = |e: hipfire_rdna::HipError| format!("qwen4_exp mtp state: {e:?}");
         let cfg = &self.cfg;
+        // The verify's rows: the token plus its drafts, within the small-batch
+        // kernels' 8 rows.
+        let rows = drafts.clamp(1, 7) + 1;
         let state = MtpState {
             head,
             scratch: crate::mtp_gpu::MtpScratchGpu::new(gpu, cfg, self.max_seq).map_err(e)?,
@@ -687,8 +705,15 @@ impl Qwen4ExpBackend {
                 .map_err(e)?,
             pick: gpu.zeros(&[1], hipfire_rdna::DType::F32).map_err(e)?,
             hb: BatchScratch::new(gpu, cfg, self.chunk_rows).map_err(e)?,
-            vb: BatchScratch::new(gpu, cfg, crate::prefill_gpu::Row0Checkpoint::ROWS).map_err(e)?,
-            ckpt: crate::prefill_gpu::Row0Checkpoint::new(gpu, cfg, &self.state).map_err(e)?,
+            vb: BatchScratch::new(gpu, cfg, rows).map_err(e)?,
+            ckpt: crate::prefill_gpu::Row0Checkpoint::new(gpu, cfg, &self.state, rows)
+                .map_err(e)?,
+            chain: gpu
+                .zeros(
+                    &[cfg.gated_residual.count * cfg.hidden],
+                    hipfire_rdna::DType::F32,
+                )
+                .map_err(e)?,
             pending: None,
             script: None,
             stats: MtpStats::default(),
@@ -758,12 +783,13 @@ impl Qwen4ExpBackend {
     /// One generated token with speculation. Exact under ANY sampler: every
     /// logit row the caller sees comes from the trunk over the true history.
     ///
-    /// * VERIFY — draft `d` for `pos+1` from the head, run `[token, d]` as one
-    ///   2-row forward, hand back row 0's logits, keep row 1 pending.
-    /// * HIT — the caller's next token IS `d`: row 1 already ran, so its logits
-    ///   are ready and this step costs no trunk forward at all.
-    /// * MISS — restore the state checkpointed after row 0, then verify the
-    ///   real token.
+    /// * VERIFY — chain the head `k` steps (each on its own output stream and
+    ///   the token it just drafted) for `d1..dk`, run `[token, d1..dk]` as one
+    ///   (k+1)-row forward, hand back row 0's logits, keep rows 1..k pending.
+    /// * HIT — the caller's next token IS the next draft: its row already ran,
+    ///   so its logits are ready and this step costs no trunk forward at all.
+    /// * MISS — restore the state checkpointed after the last matching row,
+    ///   then verify the real token.
     fn spec_decode_step(&mut self, gpu: &mut Gpu, token: u32, pos: usize) -> Result<(), String> {
         let vocab = self.cfg.vocab;
         let width = self.cfg.gated_residual.count * self.cfg.hidden;
@@ -771,106 +797,148 @@ impl Qwen4ExpBackend {
         let ge = |e: hipfire_rdna::HipError| format!("qwen4_exp mtp: {e:?}");
         let m = self.mtp.as_mut().expect("spec_decode_step needs a head");
 
-        if let Some(p) = m.pending.take() {
-            if p.pos == pos && p.draft == token {
+        if let Some(mut p) = m.pending.take() {
+            let i = p.next;
+            let n = p.drafts.len() + 1;
+            if pos != p.pos0 + i {
+                return Err(format!(
+                    "qwen4_exp mtp: step at {pos} while rows from {} were pending",
+                    p.pos0 + i
+                ));
+            }
+            if p.drafts[i - 1] == token {
                 m.stats.hits += 1;
                 let lg = m.vb.all_logits().expect("a verify leaves logits");
                 gpu.memcpy_dtod_auto(
                     &self.scratch.logits().buf,
-                    &lg.sub_offset(vocab, vocab).buf,
+                    &lg.sub_offset(i * vocab, vocab).buf,
                     vocab * 4,
                 )
                 .map_err(ge)?;
-                // The head never drafted from row 0's position; fill its cache
-                // there so the head's attention stays complete.
-                let row0 = m.vb.wide_row(&self.cfg, 0);
+                // The head drafted pos from its own stream, not the trunk's;
+                // write its cache at pos-1 from the trunk row that now stands.
+                let row = m.vb.wide_row(&self.cfg, i - 1);
                 let e = self.embed[token as usize * hidden..(token as usize + 1) * hidden].to_vec();
-                return crate::prefill_gpu::mtp_cache_rows(
+                crate::prefill_gpu::mtp_cache_rows(
                     gpu,
                     &self.cfg,
                     &m.head,
                     &m.hb,
                     &mut m.cache,
-                    &row0,
+                    &row,
                     &e,
                     pos - 1,
                     1,
                     MTP_FUSION,
                 )
-                .map_err(|e| format!("qwen4_exp mtp fill: {e:?}"));
+                .map_err(|e| format!("qwen4_exp mtp fill: {e:?}"))?;
+                if i + 1 < n {
+                    p.next = i + 1;
+                    m.pending = Some(p);
+                }
+                return Ok(());
             }
+            // Rows 0..i matched the history; row i's draft did not.
             m.stats.misses += 1;
-            m.ckpt.restore(gpu, &mut self.state, pos).map_err(ge)?;
+            m.ckpt
+                .restore(gpu, &mut self.state, pos, i, n)
+                .map_err(ge)?;
             self.history.truncate(pos);
             gpu.memcpy_dtod_auto(
                 &self.scratch.wide().buf,
-                &m.vb.wide_row(&self.cfg, 0).buf,
+                &m.vb.wide_row(&self.cfg, i - 1).buf,
                 width * 4,
             )
             .map_err(ge)?;
         }
 
-        // Draft pos+1 from the head at pos-1: the trunk's wide state there plus
-        // the embedding of `token`, exactly the pairing the head was trained on.
-        let draft = match m.script.as_ref() {
-            Some(s) => s.get(pos + 1).copied().unwrap_or(0),
-            None => {
-                let g_emb = gpu
-                    .upload_f32(
-                        &self.embed[token as usize * hidden..(token as usize + 1) * hidden],
-                        &[hidden],
-                    )
-                    .map_err(ge)?;
-                let r = crate::mtp_gpu::mtp_decode_step(
+        // Chain length: what the checkpoint holds, and what still fits.
+        let k = (m.ckpt.rows - 1)
+            .min(self.max_seq.saturating_sub(pos + 1))
+            .max(1);
+        let mut drafts: Vec<u32> = Vec::with_capacity(k);
+        match m.script.as_ref() {
+            Some(s) => {
+                for j in 0..k {
+                    drafts.push(s.get(pos + 1 + j).copied().unwrap_or(0));
+                }
+                // The scripted path skips the head, so keep its cache complete here.
+                let e = self.embed[token as usize * hidden..(token as usize + 1) * hidden].to_vec();
+                let wide = self.scratch.wide().sub_offset(0, width);
+                crate::prefill_gpu::mtp_cache_rows(
                     gpu,
                     &self.cfg,
                     &m.head,
+                    &m.hb,
                     &mut m.cache,
-                    &mut m.scratch,
-                    self.scratch.wide(),
-                    &g_emb,
+                    &wide,
+                    &e,
                     pos - 1,
+                    1,
                     MTP_FUSION,
-                );
-                gpu.free_tensor(g_emb).map_err(ge)?;
-                r.map_err(ge)?;
-                hipfire_runtime::weights::weight_gemv(
-                    gpu,
-                    &self.weights.lm_head,
-                    &m.scratch.collapsed,
-                    &m.logits,
                 )
-                .map_err(ge)?;
-                gpu.argmax_f32_batched(&m.logits, &m.pick, vocab, 1)
-                    .map_err(ge)?;
-                gpu.download_f32(&m.pick).map_err(ge)?[0].to_bits()
+                .map_err(|e| format!("qwen4_exp mtp fill: {e:?}"))?;
             }
-        };
-        if m.script.is_some() {
-            // The scripted path skips the head, so keep its cache complete here.
-            let e = self.embed[token as usize * hidden..(token as usize + 1) * hidden].to_vec();
-            let wide = self.scratch.wide().sub_offset(0, width);
-            crate::prefill_gpu::mtp_cache_rows(
-                gpu,
-                &self.cfg,
-                &m.head,
-                &m.hb,
-                &mut m.cache,
-                &wide,
-                &e,
-                pos - 1,
-                1,
-                MTP_FUSION,
-            )
-            .map_err(|e| format!("qwen4_exp mtp fill: {e:?}"))?;
+            None => {
+                // Step j drafts pos+1+j at head position pos-1+j. Step 0 reads the
+                // trunk's stream at pos-1 (the pairing the head was trained on);
+                // later steps read the head's own output stream, as a chained MTP
+                // does. Their cache writes at pos.. are provisional: a HIT rewrites
+                // each from the trunk row, and a position is only attended after
+                // it has been rewritten or redrafted.
+                let mut prev = token;
+                for j in 0..k {
+                    let src = if j == 0 {
+                        self.scratch.wide()
+                    } else {
+                        gpu.memcpy_dtod_auto(&m.chain.buf, &m.scratch.wide().buf, width * 4)
+                            .map_err(ge)?;
+                        &m.chain
+                    };
+                    let g_emb = gpu
+                        .upload_f32(
+                            &self.embed[prev as usize * hidden..(prev as usize + 1) * hidden],
+                            &[hidden],
+                        )
+                        .map_err(ge)?;
+                    let r = crate::mtp_gpu::mtp_decode_step(
+                        gpu,
+                        &self.cfg,
+                        &m.head,
+                        &mut m.cache,
+                        &mut m.scratch,
+                        src,
+                        &g_emb,
+                        pos - 1 + j,
+                        MTP_FUSION,
+                    );
+                    gpu.free_tensor(g_emb).map_err(ge)?;
+                    r.map_err(ge)?;
+                    hipfire_runtime::weights::weight_gemv(
+                        gpu,
+                        &self.weights.lm_head,
+                        &m.scratch.collapsed,
+                        &m.logits,
+                    )
+                    .map_err(ge)?;
+                    gpu.argmax_f32_batched(&m.logits, &m.pick, vocab, 1)
+                        .map_err(ge)?;
+                    prev = gpu.download_f32(&m.pick).map_err(ge)?[0].to_bits();
+                    drafts.push(prev);
+                    if prev == self.eos {
+                        break;
+                    }
+                }
+            }
         }
         m.stats.verifies += 1;
-        m.pending = Some(Pending {
-            pos: pos + 1,
-            draft,
-        });
         self.history.push(token);
-        self.history.push(draft);
+        self.history.extend_from_slice(&drafts);
+        m.pending = Some(Pending {
+            pos0: pos,
+            drafts,
+            next: 1,
+        });
         self.run_rows(gpu, pos, Rows::Verify)?;
         // The caller wants THIS position's logits: row 0.
         let m = self.mtp.as_ref().expect("still attached");
@@ -962,11 +1030,14 @@ impl SimpleAr for Qwen4ExpBackend {
             // Out of room to speculate: a pending draft can no longer be
             // honoured, so undo it before taking the plain step.
             if let Some(p) = m.pending.take() {
+                // Keep the rows the history has confirmed, drop the rest.
+                let keep = p.next;
+                let at = p.pos0 + keep;
                 m.ckpt
-                    .restore(gpu, &mut self.state, p.pos)
+                    .restore(gpu, &mut self.state, at, keep, p.drafts.len() + 1)
                     .map_err(|e| format!("qwen4_exp mtp: {e:?}"))?;
-                self.history.truncate(p.pos);
-                if !(p.pos == pos && p.draft == token) {
+                self.history.truncate(at);
+                if !(at == pos && p.drafts[keep - 1] == token) {
                     m.stats.misses += 1;
                 } else {
                     m.stats.hits += 1;
@@ -1238,8 +1309,12 @@ impl ServingFactory for Qwen4ExpServingFactory {
         // verify is cheaper than the 1.71x break-even.
         match (options.mtp_mode, mtp_sidecar(hfq.path())) {
             ("on", Some(side)) => {
-                backend.attach_mtp(gpu, &side)?;
-                eprintln!("qwen4_exp: MTP speculative decode ON ({})", side.display());
+                backend.attach_mtp(gpu, &side, options.mtp_k)?;
+                eprintln!(
+                    "qwen4_exp: MTP speculative decode ON ({}, {} drafts a verify)",
+                    side.display(),
+                    options.mtp_k.clamp(1, 7)
+                );
             }
             ("on", None) => {
                 return Err(format!(
