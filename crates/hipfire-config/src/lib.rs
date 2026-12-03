@@ -137,6 +137,11 @@ fn default_qwen35_paged_experts() -> bool {
 fn default_qwen35_final_checkpoints() -> bool {
     false
 }
+/// Rows per decode step: ~1.3-1.9 s of 27B prefill, the stall each step
+/// imposes on the sessions already decoding.
+pub fn default_server_prefill_slice_tokens() -> u32 {
+    512
+}
 /// Matches the historical `HIPFIRE_QWEN35_EXPERT_CACHE_MB` fallback.
 fn default_qwen35_expert_cache_mb() -> u64 {
     8192
@@ -427,6 +432,10 @@ pub struct HipfireConfig {
     /// freed. The env var `HIPFIRE_QWEN35_FINAL_CHECKPOINTS` still overrides.
     #[serde(default = "default_qwen35_final_checkpoints")]
     pub qwen35_final_checkpoints: bool,
+    /// Prompt rows a request admitted into a running batch prefills per decode
+    /// step; 0 prefills it whole before the next step.
+    #[serde(default = "default_server_prefill_slice_tokens")]
+    pub server_prefill_slice_tokens: u32,
     /// Resident budget for the paged-expert cache, in MiB. Only meaningful with
     /// `qwen35_paged_experts`.
     #[serde(default = "default_qwen35_expert_cache_mb")]
@@ -704,6 +713,7 @@ impl Default for HipfireConfig {
             oq_compact_multicol_wide: default_oq_compact_multicol_wide(),
             qwen35_paged_experts: default_qwen35_paged_experts(),
             qwen35_final_checkpoints: default_qwen35_final_checkpoints(),
+            server_prefill_slice_tokens: default_server_prefill_slice_tokens(),
             qwen35_expert_cache_mb: default_qwen35_expert_cache_mb(),
             load_mem_check: default_load_mem_check(),
             load_mem_reserve_gib: default_load_mem_reserve_gib(),

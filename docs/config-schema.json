@@ -1952,6 +1952,27 @@
     "env": []
   },
   {
+    "key": "server_prefill_slice_tokens",
+    "type": {
+      "kind": "u32"
+    },
+    "requirement": {
+      "kind": "optional"
+    },
+    "default": "512",
+    "scopes": [
+      "global",
+      "runtime"
+    ],
+    "mutability": "static",
+    "owner": "hipfire-config",
+    "description": "Prompt rows a request admitted into a running batch prefills per decode step. A long prompt is prefilled one slice at a time between the running sessions' decode steps instead of all at once, so they keep streaming while it loads, and it joins decode once its whole prompt is in. Each slice is one stall of the running streams: on Qwen3.8-27B a 13K-token prompt froze them for 34 s unsliced, 1.3-1.9 s per step at 512. Smaller slices stall less but stretch the newcomer's prefill by one decode step per slice. 0 prefills newcomers whole.",
+    "validation": null,
+    "secret": false,
+    "restart_impact": "none",
+    "env": []
+  },
+  {
     "key": "spec_adaptive_block",
     "type": {
       "kind": "bool"

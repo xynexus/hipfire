@@ -911,11 +911,21 @@ async fn prefill_budgeted(
     reuse: &mut HashMap<String, PrefixReuse>,
     full: &HashMap<String, usize>,
     budget: usize,
+    slice: usize,
     index: &mut PrefixIndex,
 ) -> anyhow::Result<Vec<serde_json::Value>> {
+    // With slicing on, a session prefills at most `slice` rows here; the rest goes
+    // a slice per decode step (`prefill_next_slice`).
+    let rows = |reuse: &HashMap<String, PrefixReuse>| {
+        let mut rows = rows_to_prefill(full, reuse);
+        if slice > 0 {
+            rows.values_mut().for_each(|n| *n = (*n).min(slice));
+        }
+        rows
+    };
     let mut events = Vec::new();
     let mut queue: std::collections::VecDeque<Vec<SessionSpec>> =
-        prefill_groups(specs, &rows_to_prefill(full, reuse), budget).into();
+        prefill_groups(specs, &rows(reuse), budget).into();
     let mut calls = 0usize;
     while let Some(group) = queue.pop_front() {
         let id = if calls == 0 {
@@ -924,9 +934,21 @@ async fn prefill_budgeted(
             format!("{batch_id}-g{calls}")
         };
         calls += 1;
-        let result = engine
-            .generate_batch_prefill(build_batch_prefill_request(&id, worker, &group, reuse))
-            .await;
+        let mut request = build_batch_prefill_request(&id, worker, &group, reuse);
+        if slice > 0 {
+            for session in request["sessions"].as_array_mut().into_iter().flatten() {
+                let sid = session["id"].as_str().unwrap_or_default();
+                let start = session["state_handle"]["logical_position"]
+                    .as_u64()
+                    .unwrap_or(0) as usize;
+                // Only a prompt of known length is sliced: the length is how the
+                // runner tells a finished prefill from a partial one.
+                if full.get(sid).is_some_and(|&n| n > start + slice) {
+                    session["params"]["prefill_until"] = serde_json::json!(start + slice);
+                }
+            }
+        }
+        let result = engine.generate_batch_prefill(request).await;
         let e = match result {
             Ok(call_events) => {
                 record_prefix_checkpoints(engine, worker, &call_events, reuse, index).await;
@@ -1021,7 +1043,7 @@ async fn prefill_budgeted(
         let _ = engine
             .release_sessions(build_release_request(worker, &handles))
             .await;
-        let regrouped = prefill_groups(&group, &rows_to_prefill(full, reuse), budget);
+        let regrouped = prefill_groups(&group, &rows(reuse), budget);
         for g in regrouped.into_iter().rev() {
             queue.push_front(g);
         }
@@ -1038,6 +1060,10 @@ async fn prefill_budgeted(
 /// context: `(request id, prompt tokens)`.
 type Overlong = Vec<(String, usize)>;
 
+/// Per session: its full prompt length and the prefix plan it prefilled under —
+/// what continuing a sliced prefill needs.
+type Plans = HashMap<String, (usize, Option<PrefixReuse>)>;
+
 /// Prefill `specs`, and refuse -- before any prefill -- each session whose prompt
 /// leaves no room in `max_seq` to generate. One such prompt used to fail the
 /// daemon's fused prefill for the whole batch, every co-batched request with it.
@@ -1051,7 +1077,8 @@ async fn prefill_with_prefix_reuse(
     specs: &[SessionSpec],
     index: &mut PrefixIndex,
     max_seq: Option<usize>,
-) -> anyhow::Result<(Vec<serde_json::Value>, Overlong)> {
+    slice: usize,
+) -> anyhow::Result<(Vec<serde_json::Value>, Overlong, Plans)> {
     // With the cache and the row budget both off this is still the path: the
     // preflight is what measures each prompt, and a prompt that fills the
     // context is refused here rather than failing the batch at the daemon.
@@ -1060,6 +1087,7 @@ async fn prefill_with_prefix_reuse(
     const MAX_ROUNDS: usize = 3;
     let mut events = Vec::new();
     let mut overlong = Vec::new();
+    let mut plans = Plans::new();
     let mut pending: Vec<SessionSpec> = specs.to_vec();
     for round in 0..MAX_ROUNDS {
         let (mut reuse, mut deferred, full) =
@@ -1087,14 +1115,22 @@ async fn prefill_with_prefix_reuse(
             format!("{batch_id}-r{round}")
         };
         events.extend(
-            prefill_budgeted(engine, &id, worker, &now, &mut reuse, &full, budget, index).await?,
+            prefill_budgeted(
+                engine, &id, worker, &now, &mut reuse, &full, budget, slice, index,
+            )
+            .await?,
         );
+        for s in &now {
+            if let Some(&n) = full.get(&s.id) {
+                plans.insert(s.id.clone(), (n, reuse.get(&s.id).cloned()));
+            }
+        }
         if later.is_empty() {
             break;
         }
         pending = later;
     }
-    Ok((events, overlong))
+    Ok((events, overlong, plans))
 }
 
 /// Fail each overlong session with a context-length error and forget it, so the
@@ -2033,10 +2069,24 @@ fn midcycle_admit_enabled() -> bool {
     })
 }
 
+/// A newcomer part-way through a sliced prefill: it joins decode once its
+/// position reaches `full`.
+struct Slicing {
+    id: String,
+    full: usize,
+    /// The prefix it attached (0 if none). A later slice reports it, so the daemon
+    /// picks the boundaries to checkpoint over the whole prompt as the first did.
+    attached: usize,
+    reuse: Option<PrefixReuse>,
+}
+
 /// Take up to `room` queued text requests the running cycle can absorb (same
 /// worker, priority at least as urgent as `running_priority`) and prefill them,
-/// reusing cached prefixes. Returns each with its logical position and remaining
-/// budget. A failed prefill fails and releases only the newcomers.
+/// reusing cached prefixes — at most `slice` rows each (0 = whole). Returns each
+/// with its logical position and remaining budget, and its slicing state if its
+/// prompt is not all in yet. A failed prefill fails and releases only the
+/// newcomers.
+#[allow(clippy::too_many_arguments)]
 async fn admit_into_cycle(
     engine: &mut impl CycleEngine,
     state: &SharedState,
@@ -2045,7 +2095,8 @@ async fn admit_into_cycle(
     running_priority: u8,
     room: usize,
     prefix_index: &mut PrefixIndex,
-) -> Vec<(PendingRequest, usize, usize, usize)> {
+    slice: usize,
+) -> Vec<(PendingRequest, usize, usize, usize, Option<Slicing>)> {
     if room == 0 {
         return Vec::new();
     }
@@ -2094,8 +2145,20 @@ async fn admit_into_cycle(
         .map(|s| (s.id.clone(), s.policy.max_tokens.max(1)))
         .collect();
     let max_seq = loaded_max_seq(state, worker).await;
-    match prefill_with_prefix_reuse(engine, batch_id, worker, &specs, prefix_index, max_seq).await {
-        Ok((events, overlong)) => {
+    let mut plans: Plans;
+    match prefill_with_prefix_reuse(
+        engine,
+        batch_id,
+        worker,
+        &specs,
+        prefix_index,
+        max_seq,
+        slice,
+    )
+    .await
+    {
+        Ok((events, overlong, p)) => {
+            plans = p;
             let mut txs: HashMap<String, mpsc::UnboundedSender<BatchEvent>> = newcomers
                 .iter()
                 .map(|p| (p.spec.id.clone(), p.tx.clone()))
@@ -2143,9 +2206,98 @@ async fn admit_into_cycle(
             };
             let rem = remaining[&p.spec.id];
             let reused = cached.get(&p.spec.id).copied().unwrap_or(0);
-            Some((p, pos, rem, reused))
+            let slicing = plans
+                .remove(&p.spec.id)
+                .filter(|(full, _)| pos < *full)
+                .map(|(full, reuse)| Slicing {
+                    id: p.spec.id.clone(),
+                    full,
+                    attached: reused,
+                    reuse,
+                });
+            Some((p, pos, rem, reused, slicing))
         })
         .collect()
+}
+
+/// Prefill the next `slice` rows of the sessions part-way through a sliced
+/// prefill, oldest first, folding where each got to into `positions` and
+/// `remaining`. Returns the sessions that failed, with the reason.
+#[allow(clippy::too_many_arguments)]
+async fn prefill_next_slice(
+    engine: &mut impl CycleEngine,
+    worker: &str,
+    batch_id: &str,
+    slicing: &[Slicing],
+    specs_by_id: &HashMap<String, SessionSpec>,
+    slice: usize,
+    positions: &mut HashMap<String, usize>,
+    remaining: &mut HashMap<String, usize>,
+    index: &mut PrefixIndex,
+) -> HashMap<String, String> {
+    let mut budget = slice.max(1);
+    let mut sessions = Vec::new();
+    let mut reuse = HashMap::new();
+    let mut started: Vec<(String, usize)> = Vec::new();
+    for s in slicing {
+        let pos = positions[&s.id];
+        let take = s.full.saturating_sub(pos).min(budget);
+        if take == 0 {
+            break;
+        }
+        budget -= take;
+        // The session continues its own prompt from `pos`; the daemon renders the
+        // prompt again and prefills `pos..pos + take` of it.
+        let mut session = session_json(&specs_by_id[&s.id], None);
+        session["params"]["semantic_boundary_checkpoints"] = serde_json::json!(s.reuse.is_some());
+        session["params"]["prefill_until"] = serde_json::json!(pos + take);
+        if let Some(PrefixReuse::Attach(entry)) = &s.reuse {
+            if let Some(at) = entry.mint_at {
+                session["params"]["checkpoint_at"] = serde_json::json!([at]);
+            }
+        }
+        session["state_handle"]["logical_position"] = serde_json::json!(pos);
+        session["state_handle"]["cached_prefix_tokens"] = serde_json::json!(s.attached);
+        if let Some(r) = &s.reuse {
+            reuse.insert(s.id.clone(), r.clone());
+        }
+        sessions.push(session);
+        started.push((s.id.clone(), pos));
+    }
+    let request = serde_json::json!({
+        "type": "generate_batch_prefill",
+        "id": batch_id,
+        "batch_id": batch_id,
+        "worker_key_id": worker,
+        "sessions": sessions,
+    });
+    let mut events = match engine.generate_batch_prefill(request).await {
+        Ok(events) => events,
+        Err(e) => {
+            return started
+                .into_iter()
+                .map(|(id, _)| (id, format!("batch prefill: {e}")))
+                .collect();
+        }
+    };
+    // A later slice reports where it started as `cached_prefix_tokens`; none of
+    // it came from the cache.
+    for ev in &mut events {
+        if ev["type"] == "generate_batch_prefill_session_done" {
+            ev["cached_prefix_tokens"] = serde_json::json!(0);
+        }
+    }
+    record_prefix_checkpoints(engine, worker, &events, &reuse, index).await;
+    fold_prefill_events(&events, positions, remaining, &mut HashMap::new());
+    let mut failed = prefill_session_errors(&events);
+    for (id, pos) in started {
+        if positions[&id] <= pos {
+            failed
+                .entry(id)
+                .or_insert_with(|| "batch prefill produced no session state".into());
+        }
+    }
+    failed
 }
 
 /// The work parked on the runner's stack: a batch, its priority, and when it
@@ -2279,10 +2431,10 @@ async fn run_batch_cycle(
     } else {
         let max_seq = loaded_max_seq(state, &worker).await;
         let result =
-            prefill_with_prefix_reuse(engine, &batch_id, &worker, &specs, prefix_index, max_seq)
+            prefill_with_prefix_reuse(engine, &batch_id, &worker, &specs, prefix_index, max_seq, 0)
                 .await;
         let events = match result {
-            Ok((events, overlong)) => {
+            Ok((events, overlong, _)) => {
                 reject_overlong(&overlong, max_seq, &mut txs);
                 specs.retain(|s| txs.contains_key(&s.id));
                 events
@@ -2388,7 +2540,12 @@ async fn run_batch_cycle(
     // Batched speculation (daemon `qwen35_batch_spec`): drafts proposed and
     // accepted, and tokens committed, over the cycle.
     let (mut spec_drafted, mut spec_accepted, mut committed_total) = (0u64, 0u64, 0u64);
-    while !active.is_empty() {
+    // Newcomers whose prompt is still going in, a slice per step; they decode
+    // once it is all in. Only mid-cycle admission slices: before the first step
+    // nothing is decoding, so nothing would stall.
+    let slice = state.config.lock().await.server_prefill_slice_tokens as usize;
+    let mut slicing: Vec<Slicing> = Vec::new();
+    while !active.is_empty() || !slicing.is_empty() {
         // Drop sessions whose client disconnected (response receiver closed):
         // stop decoding, and don't park/resume them. A session that was parked
         // and then abandoned is retired here on its resume cycle. Their KV is
@@ -2398,8 +2555,59 @@ async fn run_batch_cycle(
         // ponytail: eager per-session release could reclaim KV sooner; the
         // batch-end release is enough until nested-preemption VRAM bites.
         active.retain(|id| txs.get(id).is_some_and(|tx| !tx.is_closed()));
-        if active.is_empty() {
+        slicing.retain(|s| txs.get(&s.id).is_some_and(|tx| !tx.is_closed()));
+        if active.is_empty() && slicing.is_empty() {
             break;
+        }
+        if !slicing.is_empty() {
+            let failed = prefill_next_slice(
+                engine,
+                &worker,
+                &format!("{batch_id}-s{steps}"),
+                &slicing,
+                &specs_by_id,
+                slice,
+                &mut positions,
+                &mut remaining,
+                prefix_index,
+            )
+            .await;
+            let mut lost = Vec::new();
+            slicing.retain(|s| {
+                if let Some(reason) = failed.get(&s.id) {
+                    if let Some(tx) = txs.get(&s.id) {
+                        let _ = tx.send(BatchEvent::Error(FailKind::Server, reason.clone()));
+                    }
+                    lost.push(s.id.clone());
+                    return false;
+                }
+                let pos = positions[&s.id];
+                if pos < s.full {
+                    return true;
+                }
+                // Its whole prompt is in: it decodes from this step.
+                prompt_len.insert(s.id.clone(), pos);
+                if remaining[&s.id] > 0 {
+                    active.push(s.id.clone());
+                } else if let Some(tx) = txs.get(&s.id) {
+                    let _ = tx.send(BatchEvent::Done(done_payload(
+                        "length",
+                        Some(&pos),
+                        0,
+                        cached.get(&s.id),
+                    )));
+                }
+                false
+            });
+            if !lost.is_empty() {
+                let _ = engine
+                    .release_sessions(build_release_request(&worker, &lost))
+                    .await;
+            }
+            // Nothing is decoding to stall: go straight on to the next slice.
+            if active.is_empty() {
+                continue;
+            }
         }
         let cursors: Vec<DecodeCursor> = active
             .iter()
@@ -2593,11 +2801,12 @@ async fn run_batch_cycle(
                 &worker,
                 &format!("{batch_id}-a{steps}"),
                 admit_up_to,
-                batch_max().saturating_sub(active.len()),
+                batch_max().saturating_sub(active.len() + slicing.len()),
                 prefix_index,
+                slice,
             )
             .await;
-            for (p, pos, rem, reused) in admitted {
+            for (p, pos, rem, reused, sliced) in admitted {
                 let id = p.spec.id.clone();
                 cached.insert(id.clone(), reused);
                 txs.insert(id.clone(), p.tx.clone());
@@ -2606,7 +2815,14 @@ async fn run_batch_cycle(
                 remaining.insert(id.clone(), rem);
                 specs_by_id.insert(id.clone(), p.spec.clone());
                 specs.push(p.spec);
-                if rem > 0 {
+                if let Some(sliced) = sliced {
+                    tracing::debug!(
+                        "session {id}: prefilled {pos} of {} prompt tokens; the rest goes \
+                         {slice} per decode step",
+                        sliced.full
+                    );
+                    slicing.push(sliced);
+                } else if rem > 0 {
                     active.push(id);
                 } else {
                     let _ = p.tx.send(BatchEvent::Done(done_payload(
@@ -2623,7 +2839,9 @@ async fn run_batch_cycle(
         // strictly-higher-priority waiter. Park the still-active sessions
         // (left resident in the daemon) so no decoded work is discarded; the
         // runner resumes them once the higher-priority work drains.
-        if can_park && !active.is_empty() && steps >= quantum {
+        // Not while a newcomer is part-way through its prompt: a parked batch
+        // resumes from decode cursors, and it has none yet.
+        if can_park && !active.is_empty() && slicing.is_empty() && steps >= quantum {
             let waiter = state
                 .work_scheduler
                 .lock()
@@ -3317,6 +3535,8 @@ mod tests {
         prefills: usize,
         decodes: Vec<serde_json::Value>,
         released: Vec<String>,
+        /// Every prompt's length; a prefill stops at `prefill_until` if asked.
+        prompt_len: u64,
     }
 
     impl FakeEngine {
@@ -3333,6 +3553,7 @@ mod tests {
                 prefills: 0,
                 decodes: Vec::new(),
                 released: Vec::new(),
+                prompt_len: 8,
             }
         }
 
@@ -3354,7 +3575,7 @@ mod tests {
             &mut self,
             _request: serde_json::Value,
         ) -> anyhow::Result<serde_json::Value> {
-            Ok(serde_json::json!({"full": {"prefix_len": 8}, "prefixes": []}))
+            Ok(serde_json::json!({"full": {"prefix_len": self.prompt_len}, "prefixes": []}))
         }
         async fn generate_batch_prefill(
             &mut self,
@@ -3366,6 +3587,7 @@ mod tests {
                 anyhow::bail!("{e}");
             }
             let attach_fails = self.attach_fails;
+            let prompt_len = self.prompt_len;
             Ok(request["sessions"]
                 .as_array()
                 .into_iter()
@@ -3378,8 +3600,9 @@ mod tests {
                                "session_id": id, "attached": attached,
                                "message": format!("session {id} would not render")})
                     } else {
+                        let at = s["params"]["prefill_until"].as_u64().unwrap_or(prompt_len);
                         serde_json::json!({"type": "generate_batch_prefill_session_done",
-                               "session_id": id, "logical_position": 8})
+                               "session_id": id, "logical_position": at})
                     }
                 })
                 .collect())
@@ -3510,6 +3733,87 @@ mod tests {
                 "{id} never released"
             );
         }
+    }
+
+    // A long prompt admitted into a running batch goes in a slice per decode step:
+    // the running session decodes between the slices, each slice continues the
+    // newcomer from where the last stopped, and it decodes once its prompt is in.
+    #[tokio::test]
+    async fn an_admitted_long_prompt_prefills_a_slice_per_decode_step() {
+        let state = crate::state::AppState::new(hipfire_config::HipfireConfig::default());
+        let slice = state.config.lock().await.server_prefill_slice_tokens as u64;
+        let (mut parked, mut fit_cap, mut index) = (Vec::new(), usize::MAX, PrefixIndex::default());
+        let (a, _rx_a) = pending("a");
+        let (b, mut rx_b) = pending("b");
+        state
+            .batch_inbox
+            .lock()
+            .await
+            .insert("b".to_string(), ScheduledJob::Text(b));
+        let (key, cap) = text_microbatch("w", "b", false);
+        state
+            .work_scheduler
+            .lock()
+            .await
+            .enqueue(hipfire_scheduler::WorkloadSpec::microbatchable(
+                "b",
+                hipfire_scheduler::WorkloadClass::TokenPrefill,
+                64,
+                now_ms(),
+                hipfire_scheduler::WorkloadResources::default(),
+                key,
+                cap,
+            ))
+            .unwrap();
+        let mut engine = FakeEngine::new();
+        engine.stop_after = 6;
+        engine.prompt_len = 2 * slice + slice / 2;
+        let engine = run_text_batch(
+            &state,
+            engine,
+            vec![a],
+            64,
+            4,
+            &mut index,
+            &mut parked,
+            &mut fit_cap,
+        )
+        .await
+        .unwrap();
+        // a's whole prompt, then b's three slices.
+        let b_slices: Vec<(u64, Option<u64>)> = engine.prefill_requests[1..]
+            .iter()
+            .map(|r| {
+                let s = &r["sessions"][0];
+                assert_eq!(s["id"], "b");
+                (
+                    s["state_handle"]["logical_position"].as_u64().unwrap(),
+                    s["params"]["prefill_until"].as_u64(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            b_slices,
+            [
+                (0, Some(slice)),
+                (slice, Some(2 * slice)),
+                (2 * slice, Some(engine.prompt_len))
+            ]
+        );
+        assert!(engine.prefill_requests[0]["sessions"][0]["params"]["prefill_until"].is_null());
+        let rows = |d: &serde_json::Value| d["sessions"].as_array().unwrap().len();
+        // a decoded alone while b's prompt went in, then b joined at its end.
+        assert_eq!(rows(&engine.decodes[0]), 1);
+        assert_eq!(rows(&engine.decodes[1]), 1);
+        assert_eq!(rows(&engine.decodes[2]), 2);
+        assert_eq!(
+            engine.decodes[2]["sessions"][1]["logical_position"],
+            engine.prompt_len
+        );
+        assert!(matches!(
+            events(&mut rx_b).last(),
+            Some(BatchEvent::Done(_))
+        ));
     }
 
     // A batch whose prefill runs out of device memory comes back as two halves,
@@ -3664,6 +3968,7 @@ mod tests {
             &specs,
             &mut reuse,
             &HashMap::new(),
+            0,
             0,
             &mut index,
         )

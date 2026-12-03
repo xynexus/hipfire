@@ -610,6 +610,22 @@ pub static CONFIG_FIELDS: &[ConfigField] = &[
         env: ["HIPFIRE_QWEN35_FINAL_CHECKPOINTS"]
     ),
     field!(
+        "server_prefill_slice_tokens",
+        ConfigType::U32,
+        Requirement::Optional,
+        Some("512"),
+        GLOBAL_RUNTIME,
+        ConfigMutability::Static,
+        "Prompt rows a request admitted into a running batch prefills per decode \
+         step. A long prompt is prefilled one slice at a time between the \
+         running sessions' decode steps instead of all at once, so they keep \
+         streaming while it loads, and it joins decode once its whole prompt is \
+         in. Each slice is one stall of the running streams: on Qwen3.8-27B a \
+         13K-token prompt froze them for 34 s unsliced, 1.3-1.9 s per step at \
+         512. Smaller slices stall less but stretch the newcomer's prefill by one \
+         decode step per slice. 0 prefills newcomers whole."
+    ),
+    field!(
         "qwen35_expert_cache_mb",
         ConfigType::U32,
         Requirement::Optional,

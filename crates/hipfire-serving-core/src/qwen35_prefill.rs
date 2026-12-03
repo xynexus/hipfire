@@ -296,8 +296,10 @@ pub fn qwen35_materialize_batch_prefill_prompt(
     // to materialize the full prompt from position zero even if another active
     // resident session has advanced m.active.cursor.seq_pos. Attached prompt sessions also
     // render from zero so the daemon can slice off the cached prefix that was
-    // fingerprinted by prefix_hash_preflight.
+    // fingerprinted by prefix_hash_preflight, and so does a later slice of a
+    // sliced prefill (`prefill_until`), which skips the part already prefilled.
     let seq_pos_for_prompt = if session.state_handle.runtime_state_handle.is_some()
+        || session.prefill_until.is_some()
         || (session.state_handle.logical_position == 0
             && session.state_handle.cached_prefix_tokens == 0)
     {
@@ -2041,12 +2043,49 @@ fn qwen35_prepare_batch_prefill_session(
     // was already resident allocated nothing, so drop the unused entry.
     m.q35_registry.kv_caps.remove(&session.id);
     let mut boundary_checkpoints = Vec::new();
+    // Absolute prompt position this call's tokens start at.
+    let mut start = 0usize;
     let tokens: Vec<u32> = if session.prompt.is_some() {
         let full_tokens = match pre_rendered.take() {
             Some(tokens) => tokens,
             None => qwen35_materialize_batch_prefill_prompt(m, session)?,
         };
-        if session.state_handle.runtime_state_handle.is_some() {
+        // The boundaries an attached session checkpoints past its prefix. Without
+        // this only a cold request ever minted, so a conversation that attached at
+        // step N had nothing to attach to at step N+1 and re-prefilled everything
+        // since its first turn.
+        //
+        // Only the LAST boundary: an attached session is continuing a
+        // conversation, and where it ends is the only place the next step
+        // attaches. Checkpointing every boundary had 16 concurrent attaches mint
+        // ~40 checkpoints, past the resident limit, evicting the shared prefix
+        // they had all just attached to.
+        //
+        // Plus any boundary the server asked for (`checkpoint_at`): the deepest
+        // one this session shares with a sibling in the batch, which the sibling
+        // waits to attach.
+        let attached_boundaries = |m: &LoadedModel, prefix_len: usize| {
+            let past: Vec<_> = qwen35_semantic_boundary_checkpoints(m, session, &full_tokens)?
+                .into_iter()
+                .filter(|boundary| boundary.prefix_len > prefix_len)
+                .collect();
+            let last = past.iter().map(|b| b.prefix_len).max();
+            Ok::<_, String>(
+                past.into_iter()
+                    .filter(|b| {
+                        Some(b.prefix_len) == last || session.checkpoint_at.contains(&b.prefix_len)
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let cold_boundaries = |m: &LoadedModel| {
+            Ok::<_, String>(cap_cold_boundaries(
+                qwen35_semantic_boundary_checkpoints(m, session, &full_tokens)?,
+                cold_mint_max(),
+            ))
+        };
+        // Absolute boundary positions; rebased onto this call's tokens below.
+        let boundaries = if session.state_handle.runtime_state_handle.is_some() {
             let prefix_len = session
                 .state_handle
                 .prefix_hash
@@ -2061,38 +2100,35 @@ fn qwen35_prepare_batch_prefill_session(
                     full_tokens.len()
                 ));
             }
-            // Checkpoint the boundaries past the attached prefix too. Without
-            // this only a cold request ever minted, so a conversation that
-            // attached at step N had nothing to attach to at step N+1 and
-            // re-prefilled everything since its first turn. Stored relative to
-            // the tokens prefilled here (they start at `prefix_len`); the hash
-            // keeps the absolute length a later request will look up by.
-            //
-            // Only the LAST boundary: an attached session is continuing a
-            // conversation, and where it ends is the only place the next step
-            // attaches. Checkpointing every boundary had 16 concurrent attaches
-            // mint ~40 checkpoints, past the resident limit, evicting the shared
-            // prefix they had all just attached to.
-            //
-            // Plus any boundary the server asked for (`checkpoint_at`): the
-            // deepest one this session shares with a sibling in the batch,
-            // which the sibling waits to attach.
-            let past: Vec<_> = qwen35_semantic_boundary_checkpoints(m, session, &full_tokens)?
-                .into_iter()
-                .filter(|boundary| boundary.prefix_len > prefix_len)
-                .collect();
-            let last = past.iter().map(|b| b.prefix_len).max();
-            boundary_checkpoints = past
-                .into_iter()
-                .filter(|b| {
-                    Some(b.prefix_len) == last || session.checkpoint_at.contains(&b.prefix_len)
-                })
-                .map(|mut boundary| {
-                    boundary.prefix_len -= prefix_len;
-                    boundary
-                })
-                .collect();
-            full_tokens[prefix_len..].to_vec()
+            start = prefix_len;
+            attached_boundaries(m, prefix_len)?
+        } else if session.prefill_until.is_some()
+            && !created
+            && session.state_handle.logical_position > 0
+        {
+            // A later slice of a sliced prefill: the session holds the prompt up to
+            // `logical_position`; continue it. The boundaries are chosen over the
+            // whole prompt exactly as the first slice chose them (an attached
+            // session reports its attach point as `cached_prefix_tokens`), so the
+            // slices together mint what one unsliced prefill would have.
+            start = session.state_handle.logical_position;
+            let resident = sequence_state_arena_active_logical_position(arena_backend, m)?;
+            if resident != start || start > full_tokens.len() {
+                return Err(format!(
+                    "generate_batch_prefill prompt session {} continues at logical_position={} but is resident at {} (prompt is {} tokens)",
+                    session.id,
+                    start,
+                    resident,
+                    full_tokens.len()
+                ));
+            }
+            let cached = session.state_handle.cached_prefix_tokens;
+            let all = if cached > 0 {
+                attached_boundaries(m, cached)?
+            } else {
+                cold_boundaries(m)?
+            };
+            all.into_iter().filter(|b| b.prefix_len > start).collect()
         } else if session.state_handle.logical_position != 0
             || session.state_handle.cached_prefix_tokens != 0
         {
@@ -2101,14 +2137,23 @@ fn qwen35_prepare_batch_prefill_session(
                 session.id
             ));
         } else {
-            let _ = created;
             sequence_state_arena_reset_active_session(arena_backend, m, gpu)?;
-            boundary_checkpoints = cap_cold_boundaries(
-                qwen35_semantic_boundary_checkpoints(m, session, &full_tokens)?,
-                cold_mint_max(),
-            );
-            full_tokens
-        }
+            cold_boundaries(m)?
+        };
+        let end = session.prefill_until.map_or(full_tokens.len(), |until| {
+            until.clamp(start, full_tokens.len())
+        });
+        // Stored relative to the tokens prefilled here; the hash keeps the absolute
+        // length a later request will look up by.
+        boundary_checkpoints = boundaries
+            .into_iter()
+            .filter(|b| b.prefix_len <= end)
+            .map(|mut b| {
+                b.prefix_len -= start;
+                b
+            })
+            .collect();
+        full_tokens[start..end].to_vec()
     } else {
         let current_position = sequence_state_arena_active_logical_position(arena_backend, m)?;
         if created && session.state_handle.logical_position != 0 {
@@ -2129,7 +2174,13 @@ fn qwen35_prepare_batch_prefill_session(
     Ok(Qwen35PreparedPrefillSession {
         id: session.id.clone(),
         tokens,
-        cached_prefix_tokens: session.state_handle.cached_prefix_tokens,
+        // Where `tokens` start: checkpoints land at this plus their offset. For a
+        // later slice that is the slice start, not the attached prefix.
+        cached_prefix_tokens: if start > 0 {
+            start
+        } else {
+            session.state_handle.cached_prefix_tokens
+        },
         replay_as_generated_suffix: session.suffix_tokens.is_some(),
         state_kinds: session.state_handle.state_kinds.clone(),
         assistant_prefix: session.assistant_prefix.clone(),
