@@ -300,8 +300,11 @@ enum Rows {
 /// once for the whole chunk, so bigger amortises the expert sweep further. With
 /// the MoE, QSA attention and cache writes batched over the chunk, 2048 beats
 /// 512 on a 4.5K-token prompt (warm 23.5 -> 21.8 s, cold 50.4 -> 44.6 s on
-/// gfx1151); the scratch is then ~0.7 GB, sized for every routed row.
-const PREFILL_CHUNK: usize = 2048;
+/// gfx1151). 4096 since the gate_up tile kernel dequantizes each weight
+/// fragment once per 64 token rows: a 2760-token prompt as one chunk 4266 ->
+/// 4092 ms, and the expert GEMM at 4096 rows is 16.3 ms against 2 x 10.1 ms at
+/// 2048 (`bench_moe_tiles`). The scratch is ~1.4 GB, sized for every routed row.
+const PREFILL_CHUNK: usize = 4096;
 
 /// [`PREFILL_CHUNK`], or `HIPFIRE_QWEN4EXP_PREFILL_CHUNK` (debug override, for
 /// sweeping the chunk size).

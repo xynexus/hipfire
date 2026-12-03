@@ -719,6 +719,24 @@ impl Gpu {
     }
 }
 
+/// Token rows per Oq4 gate_up tile-table entry: 64 runs the `_tt` kernel, which
+/// dequantizes each weight fragment once for up to four 16-row token tiles; 16
+/// runs the original one-tile kernel. `HIPFIRE_MOE_TILES_GU_ROWS=16` is the
+/// debug override (bit-identical either way), and the one-wave fallback that
+/// `HIPFIRE_MOE_TILES_LDS=0` selects only takes 16.
+pub fn moe_tile_rows_gu() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        let narrow = std::env::var("HIPFIRE_MOE_TILES_GU_ROWS").as_deref() == Ok("16")
+            || std::env::var("HIPFIRE_MOE_TILES_LDS").as_deref() == Ok("0");
+        if narrow {
+            16
+        } else {
+            64
+        }
+    })
+}
+
 /// Which weight layout a [`Gpu::gemm_moe_tiles_f16_wmma`] tile table points at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MoeTileWeights {
@@ -748,8 +766,13 @@ impl Gpu {
             && k % 256 == 0
             && std::env::var("HIPFIRE_MOE_TILES_LDS").as_deref() != Ok("0")
         {
-            // 128 weight rows per workgroup sharing the token tile via LDS.
-            let func = "gemm_oq4_moe_tiles_f16_wmma_lds";
+            // 128 weight rows per workgroup sharing the token tile via LDS. The
+            // `_tt` twin takes entries of up to 64 rows (see `MOE_TILE_ROWS_GU`).
+            let func = if moe_tile_rows_gu() > 16 {
+                "gemm_oq4_moe_tiles_f16_wmma_lds_tt"
+            } else {
+                "gemm_oq4_moe_tiles_f16_wmma_lds"
+            };
             self.ensure_kernel(
                 "gemm_moe_tiles_f16_wmma",
                 kernels::GEMM_MOE_TILES_F16_WMMA_SRC,

@@ -261,6 +261,129 @@ extern "C" __global__ void gemm_oqc128_moe_tiles_f16_wmma(
 // tile from L2 once per 16 weight rows. Same per-wave arithmetic.
 // Grid: [ceil(M / 128), n_tiles]. Block: [256].
 #define GMT_CS (128 + 16)
+// 8 signed nibbles (nibble i -> half i) as 4 packed f16 pairs, times `sw`.
+// Offset-binary nibbles are OR'd under 0x6400 (f16 1024 + u), so `h - 1032` is
+// the exact integer and the one f16 multiply rounds exactly as
+// `sw * (_Float16)(float)sext4(n)` does: bit-identical, ~half the VALU.
+typedef _Float16 __attribute__((ext_vector_type(2))) gmt_half2;
+__device__ __forceinline__ void gmt_deq8(uint32_t w, gmt_half2 sw2, _Float16* out) {
+    const uint32_t u = w ^ 0x88888888u;
+    const uint32_t e = u & 0x0F0F0F0Fu;
+    const uint32_t o = (u >> 4) & 0x0F0F0F0Fu;
+    const gmt_half2 bias = {(_Float16)1032.0f, (_Float16)1032.0f};
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t sel = (uint32_t)j | 0x0C00u | ((uint32_t)(4 + j) << 16) | 0x0C000000u;
+        const uint32_t pr = __builtin_amdgcn_perm(o, e, sel) | 0x64006400u;
+        const gmt_half2 v = (__builtin_bit_cast(gmt_half2, pr) - bias) * sw2;
+        out[2 * j] = v[0];
+        out[2 * j + 1] = v[1];
+    }
+}
+
+// gemm_oq4_moe_tiles_f16_wmma_lds over entries of up to 16 * GMT_TT token rows:
+// each wave dequantizes its 16-row weight fragment ONCE per K step and runs it
+// against every token tile of the entry (the 16-row kernel re-dequantized it
+// per tile, and was VALU-bound on that). Tokens staged 128 columns at a time
+// (double-buffered, 36 KB). Grid: [ceil(M / 128), n_tiles]. Block: [256].
+__launch_bounds__(256)
+extern "C" __global__ void gemm_oq4_moe_tiles_f16_wmma_lds_tt(
+    const unsigned long long* __restrict__ tiles,
+    const _Float16* __restrict__ X,
+    float* __restrict__ Y,
+    int M, int K
+) {
+    __shared__ _Float16 xs[2][16 * GMT_TT * GMT_CS];
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 15;
+    const int row_start = blockIdx.x * 128 + wave * 16;
+    const uint8_t* W = (const uint8_t*)tiles[2 * blockIdx.y];
+    const unsigned long long meta = tiles[2 * blockIdx.y + 1];
+    const int row0 = (int)(meta & 0xffffffffu);
+    const int nrows = (int)(meta >> 32);
+    const int ntt = (nrows + 15) >> 4;
+
+    const int a_row = row_start + lane;
+    const int safe_a = (a_row < M) ? a_row : (M - 1);
+    const int stride = K / 2;
+    const int n_steps = K >> 7;
+    const float* Ws = (const float*)(W + (long long)M * stride);
+    const uint8_t* w_row = W + (long long)safe_a * stride;
+    const float* ws_row = Ws + (long long)safe_a * (K >> 8);
+
+    const int st_r = tid >> 2;
+    const int st_c = (tid & 3) * 32;
+    const bool st_live = st_r < ntt * 16;
+    const _Float16* x_src = X + (long long)(row0 + (st_r < nrows ? st_r : nrows - 1)) * K + st_c;
+    uint4 pre[4];
+    if (st_live) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) pre[i] = *(const uint4*)(x_src + 8 * i);
+    }
+
+    // Even and odd 16-column steps accumulate apart and sum at the end: the
+    // 16-row kernel's order, so the two agree bit for bit.
+    gmt_float8 acc[GMT_TT], acc1[GMT_TT];
+    #pragma unroll
+    for (int t = 0; t < GMT_TT; ++t) {
+        acc[t] = (gmt_float8){0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        acc1[t] = acc[t];
+    }
+    for (int s = 0; s < n_steps; ++s) {
+        _Float16* buf = xs[s & 1];
+        if (st_live) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) *(uint4*)(buf + st_r * GMT_CS + st_c + 8 * i) = pre[i];
+        }
+        __syncthreads();
+        if (st_live && s + 1 < n_steps) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) pre[i] = *(const uint4*)(x_src + (s + 1) * 128 + 8 * i);
+        }
+        const _Float16 sw = (_Float16)ws_row[s >> 1];
+        const gmt_half2 sw2 = {sw, sw};
+        const uint8_t* nib = w_row + s * 64;
+        #pragma unroll 2
+        for (int kt = 0; kt < 8; kt += 2) {
+            const uint4 pw = *(const uint4*)(nib + kt * 8);
+            gmt_half16 a, b;
+            _Float16 t16[32];
+            gmt_deq8(pw.x, sw2, t16);
+            gmt_deq8(pw.y, sw2, t16 + 8);
+            gmt_deq8(pw.z, sw2, t16 + 16);
+            gmt_deq8(pw.w, sw2, t16 + 24);
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) { a[i] = t16[i]; b[i] = t16[16 + i]; }
+            #pragma unroll
+            for (int t = 0; t < GMT_TT; ++t) {
+                if (t < ntt) {
+                    const _Float16* xr = buf + (t * 16 + lane) * GMT_CS + kt * 16;
+                    acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+                        a, *(const gmt_half16*)xr, acc[t]);
+                    acc1[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+                        b, *(const gmt_half16*)(xr + 16), acc1[t]);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < GMT_TT; ++t) acc[t] += acc1[t];
+    if (row_start < M) {
+        #pragma unroll
+        for (int t = 0; t < GMT_TT; ++t) {
+            const int r = t * 16 + lane;
+            if (t < ntt && r < nrows) {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int out_row = row_start + 2 * j + (tid >> 4 & 1);
+                    if (out_row < M) Y[(long long)(row0 + r) * M + out_row] = acc[t][j];
+                }
+            }
+        }
+    }
+}
+
 __launch_bounds__(256)
 extern "C" __global__ void gemm_oqc128_moe_tiles_f16_wmma_lds(
     const unsigned long long* __restrict__ tiles,

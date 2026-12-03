@@ -1187,11 +1187,12 @@ fn moe_rows_grouped(
     let total = n * k;
     let mut t_gu: Vec<u64> = Vec::new();
     let mut t_dn: Vec<u64> = Vec::new();
-    // gate_up: one entry per 16-row tile. down: one per up to 64 rows (the
-    // kernel dequantizes each weight tile once for all of them).
+    // One entry per up to 64 rows of an expert (the kernels dequantize each
+    // weight tile once for all of them); gate_up's 16 is the debug fallback.
+    let gu_rows = hipfire_rdna::moe_tile_rows_gu();
     for (&(_, start, cnt), (gu, dn)) in spans.iter().zip(&pairs) {
-        for r in (0..cnt).step_by(16) {
-            let meta = (start + r) as u64 | (((cnt - r).min(16) as u64) << 32);
+        for r in (0..cnt).step_by(gu_rows) {
+            let meta = (start + r) as u64 | (((cnt - r).min(gu_rows) as u64) << 32);
             t_gu.extend([gu.buf.buf.as_ptr() as u64, meta]);
         }
         for r in (0..cnt).step_by(64) {
