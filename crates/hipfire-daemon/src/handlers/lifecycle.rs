@@ -1113,6 +1113,7 @@ pub(crate) fn load(
                     "arch": arch,
                     "cache_capable": cache_capable,
                     "batch_prefill_capable": batch_prefill_capable,
+                    "thinks": m.tokenizer.as_ref().map(|t| t.special_token_id("<think>").is_some()),
                     "has_draft_model": hipfire_serving_core::batch_executor::has_draft_model(&m),
                     "dim": dim,
                     "layers": layers,

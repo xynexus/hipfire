@@ -71,6 +71,8 @@ pub struct LoadedModelState {
     /// The daemon's probe of this loaded model: can it take the fused batch
     /// prefill? Cached alongside `arch` because routing needs both.
     pub batch_prefill_capable: Option<bool>,
+    /// The daemon's `thinks` (tokenizer has `<think>`); `None` = unknown.
+    pub thinks: Option<bool>,
     /// A DFlash drafter is loaded, so this model can speculate on the legacy path.
     pub has_draft_model: bool,
     /// When a request last used it ([`next_use_stamp`]): residency planning
@@ -462,6 +464,7 @@ mod lock_engine_tests {
                 max_seq: 0,
                 arch: None,
                 batch_prefill_capable: None,
+                thinks: None,
                 has_draft_model: false,
                 last_used: 0,
             },

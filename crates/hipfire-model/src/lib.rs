@@ -3029,6 +3029,10 @@ pub struct ModelLoadedResponse {
     /// server keeps its previous behaviour.
     #[serde(default)]
     pub batch_prefill_capable: Option<bool>,
+    /// Whether the model's tokenizer has a `<think>` special token, i.e. whether
+    /// a prompt can open a think block at all. `None` from an older daemon.
+    #[serde(default)]
+    pub thinks: Option<bool>,
     /// Whether a DFlash DRAFTER model is loaded — not merely whether a `DflashState`
     /// exists, which is also true of drafter-free n-gram speculation. The server needs
     /// it to choose between the speculative legacy path and the batch path by

@@ -705,7 +705,7 @@ async fn stream_responses(
                 body.presence_penalty,
                 body.frequency_penalty,
             );
-            let think_filter = ThinkStreamFilter::for_controls(&controls);
+            let think_filter = ThinkStreamFilter::for_controls(&controls, loaded.thinks);
             (
                 generate_request_from_chat(
                     req_id.clone(),
