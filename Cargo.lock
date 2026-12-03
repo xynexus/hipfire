@@ -2576,6 +2576,7 @@ dependencies = [
  "hipfire-admin-types",
  "hipfire-arch-api",
  "hipfire-arch-specs",
+ "hipfire-archs",
  "hipfire-auth",
  "hipfire-build-info",
  "hipfire-config",

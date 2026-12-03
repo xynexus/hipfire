@@ -48,6 +48,7 @@ hipfire-diffusion = { path = "../hipfire-diffusion" }
 hipfire-runtime = { path = "../hipfire-runtime", default-features = false }
 hipfire-model = { path = "../hipfire-model" }
 hipfire-arch-api = { path = "../hipfire-arch-api" }
+hipfire-archs = { path = "../hipfire-archs" }
 # Force-links every arch `-spec` crate so ArchRegistry sees their capability
 # registrations (e.g. ContinuousBatching) for batch-eligibility routing.
 hipfire-arch-specs = { path = "../hipfire-arch-specs" }
