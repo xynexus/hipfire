@@ -122,6 +122,8 @@ struct ModelsEnvelope {
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 struct ModelItem {
     id: String,
+    #[serde(default)]
+    capabilities: Option<Vec<String>>,
     #[serde(
         default,
         alias = "context_length",
@@ -854,10 +856,19 @@ fn files_to_vec(files: web_sys::FileList) -> Vec<web_sys::File> {
         .collect()
 }
 
+/// Models this UI can chat with: `/v1/models` also lists embedding models.
+/// An entry without `capabilities` (an older server) is kept.
 async fn fetch_models() -> Result<Vec<ModelItem>, String> {
-    get_json::<ModelsEnvelope>("/v1/models")
-        .await
-        .map(|e| e.data)
+    get_json::<ModelsEnvelope>("/v1/models").await.map(|e| {
+        e.data
+            .into_iter()
+            .filter(|m| {
+                m.capabilities
+                    .as_ref()
+                    .is_none_or(|c| c.iter().any(|c| c == "chat"))
+            })
+            .collect()
+    })
 }
 
 async fn fetch_completion(
