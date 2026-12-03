@@ -434,3 +434,34 @@ Not done: precomputing the Sinkhorn exponentials in `kvarn_quantize_tile` was
 bit-identical and no faster (3.0 ms per 64 tiles either way); the thread-per-
 row pass reading global memory at a 512-byte stride is what costs, and fixing
 that changes the summation order and the stored bytes.
+
+## Flash-Next quality against the BF16 teacher, both engines (2026-12-03)
+
+halogen publishes no absolute KLD or PPL, only relative claims (o_proj at 8 bits
+"a statistical tie with full BF16 rows"; the shipped W4A4 default "-0.45 pt
+top-1 aggregate"). Reference: the published Flash-Next BF16-teacher wt2
+24 x 2048 (top-256 per position, teacher PPL 3.6755).
+
+hipfire `--oq4` (kvarn8, `kld_eval score`, all 24,552 positions): mean KLD
+0.0881, PPL 3.769, top-1 89.7%. code24 24 x 512: KLD 0.0795, PPL 4.667,
+top-1 92.4%.
+
+Head-to-head: halogen's API returns at most the top 20 next-token logprobs, for
+`max_tokens: 1` only, from a text prompt. So both engines are scored the same
+way on every 8th scored row (3,072 positions): the prefix is decoded to text
+(wt2 round-trips token for token; code24 does not, so it is excluded), halogen
+0.21.0 (`qwen38-flash-next-v2.hgn`, defaults) answers through
+`/v1/completions`, and hipfire's top-256 from `kld_eval build_ref` on the same
+tokens is cut to its top 20. Metric: KL over {the engine's top 20} + {rest},
+a lower bound on the true KLD (on hipfire it recovers 0.078 of the exact 0.088).
+Paired over 3,070 positions (2 where halogen's token count differed dropped),
+95% CIs from resampling whole chunks:
+
+| | halogen 0.21.0 | hipfire `--oq4` | hipfire - halogen |
+|---|---|---|---|
+| coarse KLD (top-20 + rest), mean | 0.0708 | 0.0781 | +0.0073 [-0.0026, +0.0183] |
+| coarse KLD, median | 0.0184 | 0.0164 | |
+| top-1 agreement with the teacher | 89.10% | 90.30% | +1.14 pt [+0.13, +2.08] |
+
+KLD is a tie within noise; hipfire agrees with the teacher's argmax slightly
+more often. halogen's tail is a little lighter, hipfire's median a little lower.
