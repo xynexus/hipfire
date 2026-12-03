@@ -1279,6 +1279,16 @@ pub fn prefill_chunk_into(
                             c.conv[l].as_ref().expect("gdn checkpoint"),
                         )
                     });
+                    // The verify kernel records a delta TAPE, not per-row states
+                    // (#506): the rollback replays it from the state before the
+                    // verify, so keep that state.
+                    if let Some(pre) = ckpt.and_then(|c| c.pre[l].as_ref()) {
+                        gpu.memcpy_dtod_auto(
+                            &pre.buf,
+                            &gs.recurrent.buf,
+                            gs.recurrent.numel() * 4,
+                        )?;
+                    }
                     gdn_rows(gpu, cfg, gw, b, gs, &b.mixed, &b.block_out, n, snap)?;
                 }
                 TokenMixer::Qsa(qw) => {
@@ -1331,14 +1341,21 @@ pub fn prefill_chunk_into(
 /// The trunk's sequence state as it stood after ROW 0 of a 2-row verify, so a
 /// rejected draft (row 1) can be undone without re-running row 0.
 ///
-/// GDN recurrence and conv ring come from the kernels' own per-row snapshot
-/// outputs (the DFlash rollback mechanism); the PLE ring runs per row, so it is
+/// The GDN recurrence is rebuilt from the state before the verify (`pre`) and the
+/// verify kernel's delta tape (`rec`; the DFlash rollback mechanism since #506 --
+/// slot 0 is NOT a state), the conv ring comes from the conv kernel's per-row
+/// snapshot output, the PLE ring runs per row, so it is
 /// copied after row 0; QSA caches only need their length rewound — a position
 /// past it is never visible and is overwritten on the next write.
 pub struct Row0Checkpoint {
+    /// The recurrent state before the verify.
+    pre: Vec<Option<GpuTensor>>,
+    /// The verify's delta tape (over-allocated at n x state size).
     rec: Vec<Option<GpuTensor>>,
     conv: Vec<Option<GpuTensor>>,
     ple: Vec<Option<GpuTensor>>,
+    heads: usize,
+    head_dim: usize,
 }
 
 impl Row0Checkpoint {
@@ -1347,14 +1364,17 @@ impl Row0Checkpoint {
 
     pub fn new(gpu: &mut Gpu, cfg: &Qwen4ExpConfig, st: &TrunkState) -> HipResult<Self> {
         let n = Self::ROWS;
-        let (mut rec, mut conv, mut ple) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut pre, mut rec, mut conv, mut ple) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for l in 0..cfg.layers {
             match st.gdn[l].as_ref() {
                 Some(g) => {
+                    pre.push(Some(gpu.zeros(&[g.recurrent.numel()], DType::F32)?));
                     rec.push(Some(gpu.zeros(&[n * g.recurrent.numel()], DType::F32)?));
                     conv.push(Some(gpu.zeros(&[n * g.conv.numel()], DType::F32)?));
                 }
                 None => {
+                    pre.push(None);
                     rec.push(None);
                     conv.push(None);
                 }
@@ -1364,20 +1384,37 @@ impl Row0Checkpoint {
                 None => None,
             });
         }
-        Ok(Self { rec, conv, ple })
+        Ok(Self {
+            pre,
+            rec,
+            conv,
+            ple,
+            heads: cfg.deltanet.value_heads,
+            head_dim: cfg.deltanet.value_head_dim,
+        })
     }
 
     /// Put `st` back to its state after row 0; `len` is the sequence length that
     /// row 0 ended (its position + 1).
     pub fn restore(&self, gpu: &mut Gpu, st: &mut TrunkState, len: usize) -> HipResult<()> {
         for l in 0..st.gdn.len() {
-            if let (Some(g), Some(r), Some(c)) = (
+            if let (Some(g), Some(p0), Some(r), Some(c)) = (
                 st.gdn[l].as_ref(),
+                self.pre[l].as_ref(),
                 self.rec[l].as_ref(),
                 self.conv[l].as_ref(),
             ) {
-                // Slot 0 is the first `numel` floats of each snapshot.
-                gpu.memcpy_dtod_auto(&g.recurrent.buf, &r.buf, g.recurrent.numel() * 4)?;
+                // State after row 0: the pre-verify state plus the tape's first step.
+                gpu.gated_delta_net_f32_ckpt_restore(
+                    &p0.buf,
+                    &g.recurrent,
+                    r,
+                    Self::ROWS,
+                    self.heads,
+                    self.head_dim,
+                    1,
+                )?;
+                // The conv ring's snapshot is still per row: slot 0 is row 0's.
                 gpu.memcpy_dtod_auto(&g.conv.buf, &c.buf, g.conv.numel() * 4)?;
             }
             if let (Some(p), Some(c)) = (st.ple[l].as_ref(), self.ple[l].as_ref()) {
@@ -1391,8 +1428,14 @@ impl Row0Checkpoint {
     }
 
     pub fn free(self, gpu: &mut Gpu) {
-        let Self { rec, conv, ple } = self;
-        for t in rec.into_iter().chain(conv).chain(ple).flatten() {
+        let Self {
+            pre,
+            rec,
+            conv,
+            ple,
+            ..
+        } = self;
+        for t in pre.into_iter().chain(rec).chain(conv).chain(ple).flatten() {
             let _ = gpu.free_tensor(t);
         }
     }
