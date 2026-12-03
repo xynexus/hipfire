@@ -204,6 +204,8 @@ struct MtpState {
     cache: crate::attn_gpu::QsaCache,
     /// `[vocab]` — the head's draft logits through the shared `lm_head`.
     logits: GpuTensor,
+    /// `[1]` i32 — the draft's argmax, so 4 bytes cross to the host, not 1 MB.
+    pick: GpuTensor,
     /// Chunk-wide scratch for writing the head cache over a prompt.
     hb: BatchScratch,
     /// Two-row scratch for verifies (a separate one: the prefill scratch's
@@ -223,6 +225,7 @@ impl MtpState {
             scratch,
             cache,
             logits,
+            pick,
             hb,
             vb,
             ckpt,
@@ -234,6 +237,7 @@ impl MtpState {
         scratch.free(gpu);
         cache.free(gpu);
         let _ = gpu.free_tensor(logits);
+        let _ = gpu.free_tensor(pick);
         hb.free(gpu);
         vb.free(gpu);
         ckpt.free(gpu);
@@ -681,6 +685,7 @@ impl Qwen4ExpBackend {
             logits: gpu
                 .zeros(&[cfg.vocab], hipfire_rdna::DType::F32)
                 .map_err(e)?,
+            pick: gpu.zeros(&[1], hipfire_rdna::DType::F32).map_err(e)?,
             hb: BatchScratch::new(gpu, cfg, self.chunk_rows).map_err(e)?,
             vb: BatchScratch::new(gpu, cfg, crate::prefill_gpu::Row0Checkpoint::ROWS).map_err(e)?,
             ckpt: crate::prefill_gpu::Row0Checkpoint::new(gpu, cfg, &self.state).map_err(e)?,
@@ -836,17 +841,9 @@ impl Qwen4ExpBackend {
                     &m.logits,
                 )
                 .map_err(ge)?;
-                let lg = gpu.download_f32(&m.logits).map_err(ge)?;
-                lg.iter()
-                    .enumerate()
-                    .fold((0usize, f32::NEG_INFINITY), |(bi, bv), (i, &v)| {
-                        if v > bv {
-                            (i, v)
-                        } else {
-                            (bi, bv)
-                        }
-                    })
-                    .0 as u32
+                gpu.argmax_f32_batched(&m.logits, &m.pick, vocab, 1)
+                    .map_err(ge)?;
+                gpu.download_f32(&m.pick).map_err(ge)?[0].to_bits()
             }
         };
         if m.script.is_some() {
