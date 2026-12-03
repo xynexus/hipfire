@@ -73,6 +73,8 @@ pub fn is_diffusion_arch(arch_id: u32) -> bool {
 pub enum ArtifactKind {
     TextGen,
     TextEmbed,
+    /// Query + documents in, relevance scores out (`/v1/rerank`).
+    Rerank,
     /// Page image in, structured document out (Granite-Docling's DocTags).
     /// Driven through chat completions, but with no image it invents a page.
     DocumentConvert,
@@ -85,6 +87,29 @@ pub enum ArtifactKind {
 /// the sidecar.
 const ARCH_ID_DFLASH_DRAFT: u32 = 20;
 const ARCH_ID_MTP_HEAD: u32 = 21;
+
+/// [`artifact_kind`] refined from the file: embedding and reranker fine-tunes
+/// share their base model's arch id (Qwen3-Embedding / Qwen3-Reranker are
+/// arch 1, like Qwen3 chat). `None` for a non-HFQ file.
+pub fn artifact_kind_of_file(path: &std::path::Path) -> Option<ArtifactKind> {
+    let kind = artifact_kind(hipfire_model::read_hfq_arch_id(path)?);
+    if kind != ArtifactKind::TextGen {
+        return Some(kind);
+    }
+    if hipfire_model::read_hfq_front_metadata(path, 64 << 10)
+        .is_some_and(|m| m.get("embedding").is_some())
+    {
+        return Some(ArtifactKind::TextEmbed);
+    }
+    // ponytail: a reranker artifact carries no marker (its config says
+    // Qwen3ForCausalLM, like chat), so the model name decides. Upgrade: have the
+    // quantizer write a `rerank` block next to `embedding` and test that.
+    let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
+    if name.split("--").next()?.contains("reranker") {
+        return Some(ArtifactKind::Rerank);
+    }
+    Some(kind)
+}
 
 pub fn artifact_kind(arch_id: u32) -> ArtifactKind {
     if is_diffusion_arch(arch_id) {
@@ -103,6 +128,44 @@ pub fn artifact_kind(arch_id: u32) -> ArtifactKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A header + front JSON, enough for `artifact_kind_of_file`.
+    fn hfq(dir: &std::path::Path, name: &str, arch: u32, meta: &str) -> std::path::PathBuf {
+        let mut b = b"HFQM".to_vec();
+        b.extend_from_slice(&2u32.to_le_bytes());
+        b.extend_from_slice(&arch.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&32u64.to_le_bytes());
+        b.extend_from_slice(&(32 + meta.len() as u64).to_le_bytes());
+        b.extend_from_slice(meta.as_bytes());
+        let p = dir.join(name);
+        std::fs::write(&p, b).unwrap();
+        p
+    }
+
+    #[test]
+    fn fine_tunes_sharing_a_chat_arch_are_told_apart_by_file() {
+        let dir = std::env::temp_dir().join(format!("hipfire-kind-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let chat = hfq(&dir, "Qwen3-8B--oq4.hfq", 1, r#"{"architecture":{}}"#);
+        let embed = hfq(
+            &dir,
+            "Qwen3-Embedding-0.6B--bf16.hfq",
+            1,
+            r#"{"embedding":{"schema":"hipfire.embedding.v1"}}"#,
+        );
+        let rerank = hfq(&dir, "Qwen3-Reranker-0.6B--oq8.hfq", 1, "{}");
+        let doc = hfq(&dir, "Granite-Docling-258M--bf16.hfq", 27, "{}");
+        assert_eq!(artifact_kind_of_file(&chat), Some(ArtifactKind::TextGen));
+        assert_eq!(artifact_kind_of_file(&embed), Some(ArtifactKind::TextEmbed));
+        assert_eq!(artifact_kind_of_file(&rerank), Some(ArtifactKind::Rerank));
+        assert_eq!(
+            artifact_kind_of_file(&doc),
+            Some(ArtifactKind::DocumentConvert)
+        );
+        assert_eq!(artifact_kind_of_file(&dir.join("missing.hfq")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn is_diffusion_arch_covers_legacy_and_per_family() {
