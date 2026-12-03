@@ -304,3 +304,31 @@ pub fn lmhead_twostage_serve_compact(
     let _ = gpu.free_tensor(idxbuf);
     res.map(|()| count.saturating_sub(TOPK_SLACK))
 }
+
+/// Two-stage lm_head over a Q8_0 head (blocks of [f16 scale][32 x int8]): the
+/// coarse tier shortlists `topk` rows, the fine pass rescores them exactly from
+/// the Q8_0 weights into a `-inf`-masked `logits_out`. For ARGMAX consumers
+/// (a speculative draft head): the tail outside the shortlist is not computed.
+#[allow(clippy::too_many_arguments)]
+pub fn lmhead_twostage_serve_q8(
+    gpu: &mut Gpu,
+    lmhead_q8: &GpuTensor,
+    coarse: &LmheadCoarse,
+    x: &GpuTensor,
+    logits_out: &GpuTensor,
+    vocab: usize,
+    hidden: usize,
+    topk: usize,
+) -> Result<usize, String> {
+    let kk = topk.min(vocab).max(1);
+    let scores = coarse_score(gpu, coarse, x, vocab, hidden)?;
+    let (idxbuf, count) = gpu_topk(gpu, &scores, vocab, kk)?;
+    let _ = gpu.free_tensor(scores);
+    gpu.fill_f32(logits_out, f32::NEG_INFINITY)
+        .map_err(|e| format!("lmhead mask: {e:?}"))?;
+    let r = gpu
+        .gemv_q8_0_gather_f32(lmhead_q8, &idxbuf, x, logits_out, count, hidden)
+        .map_err(|e| format!("lmhead fine gather: {e:?}"));
+    let _ = gpu.free_tensor(idxbuf);
+    r.map(|()| count.saturating_sub(TOPK_SLACK))
+}

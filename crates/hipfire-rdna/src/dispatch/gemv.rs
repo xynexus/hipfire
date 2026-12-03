@@ -5383,6 +5383,33 @@ impl Gpu {
             &kernargs![ptr wp, ptr ip, ptr xp, ptr op, i32 sv, i32 vv, i32 kv, i32 bs],
         )
     }
+    /// Fine pass of the two-stage lm_head for a Q8_0 head: `out[idx[k]] =
+    /// W[idx[k]] . x` for the `k_sel` shortlisted rows (`out` pre-filled -inf).
+    pub fn gemv_q8_0_gather_f32(
+        &mut self,
+        w: &GpuTensor,
+        idx: &GpuTensor,
+        x: &GpuTensor,
+        out: &GpuTensor,
+        k_sel: usize,
+        h: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        self.ensure_kernel(
+            "gemv_bf16_gather_f32",
+            kernels::GEMV_BF16_GATHER_F32_SRC,
+            "gemv_q8_0_gather_f32",
+        )?;
+        self.launch_kernargs(
+            "gemv_q8_0_gather_f32",
+            [(k_sel as u32).min(8192), 1, 1],
+            [32, 1, 1],
+            0,
+            &kernargs![ptr w.buf.as_ptr(), ptr idx.buf.as_ptr(), ptr x.buf.as_ptr(),
+                       ptr out.buf.as_ptr(), i32 k_sel as i32, i32 h as i32],
+        )
+    }
+
     pub fn gemv_bf16_gather_f32(
         &mut self,
         w: &GpuTensor,

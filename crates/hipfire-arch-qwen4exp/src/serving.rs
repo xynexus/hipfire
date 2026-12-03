@@ -218,6 +218,10 @@ struct MtpState {
     ckpt: crate::prefill_gpu::Row0Checkpoint,
     /// The head's output stream, copied as the next chained step's input.
     chain: GpuTensor,
+    /// Coarse Q4 tier of the trunk's Q8_0 lm_head for the draft's argmax
+    /// (`lmhead_twostage`): the draft scores a shortlist exactly instead of
+    /// reading all 0.68 GB per step. None = full GEMV.
+    coarse: Option<hipfire_rdna::lmhead_twostage::LmheadCoarse>,
     pending: Option<Pending>,
     /// Test hook: drafts by absolute position instead of the head's.
     script: Option<Vec<u32>>,
@@ -236,11 +240,16 @@ impl MtpState {
             vb,
             ckpt,
             chain,
+            coarse,
             pending: _,
             script: _,
             stats: _,
         } = self;
         let _ = gpu.free_tensor(chain);
+        if let Some(c) = coarse {
+            let _ = gpu.free_tensor(c.q4);
+            let _ = gpu.free_tensor(c.scales);
+        }
         head.free(gpu);
         scratch.free(gpu);
         cache.free(gpu);
@@ -284,6 +293,57 @@ fn prefill_chunk() -> usize {
 /// How the head folds the token embedding into the trunk's streams: the
 /// reading that measured 60.9% acceptance on the shipped 180B.
 const MTP_FUSION: crate::mtp::Fusion = crate::mtp::Fusion::BroadcastAllStreams;
+
+/// Shortlist size of the draft head's two-stage lm_head;
+/// `HIPFIRE_QWEN4EXP_MTP_COARSE_TOPK=0` keeps the full GEMV.
+fn mtp_coarse_topk() -> usize {
+    static K: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *K.get_or_init(|| {
+        std::env::var("HIPFIRE_QWEN4EXP_MTP_COARSE_TOPK")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(64)
+    })
+}
+
+/// Coarse Q4 tier of a Q8_0 `[vocab, hidden]` head, built once on the host from
+/// the resident blocks. None for any other dtype or on failure: the draft then
+/// reads the full head as before.
+fn build_q8_coarse(
+    gpu: &mut Gpu,
+    w: &hipfire_runtime::weights::WeightTensor,
+) -> Option<hipfire_rdna::lmhead_twostage::LmheadCoarse> {
+    if w.gpu_dtype != hipfire_rdna::DType::Q8_0 || w.k % 32 != 0 {
+        return None;
+    }
+    let (vocab, hidden) = (w.m, w.k);
+    let nb = hidden / 32;
+    let bytes = gpu.download_raw(&w.buf, vocab * nb * 34).ok()?;
+    let built =
+        hipfire_rdna::lmhead_twostage::build_lmhead_coarse_rows(gpu, vocab, hidden, 4, |v, dst| {
+            let row = &bytes[v * nb * 34..(v + 1) * nb * 34];
+            for b in 0..nb {
+                let blk = &row[b * 34..(b + 1) * 34];
+                let s = hipfire_runtime::quant::f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                for i in 0..32 {
+                    dst[b * 32 + i] = (blk[2 + i] as i8) as f32 * s;
+                }
+            }
+        });
+    match built {
+        Ok(c) => {
+            eprintln!(
+                "qwen4_exp: MTP draft head two-stage (coarse q4 [{vocab}, {hidden}], top-K {})",
+                mtp_coarse_topk()
+            );
+            Some(c)
+        }
+        Err(e) => {
+            eprintln!("qwen4_exp: MTP draft head coarse tier failed ({e}); full GEMV");
+            None
+        }
+    }
+}
 
 /// `HIPFIRE_QWEN4EXP_PER_TOKEN_PREFILL=1` — DEBUG A/B only: prefill through the
 /// per-token decode step, the pre-batching path, to difference against it.
@@ -714,6 +774,11 @@ impl Qwen4ExpBackend {
                     hipfire_rdna::DType::F32,
                 )
                 .map_err(e)?,
+            coarse: if mtp_coarse_topk() > 0 {
+                build_q8_coarse(gpu, &self.weights.lm_head)
+            } else {
+                None
+            },
             pending: None,
             script: None,
             stats: MtpStats::default(),
@@ -914,13 +979,28 @@ impl Qwen4ExpBackend {
                     );
                     gpu.free_tensor(g_emb).map_err(ge)?;
                     r.map_err(ge)?;
-                    hipfire_runtime::weights::weight_gemv(
-                        gpu,
-                        &self.weights.lm_head,
-                        &m.scratch.collapsed,
-                        &m.logits,
-                    )
-                    .map_err(ge)?;
+                    match m.coarse.as_ref() {
+                        Some(c) => {
+                            hipfire_rdna::lmhead_twostage::lmhead_twostage_serve_q8(
+                                gpu,
+                                &self.weights.lm_head.buf,
+                                c,
+                                &m.scratch.collapsed,
+                                &m.logits,
+                                vocab,
+                                hidden,
+                                mtp_coarse_topk(),
+                            )
+                            .map_err(|e| format!("qwen4_exp mtp draft head: {e}"))?;
+                        }
+                        None => hipfire_runtime::weights::weight_gemv(
+                            gpu,
+                            &self.weights.lm_head,
+                            &m.scratch.collapsed,
+                            &m.logits,
+                        )
+                        .map_err(ge)?,
+                    }
                     gpu.argmax_f32_batched(&m.logits, &m.pick, vocab, 1)
                         .map_err(ge)?;
                     prev = gpu.download_f32(&m.pick).map_err(ge)?[0].to_bits();
