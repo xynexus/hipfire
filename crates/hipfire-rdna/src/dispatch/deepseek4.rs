@@ -4239,8 +4239,9 @@ impl Gpu {
 
     /// The front half of a batched residual read in one pass per row: per-stream
     /// RMS `scale [rows, hc]`, the raw inject dots `inject [rows, hc]` (when
-    /// `inject_w`, F16 `[hc, hc*group]`, is given) and the FWHT-rotated normed
-    /// row as bf16 `xrot16 [rows, hc*group]` for an Oq4 mix_down GEMM. The normed
+    /// `inject_w` is given) and the FWHT-rotated normed
+    /// row as bf16 `xrot16 [rows, hc*group]` for an Oq4 mix_down GEMM. `inject_w`
+    /// is F16 transposed to `[hc*group][4]`, zero-padded past hc. The normed
     /// row itself is not written: [`Self::hc_input_map_norm_sig_rows`] rebuilds it.
     #[allow(clippy::too_many_arguments)]
     pub fn hc_norm_read_rows(
@@ -4266,7 +4267,9 @@ impl Gpu {
         let s1 = self.mq_signs1.as_ref().unwrap().buf.as_ptr();
         let s2 = self.mq_signs2.as_ref().unwrap().buf.as_ptr();
         let iw = inject_w.map_or(std::ptr::null_mut(), |t| t.buf.as_ptr());
-        let lds = ((group * hc + 256) * 4) as u32;
+        // hc <= 4 and group a multiple of 256 up to 4096: the kernel's limits.
+        assert!(hc <= 4 && group % 256 == 0 && group <= 4096);
+        let lds = ((group + 4 * 256) * 4) as u32;
         self.launch_kernargs(
             "hc_norm_read_rows",
             [rows as u32, 1, 1],

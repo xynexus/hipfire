@@ -30,12 +30,29 @@ pub struct HcWeights {
     /// `mix_up` repacked block-major (`[K/32][M][32]` int8, `[K/32][M]` f32) for
     /// the short-K GEMV (`gemv_q8_0_bm_rows`); set by [`HcWeights::repack`].
     pub mix_up_bm: Option<(GpuTensor, GpuTensor)>,
+    /// F16 `block_inject` transposed to `[hc_count * hidden][4]` (zero-padded
+    /// past hc_count) for the fused prefill read (`hc_norm_read_rows`): one
+    /// 8-byte load per element instead of hc scattered ones.
+    pub block_inject_t: Option<GpuTensor>,
 }
 
 impl HcWeights {
     /// Build the block-major `mix_up` copy when it is Q8_0 with K <= 1024 (the
     /// decode / small-verify GEMV reads it; large prefill chunks keep `mix_up`).
     pub fn repack(mut self, gpu: &mut Gpu) -> HipResult<Self> {
+        if let Some(bi) = self.block_inject.as_ref() {
+            if bi.gpu_dtype == DType::F16 && bi.m <= 4 {
+                let raw = gpu.download_raw(&bi.buf, bi.m * bi.k * 2)?;
+                let mut t = vec![0u8; bi.k * 8];
+                for j in 0..bi.m {
+                    for i in 0..bi.k {
+                        let src = (j * bi.k + i) * 2;
+                        t[(i * 4 + j) * 2..(i * 4 + j) * 2 + 2].copy_from_slice(&raw[src..src + 2]);
+                    }
+                }
+                self.block_inject_t = Some(gpu.upload_raw(&t, &[t.len()])?);
+            }
+        }
         let w = &self.mix_up;
         if w.gpu_dtype != DType::Q8_0 || w.k % 32 != 0 || w.k > 1024 {
             return Ok(self);
@@ -221,7 +238,11 @@ impl HcWeights {
             mix_up,
             block_inject,
             mix_up_bm,
+            block_inject_t,
         } = self;
+        if let Some(t) = block_inject_t {
+            let _ = gpu.free_tensor(t);
+        }
         if let Some((q, s)) = mix_up_bm {
             let _ = gpu.free_tensor(q);
             let _ = gpu.free_tensor(s);

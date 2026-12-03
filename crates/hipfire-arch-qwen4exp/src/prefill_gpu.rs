@@ -301,19 +301,22 @@ impl BatchScratch {
 }
 
 /// Whether [`hc_read_rows`] can take the fused read: an unscaled Oq4 mix_down
-/// on the bf16 hipBLASLt route, an F16 (or absent) inject projection, and FWHT
+/// on the bf16 hipBLASLt route, an F16 (transposed, see `block_inject_t`) or
+/// absent inject projection, and FWHT
 /// groups that tile the row. `HIPFIRE_QWEN4EXP_HC_FUSED=0` is the debug A/B.
 fn hc_read_fused_ok(gpu: &mut Gpu, w: &HcWeights, n: usize, hidden: usize, hc: usize) -> bool {
     let width = hc * hidden;
     let md = &w.mix_down;
     std::env::var("HIPFIRE_QWEN4EXP_HC_FUSED").as_deref() != Ok("0")
         && hidden % 256 == 0
+        && hidden <= 4096
+        && hc <= 4
         && md.gpu_dtype == DType::Oq4G256
         && md.awq_scale.is_none()
         && md.k == width
         && n > Gpu::GEMV_ROWS_MAX
         && w.block_inject.as_ref().map_or(true, |bi| {
-            bi.gpu_dtype == DType::F16 && (bi.m, bi.k) == (hc, width)
+            w.block_inject_t.is_some() && (bi.m, bi.k) == (hc, width)
         })
         && gpu.opus_dense_bf16_route(n, width)
 }
@@ -341,7 +344,7 @@ fn hc_read_rows(
         gpu.hc_norm_read_rows(
             &rows(streams, n, width),
             &w.hc_norm,
-            w.block_inject.as_ref().map(|bi| &bi.buf),
+            w.block_inject_t.as_ref(),
             &rows(&b.hc_scale, n, hc),
             &x16,
             &rows(&b.hc_inject, n, hc),

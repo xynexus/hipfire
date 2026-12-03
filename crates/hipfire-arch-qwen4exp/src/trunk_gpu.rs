@@ -464,6 +464,7 @@ impl TrunkWeights {
         let hcw = |gpu: &mut Gpu, base: &str, inject: bool| -> HipResult<HcWeights> {
             HcWeights {
                 mix_up_bm: None,
+                block_inject_t: None,
                 hc_norm: up1(gpu, w, &format!("{base}.hc_norm.weight"))?,
                 mix_down: load_linear(
                     gpu,
@@ -912,6 +913,7 @@ pub fn upload_mtp_head(
     let hcw = |gpu: &mut Gpu, base: &str, inject: bool| -> HipResult<HcWeights> {
         HcWeights {
             mix_up_bm: None,
+            block_inject_t: None,
             hc_norm: up1(gpu, w, &format!("{base}.hc_norm.weight"))?,
             mix_down: load_linear(
                 gpu,
