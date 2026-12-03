@@ -1659,43 +1659,46 @@ pub fn mtp_cache_rows(
     // Same arithmetic as `mtp_gpu::fuse_inputs`, batched: `fc_hidden` runs on
     // each of the n*hc streams (one GEMM over [n*hc, hidden]), `fc_embedding`
     // once per row, and the embedding projection is added per `fusion`.
-    for t in 0..n {
-        gpu.hc_grouped_rmsnorm(
-            &row(trunk_wide, t, width),
-            &head.pre_fc_norm_hidden,
-            &row(&hb.ple_out, t, width),
-            hidden as i32,
-            hc as i32,
-            eps,
-        )?;
-    }
+    // One launch each, not one per row (a 2K prompt paid ~6K launches here).
+    gpu.hc_grouped_rmsnorm_rows(
+        &rows(trunk_wide, n, width),
+        &head.pre_fc_norm_hidden,
+        &rows(&hb.ple_out, n, width),
+        hidden as i32,
+        hc as i32,
+        eps,
+        n,
+    )?;
     let e = gpu.upload_f32(embeds, &[n * hidden])?;
     let r = (|| -> HipResult<()> {
-        for t in 0..n {
-            gpu.hc_grouped_rmsnorm(
-                &row(&e, t, hidden),
-                &head.pre_fc_norm_embedding,
-                &row(&hb.mixed, t, hidden),
-                hidden as i32,
-                1,
-                eps,
-            )?;
-        }
+        gpu.hc_grouped_rmsnorm_rows(
+            &e,
+            &head.pre_fc_norm_embedding,
+            &rows(&hb.mixed, n, hidden),
+            hidden as i32,
+            1,
+            eps,
+            n,
+        )?;
         weight_gemm(gpu, &head.fc_embedding, &hb.mixed, &hb.block_out, n)?;
         weight_gemm(gpu, &head.fc_hidden, &hb.ple_out, &hb.wide, n * hc)?;
-        for t in 0..n {
-            for st in 0..hc {
-                let take = match fusion {
-                    crate::mtp::Fusion::BroadcastAllStreams => true,
-                    crate::mtp::Fusion::Stream0Only => st == 0,
-                };
-                if take {
-                    gpu.add_inplace_f32(
-                        &row(&hb.wide, t * hc + st, hidden),
-                        &row(&hb.block_out, t, hidden),
-                    )?;
-                }
-            }
+        // wide[t][st] += block_out[t], every row in one strided launch per stream.
+        let streams = match fusion {
+            crate::mtp::Fusion::BroadcastAllStreams => hc,
+            crate::mtp::Fusion::Stream0Only => 1,
+        };
+        for st in 0..streams {
+            gpu.strided_copy_2d(
+                &hb.block_out,
+                0,
+                hidden,
+                &hb.wide,
+                st * hidden,
+                hc * hidden,
+                n,
+                hidden,
+                true,
+            )?;
         }
         Ok(())
     })();
