@@ -60,6 +60,54 @@ Switches: `HIPFIRE_QWEN4EXP_MOE_SLOTS=0`, `HIPFIRE_QWEN4EXP_MOE_GROUPED=0`,
 | register-resident one-token DeltaNet step (also Qwen3.5/3.8 dense) | `gated_delta_net.hip` | bit-identical; 27B AR decode 14.6 -> 14.9 tok/s |
 | cold experts of a prefill layer hinted (`WILLNEED`) before the page-in loop | `weight_pager.rs` | cold prefill ~1-2 s faster |
 
+## Third pass (afternoon): MTP, launch gaps, a 4-bit trunk
+
+- **MTP was broken, not just slow.** Since #506 the GDN verify kernel records a
+  delta tape, and qwen4exp's `Row0Checkpoint` still restored "slot 0" as a full
+  state: every rejected draft corrupted the DeltaNet state (the fixture's
+  `all-miss` failure; the 180B derailed into word salad after ~200 characters
+  with `mtp_mode=on`). Fixed by replaying one step of the tape from the
+  pre-verify state.
+- **MTP verify on small-batch kernels.** The 2-row verify ran the prefill
+  GEMMs (2.08 decode steps per verify). `gemv_rows.hip` (Opus 8/4-bit and Q8_0,
+  <= 8 rows, weights read once) plus decode's MoE per row: MTP 30.0 / 30.7 /
+  28.9 tok/s against plain 26.4 (+15%), mean 1.78 tokens per verify. Still opt-in.
+- **hipGraph replay of decode segments did nothing.** The 14 position-independent
+  runs between QSA mixers (and the n-gram layer) were captured once and
+  replayed, bit-identical output, all 48 expert tables built: 26.04 tok/s
+  against 26.59 direct. The ~6 ms of inter-kernel idle per token is not host
+  launch overhead that a graph removes; fewer kernels (fusion) is what is left.
+  Patch kept out of tree. Note for benches: the MoE device tables only build
+  once a layer's experts are warm, so a stdin-batched daemon run with
+  `expert_warmup` off measures the host round-trip path.
+- **A 4-bit dense trunk is +12.6% decode but loses too much quality as RTN.**
+  Requantized from the source archive with `--tensor-format ... --copy-untargeted`
+  (q/k/v/o of attention: q only; o_proj and k/v kept 8-bit):
+
+  | dense trunk | decode | KLD wt2 | top-1 wt2 | KLD code | top-1 code |
+  |---|---|---|---|---|---|
+  | Oq8 (deployed) | 26.6 | 0.0881 | 89.7% | 0.0795 | 92.4% |
+  | oq4 RTN | 29.9 | 0.1367 | 87.4% | 0.1376 | 90.3% |
+  | oq4.25 (int4 + int8 overlays) | | 0.1230 | 87.9% | 0.1169 | 90.9% |
+
+  The calibration package holds imatrix vectors only (no GDN Hessians:
+  `capture_map` skips the 8-bit GDN projections by design), so `oq4++`
+  silently skips LDLQ, and `oq4+` via `--tensor-format` wrote plain OQ4G256.
+  With GDN Hessians captured (`HIPFIRE_CALIB_SET=gdn`, 65,536 real tokens of
+  the multilingual calib corpus, 604 s), converting only in_proj_qkv and
+  in_proj_z (1.5 of the 2.7 GB of 8-bit dense read per token):
+
+  | in_proj_qkv + in_proj_z | decode | KLD wt2 | top-1 wt2 | KLD code | top-1 code |
+  |---|---|---|---|---|---|
+  | oq4.25 RTN | 28.4 (+7%) | 0.0988 | 89.06% | 0.0959 | 91.27% |
+  | oq4++ (LDLQ) | | 0.1012 | 88.91% | 0.0935 | 91.58% |
+  | oq4++ + AWQ | | 0.4330 | 77.0% | 0.4813 | 82.3% |
+
+  LDLQ buys nothing over outlier overlays here, and AWQ breaks the model: the
+  quantizer smooths the weights but qwen4exp's GDN path never divides the
+  activations by the scales. A 4-bit trunk is a +7..13% speed / +12..55% KLD
+  trade, not a free win; not adopted.
+
 ## Results
 
 Warm = second request after the experts paged in; decode greedy.

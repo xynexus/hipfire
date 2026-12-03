@@ -786,6 +786,19 @@ impl TrunkWeights {
 
         let p = "model.language_model";
         let mut out: Vec<(usize, String)> = Vec::new();
+        // `HIPFIRE_CALIB_SET=gdn`: ONLY the GDN input projections, for an
+        // experiment that requantizes them to 4 bits with LDLQ (they are
+        // excluded below because the shipped recipe keeps them at 8 bits).
+        if std::env::var("HIPFIRE_CALIB_SET").as_deref() == Ok("gdn") {
+            for (l, lw) in self.layers.iter().enumerate() {
+                if let TokenMixer::Gdn(g) = &lw.mixer {
+                    let la = format!("{p}.layers.{l}.linear_attn");
+                    push(&mut out, &g.in_proj_qkv, format!("{la}.in_proj_qkv.weight"));
+                    push(&mut out, &g.in_proj_z, format!("{la}.in_proj_z.weight"));
+                }
+            }
+            return out;
+        }
         for (l, lw) in self.layers.iter().enumerate() {
             let lp = format!("{p}.layers.{l}");
             hc(
