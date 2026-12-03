@@ -129,6 +129,61 @@ pub fn ple_tail(
     gpu.add_f32(&s.gated, &s.conv, out)
 }
 
+/// [`ple_tail`] over `n` consecutive rows in a fixed number of launches (the
+/// batched prefill used to loop it per row: ~7 launches a token). Row inputs
+/// `wide`/`key` are `[n, hc*hidden]`, `value` `[n, hidden]`; `out` `[n, hc*hidden]`.
+/// `t` is two `[n, hc*hidden]` scratch buffers the caller is not using; `key`
+/// is overwritten (it holds the conv output once its norm is taken).
+#[allow(clippy::too_many_arguments)]
+pub fn ple_tail_rows(
+    gpu: &mut Gpu,
+    cfg: &Qwen4ExpConfig,
+    w: &PleWeights,
+    s: &PleScratch,
+    wide: &GpuTensor,
+    key: &GpuTensor,
+    value: &GpuTensor,
+    out: &GpuTensor,
+    n: usize,
+    t: [&GpuTensor; 2],
+) -> HipResult<()> {
+    let ng = cfg
+        .ngram
+        .as_ref()
+        .expect("ple_tail_rows needs an ngram config");
+    let hc = cfg.gated_residual.count;
+    let width = hc * cfg.hidden;
+    let (h32, hc32) = (cfg.hidden as i32, hc as i32);
+    // The gate reads a stream's whole key row before writing it, so it can
+    // write the gated value over the normed key; the query is dead after it.
+    let [key_normed, query] = t;
+    let gated = key_normed;
+    let normed = query;
+    let conv = key;
+    let eps = cfg.rms_norm_eps;
+    gpu.hc_grouped_rmsnorm_rows(key, &w.norm_key, key_normed, h32, hc32, eps, n)?;
+    gpu.hc_grouped_rmsnorm_rows(wide, &w.norm_query, query, h32, hc32, eps, n)?;
+    gpu.ple_stream_gate_rows(key_normed, query, value, gated, hc32, h32, n)?;
+    gpu.hc_grouped_rmsnorm_rows(gated, &w.norm_conv, normed, h32, hc32, eps, n)?;
+    gpu.ple_dilated_conv_silu_rows(
+        &s.conv_state,
+        normed,
+        &w.conv_weight,
+        conv,
+        width as i32,
+        ((ng.conv_kernel - 1) * ng.ngram_size) as i32,
+        ng.conv_kernel as i32,
+        ng.ngram_size as i32,
+        n,
+    )?;
+    let o = out.sub_offset(0, n * width);
+    gpu.add_f32(
+        &gated.sub_offset(0, n * width),
+        &conv.sub_offset(0, n * width),
+        &o,
+    )
+}
+
 // ── GPU teardown ────────────────────────────────────────────────────────────
 //
 // Exhaustive destructures, so a field added later fails to compile until someone

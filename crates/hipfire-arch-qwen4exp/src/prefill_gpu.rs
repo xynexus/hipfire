@@ -1000,6 +1000,12 @@ fn moe_rows(
     Ok(())
 }
 
+/// `HIPFIRE_QWEN4EXP_PLE_ROWS=0`: the PLE tail per row, as before.
+fn ple_rows_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("HIPFIRE_QWEN4EXP_PLE_ROWS").as_deref() != Ok("0"))
+}
+
 /// Rows up to which the prefill runs decode's MoE once per row.
 const MOE_SMALL_ROWS: usize = 8;
 
@@ -1254,6 +1260,21 @@ pub fn prefill_chunk_into(
                 let r = (|| -> HipResult<()> {
                     weight_gemm(gpu, &pw.key_proj, &g_emb, &b.ple_key, n)?;
                     weight_gemm(gpu, &pw.value_proj, &g_emb, &b.ple_value, n)?;
+                    if ckpt.is_none() && ple_rows_enabled() {
+                        crate::ple_gpu::ple_tail_rows(
+                            gpu,
+                            cfg,
+                            pw,
+                            ps,
+                            &b.wide,
+                            &b.ple_key,
+                            &b.ple_value,
+                            &b.ple_out,
+                            n,
+                            [&b.hc_normed, &b.hc_mix],
+                        )?;
+                        return gpu.add_inplace_f32(&wide, &rows(&b.ple_out, n, width));
+                    }
                     for t in 0..n {
                         ple_tail(
                             gpu,

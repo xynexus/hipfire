@@ -4138,6 +4138,79 @@ impl Gpu {
 /// grid dimension, so the single-row entry points above are unchanged.
 impl Gpu {
     /// [`Self::hc_grouped_rmsnorm`] over `rows` rows of `n_groups` groups.
+    /// [`Self::ple_stream_gate`] over `rows` rows (key/query/out `[rows][hc][hidden]`,
+    /// value `[rows][hidden]`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_stream_gate_rows(
+        &mut self,
+        key: &GpuTensor,
+        query: &GpuTensor,
+        value: &GpuTensor,
+        out: &GpuTensor,
+        hc_count: i32,
+        hidden: i32,
+        rows: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        self.ensure_kernel("ple_rows", kernels::PLE_ROWS_SRC, "ple_stream_gate_rows")?;
+        let inv = 1.0f32 / (hidden as f32).sqrt();
+        self.launch_kernargs(
+            "ple_stream_gate_rows",
+            [hc_count as u32, rows as u32, 1],
+            [256, 1, 1],
+            0,
+            &kernargs![ptr key.buf.as_ptr(), ptr query.buf.as_ptr(), ptr value.buf.as_ptr(),
+                       ptr out.buf.as_ptr(), i32 hidden, i32 hc_count, f32 inv],
+        )
+    }
+
+    /// [`Self::ple_dilated_conv_silu`] over `rows` consecutive positions: every
+    /// row's output from the ring as it stood before the chunk plus the chunk's
+    /// own inputs, then one ring update.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_dilated_conv_silu_rows(
+        &mut self,
+        state: &GpuTensor,
+        x: &GpuTensor,
+        weight: &GpuTensor,
+        out: &GpuTensor,
+        channels: i32,
+        state_len: i32,
+        kernel: i32,
+        dilation: i32,
+        rows: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        self.ensure_kernel(
+            "ple_rows",
+            kernels::PLE_ROWS_SRC,
+            "ple_dilated_conv_silu_rows",
+        )?;
+        self.ensure_kernel(
+            "ple_rows",
+            kernels::PLE_ROWS_SRC,
+            "ple_conv_ring_advance_rows",
+        )?;
+        let blocks = (channels as u32).div_ceil(256);
+        self.launch_kernargs(
+            "ple_dilated_conv_silu_rows",
+            [blocks, rows as u32, 1],
+            [256, 1, 1],
+            0,
+            &kernargs![ptr state.buf.as_ptr(), ptr x.buf.as_ptr(), ptr weight.buf.as_ptr(),
+                       ptr out.buf.as_ptr(), i32 channels, i32 state_len, i32 kernel,
+                       i32 dilation],
+        )?;
+        self.launch_kernargs(
+            "ple_conv_ring_advance_rows",
+            [blocks, 1, 1],
+            [256, 1, 1],
+            0,
+            &kernargs![ptr state.buf.as_ptr(), ptr x.buf.as_ptr(), i32 channels,
+                       i32 state_len, i32 rows as i32],
+        )
+    }
+
     pub fn hc_grouped_rmsnorm_rows(
         &mut self,
         x: &GpuTensor,
