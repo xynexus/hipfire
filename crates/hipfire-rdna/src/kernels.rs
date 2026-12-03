@@ -5477,6 +5477,10 @@ pub const GEMV_MOE_SLOTS_SRC: &str = include_str!("../../../kernels/src/gemv_moe
 pub const GEMM_MOE_TILES_F16_WMMA_SRC: &str =
     include_str!("../../../kernels/src/gemm_moe_tiles_f16_wmma.hip");
 
+/// Small-batch (<= 8 rows) GEMVs that read each weight once for every row
+/// (`Gpu::gemv_rows`): speculative verify and small decode batches.
+pub const GEMV_ROWS_SRC: &str = include_str!("../../../kernels/src/gemv_rows.hip");
+
 /// QSA block selection for every row of a prefill chunk (`Gpu::qsa_select_rows_mask`).
 pub const QSA_SELECT_ROWS_SRC: &str = include_str!("../../../kernels/src/qsa_select_rows.hip");
 

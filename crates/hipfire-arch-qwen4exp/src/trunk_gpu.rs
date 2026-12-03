@@ -59,7 +59,7 @@ pub struct TrunkScratch {
     hc: HcScratch,
     gdn: GdnScratch,
     pub(crate) qsa: QsaScratch,
-    moe: MoeScratch,
+    pub(crate) moe: MoeScratch,
     mixed: GpuTensor,
     block_out: GpuTensor,
     pub(crate) wide: GpuTensor,

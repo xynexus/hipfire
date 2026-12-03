@@ -1,0 +1,196 @@
+// SPDX-License-Identifier: Apache-2.0
+// hipfire — see LICENSE and NOTICE in the project root.
+
+// Small-batch GEMV: y[r][m] = W[m,:] . x[r][:] for r < nr <= GR_MAXR rows.
+//
+// A speculative verify (2-8 positions) or a small decode batch is a GEMM with a
+// tiny N. The WMMA GEMMs tile N by 16 and re-stage the weight per tile, and the
+// Q8_0 "batched rows" kernel re-reads it per row: a 2-row qwen4_exp verify cost
+// ~2x a decode step. These read every weight byte ONCE for all rows and keep
+// one accumulator per row, in the shape of the decode GEMVs they extend
+// (gemv_oq8_grouped_v2_sk: 16-byte loads, two groups per wave, rows split over
+// S waves; gemv_q8_0).
+//
+// X: [nr][K] f32 (rotated into the weights' basis by the caller for Opus).
+// Y: [nr][M] f32. `nr` is wave-uniform.
+//
+// Opus kernels: block 256 = 8 waves; each row is split over S in {1,2,4} waves,
+// so a block covers 8/S rows. K % 256 == 0 (an odd group count is guarded).
+
+#include <hip/hip_runtime.h>
+#include <stdint.h>
+
+#define GR_MAXR 8
+#define GR_SXT8(word, n) ((float)(((int)((uint32_t)(word) << (24 - 8 * (n)))) >> 24))
+
+__device__ __forceinline__ float gr_wave_sum(float v) {
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off);
+    return v;
+}
+
+// 16 dequantized weights of this lane times 16 x of row r, starting at `x`.
+__device__ __forceinline__ float gr_dot16(const float* q, const float* __restrict__ x) {
+    const float4 x0 = *(const float4*)(x);
+    const float4 x1 = *(const float4*)(x + 4);
+    const float4 x2 = *(const float4*)(x + 8);
+    const float4 x3 = *(const float4*)(x + 12);
+    return q[0] * x0.x + q[1] * x0.y + q[2] * x0.z + q[3] * x0.w
+         + q[4] * x1.x + q[5] * x1.y + q[6] * x1.z + q[7] * x1.w
+         + q[8] * x2.x + q[9] * x2.y + q[10] * x2.z + q[11] * x2.w
+         + q[12] * x3.x + q[13] * x3.y + q[14] * x3.z + q[15] * x3.w;
+}
+
+// Reduce acc[] over the wave and the row's S waves; write Y.
+__device__ __forceinline__ void gr_store(
+    float* acc, float* Y, int M, int nr, int row, int wave, int lane, int j, int S
+) {
+    __shared__ float part[8][GR_MAXR];
+    #pragma unroll
+    for (int r = 0; r < GR_MAXR; ++r) {
+        if (r < nr) {
+            const float v = gr_wave_sum(acc[r]);
+            if (lane == 0) part[wave][r] = v;
+        }
+    }
+    __syncthreads();
+    if (j == 0 && lane < nr && row < M) {
+        float t = 0.0f;
+        for (int i = 0; i < S; ++i) t += part[wave + i][lane];
+        Y[(long long)lane * M + row] = t;
+    }
+}
+
+// Opus 8-bit, group 256: W int8 [M][K], Ws f32 [M][K/256].
+__launch_bounds__(256)
+extern "C" __global__ void gemv_oq8_rows(
+    const int8_t* __restrict__ W, const float* __restrict__ Ws,
+    const float* __restrict__ X, float* __restrict__ Y,
+    int M, int K, int nr, int S
+) {
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.x * (8 / S) + wave / S;
+    const int j = wave % S;
+    const int ng = K >> 8;
+    const int elt = (lane & 15) * 16;
+    float acc[GR_MAXR];
+    #pragma unroll
+    for (int r = 0; r < GR_MAXR; ++r) acc[r] = 0.0f;
+    if (row < M) {
+        const int8_t* w_row = W + (long long)row * K;
+        const float* ws_row = Ws + (long long)row * ng;
+        for (int g = 2 * j; g < ng; g += 2 * S) {
+            const int gi = g + (lane >> 4);
+            if (gi >= ng) continue;
+            const int off = gi * 256 + elt;
+            const int4 wv = *(const int4*)(w_row + off);
+            const float s = ws_row[gi];
+            float q[16];
+            #pragma unroll
+            for (int n = 0; n < 4; ++n) {
+                q[n] = GR_SXT8(wv.x, n) * s;
+                q[4 + n] = GR_SXT8(wv.y, n) * s;
+                q[8 + n] = GR_SXT8(wv.z, n) * s;
+                q[12 + n] = GR_SXT8(wv.w, n) * s;
+            }
+            #pragma unroll
+            for (int r = 0; r < GR_MAXR; ++r)
+                if (r < nr) acc[r] += gr_dot16(q, X + (long long)r * K + off);
+        }
+    }
+    gr_store(acc, Y, M, nr, row, wave, lane, j, S);
+}
+
+// Opus 4-bit, group 256: W nibbles [M][K/2] (element 2b = low nibble of byte
+// b), Ws f32 [M][K/256].
+__launch_bounds__(256)
+extern "C" __global__ void gemv_oq4_rows(
+    const uint8_t* __restrict__ W, const float* __restrict__ Ws,
+    const float* __restrict__ X, float* __restrict__ Y,
+    int M, int K, int nr, int S
+) {
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.x * (8 / S) + wave / S;
+    const int j = wave % S;
+    const int ng = K >> 8;
+    const int lig = lane & 15;
+    float acc[GR_MAXR];
+    #pragma unroll
+    for (int r = 0; r < GR_MAXR; ++r) acc[r] = 0.0f;
+    if (row < M) {
+        const uint8_t* w_row = W + (long long)row * (K / 2);
+        const float* ws_row = Ws + (long long)row * ng;
+        for (int g = 2 * j; g < ng; g += 2 * S) {
+            const int gi = g + (lane >> 4);
+            if (gi >= ng) continue;
+            const uint2 wv = *(const uint2*)(w_row + gi * 128 + lig * 8);
+            const float s = ws_row[gi];
+            float q[16];
+            #pragma unroll
+            for (int n = 0; n < 8; ++n) {
+                q[n] = (float)(((int)((wv.x >> (4 * n)) & 0xf) << 28) >> 28) * s;
+                q[8 + n] = (float)(((int)((wv.y >> (4 * n)) & 0xf) << 28) >> 28) * s;
+            }
+            const int off = gi * 256 + lig * 16;
+            #pragma unroll
+            for (int r = 0; r < GR_MAXR; ++r)
+                if (r < nr) acc[r] += gr_dot16(q, X + (long long)r * K + off);
+        }
+    }
+    gr_store(acc, Y, M, nr, row, wave, lane, j, S);
+}
+
+// Q8_0: blocks of 32 weights, f16 scale + 32 int8 (34 bytes), [M][K/32].
+// 8 waves per block, one row per wave per iteration. Four lanes share a block
+// (8 weights each) so a short row (K = 320: 10 blocks) still fills the wave.
+// X staged in LDS when it fits (`xlds` != 0, nr*K floats of dynamic shared).
+__launch_bounds__(256)
+extern "C" __global__ void gemv_q8_0_rows(
+    const unsigned char* __restrict__ A, const float* __restrict__ X, float* __restrict__ Y,
+    int M, int K, int nr, int xlds
+) {
+    extern __shared__ float xs[];
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const float* xb_base = X;
+    if (xlds) {
+        for (int i = threadIdx.x; i < nr * K; i += 256) xs[i] = X[i];
+        __syncthreads();
+        xb_base = xs;
+    }
+    const int bpr = K / 32;
+    const int sub = lane >> 2, part = lane & 3;
+    for (int row = blockIdx.x * 8 + wave; row < M; row += gridDim.x * 8) {
+        const unsigned char* row_data = A + (size_t)row * bpr * 34;
+        float acc[GR_MAXR];
+        #pragma unroll
+        for (int r = 0; r < GR_MAXR; ++r) acc[r] = 0.0f;
+        for (int bi = sub; bi < bpr; bi += 8) {
+            const unsigned char* block = row_data + (size_t)bi * 34;
+            const float d = (float)*((const _Float16*)block);
+            const unsigned short* qh = (const unsigned short*)(block + 2 + part * 8);
+            float q[8];
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                const unsigned short h = qh[t];
+                q[2 * t] = (float)(signed char)(h & 0xff) * d;
+                q[2 * t + 1] = (float)(signed char)(h >> 8) * d;
+            }
+            #pragma unroll
+            for (int r = 0; r < GR_MAXR; ++r) {
+                if (r < nr) {
+                    const float* xb = xb_base + (long long)r * K + bi * 32 + part * 8;
+                    const float4 x0 = *(const float4*)xb;
+                    const float4 x1 = *(const float4*)(xb + 4);
+                    acc[r] += q[0] * x0.x + q[1] * x0.y + q[2] * x0.z + q[3] * x0.w
+                            + q[4] * x1.x + q[5] * x1.y + q[6] * x1.z + q[7] * x1.w;
+                }
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < GR_MAXR; ++r) {
+            if (r < nr) {
+                const float v = gr_wave_sum(acc[r]);
+                if (lane == 0) Y[(long long)r * M + row] = v;
+            }
+        }
+    }
+}

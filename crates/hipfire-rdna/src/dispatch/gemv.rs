@@ -6398,6 +6398,64 @@ impl Gpu {
 
     /// Opus Quant W8A16 decode GEMV (batch=1): one wave32 per output row.
     #[allow(clippy::too_many_arguments)]
+    /// Largest batch [`Self::gemv_rows`] takes (`GR_MAXR` in gemv_rows.hip).
+    pub const GEMV_ROWS_MAX: usize = 8;
+
+    /// `y[r][m] = W[m,:] . x[r][:]` for `nr <= GEMV_ROWS_MAX` rows, reading each
+    /// weight byte once: `kernel` is `gemv_oq8_rows` / `gemv_oq4_rows` (weight +
+    /// scales views, group 256, x pre-rotated) or `gemv_q8_0_rows` (`ws` unused).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_rows(
+        &mut self,
+        kernel: &'static str,
+        w: &GpuTensor,
+        ws: Option<&GpuTensor>,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        nr: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        assert!(
+            (1..=Self::GEMV_ROWS_MAX).contains(&nr),
+            "gemv_rows: nr {nr}"
+        );
+        self.ensure_kernel(kernel, kernels::GEMV_ROWS_SRC, kernel)?;
+        let (mi, ki, ni) = (m as i32, k as i32, nr as i32);
+        match ws {
+            Some(ws) => {
+                // Waves per row, as the decode GEMV picks them (gemv_oq8_grouped).
+                let split: usize = match k / 256 {
+                    16.. => 4,
+                    8..=15 => 2,
+                    _ => 1,
+                };
+                self.launch_kernargs(
+                    kernel,
+                    [m.div_ceil(8 / split) as u32, 1, 1],
+                    [256, 1, 1],
+                    0,
+                    &kernargs![ptr w.buf.as_ptr(), ptr ws.buf.as_ptr(), ptr x.buf.as_ptr(),
+                               ptr y.buf.as_ptr(), i32 mi, i32 ki, i32 ni, i32 split as i32],
+                )
+            }
+            None => {
+                // Stage the rows of x in LDS when they fit in 32 KiB.
+                let lds = nr * k * 4;
+                let xlds = (lds <= 32 << 10) as i32;
+                self.launch_kernargs(
+                    kernel,
+                    [(m.div_ceil(8) as u32).min(4096), 1, 1],
+                    [256, 1, 1],
+                    if xlds == 1 { lds as u32 } else { 0 },
+                    &kernargs![ptr w.buf.as_ptr(), ptr x.buf.as_ptr(), ptr y.buf.as_ptr(),
+                               i32 mi, i32 ki, i32 ni, i32 xlds],
+                )
+            }
+        }
+    }
+
     pub fn gemv_oq8_grouped(
         &mut self,
         w_i8: &GpuTensor,

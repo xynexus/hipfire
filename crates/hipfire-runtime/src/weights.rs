@@ -1643,6 +1643,60 @@ pub fn weight_gemm(
 /// caller can measure that it is the wrong trade: qwen4_exp's batched prefill
 /// scored held-out PPL 4.0868 at the default, 4.0709 at A8 and 4.0550 at A16,
 /// against 4.0411 for its per-token GEMV path — at the same wall time.
+fn gemv_rows_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("HIPFIRE_GEMV_ROWS").as_deref() != Ok("0"))
+}
+
+/// A GEMM with at most `Gpu::GEMV_ROWS_MAX` rows (a speculative verify, a tiny
+/// prompt): GEMV kernels that read each weight once for all rows, where the
+/// WMMA GEMMs re-stage the weight per 16-row tile and the Q8_0 batched kernel
+/// re-reads it per row (a 2-row qwen4_exp verify cost ~2 decode steps). `None`:
+/// no small-batch route for this dtype, use the GEMM.
+fn weight_gemm_small(
+    gpu: &mut Gpu,
+    w: &WeightTensor,
+    x: &GpuTensor,
+    y: &GpuTensor,
+    n: usize,
+) -> Option<HipResult<()>> {
+    const GROUP: usize = 256;
+    let rotated = |gpu: &mut Gpu, kernel: &'static str, scale_off: usize| -> HipResult<()> {
+        gpu.ensure_mq_signs()?;
+        let x_rot = gpu.alloc_tensor(&[n * w.k], DType::F32)?;
+        let r = (|| {
+            rotate_x_mq_batched_for(gpu, w, x, &x_rot, w.k, n)?;
+            let ws = w.buf.sub_offset(scale_off, w.m * (w.k / GROUP) * 4);
+            gpu.gemv_rows(kernel, &w.buf, Some(&ws), &x_rot, y, w.m, w.k, n)
+        })();
+        gpu.free_tensor(x_rot)?;
+        r
+    };
+    Some(match w.gpu_dtype {
+        DType::Oq8G256 if w.k % GROUP == 0 => rotated(gpu, "gemv_oq8_rows", w.m * w.k),
+        DType::Oq4G256 if w.k % GROUP == 0 => rotated(gpu, "gemv_oq4_rows", w.m * (w.k / 2)),
+        DType::Q8_0 if w.k % 32 == 0 => {
+            gpu.gemv_rows("gemv_q8_0_rows", &w.buf, None, x, y, w.m, w.k, n)
+        }
+        // Small weights (gated-residual inject, routers): the decode GEMV per row.
+        // A few long F16 rows take the wide GEMV: `weight_gemv`'s generic F16
+        // route is a 16-row WMMA tile even at one row.
+        DType::F16 | DType::BF16 => (|| {
+            for r in 0..n {
+                let xr = x.sub_offset(r * w.k, w.k);
+                let yr = y.sub_offset(r * w.m, w.m);
+                if w.gpu_dtype == DType::F16 && w.m <= 16 {
+                    gpu.gemv_f16_xf32_wide(&w.buf, &xr, &yr, w.m, w.k)?;
+                } else {
+                    weight_gemv(gpu, w, &xr, &yr)?;
+                }
+            }
+            Ok(())
+        })(),
+        _ => return None,
+    })
+}
+
 pub fn weight_gemm_oq4_act(
     gpu: &mut Gpu,
     w: &WeightTensor,
@@ -1662,6 +1716,11 @@ pub fn weight_gemm_oq4_act(
     // captures `batch_size`× more samples per launch instead of N=1 per token.
     if capture_at_weight_gemm_wrapper(w.gpu_dtype) {
         gpu.maybe_capture_activation(&w.buf, x, batch_size, w.k);
+    }
+    if batch_size <= Gpu::GEMV_ROWS_MAX && gemv_rows_enabled() {
+        if let Some(r) = weight_gemm_small(gpu, w, x, y, batch_size) {
+            return r;
+        }
     }
     match w.gpu_dtype {
         DType::F16 => gpu.gemm_f16_x_f32_wmma(&w.buf, x, y, w.m, w.k, batch_size),

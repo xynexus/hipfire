@@ -1000,6 +1000,15 @@ fn moe_rows(
     Ok(())
 }
 
+/// Rows up to which the prefill runs decode's MoE once per row.
+const MOE_SMALL_ROWS: usize = 8;
+
+/// `HIPFIRE_QWEN4EXP_MOE_SMALL_ROWS=0`: small chunks take the prefill MoE too.
+fn moe_small_rows_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("HIPFIRE_QWEN4EXP_MOE_SMALL_ROWS").as_deref() != Ok("0"))
+}
+
 /// `HIPFIRE_QWEN4EXP_MOE_GROUPED=0` forces the per-expert prefill MoE loop.
 fn moe_grouped_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1311,7 +1320,24 @@ pub fn prefill_chunk_into(
             hc_write_rows(gpu, cfg, b, &b.wide, &b.block_out, n)?;
 
             hc_read_rows(gpu, cfg, &lw.mlp_hc, b, &b.wide, &b.mixed, n)?;
-            moe_rows(gpu, cfg, &lw.moe, b, &b.mixed, &b.block_out, n, Some(l))?;
+            if n <= MOE_SMALL_ROWS && moe_small_rows_enabled() {
+                // A speculative verify or tiny prompt: decode's MoE per row (slot
+                // GEMVs, router top-k on the GPU, no host round trip). The grouped
+                // prefill GEMMs tile 16 rows and download the routing per layer.
+                for t in 0..n {
+                    crate::moe_gpu::moe_forward(
+                        gpu,
+                        cfg,
+                        &lw.moe,
+                        &mut s.moe,
+                        &row(&b.mixed, t, cfg.hidden),
+                        &row(&b.block_out, t, cfg.hidden),
+                        Some(l),
+                    )?;
+                }
+            } else {
+                moe_rows(gpu, cfg, &lw.moe, b, &b.mixed, &b.block_out, n, Some(l))?;
+            }
             hc_write_rows(gpu, cfg, b, &b.wide, &b.block_out, n)?;
         }
 
