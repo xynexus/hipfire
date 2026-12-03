@@ -851,6 +851,16 @@ impl Qwen4ExpBackend {
             (1, _) | (_, None) => self.scratch.wide().sub_offset(0, width),
             (_, Some(b)) => b.wide_rows(&self.cfg, k),
         };
+        if let Some(path) = mtp_dump_path() {
+            mtp_dump_rows(
+                gpu,
+                path,
+                pos0,
+                &self.history[pos0..pos0 + 1 + k],
+                &wide,
+                k * width,
+            )?;
+        }
         let mut embeds = Vec::with_capacity(k * self.cfg.hidden);
         for &t in &self.history[pos0 + 1..pos0 + 1 + k] {
             let h = self.cfg.hidden;
@@ -1828,6 +1838,47 @@ fn mtp_log_on() -> bool {
 /// p < 0.5 under 40%). Flash-Next oq4, 6 prompts, cap 7: 0.85 best (harmonic
 /// mean 40.4 tok/s vs 37.7 for a fixed chain of 2; 0.8 40.2, 0.92 39.7).
 /// `HIPFIRE_QWEN4EXP_MTP_TAU=0` restores the fixed chain.
+/// EXPERIMENT (MTP-head distillation data): `HIPFIRE_QWEN4EXP_MTP_DUMP=<file>`
+/// appends, per prefill chunk, the trunk's final wide rows the head reads.
+fn mtp_dump_path() -> Option<&'static str> {
+    static P: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    P.get_or_init(|| std::env::var("HIPFIRE_QWEN4EXP_MTP_DUMP").ok())
+        .as_deref()
+}
+
+/// Record: u64 pos0, u64 k, (k+1) u32 token ids (positions pos0..=pos0+k), then
+/// k rows of the wide state as bf16 (round to nearest even).
+fn mtp_dump_rows(
+    gpu: &mut Gpu,
+    path: &str,
+    pos0: usize,
+    ids: &[u32],
+    wide: &GpuTensor,
+    n: usize,
+) -> Result<(), String> {
+    use std::io::Write;
+    let v = gpu
+        .download_f32(&wide.sub_offset(0, n))
+        .map_err(|e| format!("mtp dump: {e:?}"))?;
+    let mut buf = Vec::with_capacity(16 + ids.len() * 4 + n * 2);
+    buf.extend_from_slice(&(pos0 as u64).to_le_bytes());
+    buf.extend_from_slice(&((ids.len() - 1) as u64).to_le_bytes());
+    for &t in ids {
+        buf.extend_from_slice(&t.to_le_bytes());
+    }
+    for x in &v[..n] {
+        let b = x.to_bits();
+        let r = (b + 0x7fff + ((b >> 16) & 1)) >> 16;
+        buf.extend_from_slice(&(r as u16).to_le_bytes());
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut f| f.write_all(&buf))
+        .map_err(|e| format!("mtp dump {path}: {e}"))
+}
+
 fn mtp_tau() -> f32 {
     static T: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     *T.get_or_init(|| {
