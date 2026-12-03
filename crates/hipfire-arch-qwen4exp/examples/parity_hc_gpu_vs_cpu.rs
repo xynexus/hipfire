@@ -125,8 +125,17 @@ fn main() {
             }
 
             if with_inject {
-                // Write back through the same scratch the read populated.
-                let inj = gpu.download_f32(&s.inject).unwrap();
+                // Write back through the same scratch the read populated. The
+                // read leaves the RAW projection; the write applies the gate
+                // 2 * sigmoid(raw / hc) (`hc_residual_inject_gate`), so compare
+                // that against the CPU gate.
+                let inv = 1.0 / cfg.gated_residual.count as f32;
+                let inj: Vec<f32> = gpu
+                    .download_f32(&s.inject)
+                    .unwrap()
+                    .iter()
+                    .map(|v| 2.0 / (1.0 + (-v * inv).exp()))
+                    .collect();
                 let dg = maxd(&inj, r.inject.as_ref().unwrap());
                 worst_read = worst_read.max(dg);
                 // The gate must span (0, 2): a missing factor of two reads as a
