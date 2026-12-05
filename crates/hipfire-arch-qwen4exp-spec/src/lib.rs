@@ -60,7 +60,9 @@ impl Arch for Qwen4ExpSpec {
         "qwen4-exp"
     }
     fn model_types(&self) -> &'static [&'static str] {
-        &["qwen4_exp", "qwen4_exp_text"]
+        // Qwen4-35B-A3B publishes the same architecture as `qwen4_moe`: its
+        // config has exactly Flash-Next's keys, only the sizes differ.
+        &["qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"]
     }
 }
 
