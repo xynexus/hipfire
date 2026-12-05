@@ -57,7 +57,7 @@ fn main() {
             for (label, v2, r) in [("old", "0", "2"), ("v2 r2", "1", "2"), ("v2 r4", "1", "4")] {
                 std::env::set_var("HIPFIRE_SLOTS_V2", v2);
                 std::env::set_var("HIPFIRE_SLOTS_V2_R", r);
-                let mut run = |g: &mut Gpu, p: &[usize; 8]| {
+                let run = |g: &mut Gpu, p: &[usize; 8]| {
                     let ws: Vec<&GpuTensor> = p.iter().map(|&i| &pool[i]).collect();
                     g.gemv_oq_compact_grouped_slots(
                         SlotWeights::List(&ws),

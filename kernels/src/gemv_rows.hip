@@ -287,3 +287,74 @@ extern "C" __global__ void gemv_q8_0_bm_rows(
     for (int r = 0; r < GR_MAXR; ++r)
         if (r < nr) Y[(long long)r * M + row] = sig_out ? 1.0f / (1.0f + __expf(-acc[r])) : acc[r];
 }
+
+// W8A8 twin of gemv_oq8_rows: x arrives quantized per 256-group
+// (quantize_act_oq8: xq int8 [nr][K], xs f32 [nr][K/256]). gemv_oq8_rows reads
+// 64 B of f32 x per row for every 16 B of weights and ran a 5-row Flash-Next
+// verify's trunk at ~157 GB/s; int8 x is 16 B per row and one v_dot4 replaces
+// 4 multiply-adds. Flash-Next wt2 KLD with the 8-bit trunk at A8 vs A16:
+// 0.08849 vs 0.08824 (p99 0.2034 vs 0.2058). NR is compile-time so the
+// accumulators stay in plain registers.
+static __device__ __forceinline__ int gr_dot4_i8(int a, int b, int acc) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || \
+    defined(__gfx1200__) || defined(__gfx1201__)
+    return __builtin_amdgcn_sudot4(true, a, true, b, acc, false);
+#else
+    return __builtin_amdgcn_sdot4(a, b, acc, false);
+#endif
+}
+
+template <int NR>
+__device__ __forceinline__ void gr_oq8_a8_body(
+    const int8_t* __restrict__ W, const float* __restrict__ Ws,
+    const int8_t* __restrict__ Xq, const float* __restrict__ Xs, float* __restrict__ Y,
+    int M, int K, int S
+) {
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.x * (8 / S) + wave / S;
+    const int j = wave % S;
+    const int ng = K >> 8;
+    const int elt = (lane & 15) * 16;
+    float acc[GR_MAXR];
+    #pragma unroll
+    for (int r = 0; r < GR_MAXR; ++r) acc[r] = 0.0f;
+    if (row < M) {
+        const int8_t* w_row = W + (long long)row * K;
+        const float* ws_row = Ws + (long long)row * ng;
+        for (int g = 2 * j; g < ng; g += 2 * S) {
+            const int gi = g + (lane >> 4);
+            if (gi >= ng) continue;
+            const int off = gi * 256 + elt;
+            const int4 wv = *(const int4*)(w_row + off);
+            const float s = ws_row[gi];
+            #pragma unroll
+            for (int r = 0; r < NR; ++r) {
+                const int4 xv = *(const int4*)(Xq + (long long)r * K + off);
+                int d = gr_dot4_i8(wv.x, xv.x, 0);
+                d = gr_dot4_i8(wv.y, xv.y, d);
+                d = gr_dot4_i8(wv.z, xv.z, d);
+                d = gr_dot4_i8(wv.w, xv.w, d);
+                acc[r] += (float)d * (s * Xs[(long long)r * ng + gi]);
+            }
+        }
+    }
+    gr_store(acc, Y, M, NR, row, wave, lane, j, S);
+}
+
+#define GR_A8(N)                                                                      \
+__launch_bounds__(256)                                                                \
+extern "C" __global__ void gemv_oq8_rows_a8_##N(                                      \
+    const int8_t* __restrict__ W, const float* __restrict__ Ws,                       \
+    const int8_t* __restrict__ Xq, const float* __restrict__ Xs, float* __restrict__ Y, \
+    int M, int K, int S                                                               \
+) {                                                                                   \
+    gr_oq8_a8_body<N>(W, Ws, Xq, Xs, Y, M, K, S);                                      \
+}
+GR_A8(2)
+GR_A8(3)
+GR_A8(4)
+GR_A8(5)
+GR_A8(6)
+GR_A8(7)
+GR_A8(8)

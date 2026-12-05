@@ -77,6 +77,12 @@ fn main() {
     let prompt = &ids[..p_len.min(ids.len())];
     let mut m = Qwen4ExpBackend::load(&mut gpu, &mut hfq, prompt.len() + n + 16).expect("load");
 
+    // The daemon's idle warm-up: page in every expert and build the tables.
+    {
+        use hipfire_runtime::arch::ServingBackend;
+        let t = Instant::now();
+        while m.idle_work(&mut gpu) && t.elapsed().as_secs() < 900 {}
+    }
     // Warm both paths once so neither timed run pays the kernel JIT.
     let _ = generate(&mut m, &mut gpu, prompt, 4);
     let colds = |m: &Qwen4ExpBackend| m.expert_pager_stats().map_or(0, |s| s.module_cold_loads);
@@ -84,6 +90,34 @@ fn main() {
     let (plain, t_plain) = generate(&mut m, &mut gpu, prompt, n);
     let c_plain = colds(&m) - c0;
 
+    // SCRIPT_K=1,2,4,7: verify cost per chain length. The head drafts the
+    // true continuation (every draft hits), so each verify is k+1 rows and
+    // the time per verify is the step cost at that width.
+    if let Ok(ks) = std::env::var("SCRIPT_K") {
+        // SCRIPT_SHIFT=1 prepends one id (position convention probe).
+        let mut script: Vec<u32> =
+            vec![0; std::env::var("SCRIPT_SHIFT").map_or(0, |v| v.parse().unwrap_or(0))];
+        script.extend(prompt);
+        script.extend(&plain);
+        for k in ks.split(',').filter_map(|v| v.parse::<usize>().ok()) {
+            m.attach_mtp(&mut gpu, Path::new(mtp), k)
+                .expect("attach mtp");
+            m.set_draft_script(Some(script.clone()));
+            let _ = generate(&mut m, &mut gpu, prompt, 16);
+            let b = m.mtp_stats().expect("attached");
+            let (_, t) = generate(&mut m, &mut gpu, prompt, n);
+            let st = m.mtp_stats().expect("attached");
+            let v = (st.verifies - b.verifies).max(1);
+            println!(
+                "  scripted k={k}: {:.2} tok/s, {v} verifies, {:.2} tok/verify, {:.1} ms/verify (serial {:.1} ms/tok)",
+                n as f32 / t,
+                n as f32 / v as f32,
+                1e3 * t / v as f32,
+                1e3 * t_plain / n as f32
+            );
+        }
+        return;
+    }
     m.attach_mtp(&mut gpu, Path::new(mtp), 1)
         .expect("attach mtp");
     let _ = generate(&mut m, &mut gpu, prompt, 4);

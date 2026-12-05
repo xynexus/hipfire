@@ -1647,6 +1647,11 @@ pub fn weight_gemm(
 /// caller can measure that it is the wrong trade: qwen4_exp's batched prefill
 /// scored held-out PPL 4.0868 at the default, 4.0709 at A8 and 4.0550 at A16,
 /// against 4.0411 for its per-token GEMV path — at the same wall time.
+fn gemv_rows_a8_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("HIPFIRE_GEMV_ROWS_A8").as_deref() != Ok("0"))
+}
+
 fn gemv_rows_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("HIPFIRE_GEMV_ROWS").as_deref() != Ok("0"))
@@ -1677,6 +1682,27 @@ fn weight_gemm_small(
         r
     };
     Some(match w.gpu_dtype {
+        // W8A8 from 2 rows: int8 x is a quarter of the cache traffic the f32
+        // rows kernel re-reads per weight row (Flash-Next wt2 KLD with the
+        // 8-bit trunk at A8: 0.08849 vs 0.08824 at A16). HIPFIRE_GEMV_ROWS_A8=0
+        // is the debug A/B.
+        DType::Oq8G256 if w.k % GROUP == 0 && n >= 2 && gemv_rows_a8_enabled() => (|| {
+            gpu.ensure_mq_signs()?;
+            let ng = w.k / GROUP;
+            let x_rot = gpu.alloc_tensor(&[n * w.k], DType::F32)?;
+            let xq = gpu.alloc_tensor(&[n * w.k], DType::Raw)?;
+            let xs = gpu.alloc_tensor(&[n * ng], DType::F32)?;
+            let r = (|| {
+                rotate_x_mq_batched_for(gpu, w, x, &x_rot, w.k, n)?;
+                gpu.quantize_act_oq8(&x_rot, &xq, &xs, n, w.k, GROUP)?;
+                let ws = w.buf.sub_offset(w.m * w.k, w.m * ng * 4);
+                gpu.gemv_oq8_rows_a8(&w.buf, &ws, &xq, &xs, y, w.m, w.k, n)
+            })();
+            gpu.free_tensor(x_rot)?;
+            gpu.free_tensor(xq)?;
+            gpu.free_tensor(xs)?;
+            r
+        })(),
         DType::Oq8G256 if w.k % GROUP == 0 => rotated(gpu, "gemv_oq8_rows", w.m * w.k),
         DType::Oq4G256 if w.k % GROUP == 0 => rotated(gpu, "gemv_oq4_rows", w.m * (w.k / 2)),
         DType::Qtip4G256 if w.k % GROUP == 0 => (|| {

@@ -74,3 +74,28 @@ tok/s, first-draft acceptance 0.77 -> 0.75.
   from cache: 275-287 GB/s nominal against a 256 GB/s peak).
 - The trunk's 8-bit GEMVs are 12.2 of 39.6 ms per serial token. A 4-bit trunk
   remains the largest lever, and needs calibrated experts to keep quality.
+
+## Update 2026-12-06: verify cost by width
+
+`spec_decode_mtp` gained `SCRIPT_K=<k,...>` (the head drafts a scripted
+continuation; with `HIPFIRE_QWEN4EXP_MTP_TAU=0` every verify is k+1 rows wide)
+and the daemon's idle warm-up before timing. Acceptance in this mode is low:
+the multi-row verify's numerics flip near-ties, so its tokens leave the plain
+run's within a few steps; the width, and so the step cost, does not depend on
+it. gfx1151, deployed oq4, experts resident:
+
+| verify rows | ms per step | serial token |
+|---|---|---|
+| 2 | 49.6 | 36.4 |
+| 5 | 75.4 | 36.4 |
+
+~8.6 ms per extra row. Kernel time per 5-row step (rocprofv3, ~65 ms):
+routed experts 24 ms (oq4 gate_up slots 15.5, compact down slots 8.5;
+serial 6.8), 8-bit trunk rows GEMV 17.2 ms (2.7 GB at ~157 GB/s; the
+serial GEMV reads it at ~213), q8_0 rows (lm_head) 5.7, everything else ~18.
+
+W8A8 for the trunk's verify rows. With the 8-bit trunk at A8 (int8 per
+256-group, as `quantize_act_oq8`), wt2 KLD is 0.08849 vs 0.08824 at A16 (p99
+0.2034 vs 0.2058, top-1 0.8977 vs 0.8972). `gemv_oq8_rows_a8_{2..8}` (int8 x,
+v_dot4, compile-time row count) now serves 2-8 rows: 5-row step 77 -> 68 ms,
+2-row ~53 -> 50 (two ABAB runs each).

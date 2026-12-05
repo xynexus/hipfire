@@ -6550,6 +6550,50 @@ impl Gpu {
     /// Largest batch [`Self::gemv_rows`] takes (`GR_MAXR` in gemv_rows.hip).
     pub const GEMV_ROWS_MAX: usize = 8;
 
+    /// W8A8 [`Self::gemv_rows`] for an Opus 8-bit group-256 weight: `xq`/`xs`
+    /// are `quantize_act_oq8`'s int8 rows and per-group scales of the rotated
+    /// x, `2 <= nr <= GEMV_ROWS_MAX`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_oq8_rows_a8(
+        &mut self,
+        w: &GpuTensor,
+        ws: &GpuTensor,
+        xq: &GpuTensor,
+        xs: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        nr: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        assert!((2..=Self::GEMV_ROWS_MAX).contains(&nr) && k % 256 == 0);
+        const NAMES: [&str; 7] = [
+            "gemv_oq8_rows_a8_2",
+            "gemv_oq8_rows_a8_3",
+            "gemv_oq8_rows_a8_4",
+            "gemv_oq8_rows_a8_5",
+            "gemv_oq8_rows_a8_6",
+            "gemv_oq8_rows_a8_7",
+            "gemv_oq8_rows_a8_8",
+        ];
+        let f = NAMES[nr - 2];
+        self.ensure_kernel(f, kernels::GEMV_ROWS_SRC, f)?;
+        let split: usize = match k / 256 {
+            16.. => 4,
+            8..=15 => 2,
+            _ => 1,
+        };
+        self.launch_kernargs(
+            f,
+            [m.div_ceil(8 / split) as u32, 1, 1],
+            [256, 1, 1],
+            0,
+            &kernargs![ptr w.buf.as_ptr(), ptr ws.buf.as_ptr(), ptr xq.buf.as_ptr(),
+                       ptr xs.buf.as_ptr(), ptr y.buf.as_ptr(), i32 m as i32, i32 k as i32,
+                       i32 split as i32],
+        )
+    }
+
     /// `y[r][m] = W[m,:] . x[r][:]` for `nr <= GEMV_ROWS_MAX` rows, reading each
     /// weight byte once: `kernel` is `gemv_oq8_rows` / `gemv_oq4_rows` (weight +
     /// scales views, group 256, x pre-rotated) or `gemv_q8_0_rows` (`ws` unused).
