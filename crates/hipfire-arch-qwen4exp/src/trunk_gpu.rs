@@ -819,12 +819,33 @@ impl TrunkWeights {
         // `HIPFIRE_CALIB_SET=gdn`: ONLY the GDN input projections, for an
         // experiment that requantizes them to 4 bits with LDLQ (they are
         // excluded below because the shipped recipe keeps them at 8 bits).
-        if std::env::var("HIPFIRE_CALIB_SET").as_deref() == Ok("gdn") {
+        // `trunk8`: every 8-bit trunk linear (GDN qkv/z/out_proj, QSA q/k/v/o),
+        // for the 4-bit trellis trunk experiment.
+        let set = std::env::var("HIPFIRE_CALIB_SET");
+        let head = set.as_deref() == Ok("trunk8head");
+        let trunk8 = set.as_deref() == Ok("trunk8") || head;
+        if head {
+            push(&mut out, &self.lm_head, "lm_head.weight".to_string());
+        }
+        if set.as_deref() == Ok("gdn") || trunk8 {
             for (l, lw) in self.layers.iter().enumerate() {
-                if let TokenMixer::Gdn(g) = &lw.mixer {
-                    let la = format!("{p}.layers.{l}.linear_attn");
-                    push(&mut out, &g.in_proj_qkv, format!("{la}.in_proj_qkv.weight"));
-                    push(&mut out, &g.in_proj_z, format!("{la}.in_proj_z.weight"));
+                match &lw.mixer {
+                    TokenMixer::Gdn(g) => {
+                        let la = format!("{p}.layers.{l}.linear_attn");
+                        push(&mut out, &g.in_proj_qkv, format!("{la}.in_proj_qkv.weight"));
+                        push(&mut out, &g.in_proj_z, format!("{la}.in_proj_z.weight"));
+                        if trunk8 {
+                            push(&mut out, &g.out_proj, format!("{la}.out_proj.weight"));
+                        }
+                    }
+                    TokenMixer::Qsa(q) if trunk8 => {
+                        let sa = format!("{p}.layers.{l}.self_attn");
+                        push(&mut out, &q.q_proj, format!("{sa}.q_proj.weight"));
+                        push(&mut out, &q.k_proj, format!("{sa}.k_proj.weight"));
+                        push(&mut out, &q.v_proj, format!("{sa}.v_proj.weight"));
+                        push(&mut out, &q.o_proj, format!("{sa}.o_proj.weight"));
+                    }
+                    _ => {}
                 }
             }
             return out;

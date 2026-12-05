@@ -1780,6 +1780,66 @@ fn dequantize_e4m3_f32scale_to_f32(
 /// would compute, so running it through the normal bf16 forward gives a faithful
 /// QTIP PPL without the GPU kernel. The `k%256` tail (if any) is left
 /// unquantized. Parallel over rows.
+/// [`qtip_simquant_nbit`] with the GPU exact-Viterbi encoder (one device per
+/// process, created on first use; the `.hfq`-source loop is sequential).
+#[cfg(feature = "gpu")]
+fn qtip_simquant_gpu(
+    f32_data: &mut [f32],
+    k: usize,
+    signs1: &[f32],
+    signs2: &[f32],
+    bits: u32,
+    hessian: Option<&[f32]>,
+) -> Result<bool, String> {
+    use rayon::prelude::*;
+    thread_local! {
+        #[allow(clippy::type_complexity)]
+        static SIM_GPU: std::cell::RefCell<
+            Option<(hipfire_rdna::Gpu, Vec<f32>, Option<QtipEncodeScratch>)>,
+        > = const { std::cell::RefCell::new(None) };
+    }
+    let m = f32_data.len() / k;
+    let ng = f32_data.len() / 256;
+    let mut rot = f32_data.to_vec();
+    rot.par_chunks_mut(256)
+        .for_each(|g| cpu_fwht_256(g, signs1, signs2));
+    SIM_GPU.with(|cell| -> Result<bool, String> {
+        let mut cell = cell.borrow_mut();
+        if cell.is_none() {
+            let g = hipfire_rdna::Gpu::init().map_err(|e| e.to_string())?;
+            *cell = Some((g, qtip_sim_codebook(), None));
+        }
+        let (gpu, cb, scratch) = cell.as_mut().unwrap();
+        // With a Hessian: greedy OBS (exact Viterbi per block, error fed forward
+        // on-device). The scale is refit against the residual-adjusted targets.
+        let conditioned = hessian.and_then(|h| {
+            let diag: f64 = (0..k).map(|i| h[i * k + i] as f64).sum();
+            let damp = 0.01 * (diag / k as f64).max(1e-12);
+            qtip_greedy_encode_gpu(gpu, &rot, m, k, h, signs1, signs2, damp, cb, bits, scratch)
+        });
+        let did = conditioned.is_some();
+        let sym = match conditioned {
+            Some((sym, tgt)) => {
+                rot = tgt;
+                sym
+            }
+            None => gpu_encode_symbols(gpu, &rot, ng, bits)?,
+        };
+        let cb = &*cb;
+        f32_data
+            .par_chunks_mut(256)
+            .zip(rot.par_chunks(256))
+            .zip(sym.par_chunks(256))
+            .for_each(|((seg, grp), s)| {
+                let scale = qtip::optimal_scale_bits(grp, s, cb, bits);
+                let mut deq = qtip::decode_group_bits(s, scale, cb, bits);
+                cpu_fwht_256(&mut deq, signs2, signs1);
+                seg.copy_from_slice(&deq);
+            });
+        Ok(did)
+    })
+}
+
 fn qtip_simquant_nbit(
     f32_data: &mut [f32],
     k: usize,
@@ -4432,6 +4492,13 @@ enum HfqInputFormat {
     /// side having to agree. That independence is the whole point: the real
     /// path's codebook is fixed by what the kernel computes on-device.
     Qtip3Sim,
+    /// `Qtip3Sim` at 4 bits per symbol.
+    Qtip4Sim,
+    /// `Qtip4Sim` encoded by the GPU exact-Viterbi kernel, stored at OQ8 so
+    /// paths with no BF16 route (routed experts) can serve the simulation.
+    Qtip4Sim8,
+    /// `Qtip4Sim8` stored at BF16 (tensors whose runtime has no OQ8 route).
+    Qtip4SimG,
     Oq3,
     Oq2,
     Oq6,
@@ -4526,6 +4593,9 @@ impl HfqInputFormat {
             // Hessian-weighted.
             "qtip3" | "qtip3+" => Some(Self::Qtip3),
             "qtip3-sim" => Some(Self::Qtip3Sim),
+            "qtip4-sim" => Some(Self::Qtip4Sim),
+            "qtip4-sim8" => Some(Self::Qtip4Sim8),
+            "qtip4-simg" => Some(Self::Qtip4SimG),
             "qtip4" => Some(Self::Qtip4),
             // oq3+/oq3++ resolve here like oq2 and oq4 do: the Oq3 arm already
             // implements the full recipe (AWQ pre-scale, H' = diag(1/s) H diag(1/s),
@@ -4840,14 +4910,86 @@ fn quantize_hfq_source_tensor(
         // Simulated QTIP-3: dequantized weights straight back out as BF16. Ragged
         // K (not a multiple of 256) has no trellis group, so it stays at source
         // precision rather than being zero-padded into a fake group.
-        HfqInputFormat::Qtip3Sim => {
+        HfqInputFormat::Qtip4Sim8 | HfqInputFormat::Qtip4SimG => {
+            if !should_quantize(name) || k % 256 != 0 {
+                let (data, qt, label) = source_precision_tensor_bytes(raw, src_dtype, &f32_data);
+                return Ok((data, qt, 0, label));
+            }
+            let mut wf = f32_data.clone();
+            let h = OQ4_LDLQ_HESSIAN
+                .get()
+                .and_then(|idx| ldlq_hessian_for_tensor(idx, name, k));
+            if qtip_simquant_gpu(&mut wf, k, &signs1, &signs2, 4, h.as_deref())? {
+                eprintln!("  ldlq: {name} greedy OBS qtip4-sim8 (GPU)");
+            }
+            if format == HfqInputFormat::Qtip4SimG {
+                return Ok((f32_slice_to_bf16_bytes(&wf), QuantType::BF16, 0, "BF16"));
+            }
+            let bytes: Vec<u8> = wf.iter().flat_map(|v| v.to_le_bytes()).collect();
+            return quantize_hfq_source_tensor(
+                name,
+                arch_id,
+                &bytes,
+                2,
+                shape,
+                HfqInputFormat::Oq8,
+            );
+        }
+        HfqInputFormat::Qtip3Sim | HfqInputFormat::Qtip4Sim => {
             if !should_quantize(name) || k % 256 != 0 {
                 let (data, qt, label) = source_precision_tensor_bytes(raw, src_dtype, &f32_data);
                 return Ok((data, qt, 0, label));
             }
             let mut wf = f32_data.clone();
             let cb = qtip_sim_codebook();
-            qtip_simquant_nbit(&mut wf, k, &cb, &signs1, &signs2, 3);
+            let bits = if format == HfqInputFormat::Qtip4Sim {
+                4
+            } else {
+                3
+            };
+            // `--ldlq --hessian`: block-trellis OBS (QTIP's BlockLDLQ) when the
+            // tensor has a Hessian; plain trellis otherwise.
+            let m_dim = shape[0] as usize;
+            // `--awq`: quantize W·diag(s) (H rebased to diag(1/s) H diag(1/s)),
+            // then fold 1/s back. Exact in simulation; real serving would carry
+            // the `awq_scale` sidecar like qtip3+.
+            let awq = awq_scales_for(name);
+            if let Some(s) = &awq {
+                awq_pre_scale_weights(&mut wf, m_dim, k, s);
+            }
+            let ldlq = OQ4_LDLQ_HESSIAN.get().and_then(|idx| {
+                let mut h = ldlq_hessian_for_tensor(idx, name, k)?;
+                if let Some(s) = &awq {
+                    for i in 0..k {
+                        for j in 0..k {
+                            h[i * k + j] =
+                                (h[i * k + j] as f64 / (s[i] as f64 * s[j] as f64)) as f32;
+                        }
+                    }
+                }
+                let diag: f64 = (0..k).map(|i| h[i * k + i] as f64).sum();
+                let damp = 0.01 * (diag / k as f64).max(1e-12);
+                ldlq::qtip_ldlq_dequant_bits(
+                    &wf, m_dim, k, &h, &signs1, &signs2, 128, damp, bits, &cb,
+                )
+            });
+            let tag = if awq.is_some() { "+awq" } else { "" };
+            match ldlq {
+                Some(d) => {
+                    eprintln!(
+                        "  ldlq: {name} [{m_dim}x{k}] OBS error-feedback qtip{bits}-sim{tag}"
+                    );
+                    wf = d;
+                }
+                None => qtip_simquant_nbit(&mut wf, k, &cb, &signs1, &signs2, bits),
+            }
+            if let Some(s) = &awq {
+                for row in wf.chunks_mut(k) {
+                    for (w, si) in row.iter_mut().zip(s) {
+                        *w /= si;
+                    }
+                }
+            }
             (f32_slice_to_bf16_bytes(&wf), QuantType::BF16, 0, "BF16")
         }
         HfqInputFormat::Q8F16 => (quantize_q8f16(&f32_data), QuantType::Q8F16, 32, "Q8_F16"),
@@ -6953,6 +7095,13 @@ fn run_hfq_source_pipeline(
             // The weights were AWQ-smoothed (W·s) here too: without the sidecar
             // the runtime never divides x by s.
             emit_oq4_awq_sidecar(&mut hfq_tensors, &t.name);
+            // Both early `continue`s must spill too: a whole-model surgical pass
+            // (every tensor copied or re-read) otherwise never reaches the spill
+            // at the loop's end and holds the entire output in RAM (OOM at 127 GB
+            // on a 200 GB Flash-Next artifact).
+            if let Some(ref mut output_spill) = spill {
+                maybe_spill(&mut hfq_tensors, output_spill, 2 * 1024 * 1024 * 1024);
+            }
             continue;
         }
         if tensor_override.is_none() && (surgical || !is_source_precision) {
@@ -6973,6 +7122,9 @@ fn run_hfq_source_pipeline(
                 data: raw.to_vec(),
                 spilled_len: 0,
             });
+            if let Some(ref mut output_spill) = spill {
+                maybe_spill(&mut hfq_tensors, output_spill, 2 * 1024 * 1024 * 1024);
+            }
             continue;
         }
         let (data, qt, group_size, label) = quantize_hfq_source_tensor(
