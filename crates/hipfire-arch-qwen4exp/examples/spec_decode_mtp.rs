@@ -89,6 +89,11 @@ fn main() {
     let c0 = colds(&m);
     let (plain, t_plain) = generate(&mut m, &mut gpu, prompt, n);
     let c_plain = colds(&m) - c0;
+    // TOKENS_OUT=<file>: the plain greedy ids, for diffing two builds/env configs.
+    if let Ok(f) = std::env::var("TOKENS_OUT") {
+        let ids: Vec<String> = plain.iter().map(|t| t.to_string()).collect();
+        std::fs::write(&f, ids.join(" ")).expect("TOKENS_OUT");
+    }
 
     // SCRIPT_K=1,2,4,7: verify cost per chain length. The head drafts the
     // true continuation (every draft hits), so each verify is k+1 rows and

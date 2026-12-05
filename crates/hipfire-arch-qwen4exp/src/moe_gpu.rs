@@ -16,7 +16,7 @@
 
 use crate::config::Qwen4ExpConfig;
 use hipfire_rdna::{DType, Gpu, GpuTensor, HipError, HipResult};
-use hipfire_runtime::weights::{weight_gemv, weight_gemv_shared_x, WeightTensor};
+use hipfire_runtime::weights::{weight_gemm, weight_gemv, weight_gemv_shared_x, WeightTensor};
 
 /// The routed experts for ONE projection, in a single allocation.
 ///
@@ -375,6 +375,10 @@ pub struct MoeWeights {
     pub shared_down: WeightTensor,
     /// `[1, hidden]`
     pub shared_expert_gate: WeightTensor,
+    /// `shared_gate` and `shared_up` as one Opus-4 weight `[2 * shared_mi,
+    /// hidden]` (both nibble blocks, then both scale blocks): one rotation and
+    /// one GEMV for the pair. Set by [`MoeWeights::fuse_shared`].
+    pub shared_gu: Option<GpuTensor>,
 }
 
 pub struct MoeScratch {
@@ -388,7 +392,6 @@ pub struct MoeScratch {
     inter: GpuTensor,
     expert_out: GpuTensor,
     sg: GpuTensor,
-    su: GpuTensor,
     sinter: GpuTensor,
     sout: GpuTensor,
     sgate: GpuTensor,
@@ -496,8 +499,8 @@ impl MoeScratch {
             gu: z(gpu, 2 * m.intermediate)?,
             inter: z(gpu, m.intermediate)?,
             expert_out: z(gpu, cfg.hidden)?,
-            sg: z(gpu, m.shared_intermediate)?,
-            su: z(gpu, m.shared_intermediate)?,
+            // [gate | up] for `shared_expert_rows`.
+            sg: z(gpu, 2 * m.shared_intermediate)?,
             sinter: z(gpu, m.shared_intermediate)?,
             sout: z(gpu, cfg.hidden)?,
             sgate: z(gpu, 1)?,
@@ -588,8 +591,17 @@ pub fn moe_forward(
         m.norm_topk_prob,
         m.experts_per_tok,
     )?;
-    if moe_forward_table(gpu, cfg, w, s, x, out, layer)? {
-        return moe_shared_tail(gpu, cfg, w, s, x, out, m.experts_per_tok);
+    // The shared expert first, so the routed combine can add it (one launch
+    // for the gate, the add and the combine).
+    let bufs = [&s.x_rot, &s.sg, &s.sinter];
+    shared_expert_rows(gpu, cfg, w, x, 1, bufs, &s.sout, &s.sgate)?;
+    let (sh, sg) = (s.sout.sub_offset(0, cfg.hidden), s.sgate.sub_offset(0, 1));
+    let shared = (&sh, &sg);
+    if moe_forward_table(gpu, cfg, w, s, x, out, layer, shared)? {
+        // One "admission" per layer, matching qwen35's cadence, so the shared
+        // dump threshold means the same thing on both paths.
+        hipfire_runtime::weight_pager::page_timing::admission(m.experts_per_tok);
+        return Ok(());
     }
     let idx: Vec<i32> = gpu
         .download_f32(&s.topk_idx)?
@@ -608,34 +620,84 @@ pub fn moe_forward(
         t.ids.extend(idx.iter().map(|&e| e as u16));
         t.logits.extend(gpu.download_f32(&s.logits)?);
     }
-    if !moe_forward_slots(gpu, cfg, w, s, x, out, &idx)? {
+    if !moe_forward_slots(gpu, cfg, w, s, x, out, &idx, shared)? {
         moe_forward_per_expert(gpu, cfg, w, s, x, out, &idx, layer)?;
+        shared_expert_finish(gpu, cfg.hidden, out, &sh, &sg)?;
     }
-
-    moe_shared_tail(gpu, cfg, w, s, x, out, idx.len())
+    hipfire_runtime::weight_pager::page_timing::admission(idx.len());
+    Ok(())
 }
 
-/// The always-on shared expert (gated by a scalar sigmoid), added into `out`.
-fn moe_shared_tail(
+/// The shared expert for `n` rows (1 = decode, else verify rows): `sh [n,
+/// hidden] = shared_down(silu(gate x) * up x)` and `g [n]` its raw gate logit.
+/// The caller adds `sh * sigmoid(g)` ([`Gpu::moe_combine_slots`]'s `shared`, or
+/// [`shared_expert_finish`]). With [`MoeWeights::shared_gu`] gate and up are one
+/// rotation and one GEMV (per row `[gate | up]` in `gu`); else two GEMVs (`gu`
+/// = `[all gate | all up]`). `xr` >= `n * hidden`, `gu` >= `2 * n * smi`,
+/// `inter` >= `n * smi`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn shared_expert_rows(
     gpu: &mut Gpu,
     cfg: &Qwen4ExpConfig,
     w: &MoeWeights,
-    s: &mut MoeScratch,
     x: &GpuTensor,
-    out: &GpuTensor,
-    n_routed: usize,
+    n: usize,
+    [xr, gu, inter]: [&GpuTensor; 3],
+    sh: &GpuTensor,
+    g: &GpuTensor,
 ) -> HipResult<()> {
-    let hidden = cfg.hidden;
-    weight_gemv_shared_x(gpu, x, &[(&w.shared_gate, &s.sg), (&w.shared_up, &s.su)])?;
-    gpu.silu_mul_f32(&s.sg, &s.su, &s.sinter)?;
-    weight_gemv(gpu, &w.shared_down, &s.sinter, &s.sout)?;
-    weight_gemv(gpu, &w.shared_expert_gate, x, &s.sgate)?;
-    gpu.moe_shared_gate(&s.sout, &s.sgate, &s.sout, hidden as i32)?;
-    let r = gpu.add_inplace_f32(out, &s.sout);
-    // One "admission" per layer, matching qwen35's cadence, so the shared dump
-    // threshold means the same thing on both paths.
-    hipfire_runtime::weight_pager::page_timing::admission(n_routed);
-    r
+    let (hidden, smi) = (cfg.hidden, cfg.moe.shared_intermediate);
+    let x = x.sub_offset(0, n * hidden);
+    let inter = inter.sub_offset(0, n * smi);
+    match w
+        .shared_gu
+        .as_ref()
+        .filter(|_| gpu.active_capture.is_none())
+    {
+        Some(cat) => {
+            let m = 2 * smi;
+            let ws = cat.sub_offset(m * hidden / 2, m * (hidden / 256) * 4);
+            let (xr, gu) = (xr.sub_offset(0, n * hidden), gu.sub_offset(0, n * m));
+            gpu.ensure_mq_signs()?;
+            gpu.rotate_x_mq(&x, &xr, n * hidden)?;
+            if n == 1 {
+                gpu.gemv_oq4_grouped(cat, &ws, &xr, &gu, m, hidden, 256)?;
+            } else {
+                gpu.gemv_rows("gemv_oq4_rows", cat, Some(&ws), &xr, &gu, m, hidden, n)?;
+            }
+            gpu.zaya_silu_mul_gate_up_f32(&inter, &gu, smi, n * smi)?;
+        }
+        None => {
+            let (sg, su) = (gu.sub_offset(0, n * smi), gu.sub_offset(n * smi, n * smi));
+            if n == 1 {
+                weight_gemv_shared_x(gpu, &x, &[(&w.shared_gate, &sg), (&w.shared_up, &su)])?;
+            } else {
+                weight_gemm(gpu, &w.shared_gate, &x, &sg, n)?;
+                weight_gemm(gpu, &w.shared_up, &x, &su, n)?;
+            }
+            gpu.silu_mul_f32(&sg, &su, &inter)?;
+        }
+    }
+    if n == 1 {
+        weight_gemv(gpu, &w.shared_down, &inter, sh)?;
+        weight_gemv(gpu, &w.shared_expert_gate, &x, g)
+    } else {
+        weight_gemm(gpu, &w.shared_down, &inter, sh, n)?;
+        weight_gemm(gpu, &w.shared_expert_gate, &x, g, n)
+    }
+}
+
+/// `out += sh * sigmoid(g)` over `n` rows, for the routed paths that do not end
+/// in [`Gpu::moe_combine_slots`].
+fn shared_expert_finish(
+    gpu: &mut Gpu,
+    hidden: usize,
+    out: &GpuTensor,
+    sh: &GpuTensor,
+    g: &GpuTensor,
+) -> HipResult<()> {
+    gpu.moe_shared_gate(sh, g, sh, hidden as i32)?;
+    gpu.add_inplace_f32(out, sh)
 }
 
 /// Decode's routed MoE with NO host round trip: the slot GEMVs read the
@@ -653,6 +715,7 @@ fn moe_forward_table(
     x: &GpuTensor,
     out: &GpuTensor,
     layer: Option<usize>,
+    shared: (&GpuTensor, &GpuTensor),
 ) -> HipResult<bool> {
     use hipfire_runtime::dispatch::moe_telemetry as telemetry;
     if !ensure_moe_table(gpu, cfg, w, s, layer)? {
@@ -709,7 +772,7 @@ fn moe_forward_table(
         128,
         bs,
     )?;
-    gpu.moe_combine_slots(out, &eo, &s.topk_w, hidden, k)?;
+    gpu.moe_combine_slots(out, &eo, &s.topk_w, hidden, k, Some(shared))?;
     if telemetry::moe_router_histogram_active() {
         // Recorded by `moe_flush_trace` at the end of the token.
         let off = l * 2 * k * 4;
@@ -873,6 +936,7 @@ fn moe_forward_slots(
     x: &GpuTensor,
     out: &GpuTensor,
     idx: &[i32],
+    shared: (&GpuTensor, &GpuTensor),
 ) -> HipResult<bool> {
     let m = &cfg.moe;
     let (hidden, mi, n) = (cfg.hidden, m.intermediate, idx.len());
@@ -937,7 +1001,7 @@ fn moe_forward_slots(
         G_DOWN,
         bs.unwrap(),
     )?;
-    gpu.moe_combine_slots(out, &eo, &s.topk_w, hidden, n)?;
+    gpu.moe_combine_slots(out, &eo, &s.topk_w, hidden, n, Some(shared))?;
     Ok(true)
 }
 
@@ -997,6 +1061,32 @@ fn moe_forward_per_expert(
 // catch that.
 
 impl MoeWeights {
+    /// Build [`Self::shared_gu`] (device copies, ~1.7 MB a layer) when gate and
+    /// up are both Opus-4 G256 without AWQ, same shape.
+    /// `HIPFIRE_QWEN4EXP_SHARED_GU=0` is the debug A/B.
+    pub fn fuse_shared(mut self, gpu: &mut Gpu) -> HipResult<Self> {
+        let (g, u) = (&self.shared_gate, &self.shared_up);
+        let ok = std::env::var("HIPFIRE_QWEN4EXP_SHARED_GU").as_deref() != Ok("0")
+            && [g, u]
+                .iter()
+                .all(|t| t.gpu_dtype == DType::Oq4G256 && t.awq_scale.is_none())
+            && (g.m, g.k) == (u.m, u.k)
+            && g.k % 256 == 0;
+        if !ok {
+            return Ok(self);
+        }
+        let (m, k) = (g.m, g.k);
+        let (nib, sc) = (m * k / 2, m * (k / 256) * 4);
+        // Raw (1-byte elements): `sub_offset` on it then counts bytes.
+        let cat = gpu.alloc_tensor(&[2 * (nib + sc)], DType::Raw)?;
+        gpu.memcpy_dtod_at_auto(&cat.buf, 0, &g.buf.buf, 0, nib)?;
+        gpu.memcpy_dtod_at_auto(&cat.buf, nib, &u.buf.buf, 0, nib)?;
+        gpu.memcpy_dtod_at_auto(&cat.buf, 2 * nib, &g.buf.buf, nib, sc)?;
+        gpu.memcpy_dtod_at_auto(&cat.buf, 2 * nib + sc, &u.buf.buf, nib, sc)?;
+        self.shared_gu = Some(cat);
+        Ok(self)
+    }
+
     pub fn free(self, gpu: &mut Gpu) {
         let Self {
             router,
@@ -1006,9 +1096,13 @@ impl MoeWeights {
             shared_up,
             shared_down,
             shared_expert_gate,
+            shared_gu,
         } = self;
         gate_up.free(gpu);
         down.free(gpu);
+        if let Some(t) = shared_gu {
+            let _ = gpu.free_tensor(t);
+        }
         for t in [
             router,
             shared_gate,
@@ -1032,7 +1126,6 @@ impl MoeScratch {
             inter,
             expert_out,
             sg,
-            su,
             sinter,
             sout,
             sgate,
@@ -1053,7 +1146,7 @@ impl MoeScratch {
             }
         }
         for t in [
-            logits, topk_both, gu, inter, expert_out, sg, su, sinter, sout, sgate, x_rot, slot_gu,
+            logits, topk_both, gu, inter, expert_out, sg, sinter, sout, sgate, x_rot, slot_gu,
             slot_inter, slot_rot, slot_out,
         ] {
             let _ = gpu.free_tensor(t);
@@ -1067,7 +1160,8 @@ impl MoeScratch {
 /// `idx` / `wts` are the rows' top-k ids (i32) and weights, `[n * k]`; `x` the
 /// `[n, hidden]` input rows. Scratch: `xr` >= `n * hidden`, `gu` >= `n * k * 2mi`,
 /// `inter` / `rot` >= `n * k * mi`, `eo` >= `n * k * hidden`. Overwrites `out`
-/// rows with the routed sum.
+/// rows with the routed sum, plus the gated shared expert when `shared` is
+/// `(sh [n, hidden], g [n])` (see [`shared_expert_rows`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn moe_routed_rows_table(
     gpu: &mut Gpu,
@@ -1080,6 +1174,7 @@ pub(crate) fn moe_routed_rows_table(
     idx: &GpuTensor,
     wts: &GpuTensor,
     [xr, gu, inter, rot, eo]: [&GpuTensor; 5],
+    shared: Option<(&GpuTensor, &GpuTensor)>,
 ) -> HipResult<()> {
     let m = &cfg.moe;
     let (hidden, mi, k) = (cfg.hidden, m.intermediate, m.experts_per_tok);
@@ -1132,5 +1227,5 @@ pub(crate) fn moe_routed_rows_table(
         128,
         bs,
     )?;
-    gpu.moe_combine_slots_rows(out, &eo, wts, hidden, k, n)
+    gpu.moe_combine_slots_rows(out, &eo, wts, hidden, k, n, shared)
 }

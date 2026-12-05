@@ -128,6 +128,8 @@ pub struct BatchScratch {
     m_su: GpuTensor,
     m_sinter: GpuTensor,
     m_sgate: GpuTensor,
+    /// `[rows, hidden]`: the shared expert's output on the small-rows path.
+    m_sh: GpuTensor,
     /// `[rows, vocab]`, only when a caller asks for every position's logits.
     logits: Option<GpuTensor>,
 }
@@ -202,6 +204,7 @@ impl BatchScratch {
             m_su: z(gpu, m.shared_intermediate)?,
             m_sinter: z(gpu, m.shared_intermediate)?,
             m_sgate: z(gpu, 1)?,
+            m_sh: z(gpu, cfg.hidden)?,
             logits: None,
         })
     }
@@ -283,6 +286,7 @@ impl BatchScratch {
             m_su,
             m_sinter,
             m_sgate,
+            m_sh,
             logits,
         } = self;
         for t in [
@@ -290,7 +294,7 @@ impl BatchScratch {
             ple_key, ple_value, ple_out, g_qkv, g_z, g_a, g_b, g_alpha, g_beta, g_q_raw, g_k_raw,
             g_v, g_q, g_k, g_attn, g_gated, q_qg, q_query, q_gate, q_qn, q_k, q_kn, q_v, q_ix_qk,
             q_ix_q, q_gated, m_logits, m_idx, m_w, m_rows, m_scale, m_x, m_gu, m_inter, m_eo, m_sg,
-            m_su, m_sinter, m_sgate, m_x16, m_inv, m_tiles_gu, m_tiles_dn,
+            m_su, m_sinter, m_sgate, m_sh, m_x16, m_inv, m_tiles_gu, m_tiles_dn,
         ]
         .into_iter()
         .chain(logits)
@@ -1022,12 +1026,7 @@ fn moe_small_rows(
         return Ok(false);
     }
     let m = &cfg.moe;
-    let (hidden, ne, k, smi) = (
-        cfg.hidden,
-        m.num_experts,
-        m.experts_per_tok,
-        m.shared_intermediate,
-    );
+    let (hidden, ne, k) = (cfg.hidden, m.num_experts, m.experts_per_tok);
     weight_gemm(gpu, &w.router, x, &b.m_logits, n)?;
     gpu.moe_softmax_topk_renorm_rows(
         &rows(&b.m_logits, n, ne),
@@ -1038,6 +1037,11 @@ fn moe_small_rows(
         k,
         n,
     )?;
+    // The shared expert first (m_x is free until the routed rotation), added by
+    // the routed combine.
+    let (sh, sg) = (rows(&b.m_sh, n, hidden), rows(&b.m_sgate, n, 1));
+    let bufs = [&b.m_x, &b.m_gu, &b.m_sinter];
+    crate::moe_gpu::shared_expert_rows(gpu, cfg, w, x, n, bufs, &sh, &sg)?;
     crate::moe_gpu::moe_routed_rows_table(
         gpu,
         cfg,
@@ -1049,20 +1053,8 @@ fn moe_small_rows(
         &b.m_idx,
         &b.m_w,
         [&b.m_x, &b.m_gu, &b.m_inter, &b.m_x16, &b.m_eo],
+        Some((&sh, &sg)),
     )?;
-    // Shared expert, as decode's tail: computed apart, then added in.
-    let sh = rows(&b.m_x, n, hidden);
-    weight_gemm(gpu, &w.shared_gate, x, &b.m_sg, n)?;
-    weight_gemm(gpu, &w.shared_up, x, &b.m_su, n)?;
-    gpu.silu_mul_f32(
-        &rows(&b.m_sg, n, smi),
-        &rows(&b.m_su, n, smi),
-        &rows(&b.m_sinter, n, smi),
-    )?;
-    weight_gemm(gpu, &w.shared_down, &b.m_sinter, &sh, n)?;
-    weight_gemm(gpu, &w.shared_expert_gate, x, &b.m_sgate, n)?;
-    gpu.moe_shared_gate_rows(&sh, &rows(&b.m_sgate, n, 1), &sh, hidden as i32, n)?;
-    gpu.add_inplace_f32(&rows(out, n, hidden), &sh)?;
     page_timing::admission(n * k);
     Ok(true)
 }

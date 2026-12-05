@@ -147,6 +147,7 @@ fn main() {
                 &[1, hidden],
             )
             .unwrap(),
+            shared_gu: None,
         };
         let mut s = MoeScratch::new(&mut gpu, &cfg).unwrap();
 

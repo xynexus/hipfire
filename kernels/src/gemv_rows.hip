@@ -358,3 +358,96 @@ GR_A8(5)
 GR_A8(6)
 GR_A8(7)
 GR_A8(8)
+
+// Q8_0 rows, compile-time NR, 4 weight rows per wave, in gemv_q8_0's exact
+// arithmetic order (a lane owns whole 32-weight blocks: s = sum q*x in order,
+// acc += d*s, blocks strided by 32 lanes, shfl_down tree), so every row's
+// logits equal the decode GEMV's bit for bit and a verify cannot flip a
+// near-tie the decode would not. gemv_q8_0_rows re-read the f32 x of every
+// activation row per weight row (~10 bytes of x per weight byte at 5 rows:
+// cache-bound, 135 GB/s on the 248320-row lm_head); here a lane's x chunk is
+// loaded once per block step for all 4 weight rows. grid ceil(M / 32), block
+// 256 (8 waves x 4 rows).
+template <int NR, int R>
+__device__ __forceinline__ void gr_q8_0_rows4_body(
+    const unsigned char* __restrict__ A, const float* __restrict__ X, float* __restrict__ Y,
+    int M, int K
+) {
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * 8 + wave) * R;
+    if (row0 >= M) return;
+    const int bpr = K / 32;
+    float acc[R][NR];
+    #pragma unroll
+    for (int i = 0; i < R; ++i)
+        #pragma unroll
+        for (int r = 0; r < NR; ++r) acc[i][r] = 0.0f;
+    const unsigned char* rows[R];
+    #pragma unroll
+    for (int i = 0; i < R; ++i) rows[i] = A + (size_t)min(row0 + i, M - 1) * bpr * 34;
+    for (int bi = lane; bi < bpr; bi += 32) {
+        float sacc[R][NR];
+        #pragma unroll
+        for (int i = 0; i < R; ++i)
+            #pragma unroll
+            for (int r = 0; r < NR; ++r) sacc[i][r] = 0.0f;
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {  // 8 weights at a time, in order
+            float xv[NR][8];
+            #pragma unroll
+            for (int r = 0; r < NR; ++r) {
+                const float* xb = X + (long long)r * K + bi * 32 + c * 8;
+                const float4 x0 = *(const float4*)xb;
+                const float4 x1 = *(const float4*)(xb + 4);
+                xv[r][0] = x0.x; xv[r][1] = x0.y; xv[r][2] = x0.z; xv[r][3] = x0.w;
+                xv[r][4] = x1.x; xv[r][5] = x1.y; xv[r][6] = x1.z; xv[r][7] = x1.w;
+            }
+            #pragma unroll
+            for (int i = 0; i < R; ++i) {
+                const signed char* q = (const signed char*)(rows[i] + (size_t)bi * 34 + 2 + c * 8);
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const float qe = (float)q[e];
+                    #pragma unroll
+                    for (int r = 0; r < NR; ++r) sacc[i][r] += qe * xv[r][e];
+                }
+            }
+        }
+        #pragma unroll
+        for (int i = 0; i < R; ++i) {
+            const float d = (float)*((const _Float16*)(rows[i] + (size_t)bi * 34));
+            #pragma unroll
+            for (int r = 0; r < NR; ++r) acc[i][r] += d * sacc[i][r];
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < R; ++i) {
+        #pragma unroll
+        for (int r = 0; r < NR; ++r) {
+            float v = acc[i][r];
+            for (int off = 16; off > 0; off >>= 1) v += __shfl_down(v, off);
+            if (lane == 0 && row0 + i < M) Y[(long long)r * M + row0 + i] = v;
+        }
+    }
+}
+
+// Weight rows per wave: 4 while the per-row accumulators stay small, 2 past
+// that (register pressure). The dispatch's grid follows GR_Q8_R.
+#define GR_Q8_R(N) ((N) <= GR_Q8_R4_MAXN ? 4 : 2)
+#ifndef GR_Q8_R4_MAXN
+#define GR_Q8_R4_MAXN 3
+#endif
+#define GR_Q8R4(N)                                                                        \
+    __launch_bounds__(256) extern "C" __global__ void gemv_q8_0_rows4_##N(                \
+        const unsigned char* __restrict__ A, const float* __restrict__ X,                 \
+        float* __restrict__ Y, int M, int K) {                                            \
+        gr_q8_0_rows4_body<N, GR_Q8_R(N)>(A, X, Y, M, K);                                             \
+    }
+GR_Q8R4(2)
+GR_Q8R4(3)
+GR_Q8R4(4)
+GR_Q8R4(5)
+GR_Q8R4(6)
+GR_Q8R4(7)
+GR_Q8R4(8)
+

@@ -6160,7 +6160,8 @@ impl Gpu {
     }
 
     /// [`Self::moe_combine_slots`] for `rows` rows in one launch: out
-    /// `[rows][n]`, src `[rows][n_slots][n]`, weights `[rows][n_slots]`.
+    /// `[rows][n]`, src `[rows][n_slots][n]`, weights `[rows][n_slots]`;
+    /// `shared` is `(sh [rows][n], g [rows])`.
     pub fn moe_combine_slots_rows(
         &mut self,
         out: &GpuTensor,
@@ -6169,6 +6170,7 @@ impl Gpu {
         n: usize,
         n_slots: usize,
         rows: usize,
+        shared: Option<(&GpuTensor, &GpuTensor)>,
     ) -> HipResult<()> {
         self.bind_thread()?;
         self.ensure_kernel(
@@ -6176,18 +6178,22 @@ impl Gpu {
             kernels::GEMV_MOE_SLOTS_SRC,
             "moe_combine_slots",
         )?;
+        let (sh, g) = shared.map_or((std::ptr::null_mut(), std::ptr::null_mut()), |(a, b)| {
+            (a.buf.as_ptr(), b.buf.as_ptr())
+        });
         self.launch_kernargs(
             "moe_combine_slots",
             [n.div_ceil(256) as u32, rows as u32, 1],
             [256, 1, 1],
             0,
             &kernargs![ptr out.buf.as_ptr(), ptr src.buf.as_ptr(), ptr weights.buf.as_ptr(),
-                       i32 n as i32, i32 n_slots as i32],
+                       i32 n as i32, i32 n_slots as i32, ptr sh, ptr g],
         )
     }
 
     /// `out = sum_s weights[s] * src[s]` over `n_slots` rows of `n` (slot order,
-    /// as repeated `moe_accum_scaled`).
+    /// as repeated `moe_accum_scaled`), `+ sh * sigmoid(g)` when `shared` is
+    /// `Some((sh, g))` (the shared expert's gate and add, one launch fewer each).
     pub fn moe_combine_slots(
         &mut self,
         out: &GpuTensor,
@@ -6195,6 +6201,7 @@ impl Gpu {
         weights: &GpuTensor,
         n: usize,
         n_slots: usize,
+        shared: Option<(&GpuTensor, &GpuTensor)>,
     ) -> HipResult<()> {
         self.bind_thread()?;
         self.ensure_kernel(
@@ -6202,13 +6209,16 @@ impl Gpu {
             kernels::GEMV_MOE_SLOTS_SRC,
             "moe_combine_slots",
         )?;
+        let (sh, g) = shared.map_or((std::ptr::null_mut(), std::ptr::null_mut()), |(a, b)| {
+            (a.buf.as_ptr(), b.buf.as_ptr())
+        });
         self.launch_kernargs(
             "moe_combine_slots",
             [n.div_ceil(256) as u32, 1, 1],
             [256, 1, 1],
             0,
             &kernargs![ptr out.buf.as_ptr(), ptr src.buf.as_ptr(), ptr weights.buf.as_ptr(),
-                       i32 n as i32, i32 n_slots as i32],
+                       i32 n as i32, i32 n_slots as i32, ptr sh, ptr g],
         )
     }
 
@@ -6720,6 +6730,31 @@ impl Gpu {
                                ptr y.buf.as_ptr(), i32 mi, i32 ki, i32 ni, i32 split as i32],
                 )
             }
+            None if kernel == "gemv_q8_0_rows" && nr >= 2 && rows4_enabled() => {
+                // Compile-time row count, 4 weight rows a wave (x loaded once per
+                // block step for all four): see gemv_rows.hip.
+                let kn = [
+                    "gemv_q8_0_rows4_2",
+                    "gemv_q8_0_rows4_3",
+                    "gemv_q8_0_rows4_4",
+                    "gemv_q8_0_rows4_5",
+                    "gemv_q8_0_rows4_6",
+                    "gemv_q8_0_rows4_7",
+                    "gemv_q8_0_rows4_8",
+                ][nr - 2];
+                self.ensure_kernel(kn, kernels::GEMV_ROWS_SRC, kn)?;
+                // 8 waves x 4 weight rows each, 2 past 3 activation rows
+                // (GR_Q8_R in gemv_rows.hip).
+                let per_block = if nr <= 3 { 32 } else { 16 };
+                self.launch_kernargs(
+                    kn,
+                    [m.div_ceil(per_block) as u32, 1, 1],
+                    [256, 1, 1],
+                    0,
+                    &kernargs![ptr w.buf.as_ptr(), ptr x.buf.as_ptr(), ptr y.buf.as_ptr(),
+                               i32 mi, i32 ki],
+                )
+            }
             None => {
                 // Stage the rows of x in LDS when they fit in 32 KiB.
                 let lds = nr * k * 4;
@@ -7150,4 +7185,11 @@ impl SlotWeights<'_> {
 /// wrote past its output slabs.
 fn moe_k8_slots(topk_indices: &GpuTensor) -> u32 {
     topk_indices.numel().clamp(1, 8) as u32
+}
+
+/// `HIPFIRE_GEMV_ROWS4=0` keeps Q8_0 verify rows on the runtime-`nr` kernel
+/// (the debug A/B for `gemv_q8_0_rows4_N`).
+fn rows4_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("HIPFIRE_GEMV_ROWS4").as_deref() != Ok("0"))
 }
