@@ -7026,6 +7026,20 @@ impl Gpu {
         m: usize,
         k: usize,
     ) -> HipResult<()> {
+        self.gemv_f16_xf32_wide_rows(weight, x, y, m, k, 1)
+    }
+
+    /// [`Self::gemv_f16_xf32_wide`] for `nr` rows of x (`[nr][k]` -> `[nr][m]`)
+    /// in one launch; each row is bit-identical to the single-row call.
+    pub fn gemv_f16_xf32_wide_rows(
+        &mut self,
+        weight: &GpuTensor,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        nr: usize,
+    ) -> HipResult<()> {
         self.bind_thread()?;
         self.ensure_kernel(
             "gemv_f16_xf32",
@@ -7034,7 +7048,7 @@ impl Gpu {
         )?;
         self.launch_kernargs(
             "gemv_f16_xf32_wide",
-            [m as u32, 1, 1],
+            [m as u32, nr as u32, 1],
             [256, 1, 1],
             0,
             &kernargs![ptr weight.buf.as_ptr(), ptr x.buf.as_ptr(), ptr y.buf.as_ptr(),

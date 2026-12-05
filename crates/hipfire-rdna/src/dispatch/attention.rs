@@ -4961,6 +4961,59 @@ impl Gpu {
         )
     }
 
+    /// [`Self::attention_slots_splitk`] for `rows` causal queries over ONE
+    /// shared gather of `slot_stride` slots (a speculative verify): row `t`
+    /// attends slots `[0, n_vis0 + t)`, restricted by `sel` (bitmask, words,
+    /// ratio) as `attention_qsa_prefill_wmma` restricts it. `q`/`out` are `[rows][n_heads * 256]`;
+    /// `part` holds `rows * n_heads * 32 * 258` floats.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_slots_splitk_rows(
+        &mut self,
+        q: &GpuTensor,
+        k: &GpuTensor,
+        v: &GpuTensor,
+        out: &GpuTensor,
+        part: &GpuTensor,
+        n_heads: usize,
+        n_kv_heads: usize,
+        slot_stride: usize,
+        n_vis0: usize,
+        rows: usize,
+        scale: f32,
+        sel: Option<(&GpuTensor, usize, usize)>,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        assert!(n_vis0 > 0 && n_vis0 + rows - 1 <= slot_stride && n_heads % n_kv_heads == 0);
+        let per_split = slot_stride.div_ceil(32).max(32);
+        let n_split = slot_stride.div_ceil(per_split);
+        for k in ["attention_slots_split_rows", "attention_slots_merge_rows"] {
+            self.ensure_kernel(
+                "attention_slots_splitk",
+                kernels::ATTENTION_SLOTS_SPLITK_SRC,
+                k,
+            )?;
+        }
+        self.launch_kernargs(
+            "attention_slots_split_rows",
+            [n_heads as u32, n_split as u32, rows as u32],
+            [32, 1, 1],
+            0,
+            &kernargs![ptr q.buf.as_ptr(), ptr k.buf.as_ptr(), ptr v.buf.as_ptr(),
+                       ptr part.buf.as_ptr(), i32 n_heads as i32, i32 n_kv_heads as i32,
+                       i32 slot_stride as i32, i32 n_vis0 as i32, i32 per_split as i32, f32 scale,
+                       ptr sel.map_or(std::ptr::null_mut(), |(m, _, _)| m.buf.as_ptr()),
+                       i32 sel.map_or(0, |(_, w, _)| w) as i32,
+                       i32 sel.map_or(1, |(_, _, r)| r) as i32],
+        )?;
+        self.launch_kernargs(
+            "attention_slots_merge_rows",
+            [n_heads as u32, rows as u32, 1],
+            [256, 1, 1],
+            0,
+            &kernargs![ptr part.buf.as_ptr(), ptr out.buf.as_ptr(), i32 n_split as i32],
+        )
+    }
+
     /// BF16-compute causal prefill parity primitive. This mirrors the dtype
     /// boundaries of PyTorch ROCm SDPA while keeping Hipfire's generic F32
     /// tensor ABI. It is deliberately not selected by architecture dispatch;

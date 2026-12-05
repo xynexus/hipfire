@@ -1723,18 +1723,16 @@ fn weight_gemm_small(
         DType::BF16 if w.k % GROUP == 0 && w.awq_scale.is_none() => {
             gpu.gemv_bf16_rows(&w.buf, x, y, w.m, w.k, n)
         }
-        // Small weights (gated-residual inject): the decode GEMV per row.
-        // A few long F16 rows take the wide GEMV: `weight_gemv`'s generic F16
-        // route is a 16-row WMMA tile even at one row.
+        // Small weights (gated-residual inject). A few long F16 rows take the
+        // wide GEMV, every row in one launch (a launch per row was ~500 per
+        // Flash-Next 5-row verify): `weight_gemv`'s generic F16 route is a
+        // 16-row WMMA tile even at one row. The rest: the decode GEMV per row.
+        DType::F16 if w.m <= 16 => gpu.gemv_f16_xf32_wide_rows(&w.buf, x, y, w.m, w.k, n),
         DType::F16 | DType::BF16 => (|| {
             for r in 0..n {
                 let xr = x.sub_offset(r * w.k, w.k);
                 let yr = y.sub_offset(r * w.m, w.m);
-                if w.gpu_dtype == DType::F16 && w.m <= 16 {
-                    gpu.gemv_f16_xf32_wide(&w.buf, &xr, &yr, w.m, w.k)?;
-                } else {
-                    weight_gemv(gpu, w, &xr, &yr)?;
-                }
+                weight_gemv(gpu, w, &xr, &yr)?;
             }
             Ok(())
         })(),

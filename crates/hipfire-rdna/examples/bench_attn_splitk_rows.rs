@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: Apache-2.0
+// hipfire — see LICENSE and NOTICE in the project root.
+//! Verify-row QSA attention (head_dim 256): `attention_slots_splitk_rows` (every
+//! causal row in one launch) against `attention_slots_splitk` once per row, for
+//! parity and time.
+//!
+//!   cargo run --release -p hipfire-rdna --example bench_attn_splitk_rows
+use hipfire_rdna::DType;
+use hipfire_rdna::Gpu;
+use std::time::Instant;
+
+fn main() {
+    let mut gpu = Gpu::init().unwrap();
+    let mut st = 0x9E3779B97F4A7C15u64;
+    let mut rnd = move || {
+        st ^= st << 13;
+        st ^= st >> 7;
+        st ^= st << 17;
+        (st % 2001) as f32 / 1000.0 - 1.0
+    };
+    let (nh, nkv, hd) = (24usize, 4usize, 256usize);
+    for &(l, n) in &[
+        (400usize, 2usize),
+        (400, 5),
+        (2000, 2),
+        (2000, 5),
+        (2000, 8),
+        (8000, 2),
+        (8000, 5),
+    ] {
+        let kv: Vec<f32> = (0..nkv * l * hd).map(|_| rnd()).collect();
+        let vv: Vec<f32> = (0..nkv * l * hd).map(|_| rnd()).collect();
+        let qv: Vec<f32> = (0..n * nh * hd).map(|_| 2.0 * rnd()).collect();
+        let k = gpu.upload_f32(&kv, &[kv.len()]).unwrap();
+        let v = gpu.upload_f32(&vv, &[vv.len()]).unwrap();
+        let q = gpu.upload_f32(&qv, &[qv.len()]).unwrap();
+        let part = gpu.alloc_tensor(&[n * nh * 32 * 258], DType::F32).unwrap();
+        let o_rows = gpu.alloc_tensor(&[n * nh * hd], DType::F32).unwrap();
+        let o_ref = gpu.alloc_tensor(&[n * nh * hd], DType::F32).unwrap();
+        let p0 = l - n + 1;
+        // Reference: per row, its own prefix copied to a tight [kv][slots][hd] gather.
+        let per_row = |g: &mut Gpu| {
+            for t in 0..n {
+                let ns = p0 + t;
+                let tight = |src: &[f32]| -> Vec<f32> {
+                    (0..nkv)
+                        .flat_map(|h| src[h * l * hd..h * l * hd + ns * hd].to_vec())
+                        .collect()
+                };
+                let kt = g.upload_f32(&tight(&kv), &[nkv * ns * hd]).unwrap();
+                let vt = g.upload_f32(&tight(&vv), &[nkv * ns * hd]).unwrap();
+                let qr = q.sub_offset(t * nh * hd, nh * hd);
+                let or = o_ref.sub_offset(t * nh * hd, nh * hd);
+                g.attention_slots_splitk(&qr, &kt, &vt, &or, &part, nh, nkv, ns, 1.0 / 16.0)
+                    .unwrap();
+                g.free_tensor(kt).unwrap();
+                g.free_tensor(vt).unwrap();
+            }
+        };
+        per_row(&mut gpu);
+        let rows = |g: &mut Gpu| {
+            g.attention_slots_splitk_rows(
+                &q,
+                &k,
+                &v,
+                &o_rows,
+                &part,
+                nh,
+                nkv,
+                l,
+                p0,
+                n,
+                1.0 / 16.0,
+                None,
+            )
+            .unwrap()
+        };
+        rows(&mut gpu);
+        let a = gpu.download_f32(&o_ref).unwrap();
+        let b = gpu.download_f32(&o_rows).unwrap();
+        let md = a
+            .iter()
+            .zip(&b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        let mx = a.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
+        let t0 = Instant::now();
+        for _ in 0..200 {
+            rows(&mut gpu);
+        }
+        let _ = gpu.download_f32(&o_rows).unwrap();
+        let us = t0.elapsed().as_secs_f64() * 1e6 / 200.0;
+        // The WMMA tile path it replaces: f16 K/V conversion + 64-row tile kernel.
+        let k16 = gpu.alloc_tensor(&[nkv * l * hd / 2], DType::F32).unwrap();
+        let v16 = gpu.alloc_tensor(&[nkv * l * hd / 2], DType::F32).unwrap();
+        let o_w = gpu.alloc_tensor(&[n * nh * hd], DType::F32).unwrap();
+        let wmma = |g: &mut Gpu| {
+            g.convert_f32_to_f16_into(&k, &k16, nkv * l * hd).unwrap();
+            g.convert_f32_to_f16_into(&v, &v16, nkv * l * hd).unwrap();
+            g.attention_qsa_prefill_wmma(&q, &k16, &v16, &o_w, n, l, nh, nkv, l - n, None)
+                .unwrap();
+        };
+        wmma(&mut gpu);
+        let w = gpu.download_f32(&o_w).unwrap();
+        let wd = a
+            .iter()
+            .zip(&w)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        let t1 = Instant::now();
+        for _ in 0..200 {
+            wmma(&mut gpu);
+        }
+        let _ = gpu.download_f32(&o_w).unwrap();
+        let wus = t1.elapsed().as_secs_f64() * 1e6 / 200.0;
+        println!("    wmma path {wus:.1} us/call, max |diff| vs ref {wd:.2e}");
+        for t in [k16, v16, o_w] {
+            gpu.free_tensor(t).unwrap();
+        }
+        println!(
+            "l={l} rows={n}: max |diff| {md:.2e} (max |out| {mx:.2}), rows kernel {us:.1} us/call"
+        );
+        // Indexer-masked rows (ratio 4, ~half the blocks): rows kernel vs the WMMA
+        // path under the same mask.
+        let ratio = 4usize;
+        let words = (l / ratio).div_ceil(32).max(1);
+        let mut mbits = vec![0u32; n * words];
+        for m in mbits.iter_mut() {
+            *m = (rnd().to_bits() ^ rnd().to_bits().rotate_left(7)) as u32;
+        }
+        let mf: Vec<f32> = mbits.iter().map(|&u| f32::from_bits(u)).collect();
+        let mask = gpu.upload_f32(&mf, &[mf.len()]).unwrap();
+        let sel = Some((&mask, words, ratio));
+        gpu.attention_slots_splitk_rows(
+            &q,
+            &k,
+            &v,
+            &o_rows,
+            &part,
+            nh,
+            nkv,
+            l,
+            p0,
+            n,
+            1.0 / 16.0,
+            sel,
+        )
+        .unwrap();
+        let k16 = gpu.alloc_tensor(&[nkv * l * hd / 2], DType::F32).unwrap();
+        let v16 = gpu.alloc_tensor(&[nkv * l * hd / 2], DType::F32).unwrap();
+        gpu.convert_f32_to_f16_into(&k, &k16, nkv * l * hd).unwrap();
+        gpu.convert_f32_to_f16_into(&v, &v16, nkv * l * hd).unwrap();
+        gpu.attention_qsa_prefill_wmma(&q, &k16, &v16, &o_ref, n, l, nh, nkv, l - n, sel)
+            .unwrap();
+        let a = gpu.download_f32(&o_ref).unwrap();
+        let b = gpu.download_f32(&o_rows).unwrap();
+        let md = a
+            .iter()
+            .zip(&b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        let t2 = Instant::now();
+        for _ in 0..100 {
+            gpu.attention_slots_splitk_rows(
+                &q,
+                &k,
+                &v,
+                &o_rows,
+                &part,
+                nh,
+                nkv,
+                l,
+                p0,
+                n,
+                1.0 / 16.0,
+                sel,
+            )
+            .unwrap();
+        }
+        let _ = gpu.download_f32(&o_rows).unwrap();
+        let mus = t2.elapsed().as_secs_f64() * 1e6 / 100.0;
+        println!("    masked: rows vs wmma max |diff| {md:.2e}, rows kernel {mus:.1} us/call");
+        for t in [k16, v16, mask] {
+            gpu.free_tensor(t).unwrap();
+        }
+        for t in [k, v, q, part, o_rows, o_ref] {
+            gpu.free_tensor(t).unwrap();
+        }
+    }
+}

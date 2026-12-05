@@ -688,7 +688,31 @@ fn qsa_rows(
             };
             let ctx = rows(&b.q_qg, n, qw);
             let sel = mask.as_ref().map(|m| (m, words, ratio));
-            if cfg.head_dim == 256 && std::env::var("HIPFIRE_QWEN4EXP_QSA_FA").as_deref() != Ok("0")
+            if sel.is_none() && cfg.head_dim == 256 && n <= Gpu::GEMV_ROWS_MAX && qsa_rows_splitk()
+            {
+                // A verify's few rows: the decode split-K kernel over the shared
+                // gather, every row in one launch. The 64-row WMMA tile runs one
+                // workgroup per head walking the whole prefix (~110 us a layer at
+                // 2 rows against ~15 here).
+                let part = gpu.alloc_tensor(&[n * cfg.n_heads * 32 * 258], DType::F32)?;
+                let r = gpu.attention_slots_splitk_rows(
+                    &q,
+                    &s.gath_k,
+                    &s.gath_v,
+                    &ctx,
+                    &part,
+                    cfg.n_heads,
+                    cfg.n_kv_heads,
+                    l,
+                    pos0 + 1,
+                    n,
+                    1.0 / 16.0,
+                    sel,
+                );
+                gpu.free_tensor(part)?;
+                r?;
+            } else if cfg.head_dim == 256
+                && std::env::var("HIPFIRE_QWEN4EXP_QSA_FA").as_deref() != Ok("0")
             {
                 // 64 rows per workgroup, K/V staged once per tile as f16.
                 let kv = cfg.n_kv_heads * l * cfg.head_dim;
@@ -754,6 +778,12 @@ fn qsa_rows(
         )?;
     }
     weight_gemm(gpu, &w.o_proj, &b.q_gated, out, n)
+}
+
+/// `HIPFIRE_QWEN4EXP_QSA_ROWS_SPLITK=0` sends verify rows through the WMMA tile.
+fn qsa_rows_splitk() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("HIPFIRE_QWEN4EXP_QSA_ROWS_SPLITK").as_deref() != Ok("0"))
 }
 
 /// `HIPFIRE_QWEN4EXP_QSA_BATCHED_WRITE=0` writes the QSA caches one row at a time.

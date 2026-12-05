@@ -48,15 +48,19 @@ extern "C" __global__ void gemv_f16_xf32(
 // Short-M, long-K variant: one 256-thread workgroup per row. gemv_f16_xf32
 // gives a row 32 lanes, so a [4 x 10240] weight (qwen4_exp's gated-residual
 // block_inject, 96 calls per token) is 320 serial steps per lane, ~30 us.
+// grid.y = input row (x [B][K], y [B][M]): a verify's rows in one launch, where
+// a launch per row was ~500 launches per Flash-Next 5-row step.
 __launch_bounds__(256)
 extern "C" __global__ void gemv_f16_xf32_wide(
     const _Float16* __restrict__ W,   // [M, K] F16
-    const float*    __restrict__ x,   // [K] F32
-    float*          __restrict__ y,   // [M] F32
+    const float*    __restrict__ x,   // [B, K] F32
+    float*          __restrict__ y,   // [B, M] F32
     int M, int K
 ) {
     const int row = blockIdx.x;
     if (row >= M) return;
+    x += (size_t)blockIdx.y * K;
+    y += (size_t)blockIdx.y * M;
     const int tid = threadIdx.x;
     const _Float16* w_row = W + (size_t)row * K;
     float sum = 0.0f;
