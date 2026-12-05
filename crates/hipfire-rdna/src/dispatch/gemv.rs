@@ -3738,7 +3738,7 @@ impl Gpu {
         );
         let result = self.launch_kernargs(
             func_name,
-            [grid_x, 8, 1],
+            [grid_x, moe_k8_slots(topk_indices), 1],
             block,
             0,
             &kernargs![ptr pp, ptr ip, ptr xp, ptr ygp, ptr yup, i32 m_val, i32 k_val],
@@ -3783,7 +3783,7 @@ impl Gpu {
         );
         let result = self.launch_kernargs(
             "gemv_paro_q4g128_moe_gate_up_k8_indexed",
-            [m as u32, 8, 1],
+            [m as u32, moe_k8_slots(topk_indices), 1],
             [32, 1, 1],
             0,
             &kernargs![ptr pp, ptr ip, ptr xp, ptr ygp, ptr yup, i32 m_val, i32 k_val],
@@ -3848,7 +3848,7 @@ impl Gpu {
         );
         let result = self.launch_kernargs(
             func_name,
-            [grid_x, 8, 1],
+            [grid_x, moe_k8_slots(topk_indices), 1],
             block,
             0,
             &kernargs![ptr pp, ptr ip, ptr wp, ptr rbp, ptr xrp, i32 m_val, i32 k_val],
@@ -4116,7 +4116,7 @@ impl Gpu {
         let xps = i32::from(x_per_slot);
         self.launch_kernargs(
             "gemv_oq4g256_moe_gate_up_k8_indexed",
-            [m as u32, 8, 1],
+            [m as u32, moe_k8_slots(topk_indices), 1],
             [32, 1, 1],
             0,
             &kernargs![ptr pp, ptr ip, ptr xp, ptr ygp, ptr yup, i32 m_val, i32 k_val, i32 xps],
@@ -4245,7 +4245,7 @@ impl Gpu {
         let xps = i32::from(x_per_slot);
         self.launch_kernargs(
             "gemv_oq8g256_moe_gate_up_k8_indexed",
-            [m as u32, 8, 1],
+            [m as u32, moe_k8_slots(topk_indices), 1],
             [32, 1, 1],
             0,
             &kernargs![ptr pp, ptr ip, ptr xp, ptr ygp, ptr yup, i32 m_val, i32 k_val, i32 xps],
@@ -4292,7 +4292,7 @@ impl Gpu {
         let xps = i32::from(x_per_slot);
         self.launch_kernargs(
             "gemv_oq_compact_moe_gate_up_k8_indexed",
-            [m as u32, 8, 1],
+            [m as u32, moe_k8_slots(topk_indices), 1],
             [32, 1, 1],
             0,
             &kernargs![ptr pp, ptr ip, ptr sp, ptr xp, ptr ygp, ptr yup,
@@ -4502,7 +4502,7 @@ impl Gpu {
         let k_val = k as i32;
         self.launch_kernargs(
             "gemv_qtip3g256_moe_gate_up_k8_indexed",
-            [m as u32, 8, 1],
+            [m as u32, moe_k8_slots(topk_indices), 1],
             [32, 1, 1],
             0,
             &kernargs![ptr pp, ptr ip, ptr xp, ptr ygp, ptr yup, i32 m_val, i32 k_val],
@@ -4796,7 +4796,7 @@ impl Gpu {
         );
         let result = self.launch_kernargs(
             "gemv_hfq6g256_moe_gate_up_k8_indexed",
-            [m as u32, 8, 1],
+            [m as u32, moe_k8_slots(topk_indices), 1],
             [32u32, 1, 1],
             0,
             &kernargs![ptr pp, ptr ip, ptr xp, ptr ygp, ptr yup, i32 m_val, i32 k_val],
@@ -6978,4 +6978,11 @@ impl SlotWeights<'_> {
             SlotWeights::Table { n_slots, .. } => *n_slots,
         }
     }
+}
+
+/// Expert slots of a `*_k8_indexed` launch: the router's id count, at most 8.
+/// A fixed 8 read past a smaller top-k's id buffer (tiny MiniMax routes 2) and
+/// wrote past its output slabs.
+fn moe_k8_slots(topk_indices: &GpuTensor) -> u32 {
+    topk_indices.numel().clamp(1, 8) as u32
 }
