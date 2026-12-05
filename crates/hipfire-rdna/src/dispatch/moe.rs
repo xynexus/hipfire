@@ -789,7 +789,14 @@ impl Gpu {
         }
         if let MoeTileWeights::OqCompactG128 { block_stride } = weights {
             if k % 128 == 0 && std::env::var("HIPFIRE_MOE_TILES_LDS").as_deref() != Ok("0") {
-                let func = "gemm_oqc128_moe_tiles_f16_wmma_lds";
+                // 1 or 3 overlay entries (stride 68 / 72): the `_tt` body, side
+                // record read once per K group. HIPFIRE_MOE_TILES_TT=0 = A/B.
+                let tt = std::env::var("HIPFIRE_MOE_TILES_TT").as_deref() != Ok("0");
+                let func = match block_stride {
+                    68 if tt => "gemm_oqc128_moe_tiles_f16_wmma_lds_tt_o1",
+                    72 if tt => "gemm_oqc128_moe_tiles_f16_wmma_lds_tt_o3",
+                    _ => "gemm_oqc128_moe_tiles_f16_wmma_lds",
+                };
                 self.ensure_kernel(
                     "gemm_moe_tiles_f16_wmma",
                     kernels::GEMM_MOE_TILES_F16_WMMA_SRC,

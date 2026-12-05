@@ -483,6 +483,141 @@ extern "C" __global__ void gemm_oqc128_moe_tiles_f16_wmma_lds(
     }
 }
 
+// gemm_oqc128_moe_tiles_f16_wmma_lds with the oq4 `_tt` inner loop: 16-byte
+// nibble loads and gmt_deq8 (two 16-column steps at a time), the side record
+// read ONCE per K group, NOUT (1 or 3) overlay entries patched after the
+// dequant. The generic body re-read the side bytes from memory on every
+// 16-column step in a runtime-length loop: 3 entries ran Flash-Next's gate_up
+// at ~29 ms per call against 11.8 for oq4. The patched value is
+// sw * (_Float16)v as in the generic body. Even and odd 16-column steps
+// accumulate apart (as the oq4 `_tt` kernel does): f32 reassociation only.
+template <int NOUT>
+__device__ __forceinline__ void gmt_oqc128_tt_body(
+    const unsigned long long* __restrict__ tiles,
+    const _Float16* __restrict__ X,
+    float* __restrict__ Y,
+    int M, int K
+) {
+    __shared__ _Float16 xs[2][16 * GMT_TT * GMT_CS];
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 15;
+    const int row_start = blockIdx.x * 128 + wave * 16;
+    const uint8_t* W = (const uint8_t*)tiles[2 * blockIdx.y];
+    const unsigned long long meta = tiles[2 * blockIdx.y + 1];
+    const int row0 = (int)(meta & 0xffffffffu);
+    const int nrows = (int)(meta >> 32);
+    const int ntt = (nrows + 15) >> 4;
+
+    const int a_row = row_start + lane;
+    const int safe_a = (a_row < M) ? a_row : (M - 1);
+    const int ng = K >> 7;
+    constexpr int SS = 2 + 2 * NOUT; // side bytes per group
+    const uint8_t* n_row = W + (long long)safe_a * ng * 64;
+    const uint16_t* s_row =
+        (const uint16_t*)(W + (long long)M * ng * 64 + (long long)safe_a * ng * SS);
+
+    const int st_r = tid >> 2;
+    const int st_c = (tid & 3) * 32;
+    const bool st_live = st_r < ntt * 16;
+    const _Float16* x_src = X + (long long)(row0 + (st_r < nrows ? st_r : nrows - 1)) * K + st_c;
+    uint4 pre[4];
+    if (st_live) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) pre[i] = *(const uint4*)(x_src + 8 * i);
+    }
+
+    gmt_float8 acc[GMT_TT], acc1[GMT_TT];
+    #pragma unroll
+    for (int t = 0; t < GMT_TT; ++t) {
+        acc[t] = (gmt_float8){0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        acc1[t] = acc[t];
+    }
+    for (int g = 0; g < ng; ++g) {
+        _Float16* buf = xs[g & 1];
+        if (st_live) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) *(uint4*)(buf + st_r * GMT_CS + st_c + 8 * i) = pre[i];
+        }
+        __syncthreads();
+        if (st_live && g + 1 < ng) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) pre[i] = *(const uint4*)(x_src + (g + 1) * 128 + 8 * i);
+        }
+        const uint16_t* sb = s_row + (long long)g * (SS / 2);
+        uint16_t side[1 + NOUT];
+        #pragma unroll
+        for (int e = 0; e <= NOUT; ++e) side[e] = sb[e];
+        const _Float16 sw = __builtin_bit_cast(_Float16, side[0]);
+        const gmt_half2 sw2 = {sw, sw};
+        int oidx[NOUT];
+        _Float16 oval[NOUT];
+        #pragma unroll
+        for (int e = 0; e < NOUT; ++e) {
+            oidx[e] = side[1 + e] & 0xff;
+            oval[e] = sw * (_Float16)(float)(int)(int8_t)(side[1 + e] >> 8);
+        }
+        const uint8_t* nib = n_row + (long long)g * 64;
+        #pragma unroll 2
+        for (int kt = 0; kt < 8; kt += 2) {
+            const uint4 pw = *(const uint4*)(nib + kt * 8);
+            _Float16 t16[32];
+            gmt_deq8(pw.x, sw2, t16);
+            gmt_deq8(pw.y, sw2, t16 + 8);
+            gmt_deq8(pw.z, sw2, t16 + 16);
+            gmt_deq8(pw.w, sw2, t16 + 24);
+            #pragma unroll
+            for (int e = 0; e < NOUT; ++e) {
+                const int rel = oidx[e] - kt * 16;
+                #pragma unroll
+                for (int i = 0; i < 32; ++i) t16[i] = (rel == i) ? oval[e] : t16[i];
+            }
+            gmt_half16 a, b;
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) { a[i] = t16[i]; b[i] = t16[16 + i]; }
+            #pragma unroll
+            for (int t = 0; t < GMT_TT; ++t) {
+                if (t < ntt) {
+                    const _Float16* xr = buf + (t * 16 + lane) * GMT_CS + kt * 16;
+                    acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, *(const gmt_half16*)xr, acc[t]);
+                    acc1[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(b, *(const gmt_half16*)(xr + 16), acc1[t]);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < GMT_TT; ++t) acc[t] += acc1[t];
+    if (row_start < M) {
+        #pragma unroll
+        for (int t = 0; t < GMT_TT; ++t) {
+            const int r = t * 16 + lane;
+            if (t < ntt && r < nrows) {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int out_row = row_start + 2 * j + (tid >> 4 & 1);
+                    if (out_row < M) Y[(long long)(row0 + r) * M + out_row] = acc[t][j];
+                }
+            }
+        }
+    }
+}
+
+__launch_bounds__(256)
+extern "C" __global__ void gemm_oqc128_moe_tiles_f16_wmma_lds_tt_o1(
+    const unsigned long long* __restrict__ tiles, const _Float16* __restrict__ X,
+    float* __restrict__ Y, int M, int K, int /*block_stride*/
+) {
+    gmt_oqc128_tt_body<1>(tiles, X, Y, M, K);
+}
+
+__launch_bounds__(256)
+extern "C" __global__ void gemm_oqc128_moe_tiles_f16_wmma_lds_tt_o3(
+    const unsigned long long* __restrict__ tiles, const _Float16* __restrict__ X,
+    float* __restrict__ Y, int M, int K, int /*block_stride*/
+) {
+    gmt_oqc128_tt_body<3>(tiles, X, Y, M, K);
+}
+
 // out[t] += sum_j w[t*k + j] * eo[inv[t*k + j]]: every routed expert's output
 // for token row t, in slot order. `inv` maps a (token, slot) to its row in the
 // expert-sorted eo. One launch for the layer, no atomics (a token's k rows are

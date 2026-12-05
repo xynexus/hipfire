@@ -6,7 +6,8 @@
 //!     bench_moe_tiles [rows] [iters]
 //!
 //! `DOWN=<block_stride>` benches the down projection instead: compact Opus G128
-//! experts [2560 x 640] with that block stride (68 = one overlay entry).
+//! experts [2560 x 640] with that block stride (68 = one overlay entry);
+//! `GU=<block_stride>` the same format at the gate_up shape.
 //!
 //! Prints time, TFLOPS, weight GB/s and an FNV hash of Y; run once per kernel
 //! (`HIPFIRE_MOE_TILES_GU_ROWS=16` selects the 16-row kernel) and compare the
@@ -27,6 +28,9 @@ fn main() {
     let total = a.first().copied().unwrap_or(20480);
     let iters = a.get(1).copied().unwrap_or(20);
     let down: Option<usize> = std::env::var("DOWN").ok().and_then(|v| v.parse().ok());
+    // GU=<block_stride>: compact Opus G128 at the gate_up shape.
+    let gu: Option<usize> = std::env::var("GU").ok().and_then(|v| v.parse().ok());
+    let compact = down.or(gu);
     let (n_exp, m, k) = if down.is_some() {
         (512usize, 2560usize, 640usize)
     } else {
@@ -41,7 +45,7 @@ fn main() {
     let mut experts = Vec::new();
     for _ in 0..n_exp {
         let mut blob: Vec<u8> = (0..nib).map(|_| lcg(&mut s) as u8).collect();
-        match down {
+        match compact {
             None => {
                 for _ in 0..m * (k / 256) {
                     let sc = 0.004 + (lcg(&mut s) % 1000) as f32 * 1e-5;
@@ -71,7 +75,7 @@ fn main() {
     for c in cnt.iter_mut().take(short) {
         *c += 1;
     }
-    let step = if down.is_some() {
+    let step = if compact.is_some() {
         64
     } else {
         moe_tile_rows_gu()
@@ -99,7 +103,7 @@ fn main() {
     let y = gpu.zeros(&[total * m], DType::F32).unwrap();
 
     let run = |gpu: &mut Gpu| {
-        let wt = match down {
+        let wt = match compact {
             None => MoeTileWeights::Oq4G256,
             Some(bs) => MoeTileWeights::OqCompactG128 { block_stride: bs },
         };
@@ -121,7 +125,7 @@ fn main() {
         (h ^ v.to_bits() as u64).wrapping_mul(0x100_0000_01b3)
     });
     let active = cnt.iter().filter(|&&c| c > 0).count();
-    let per_expert = match down {
+    let per_expert = match compact {
         None => nib + m * (k / 256) * 4,
         Some(bs) => m * (k / 128) * bs,
     };
