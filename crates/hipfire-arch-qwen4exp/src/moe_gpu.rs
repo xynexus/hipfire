@@ -411,6 +411,62 @@ pub struct MoeScratch {
     build_armed: bool,
 }
 
+/// How a routed gate_up projection is stored, for the slot / table / tile paths.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum GuFmt {
+    /// `Oq4G256`: FWHT-256 frame, f32 scale per 256.
+    #[default]
+    Oq4,
+    /// `OqCompactG128` with this block stride: FWHT-128 frame, f16 scale and
+    /// overlay entries per 128 (the format `down` already uses).
+    Compact128(usize),
+}
+
+/// Bytes per 128-column block of a compact G128 tensor, when it divides evenly.
+pub(crate) fn g128_stride(t: &WeightTensor) -> Option<usize> {
+    let blocks = t.m * (t.k / 128);
+    (blocks > 0 && t.buf.byte_size() % blocks == 0).then(|| t.buf.byte_size() / blocks)
+}
+
+/// The gate_up storage the slot/tile kernels cover, `[2*mi, hidden]`, no AWQ.
+pub(crate) fn gu_fmt(gu: &WeightTensor, mi: usize, hidden: usize) -> Option<GuFmt> {
+    if gu.awq_scale.is_some() || (gu.m, gu.k) != (2 * mi, hidden) {
+        return None;
+    }
+    match gu.gpu_dtype {
+        DType::Oq4G256 => Some(GuFmt::Oq4),
+        DType::OqCompactG128 => g128_stride(gu).map(GuFmt::Compact128),
+        _ => None,
+    }
+}
+
+/// Rotate `rows` input rows of `hidden` into gate_up's frame and run gate_up
+/// for every slot. `x_stride` / `weights` are as for the slot kernels.
+#[allow(clippy::too_many_arguments)]
+fn gate_up_slots(
+    gpu: &mut Gpu,
+    fmt: GuFmt,
+    weights: hipfire_rdna::SlotWeights<'_>,
+    x: &GpuTensor,
+    xr: &GpuTensor,
+    rows: usize,
+    x_stride: usize,
+    out: &GpuTensor,
+    mi: usize,
+    hidden: usize,
+) -> HipResult<()> {
+    match fmt {
+        GuFmt::Oq4 => {
+            gpu.rotate_x_mq(x, xr, rows * hidden)?;
+            gpu.gemv_oq4_grouped_slots(weights, xr, x_stride, out, 2 * mi, hidden, 256)
+        }
+        GuFmt::Compact128(bs) => {
+            gpu.rotate_x_mq_128(x, xr, rows * hidden)?;
+            gpu.gemv_oq_compact_grouped_slots(weights, xr, x_stride, out, 2 * mi, hidden, 128, bs)
+        }
+    }
+}
+
 /// One layer's device expert tables, valid while the pager has not evicted
 /// since they were built.
 #[derive(Default)]
@@ -418,6 +474,7 @@ pub struct ExpertTables {
     gu: Option<GpuTensor>,
     dn: Option<GpuTensor>,
     block_stride: usize,
+    gu_fmt: GuFmt,
     evictions: u64,
     /// Decode steps until the next build attempt after one failed.
     retry_in: u32,
@@ -605,29 +662,32 @@ fn moe_forward_table(
     let m = &cfg.moe;
     let (hidden, mi, k) = (cfg.hidden, m.intermediate, m.experts_per_tok);
     let t = &s.tables[l];
-    let (gu_t, dn_t, bs) = (
+    let (gu_t, dn_t, bs, gf) = (
         t.gu.as_ref().unwrap(),
         t.dn.as_ref().unwrap(),
         t.block_stride,
+        t.gu_fmt,
     );
     gpu.ensure_mq_signs()?;
     gpu.ensure_mq_signs_128()?;
-    gpu.rotate_x_mq(x, &s.x_rot, hidden)?;
     let gu_out = s.slot_gu.sub_offset(0, k * 2 * mi);
     let ids = &s.topk_idx;
-    gpu.gemv_oq4_grouped_slots(
+    gate_up_slots(
+        gpu,
+        gf,
         hipfire_rdna::SlotWeights::Table {
             table: gu_t,
             ids,
             n_slots: k,
             x_group: 1,
         },
+        x,
         &s.x_rot,
+        1,
         0,
         &gu_out,
-        2 * mi,
+        mi,
         hidden,
-        256,
     )?;
     let inter = s.slot_inter.sub_offset(0, k * mi);
     gpu.zaya_silu_mul_gate_up_f32(&inter, &gu_out, mi, k * mi)?;
@@ -711,14 +771,13 @@ pub(crate) fn ensure_moe_table(
         let mut gu_ptrs = Vec::with_capacity(ne);
         let mut dn_ptrs = Vec::with_capacity(ne);
         let mut stride = None;
+        let mut gfmt = None;
         for e in 0..ne {
             let (gu, dn) = ExpertStack::expert_pair(&w.gate_up, &w.down, gpu, e)?;
-            let blocks = dn.m * (dn.k / 128);
-            let bs = (blocks > 0 && dn.buf.byte_size() % blocks == 0)
-                .then(|| dn.buf.byte_size() / blocks);
-            let ok = gu.gpu_dtype == DType::Oq4G256
-                && gu.awq_scale.is_none()
-                && (gu.m, gu.k) == (2 * mi, hidden)
+            let bs = g128_stride(&dn);
+            let gf = gu_fmt(&gu, mi, hidden);
+            let ok = gf.is_some()
+                && (gfmt.is_none() || gfmt == gf)
                 && dn.gpu_dtype == DType::OqCompactG128
                 && dn.awq_scale.is_none()
                 && (dn.m, dn.k) == (hidden, mi)
@@ -729,6 +788,7 @@ pub(crate) fn ensure_moe_table(
                 return Ok(false);
             }
             stride = bs;
+            gfmt = gf;
             gu_ptrs.push(gu.buf.buf.as_ptr() as u64);
             dn_ptrs.push(dn.buf.buf.as_ptr() as u64);
         }
@@ -743,6 +803,7 @@ pub(crate) fn ensure_moe_table(
         t.gu = Some(up(gpu, &gu_ptrs)?);
         t.dn = Some(up(gpu, &dn_ptrs)?);
         t.block_stride = stride.unwrap();
+        t.gu_fmt = gfmt.unwrap();
         t.evictions = evictions;
     }
     Ok(true)
@@ -828,20 +889,16 @@ fn moe_forward_slots(
         )?);
     }
     const G_DOWN: usize = 128;
-    let stride = |t: &WeightTensor| {
-        let blocks = t.m * (t.k / G_DOWN);
-        (blocks > 0 && t.buf.byte_size() % blocks == 0).then(|| t.buf.byte_size() / blocks)
-    };
-    let bs = stride(&pairs[0].1);
+    let bs = g128_stride(&pairs[0].1);
+    let gf = gu_fmt(&pairs[0].0, mi, hidden);
     let fits = bs.is_some()
+        && gf.is_some()
         && pairs.iter().all(|(gu, dn)| {
-            gu.gpu_dtype == DType::Oq4G256
-                && gu.awq_scale.is_none()
-                && (gu.m, gu.k) == (2 * mi, hidden)
+            gu_fmt(gu, mi, hidden) == gf
                 && dn.gpu_dtype == DType::OqCompactG128
                 && dn.awq_scale.is_none()
                 && (dn.m, dn.k) == (hidden, mi)
-                && stride(dn) == bs
+                && g128_stride(dn) == bs
         });
     if !fits {
         return Ok(false);
@@ -850,16 +907,18 @@ fn moe_forward_slots(
     gpu.ensure_mq_signs_128()?;
     let gus: Vec<&GpuTensor> = pairs.iter().map(|(gu, _)| &gu.buf).collect();
     let dns: Vec<&GpuTensor> = pairs.iter().map(|(_, dn)| &dn.buf).collect();
-    gpu.rotate_x_mq(x, &s.x_rot, hidden)?;
     let gu_out = s.slot_gu.sub_offset(0, n * 2 * mi);
-    gpu.gemv_oq4_grouped_slots(
+    gate_up_slots(
+        gpu,
+        gf.unwrap(),
         hipfire_rdna::SlotWeights::List(&gus),
+        x,
         &s.x_rot,
+        1,
         0,
         &gu_out,
-        2 * mi,
+        mi,
         hidden,
-        256,
     )?;
     let inter = s.slot_inter.sub_offset(0, n * mi);
     gpu.zaya_silu_mul_gate_up_f32(&inter, &gu_out, mi, n * mi)?;
@@ -1025,30 +1084,33 @@ pub(crate) fn moe_routed_rows_table(
     let m = &cfg.moe;
     let (hidden, mi, k) = (cfg.hidden, m.intermediate, m.experts_per_tok);
     let t = &s.tables[layer];
-    let (gu_t, dn_t, bs) = (
+    let (gu_t, dn_t, bs, gf) = (
         t.gu.as_ref().expect("ensure_moe_table first"),
         t.dn.as_ref().expect("ensure_moe_table first"),
         t.block_stride,
+        t.gu_fmt,
     );
     let slots = n * k;
     gpu.ensure_mq_signs()?;
     gpu.ensure_mq_signs_128()?;
     let xr = xr.sub_offset(0, n * hidden);
-    gpu.rotate_x_mq(&x.sub_offset(0, n * hidden), &xr, n * hidden)?;
     let gu = gu.sub_offset(0, slots * 2 * mi);
-    gpu.gemv_oq4_grouped_slots(
+    gate_up_slots(
+        gpu,
+        gf,
         hipfire_rdna::SlotWeights::Table {
             table: gu_t,
             ids: idx,
             n_slots: slots,
             x_group: k,
         },
+        &x.sub_offset(0, n * hidden),
         &xr,
+        n,
         hidden,
         &gu,
-        2 * mi,
+        mi,
         hidden,
-        256,
     )?;
     let inter = inter.sub_offset(0, slots * mi);
     gpu.zaya_silu_mul_gate_up_f32(&inter, &gu, mi, slots * mi)?;

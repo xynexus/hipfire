@@ -5942,6 +5942,28 @@ impl Gpu {
         m: usize,
         tail: &[hip_bridge::KernArg],
     ) -> HipResult<()> {
+        // 8 waves per workgroup; the G128 down kernel does 4 rows per wave.
+        let rows = if func == "gemv_oq_compact_g128s4_slots" {
+            32
+        } else {
+            8
+        };
+        self.gemv_slots_launch_cfg(func, weights, x, x_stride, y, m, tail, rows, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemv_slots_launch_cfg(
+        &mut self,
+        func: &str,
+        weights: SlotWeights<'_>,
+        x: &GpuTensor,
+        x_stride: usize,
+        y: &GpuTensor,
+        m: usize,
+        tail: &[hip_bridge::KernArg],
+        rows_per_block: usize,
+        lds: u32,
+    ) -> HipResult<()> {
         let n_slots = weights.len();
         let cap = if matches!(weights, SlotWeights::Table { .. }) {
             128
@@ -5977,18 +5999,9 @@ impl Gpu {
         args.extend_from_slice(tail);
         self.launch_kernargs(
             func,
-            // 8 waves per workgroup; the G128 down kernel does 4 rows per wave.
-            [
-                m.div_ceil(if func == "gemv_oq_compact_g128s4_slots" {
-                    32
-                } else {
-                    8
-                }) as u32,
-                weights.len() as u32,
-                1,
-            ],
+            [m.div_ceil(rows_per_block) as u32, weights.len() as u32, 1],
             [256, 1, 1],
-            0,
+            lds,
             &args,
         )
     }
@@ -6024,6 +6037,29 @@ impl Gpu {
         group: usize,
         block_stride: usize,
     ) -> HipResult<()> {
+        // v2: 16-byte nibble loads, x in LDS; 1 or 3 overlay entries.
+        // HIPFIRE_SLOTS_V2=0 is the debug A/B; HIPFIRE_SLOTS_V2_R=2 picks 2
+        // rows per wave instead of 4. Cache-cold, 8 experts on gfx1151: gate_up
+        // 1280x2560 66 us (s4 71), down 2560x640 37 us (s4 41); 3-entry blocks
+        // (stride 72) 70 / 40 us, where the generic body took 400 / 182.
+        if group == 128
+            && (block_stride == 68 || block_stride == 72)
+            && k % 128 == 0
+            && k <= 8192
+            && std::env::var("HIPFIRE_SLOTS_V2").as_deref() != Ok("0")
+        {
+            let r4 = std::env::var("HIPFIRE_SLOTS_V2_R").as_deref() != Ok("2");
+            let func = match (block_stride == 72, r4) {
+                (false, false) => "gemv_oqc128_slots_v2_o1_r2",
+                (false, true) => "gemv_oqc128_slots_v2_o1_r4",
+                (true, false) => "gemv_oqc128_slots_v2_o3_r2",
+                (true, true) => "gemv_oqc128_slots_v2_o3_r4",
+            };
+            let tail = kernargs![i32 m as i32, i32 k as i32];
+            let lds = ((k + k / 8) * 4) as u32;
+            let rows = if r4 { 32 } else { 16 };
+            return self.gemv_slots_launch_cfg(func, weights, x, x_stride, y, m, &tail, rows, lds);
+        }
         // G128 with a 4-byte side record (one overlay entry): vector loads.
         if group == 128
             && block_stride == 64 + 4
