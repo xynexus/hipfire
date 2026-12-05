@@ -180,6 +180,38 @@ v2 leads at large K (16384 x 8192: ~460-500 vs ~600 us). Unpadded LDS x
 had 16-way bank conflicts (70 GB/s). Bench noise on this box is +-30% while
 the page cache is full; compare within one run.
 
+## Verify rows (MTP) and the served result
+
+Candidate B lost the first served A/B with MTP on (code 43.2 vs 47.2 tok/s)
+while winning plain decode. The cause was the multi-row kernel MTP verify
+uses: `gemv_qtip4g256_lut_rows` was the v1 body with a runtime row count and
+ran the trellis trunk at 40-90 GB/s. `gemv_qtip4g256_rows_v2_<nr>` stages the
+x rows in LDS as f16 (16-B aligned padding, 128-bit reads), decodes each
+symbol once per weight row and reuses it across every x row, 4 weight rows per
+wave (`examples/bench_rows_qtip4_vs_oq8.rs`, cache-cold, gfx1151, us):
+
+| shape, rows | v1 rows | v2 rows | Opus 8-bit rows at A8 |
+|---|---|---|---|
+| 12288x2560, 2 | 180 | 94 | 136 |
+| 12288x2560, 3 | 205 | 141 | 137 |
+| 12288x2560, 5 | 268 | 128 | 139 |
+| 12288x2560, 8 | 363 | 170 | 142 |
+| 2560x6144, 2 | 127 | 50 | 69 |
+| 2560x6144, 3 | 148 | 55 | 69 |
+
+1 and 2 weight rows per wave were slower (5 rows: 172 / 140 us). K = 6144 at
+5+ rows does not fit 64 KB of LDS and keeps v1; candidate B's trellis tensors
+are all K = 2560. 3 rows is slower than 5 for no reason found yet.
+
+Served, MTP on (mtp_k 7), same binary, oq4 / candidate B / oq4, warm pass:
+
+| | code | proof | prose | 2.7K prefill |
+|---|---|---|---|---|
+| oq4 (mean of 2) | 48.5 | 44.9 | 35.7 | 3.62 s |
+| candidate B | 49.0 | 48.9 | 36.4 | 3.52 s |
+
+Candidate B now wins every prompt at equal KLD (0.0867 vs 0.0871).
+
 ## Reading
 
 - Best candidate: trellis gate_up + trellis/OBS qkv+z ~= 0.084 KLD (below

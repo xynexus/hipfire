@@ -99,3 +99,13 @@ W8A8 for the trunk's verify rows. With the 8-bit trunk at A8 (int8 per
 0.2034 vs 0.2058, top-1 0.8977 vs 0.8972). `gemv_oq8_rows_a8_{2..8}` (int8 x,
 v_dot4, compile-time row count) now serves 2-8 rows: 5-row step 77 -> 68 ms,
 2-row ~53 -> 50 (two ABAB runs each).
+
+Expert inputs at A8 (int8 per group on gate_up and down inputs, a fake-quant
+round trip in the grouped prefill path): wt2 KLD 0.08722 vs 0.08824, so W4A8
+experts are free on quality. They would not be faster in verify: the oq4
+gate_up slot kernel already streams ~250 GB/s counting every slot. Repeated
+experts across verify rows (`examples/bench_moe_slots_dup.rs`, 5 rows x 10,
+30 distinct): 305 us per gate_up call vs 241 us for the 30 distinct alone
+and 389 us for 50 distinct, so the cache already absorbs part of the repeats.
+Sorting slots by expert gains nothing (297 us). A per-expert multi-row kernel
+is worth ~5 ms of a 68 ms 5-row step; parked.

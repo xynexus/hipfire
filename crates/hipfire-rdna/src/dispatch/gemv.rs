@@ -2317,6 +2317,30 @@ impl Gpu {
             (1..=Self::GEMV_ROWS_MAX).contains(&nr),
             "qtip4 rows: nr {nr}"
         );
+        // v2 (x rows staged as f16 in LDS, each symbol decoded once for all
+        // rows) when the rows fit LDS; HIPFIRE_QTIP4_ROWS_V2=0 is the debug A/B.
+        let lds = (4096 + nr * (k + k / 4)) * 2;
+        if nr >= 2 && lds <= 65536 && std::env::var("HIPFIRE_QTIP4_ROWS_V2").as_deref() != Ok("0") {
+            const NAMES: [&str; 7] = [
+                "gemv_qtip4g256_rows_v2_2",
+                "gemv_qtip4g256_rows_v2_3",
+                "gemv_qtip4g256_rows_v2_4",
+                "gemv_qtip4g256_rows_v2_5",
+                "gemv_qtip4g256_rows_v2_6",
+                "gemv_qtip4g256_rows_v2_7",
+                "gemv_qtip4g256_rows_v2_8",
+            ];
+            let f = NAMES[nr - 2];
+            self.ensure_kernel("gemv_qtip4g256", kernels::GEMV_QTIP4G256_SRC, f)?;
+            return self.launch_kernargs(
+                f,
+                [m.div_ceil(128) as u32, 1, 1],
+                [256, 1, 1],
+                lds as u32,
+                &kernargs![ptr a_raw.buf.as_ptr(), ptr x.buf.as_ptr(), ptr y.buf.as_ptr(),
+                           i32 m as i32, i32 k as i32],
+            );
+        }
         let func = "gemv_qtip4g256_lut_rows";
         self.ensure_kernel("gemv_qtip4g256", kernels::GEMV_QTIP4G256_SRC, func)?;
         self.launch_kernargs(
