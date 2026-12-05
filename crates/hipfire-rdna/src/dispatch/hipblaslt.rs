@@ -117,6 +117,17 @@ impl Gpu {
             && self.hipblaslt_ready()
     }
 
+    /// The trellis (`Qtip4G256`) bf16 route: from 9 rows up. Its only other
+    /// batched form is the 8-row GEMV in chunks, which re-decodes the weight
+    /// per chunk, so one dequantize pays from the first chunk past a GEMV.
+    pub fn qtip_bf16_route(&mut self, n: usize, k: usize) -> bool {
+        n > Self::GEMV_ROWS_MAX
+            && k % 256 == 0
+            && self.arch_caps.has_wmma_w32()
+            && route_enabled()
+            && self.hipblaslt_ready()
+    }
+
     /// A loader put compact dense-FFN weights on this GPU: when the route runs
     /// here, widen qwen35's default prefill chunk to [`WIDE_PREFILL_CHUNK`].
     pub fn note_compact_dense_ffn(&mut self) {
@@ -281,6 +292,19 @@ impl Gpu {
 
     /// [`Self::gemm_oq8_bf16_hipblaslt`] for Oq4G256 (`w` = `[nibbles M*K/2 |
     /// f32 scales]`).
+    /// [`Self::gemm_oq4_bf16_hipblaslt`] for a `Qtip4G256` trellis weight.
+    pub fn gemm_qtip4_bf16_hipblaslt(
+        &mut self,
+        w: &GpuTensor,
+        x_rot: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> HipResult<()> {
+        self.gemm_opus_bf16_hipblaslt(w, OpusBf16::Qtip4, x_rot, y, m, k, n)
+    }
+
     pub fn gemm_oq4_bf16_hipblaslt(
         &mut self,
         w: &GpuTensor,
@@ -477,6 +501,19 @@ impl Gpu {
                 &kernargs![ptr w.buf.as_ptr(), ptr w16, u64 (m * k) as u64, i32 stride as i32,
                            i32 (stride == 258) as i32],
             )?;
+        } else if fmt == OpusBf16::Qtip4 {
+            self.ensure_kernel(
+                HBLT_MODULE,
+                kernels::OQ_COMPACT_DEQUANT_BF16_SRC,
+                "qtip4_dequant_bf16",
+            )?;
+            self.launch_kernargs(
+                "qtip4_dequant_bf16",
+                grid,
+                [256, 1, 1],
+                0,
+                &kernargs![ptr w.buf.as_ptr(), ptr w16, i32 m as i32, i32 k as i32],
+            )?;
         } else if fmt == OpusBf16::Oq4 {
             self.ensure_kernel(
                 HBLT_MODULE,
@@ -665,6 +702,8 @@ enum Bf16Act<'a> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OpusBf16 {
     Oq4,
+    /// `Qtip4G256` trellis (1MAD), 132 B per 256-group.
+    Qtip4,
     Oq8,
     /// DFlash drafter plain blocks with this byte stride (130 or 258).
     DflashPlain(usize),

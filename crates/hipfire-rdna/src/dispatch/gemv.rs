@@ -2286,24 +2286,7 @@ impl Gpu {
         m: usize,
         k: usize,
     ) -> HipResult<()> {
-        self.bind_thread()?;
-        self.ensure_kernel(
-            "gemv_qtip4g256",
-            kernels::GEMV_QTIP4G256_SRC,
-            "gemv_qtip4g256",
-        )?;
-        let a_ptr = a_raw.buf.as_ptr();
-        let x_ptr = x.buf.as_ptr();
-        let y_ptr = y.buf.as_ptr();
-        let m_val = m as i32;
-        let k_val = k as i32;
-        self.launch_kernargs(
-            "gemv_qtip4g256",
-            [m as u32, 1, 1],
-            [32, 1, 1],
-            0,
-            &kernargs![ptr a_ptr, ptr x_ptr, ptr y_ptr, i32 m_val, i32 k_val],
-        )
+        self.gemv_qtip4g256_launch(a_raw, x, y, m, k, false)
     }
     /// QTIP-4 GEMV with fused residual add (y += W·x). Same decode as
     /// `gemv_qtip4g256`; the kernel's final store accumulates.
@@ -2315,23 +2298,87 @@ impl Gpu {
         m: usize,
         k: usize,
     ) -> HipResult<()> {
+        self.gemv_qtip4g256_launch(a_raw, x, y, m, k, true)
+    }
+
+    /// `y[r] = W . x[r]` for `nr <= GEMV_ROWS_MAX` rows of FWHT-rotated `x`
+    /// (`[nr, k]`; y `[nr, m]`), decoding each trellis weight once for all rows.
+    pub fn gemv_qtip4g256_rows(
+        &mut self,
+        a_raw: &GpuTensor,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        nr: usize,
+    ) -> HipResult<()> {
         self.bind_thread()?;
-        self.ensure_kernel(
-            "gemv_qtip4g256",
-            kernels::GEMV_QTIP4G256_SRC,
-            "gemv_qtip4g256_residual",
-        )?;
-        let a_ptr = a_raw.buf.as_ptr();
-        let x_ptr = x.buf.as_ptr();
-        let y_ptr = y.buf.as_ptr();
-        let m_val = m as i32;
-        let k_val = k as i32;
+        assert!(
+            (1..=Self::GEMV_ROWS_MAX).contains(&nr),
+            "qtip4 rows: nr {nr}"
+        );
+        let func = "gemv_qtip4g256_lut_rows";
+        self.ensure_kernel("gemv_qtip4g256", kernels::GEMV_QTIP4G256_SRC, func)?;
         self.launch_kernargs(
-            "gemv_qtip4g256_residual",
-            [m as u32, 1, 1],
-            [32, 1, 1],
+            func,
+            [m.div_ceil(64) as u32, 1, 1],
+            [256, 1, 1],
             0,
-            &kernargs![ptr a_ptr, ptr x_ptr, ptr y_ptr, i32 m_val, i32 k_val],
+            &kernargs![ptr a_raw.buf.as_ptr(), ptr x.buf.as_ptr(), ptr y.buf.as_ptr(),
+                       i32 m as i32, i32 k as i32, i32 nr as i32],
+        )
+    }
+
+    /// The LDS-codebook kernels (`*_lut`, 64 rows per 256-thread block) by
+    /// default; `HIPFIRE_QTIP4_LUT=0` is the debug A/B back to the hash decode.
+    fn gemv_qtip4g256_launch(
+        &mut self,
+        a_raw: &GpuTensor,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        residual: bool,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        // v2: 128-bit loads + f16 LDS x/codebook; v3: v2 with 4 rows per wave;
+        // 1: the f32 LUT kernel; 0: the hash decode. The env is debug A/B only.
+        let ver = match std::env::var("HIPFIRE_QTIP4_LUT").as_deref() {
+            Ok("0") => 0,
+            Ok("1") => 1,
+            Ok("2") => 2,
+            Ok("3") => 3,
+            // v3 (4 rows per wave) wins from K=8192 (2560x8192: 62 vs 77 us)
+            // and loses at K=2560 (10240x2560: 83 vs 75 us), cache-cold gfx1151.
+            _ if k >= 8192 => 3,
+            _ => 2,
+        };
+        // v2/v3 stage x in LDS as f16 next to the 8 KB codebook; past 24K
+        // columns that no longer fits, so fall back to the f32-LUT kernel.
+        let ver = if ver >= 2 && k > 24576 { 1 } else { ver };
+        let func = match (ver, residual) {
+            (3, false) => "gemv_qtip4g256_v3",
+            (3, true) => "gemv_qtip4g256_v3_residual",
+            (2, false) => "gemv_qtip4g256_v2",
+            (2, true) => "gemv_qtip4g256_v2_residual",
+            (1, false) => "gemv_qtip4g256_lut",
+            (1, true) => "gemv_qtip4g256_lut_residual",
+            (_, false) => "gemv_qtip4g256",
+            (_, true) => "gemv_qtip4g256_residual",
+        };
+        self.ensure_kernel("gemv_qtip4g256", kernels::GEMV_QTIP4G256_SRC, func)?;
+        let (grid, block, lds) = match ver {
+            2 | 3 => (m.div_ceil(64) as u32, 256, ((4096 + k + k / 16) * 2) as u32),
+            1 => (m.div_ceil(64) as u32, 256, 0),
+            _ => (m as u32, 32, 0),
+        };
+        self.launch_kernargs(
+            func,
+            [grid, 1, 1],
+            [block, 1, 1],
+            lds,
+            &kernargs![ptr a_raw.buf.as_ptr(), ptr x.buf.as_ptr(), ptr y.buf.as_ptr(),
+                       i32 m as i32, i32 k as i32],
         )
     }
     /// QTIP trellis ENCODER (offline): full Viterbi over the 4096 states, one

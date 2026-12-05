@@ -184,6 +184,47 @@ extern "C" __global__ void oq4_dequant_bf16(
     *(uint4*)(out + i8) = make_uint4(o[0], o[1], o[2], o[3]);
 }
 
+// QTIP-4 trellis (Qtip4G256: per row, K/256 blocks of [f32 scale | 128 B
+// nibble symbols], 132 B) to dense bf16 [M][K] for the hipBLASLt route. One
+// thread per 8 weights. Decode is `gemv_qtip4g256`'s, verbatim: state_i = the
+// last 3 symbols ending at i (leading zeros per group), 1MAD hash, baked renorm.
+__device__ __forceinline__ float qtip4d_1mad(unsigned int state) {
+    unsigned int x = state * 34038481u + 76625530u;
+    unsigned int bs = (x & 0xFFu) + ((x >> 8) & 0xFFu)
+                    + ((x >> 16) & 0xFFu) + ((x >> 24) & 0xFFu);
+    float raw = ((float)bs - 510.0f) * (1.0f / 147.800537109375f);
+    return (raw - (-0.0071028476f)) * 0.9959345134f;
+}
+
+extern "C" __global__ void qtip4_dequant_bf16(
+    const uint8_t* __restrict__ W,
+    unsigned short* __restrict__ out,
+    int M, int K
+) {
+    const long long i8 = ((long long)blockIdx.x * 256 + threadIdx.x) * 8;
+    if (i8 >= (long long)M * K) return;
+    const long long row = i8 / K;
+    const int col = (int)(i8 - row * K);
+    const uint8_t* g = W + (row * (K / 256) + col / 256) * 132;
+    const float s = *(const float*)g;
+    const int t = (col & 255) >> 3;
+    const uint32_t pk = *(const uint32_t*)(g + 4 + t * 4);
+    const uint32_t prev = t > 0 ? *(const uint32_t*)(g + 4 + (t - 1) * 4) : 0u;
+    // Symbol window: [pos-2, pos-1, q0..q7] as a 40-bit run, newest in the low end.
+    unsigned int a = (prev >> 24) & 0xFu, b = (prev >> 28) & 0xFu;
+    uint32_t o[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const unsigned int q0 = (pk >> (8 * i)) & 0xFu, q1 = (pk >> (8 * i + 4)) & 0xFu;
+        const float lo = s * qtip4d_1mad(((a << 8) | (b << 4) | q0) & 0xFFFu);
+        const float hi = s * qtip4d_1mad(((b << 8) | (q0 << 4) | q1) & 0xFFFu);
+        o[i] = oqd_bf16(lo) | (oqd_bf16(hi) << 16);
+        a = q0;
+        b = q1;
+    }
+    *(uint4*)(out + i8) = make_uint4(o[0], o[1], o[2], o[3]);
+}
+
 // DFlash drafter "plain" Opus blocks (arch-20: 256 consecutive weights per
 // block, [f16 scale | 128 B signed int4] = 130 B, or [f16 scale | 256 int8]
 // = 258 B) to dense bf16 [M][K] for the hipBLASLt route. One thread per 8

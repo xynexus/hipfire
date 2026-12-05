@@ -468,8 +468,10 @@ pub fn weight_gemv_shared_x(
     let k = outs.first().map_or(0, |(w, _)| w.k);
     let shared = gpu.active_capture.is_none()
         && outs.iter().all(|(w, _)| {
-            matches!(w.gpu_dtype, DType::Oq4G256 | DType::Oq8G256)
-                && w.awq_scale.is_none()
+            matches!(
+                w.gpu_dtype,
+                DType::Oq4G256 | DType::Oq8G256 | DType::Qtip4G256
+            ) && w.awq_scale.is_none()
                 && w.k == k
                 && k % GROUP == 0
         });
@@ -485,7 +487,9 @@ pub fn weight_gemv_shared_x(
     gpu.rotate_x_mq(x, &xr, k)?;
     let ng = k / GROUP;
     for (w, y) in outs {
-        if w.gpu_dtype == DType::Oq4G256 {
+        if w.gpu_dtype == DType::Qtip4G256 {
+            gpu.gemv_qtip4g256(&w.buf, &xr, y, w.m, k)?;
+        } else if w.gpu_dtype == DType::Oq4G256 {
             let ws = w.buf.sub_offset(w.m * (k / 2), w.m * ng * 4);
             gpu.gemv_oq4_grouped(&w.buf, &ws, &xr, y, w.m, k, GROUP)?;
         } else {
@@ -1675,6 +1679,16 @@ fn weight_gemm_small(
     Some(match w.gpu_dtype {
         DType::Oq8G256 if w.k % GROUP == 0 => rotated(gpu, "gemv_oq8_rows", w.m * w.k),
         DType::Oq4G256 if w.k % GROUP == 0 => rotated(gpu, "gemv_oq4_rows", w.m * (w.k / 2)),
+        DType::Qtip4G256 if w.k % GROUP == 0 => (|| {
+            gpu.ensure_mq_signs()?;
+            let x_rot = gpu.alloc_tensor(&[n * w.k], DType::F32)?;
+            let r = (|| {
+                rotate_x_mq_batched_for(gpu, w, x, &x_rot, w.k, n)?;
+                gpu.gemv_qtip4g256_rows(&w.buf, &x_rot, y, w.m, w.k, n)
+            })();
+            gpu.free_tensor(x_rot)?;
+            r
+        })(),
         DType::Q8_0 if w.k % 32 == 0 => {
             gpu.gemv_rows("gemv_q8_0_rows", &w.buf, None, x, y, w.m, w.k, n)
         }
@@ -1761,6 +1775,34 @@ pub fn weight_gemm_oq4_act(
             let result = (|| {
                 rotate_x_mq_batched_for(gpu, w, x, &x_rot, w.k, batch_size)?;
                 gpu.gemm_qtip3g256(&w.buf, &x_rot, y, w.m, w.k, batch_size)
+            })();
+            gpu.free_tensor(x_rot)?;
+            result
+        }
+        // Trellis 4-bit: dequantize once to bf16 and run hipBLASLt at prefill
+        // widths; anything narrower falls through to the per-column GEMV below.
+        DType::Qtip4G256 if w.k % 256 == 0 => {
+            gpu.ensure_mq_signs()?;
+            let x_rot = gpu.alloc_tensor(&[batch_size * w.k], DType::F32)?;
+            let result = (|| {
+                rotate_x_mq_batched_for(gpu, w, x, &x_rot, w.k, batch_size)?;
+                if gpu.qtip_bf16_route(batch_size, w.k) {
+                    return gpu.gemm_qtip4_bf16_hipblaslt(&w.buf, &x_rot, y, w.m, w.k, batch_size);
+                }
+                // No hipBLASLt: the multi-row GEMV, 8 rows per weight pass.
+                let r = Gpu::GEMV_ROWS_MAX;
+                for c in (0..batch_size).step_by(r) {
+                    let nr = r.min(batch_size - c);
+                    gpu.gemv_qtip4g256_rows(
+                        &w.buf,
+                        &x_rot.sub_offset(c * w.k, nr * w.k),
+                        &y.sub_offset(c * w.m, nr * w.m),
+                        w.m,
+                        w.k,
+                        nr,
+                    )?;
+                }
+                Ok(())
             })();
             gpu.free_tensor(x_rot)?;
             result

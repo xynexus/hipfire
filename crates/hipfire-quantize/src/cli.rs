@@ -1790,6 +1790,9 @@ fn qtip_simquant_gpu(
     signs2: &[f32],
     bits: u32,
     hessian: Option<&[f32]>,
+    // Some: emit real `Qtip4G256` blocks (1MAD codebook, the one the decode
+    // kernel computes) here instead of writing the dequantized weights back.
+    pack_out: Option<&mut Vec<u8>>,
 ) -> Result<bool, String> {
     use rayon::prelude::*;
     thread_local! {
@@ -1810,6 +1813,14 @@ fn qtip_simquant_gpu(
             *cell = Some((g, qtip_sim_codebook(), None));
         }
         let (gpu, cb, scratch) = cell.as_mut().unwrap();
+        // Real blocks must carry the codebook the decode kernel computes (1MAD),
+        // whatever `HIPFIRE_QTIP_CODEBOOK` says for the sim arms.
+        assert!(
+            pack_out.is_none() || bits == 4,
+            "real qtip pack here is 4-bit only"
+        );
+        let real_cb = pack_out.is_some().then(qtip::build_codebook);
+        let cb: &[f32] = real_cb.as_deref().unwrap_or(cb);
         // With a Hessian: greedy OBS (exact Viterbi per block, error fed forward
         // on-device). The scale is refit against the residual-adjusted targets.
         let conditioned = hessian.and_then(|h| {
@@ -1825,7 +1836,18 @@ fn qtip_simquant_gpu(
             }
             None => gpu_encode_symbols(gpu, &rot, ng, bits)?,
         };
-        let cb = &*cb;
+        if let Some(out) = pack_out {
+            let blocks: Vec<Vec<u8>> = rot
+                .par_chunks(256)
+                .zip(sym.par_chunks(256))
+                .map(|(grp, s)| {
+                    let scale = qtip::optimal_scale_bits(grp, s, cb, bits);
+                    qtip::pack_qtip4_group(s, scale)
+                })
+                .collect();
+            *out = blocks.concat();
+            return Ok(did);
+        }
         f32_data
             .par_chunks_mut(256)
             .zip(rot.par_chunks(256))
@@ -4499,6 +4521,10 @@ enum HfqInputFormat {
     Qtip4Sim8,
     /// `Qtip4Sim8` stored at BF16 (tensors whose runtime has no OQ8 route).
     Qtip4SimG,
+    /// Per-tensor REAL `Qtip4G256` (1MAD) with the GPU greedy-OBS encode, for
+    /// surgical `--tensor-format` requants (the whole-model `qtip4` post-pass
+    /// cannot target single tensors).
+    Qtip4Real,
     Oq3,
     Oq2,
     Oq6,
@@ -4596,6 +4622,7 @@ impl HfqInputFormat {
             "qtip4-sim" => Some(Self::Qtip4Sim),
             "qtip4-sim8" => Some(Self::Qtip4Sim8),
             "qtip4-simg" => Some(Self::Qtip4SimG),
+            "qtip4-real" => Some(Self::Qtip4Real),
             "qtip4" => Some(Self::Qtip4),
             // oq3+/oq3++ resolve here like oq2 and oq4 do: the Oq3 arm already
             // implements the full recipe (AWQ pre-scale, H' = diag(1/s) H diag(1/s),
@@ -4910,7 +4937,7 @@ fn quantize_hfq_source_tensor(
         // Simulated QTIP-3: dequantized weights straight back out as BF16. Ragged
         // K (not a multiple of 256) has no trellis group, so it stays at source
         // precision rather than being zero-padded into a fake group.
-        HfqInputFormat::Qtip4Sim8 | HfqInputFormat::Qtip4SimG => {
+        HfqInputFormat::Qtip4Sim8 | HfqInputFormat::Qtip4SimG | HfqInputFormat::Qtip4Real => {
             if !should_quantize(name) || k % 256 != 0 {
                 let (data, qt, label) = source_precision_tensor_bytes(raw, src_dtype, &f32_data);
                 return Ok((data, qt, 0, label));
@@ -4919,8 +4946,61 @@ fn quantize_hfq_source_tensor(
             let h = OQ4_LDLQ_HESSIAN
                 .get()
                 .and_then(|idx| ldlq_hessian_for_tensor(idx, name, k));
-            if qtip_simquant_gpu(&mut wf, k, &signs1, &signs2, 4, h.as_deref())? {
-                eprintln!("  ldlq: {name} greedy OBS qtip4-sim8 (GPU)");
+            let real = format == HfqInputFormat::Qtip4Real;
+            // Experiment (sim only): also rotate the OUTPUT side -- FWHT-256 over
+            // each column's rows -- so row outliers spread like column ones do.
+            // The Hessian is per input column, so it applies unchanged.
+            let m_rows = f32_data.len() / k;
+            let rowrot = !real
+                && std::env::var("HIPFIRE_QTIP_ROWROT").as_deref() == Ok("1")
+                && m_rows % 256 == 0;
+            let (rs1, rs2) = (gen_fwht_signs(7, 256), gen_fwht_signs(1007, 256));
+            let rows_fwht = |w: &mut [f32], a: &[f32], b: &[f32]| {
+                use rayon::prelude::*;
+                let cols: Vec<Vec<f32>> = (0..k)
+                    .into_par_iter()
+                    .map(|j| {
+                        let mut col: Vec<f32> = (0..m_rows).map(|i| w[i * k + j]).collect();
+                        for blk in col.chunks_mut(256) {
+                            cpu_fwht_256(blk, a, b);
+                        }
+                        col
+                    })
+                    .collect();
+                for (j, col) in cols.iter().enumerate() {
+                    for (i, v) in col.iter().enumerate() {
+                        w[i * k + j] = *v;
+                    }
+                }
+            };
+            if rowrot {
+                rows_fwht(&mut wf, &rs1, &rs2);
+            }
+            if real && qtip_use_3inst() {
+                // The GPU encoder reads the codebook from the env; Qtip4G256 decodes 1MAD.
+                return Err("qtip4-real: Qtip4G256 is 1MAD; unset HIPFIRE_QTIP_CODEBOOK".into());
+            }
+            let mut packed = real.then(Vec::new);
+            if qtip_simquant_gpu(
+                &mut wf,
+                k,
+                &signs1,
+                &signs2,
+                4,
+                h.as_deref(),
+                packed.as_mut(),
+            )? {
+                eprintln!(
+                    "  ldlq: {name} greedy OBS qtip4 (GPU{})",
+                    if real { ", real" } else { "" }
+                );
+            }
+            if let Some(data) = packed {
+                return Ok((data, QuantType::Qtip4G256, 256, "QTIP4"));
+            }
+            if rowrot {
+                rows_fwht(&mut wf, &rs2, &rs1);
+                eprintln!("  rowrot: {name} output-side FWHT-256");
             }
             if format == HfqInputFormat::Qtip4SimG {
                 return Ok((f32_slice_to_bf16_bytes(&wf), QuantType::BF16, 0, "BF16"));

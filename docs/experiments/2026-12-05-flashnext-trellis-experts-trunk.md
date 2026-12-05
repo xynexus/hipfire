@@ -73,6 +73,113 @@ Costs add (156-tensor plain run: 0.14805 = sum of the classes). Control:
 re-reading attention + out_proj from source at plain OQ8 reproduces 0.07647
 exactly, so the re-read is sound and the attention cost is real.
 
+Finer trunk splits, OBS trellis each, on trellis gate_up (0.07647):
+
+| tensors | KLD | delta | 8-bit GB/token saved |
+|---|---|---|---|
+| attn q_proj | 0.07688 | +0.0004 | 0.186 |
+| attn k+v | 0.07767 | +0.0012 | 0.016 |
+| attn o_proj | 0.09026 | +0.0138 | 0.093 |
+| GDN out_proj L0-23 | 0.0796 | +0.0031 | 0.14 |
+
+The output projections (o_proj, late out_proj) carry the cost; q_proj is free.
+
+Scalar alternative for gate_up, the EXISTING compact G128 format (qt 52, the
+format `down_proj` already serves; scored through the slot/tile kernels):
+
+| gate_up | KLD | top-1 | gate_up bytes |
+|---|---|---|---|
+| deployed oq4 G256 | 0.08707 | 0.8973 | 1650 KB/expert |
+| compact G128, 1 outlier/128 | 0.08007 | 0.9029 | 1700 |
+| compact G128, 3 outliers/128 | 0.07729 | 0.9017 | 1800 |
+| trellis (sim) | 0.07647 | 0.9033 | 1650 |
+
+Three outliers get within 0.0008 of the trellis with no new expert kernels.
+Trap: `--tensor-format X=oq4.5g128` ignores the outlier count (it is a
+run-wide setting taken from `--format`); pass `--format oq4.5g128` too.
+
+Real (served) trellis trunk: `--tensor-format X=qtip4-real` packs the GPU
+greedy-OBS encode as `Qtip4G256` (1MAD; the sim runs above used 3INST). On
+compact-G128 gate_up (0.08007), qkv+z + q_proj real: **0.08922** (+0.0092; the
+3INST sims predicted +0.0077, so 1MAD costs ~0.0015 here).
+
+Output-side rotation (sim only, `HIPFIRE_QTIP_ROWROT=1`: FWHT-256 over each
+column's rows before the encode, inverse after; the input Hessian applies
+unchanged). On compact o3 gate_up (0.07729), 3INST OBS trellis:
+
+| tensor | plain | + row rotation |
+|---|---|---|
+| o_proj | 0.0922 (+0.0149) | 0.0898 (+0.0125) |
+| GDN out_proj | 0.0845 (+0.0072) | 0.0845 (+0.0072) |
+
+A small win on o_proj only. The output projections' cost is not row outliers.
+
+Compact o3 down_proj experts too (1 -> 3 outliers): 0.07766 vs 0.07729, no gain.
+
+Candidate B, everything served for real: compact G128 gate_up with 3
+outliers per 128 (`--format oq4.5g128`), real 1MAD OBS trellis on GDN qkv+z and
+attention q_proj (`qtip4-real`), the rest as deployed:
+
+| | KLD | p99 | top-1 | warm decode tok/s (3 rounds x 2) |
+|---|---|---|---|---|
+| deployed oq4 | 0.08707 | 0.2059 | 0.8973 | 27.22 / 27.24 |
+| candidate B | 0.0868 | 0.217 | 0.8964 | 28.29 / 28.69 |
+
+Same quality, +5% decode. The 3-outlier gate_up needs the v2 slot kernel
+below: through the generic compact body it decoded at ~37 GB/s.
+
+## Expert slot kernels
+
+Routed-expert decode GEMVs, 8 random experts per call from a pool larger than
+the last-level cache (`examples/bench_moe_slots_bw.rs`), gfx1151:
+
+| shape, overlay entries | previous kernel | v2 (16-B loads, x in LDS, 4 rows/wave) |
+|---|---|---|
+| gate_up 1280x2560, 1 | 71 us (s4) | 66 us |
+| gate_up 1280x2560, 3 | 400 us (generic) | 70 us |
+| down 2560x640, 1 | 41 us (s4) | 37 us |
+| down 2560x640, 3 | 182 us (generic) | 40 us |
+
+Outputs match the old kernels to 1e-6 (f32 reassociation). 2 rows/wave was
+slower on gate_up (77 us).
+
+## Int8 codebook, variable bit width
+
+One 4096-entry table can decode a 12-bit-state trellis at any k. Gaussian
+groups, beam 64 (`examples/trellis_int8_lut_study.rs`), MSE / sigma^2:
+
+| k | f32 table | int8 table | scalar Lloyd-Max (reference) |
+|---|---|---|---|
+| 3 | 0.0239 | 0.0238 | ~0.0345 |
+| 4 | 0.0065 | 0.0066 | ~0.0095 |
+| 5 | 0.0023 | 0.0023 | ~0.0025 |
+| 6 | 0.0010 | 0.0010 | ~0.00066 |
+
+Int8 entries cost nothing measurable. The 12-bit state pays at <= 4 bits,
+ties at 5 and loses at 6, so a mixed-width design is trellis groups at <= 4
+bits plus scalar groups above.
+
+## Trellis decode kernels
+
+Cache-cold (weights cycled over > 256 MB; trunk shapes fit the 32 MB MALL, so
+warm loops overstate), gfx1151, 10240 x 2560:
+
+| kernel | us | GB/s |
+|---|---|---|
+| `gemv_oq8_grouped` (8-bit trunk today) | ~114 | ~234 |
+| `gemv_qtip4g256` (hash decode) | ~95-110 | ~125-140 |
+| `_lut` (f32 LDS codebook, 4-B loads) | ~75 | ~180 |
+| `_v2` (128-bit loads, f16 x + codebook in padded LDS, dot2) | ~75 | ~180 |
+
+v3 (v2 with 4 rows per wave, loads issued before the math) wins only from
+K=8192: 2560x8192 62-64 vs 77-80 us; at K=2560 it loses (10240x2560 83 vs
+75 us), so dispatch takes v3 from K=8192. Both run 12288x2560 (q_proj) at only
+~125 GB/s, an open anomaly.
+
+v2 leads at large K (16384 x 8192: ~460-500 vs ~600 us). Unpadded LDS x
+had 16-way bank conflicts (70 GB/s). Bench noise on this box is +-30% while
+the page cache is full; compare within one run.
+
 ## Reading
 
 - Best candidate: trellis gate_up + trellis/OBS qkv+z ~= 0.084 KLD (below

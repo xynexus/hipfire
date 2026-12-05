@@ -200,3 +200,302 @@ extern "C" __global__ void gemv_qtip4g256_residual(
 
     if (tid == 0) y[row] += acc;
 }
+
+// LUT variant. The hash decode above is ALU-bound (a quarter-rate 32-bit
+// multiply per weight): 120 GB/s on gfx1151 at trunk shapes, half the
+// bandwidth. Here a 256-thread block computes the 4096-entry codebook into LDS
+// ONCE (16 per thread) and its 8 waves then stream QTIP4_LUT_ROWS rows, one
+// LDS read per weight. The per-group scale multiplies the group's partial sum
+// instead of every weight. Same decode, same results up to f32 reassociation.
+#define QTIP4_LUT_ROWS 64
+#ifndef QTIP4_V3_R
+#define QTIP4_V3_R 4
+#endif
+#ifndef QTIP4_LUT_U
+#define QTIP4_LUT_U 2
+#endif
+
+// MAXR > 1: up to MAXR activation rows (`nr`, x [nr][K], y [nr][M]) share
+// each decoded weight -- a speculative verify reads the weight once, not per row.
+template <bool RESIDUAL, int MAXR>
+__device__ __forceinline__ void qtip4_gemv_lut_body(
+    const char* __restrict__ A, const float* __restrict__ x,
+    float* __restrict__ y, int M, int K, int nr
+) {
+    // Indexed by the window bits as they lie in memory (oldest symbol in the
+    // LOW nibble), so the lookup is one shift + mask. The trellis state puts the
+    // oldest symbol HIGH: entry r holds decode(nibble-reversed r).
+    __shared__ float lut[4096];
+    for (int r = threadIdx.x; r < 4096; r += 256)
+        lut[r] = qtip_decode(((r & 0xFu) << 8) | (r & 0xF0u) | ((unsigned int)r >> 8));
+    __syncthreads();
+    const int lane = threadIdx.x & 31;
+    const int wave = threadIdx.x >> 5;
+    const int groups_per_row = K / 256;
+    const int r0 = blockIdx.x * QTIP4_LUT_ROWS;
+    const int r1 = min(M, r0 + QTIP4_LUT_ROWS);
+    for (int row = r0 + wave; row < r1; row += 8) {
+        const char* row_ptr = A + (long long)row * groups_per_row * 132;
+        float acc[MAXR];
+        #pragma unroll
+        for (int c = 0; c < MAXR; ++c) acc[c] = 0.0f;
+        // QTIP4_LUT_U groups per step with every load issued before any
+        // lookup: one 132-B group per wave in flight left the stream
+        // latency-bound (~120 GB/s cache-cold, both decodes alike).
+        for (int g0 = 0; g0 < groups_per_row; g0 += QTIP4_LUT_U) {
+            unsigned int pk[QTIP4_LUT_U], pv[QTIP4_LUT_U];
+            float sc[QTIP4_LUT_U];
+            #pragma unroll
+            for (int u = 0; u < QTIP4_LUT_U; ++u) {
+                const int g = min(g0 + u, groups_per_row - 1);
+                const char* gptr = row_ptr + g * 132;
+                const unsigned int* data = (const unsigned int*)(gptr + 4);
+                sc[u] = g0 + u < groups_per_row ? *reinterpret_cast<const float*>(gptr) : 0.0f;
+                pk[u] = data[lane];
+                pv[u] = lane > 0 ? data[lane - 1] : 0u;
+            }
+            #pragma unroll
+            for (int u = 0; u < QTIP4_LUT_U; ++u) {
+                const int g = min(g0 + u, groups_per_row - 1);
+                // Symbols -2, -1 (prev nibbles 6, 7) then 0..7, 4 bits each, oldest low.
+                const unsigned long long win =
+                    ((unsigned long long)pk[u] << 8) | (unsigned long long)(pv[u] >> 24);
+                float wv[8];
+                #pragma unroll
+                for (int j = 0; j < 8; ++j)
+                    wv[j] = sc[u] * lut[(unsigned int)(win >> (4 * j)) & 0xFFFu];
+                #pragma unroll
+                for (int c = 0; c < MAXR; ++c) {
+                    if (c < nr) {
+                        const float* xr = x + (long long)c * K + g * 256 + lane * 8;
+                        const float4 xa = *(const float4*)xr;
+                        const float4 xb = *(const float4*)(xr + 4);
+                        acc[c] += wv[0] * xa.x + wv[1] * xa.y + wv[2] * xa.z + wv[3] * xa.w
+                                + wv[4] * xb.x + wv[5] * xb.y + wv[6] * xb.z + wv[7] * xb.w;
+                    }
+                }
+            }
+        }
+        #pragma unroll
+        for (int c = 0; c < MAXR; ++c) {
+            if (c < nr) {
+                float v = acc[c];
+                for (int offset = 16; offset > 0; offset >>= 1) v += __shfl_down(v, offset);
+                if (lane == 0) {
+                    float* yo = y + (long long)c * M + row;
+                    if (RESIDUAL) *yo += v; else *yo = v;
+                }
+            }
+        }
+    }
+}
+
+__launch_bounds__(256)
+extern "C" __global__ void gemv_qtip4g256_lut(
+    const char* __restrict__ A, const float* __restrict__ x,
+    float* __restrict__ y, int M, int K
+) {
+    qtip4_gemv_lut_body<false, 1>(A, x, y, M, K, 1);
+}
+
+__launch_bounds__(256)
+extern "C" __global__ void gemv_qtip4g256_lut_residual(
+    const char* __restrict__ A, const float* __restrict__ x,
+    float* __restrict__ y, int M, int K
+) {
+    qtip4_gemv_lut_body<true, 1>(A, x, y, M, K, 1);
+}
+
+__launch_bounds__(256)
+extern "C" __global__ void gemv_qtip4g256_lut_rows(
+    const char* __restrict__ A, const float* __restrict__ x,
+    float* __restrict__ y, int M, int K, int nr
+) {
+    qtip4_gemv_lut_body<false, 8>(A, x, y, M, K, nr);
+}
+
+// v2: the LUT kernel was still latency/traffic-bound (~180 GB/s cache-cold vs
+// 234 for gemv_oq8_grouped_v2) -- 4-B weight loads plus a second load for the
+// previous lane's symbols, and 8 B of f32 activation per weight byte (twice
+// Oq8's ratio). Here each lane takes 16 B = 32 symbols (8 lanes per 256-group,
+// 4 groups per wave step) with ONE 128-bit load; the 2 preceding symbols come
+// from lane-1 by shuffle; the block stages x ONCE as f16 in LDS next to an f16
+// codebook, and pairs of weights go through v_dot2_f32_f16.
+typedef _Float16 qh2 __attribute__((ext_vector_type(2)));
+
+template <bool RESIDUAL>
+__device__ __forceinline__ void qtip4_gemv_v2_body(
+    const char* __restrict__ A, const float* __restrict__ x,
+    float* __restrict__ y, int M, int K
+) {
+    extern __shared__ _Float16 smem[];
+    _Float16* lut = smem;          // 4096
+    _Float16* xs = smem + 4096;    // K
+    for (int r = threadIdx.x; r < 4096; r += 256)
+        lut[r] = (_Float16)qtip_decode(((r & 0xFu) << 8) | (r & 0xF0u) | ((unsigned int)r >> 8));
+    // Padded: 2 halves after every 32, so the 8 lanes of a group (64 B apart)
+    // and the 4 groups of a step land on 32 distinct banks.
+    #define XP(i) ((i) + (((i) >> 5) << 1))
+    for (int i = threadIdx.x * 4; i < K; i += 1024) {
+        const float4 v = *(const float4*)(x + i);
+        xs[XP(i)] = (_Float16)v.x; xs[XP(i + 1)] = (_Float16)v.y;
+        xs[XP(i + 2)] = (_Float16)v.z; xs[XP(i + 3)] = (_Float16)v.w;
+    }
+    __syncthreads();
+    const int lane = threadIdx.x & 31;
+    const int wave = threadIdx.x >> 5;
+    const int c = lane & 7;          // 16-B chunk within the group
+    const int gl = lane >> 3;        // group slot within the step
+    const int ng = K / 256;
+    const int r0 = blockIdx.x * QTIP4_LUT_ROWS;
+    const int r1 = min(M, r0 + QTIP4_LUT_ROWS);
+    for (int row = r0 + wave; row < r1; row += 8) {
+        const char* row_ptr = A + (long long)row * ng * 132;
+        float acc = 0.0f;
+        for (int g0 = 0; g0 < ng; g0 += 4) {
+            const int g = g0 + gl;
+            const bool live = g < ng;
+            const char* gptr = row_ptr + (live ? g : 0) * 132;
+            const uint4 w = *(const uint4*)(gptr + 4 + c * 16);
+            const float sc = live ? *(const float*)gptr : 0.0f;
+            // Top byte (symbols 30, 31) of lane-1's chunk = this chunk's two predecessors.
+            unsigned int pb = __shfl_up(w.w, 1) >> 24;
+            if (c == 0) pb = 0u;
+            const unsigned int words[4] = {w.x, w.y, w.z, w.w};
+            const _Float16* xg = xs + XP((live ? g : 0) * 256 + c * 32);
+            float p = 0.0f;
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                const unsigned long long win =
+                    ((unsigned long long)words[t] << 8) | (unsigned long long)(t == 0 ? pb : words[t - 1] >> 24);
+                const qh2* xp = (const qh2*)(xg + t * 8);
+                #pragma unroll
+                for (int j = 0; j < 8; j += 2) {
+                    qh2 wv;
+                    wv.x = lut[(unsigned int)(win >> (4 * j)) & 0xFFFu];
+                    wv.y = lut[(unsigned int)(win >> (4 * (j + 1))) & 0xFFFu];
+                    p = __builtin_amdgcn_fdot2(wv, xp[j >> 1], p, false);
+                }
+            }
+            acc += sc * p;
+        }
+        for (int offset = 16; offset > 0; offset >>= 1) acc += __shfl_down(acc, offset);
+        if (lane == 0) {
+            if (RESIDUAL) y[row] += acc; else y[row] = acc;
+        }
+    }
+}
+
+// v3: v2 with R rows per wave whose loads issue before any math. v2 kept one
+// 16-B load per lane in flight (512 B per wave) and ran ~165 GB/s in decode.
+template <bool RESIDUAL, int R>
+__device__ __forceinline__ void qtip4_gemv_v3_body(
+    const char* __restrict__ A, const float* __restrict__ x,
+    float* __restrict__ y, int M, int K
+) {
+    extern __shared__ _Float16 smem[];
+    _Float16* lut = smem;
+    _Float16* xs = smem + 4096;
+    for (int r = threadIdx.x; r < 4096; r += 256)
+        lut[r] = (_Float16)qtip_decode(((r & 0xFu) << 8) | (r & 0xF0u) | ((unsigned int)r >> 8));
+    for (int i = threadIdx.x * 4; i < K; i += 1024) {
+        const float4 v = *(const float4*)(x + i);
+        xs[XP(i)] = (_Float16)v.x; xs[XP(i + 1)] = (_Float16)v.y;
+        xs[XP(i + 2)] = (_Float16)v.z; xs[XP(i + 3)] = (_Float16)v.w;
+    }
+    __syncthreads();
+    const int lane = threadIdx.x & 31;
+    const int wave = threadIdx.x >> 5;
+    const int c = lane & 7;
+    const int gl = lane >> 3;
+    const int ng = K / 256;
+    typedef const __attribute__((address_space(1))) uint4 g_u4;
+    typedef const __attribute__((address_space(1))) float g_f32;
+    const int r0 = blockIdx.x * QTIP4_LUT_ROWS;
+    const int r1 = min(M, r0 + QTIP4_LUT_ROWS);
+    for (int rb = r0 + wave * R; rb < r1; rb += 8 * R) {
+        float acc[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+        for (int g0 = 0; g0 < ng; g0 += 4) {
+            const int g = g0 + gl;
+            const bool live = g < ng;
+            const int gg = live ? g : 0;
+            uint4 w[R];
+            float sc[R];
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const long long row = min(rb + r, r1 - 1);
+                const char* gptr = A + (row * ng + gg) * 132;
+                w[r] = *(g_u4*)(gptr + 4 + c * 16);
+                sc[r] = *(g_f32*)gptr;
+            }
+            const _Float16* xg = xs + XP(gg * 256 + c * 32);
+            qh2 xv[16];
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) xv[j] = ((const qh2*)(xg + (j >> 2) * 8))[j & 3];
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+                unsigned int pb = __shfl_up(w[r].w, 1) >> 24;
+                if (c == 0) pb = 0u;
+                const unsigned int words[4] = {w[r].x, w[r].y, w[r].z, w[r].w};
+                float p = 0.0f;
+                #pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    const unsigned long long win =
+                        ((unsigned long long)words[t] << 8) | (unsigned long long)(t == 0 ? pb : words[t - 1] >> 24);
+                    #pragma unroll
+                    for (int j = 0; j < 8; j += 2) {
+                        qh2 wv;
+                        wv.x = lut[(unsigned int)(win >> (4 * j)) & 0xFFFu];
+                        wv.y = lut[(unsigned int)(win >> (4 * (j + 1))) & 0xFFFu];
+                        p = __builtin_amdgcn_fdot2(wv, xv[t * 4 + (j >> 1)], p, false);
+                    }
+                }
+                acc[r] += live ? sc[r] * p : 0.0f;
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            float v = acc[r];
+            for (int offset = 16; offset > 0; offset >>= 1) v += __shfl_down(v, offset);
+            if (lane == 0 && rb + r < r1) {
+                if (RESIDUAL) y[rb + r] += v; else y[rb + r] = v;
+            }
+        }
+    }
+}
+
+#undef XP
+
+__launch_bounds__(256)
+extern "C" __global__ void gemv_qtip4g256_v2(
+    const char* __restrict__ A, const float* __restrict__ x,
+    float* __restrict__ y, int M, int K
+) {
+    qtip4_gemv_v2_body<false>(A, x, y, M, K);
+}
+
+__launch_bounds__(256)
+extern "C" __global__ void gemv_qtip4g256_v2_residual(
+    const char* __restrict__ A, const float* __restrict__ x,
+    float* __restrict__ y, int M, int K
+) {
+    qtip4_gemv_v2_body<true>(A, x, y, M, K);
+}
+
+__launch_bounds__(256)
+extern "C" __global__ void gemv_qtip4g256_v3(
+    const char* __restrict__ A, const float* __restrict__ x,
+    float* __restrict__ y, int M, int K
+) {
+    qtip4_gemv_v3_body<false, QTIP4_V3_R>(A, x, y, M, K);
+}
+
+__launch_bounds__(256)
+extern "C" __global__ void gemv_qtip4g256_v3_residual(
+    const char* __restrict__ A, const float* __restrict__ x,
+    float* __restrict__ y, int M, int K
+) {
+    qtip4_gemv_v3_body<true, QTIP4_V3_R>(A, x, y, M, K);
+}
