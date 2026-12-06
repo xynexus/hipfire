@@ -552,8 +552,10 @@ impl TrunkWeights {
                             d.z_dim(),
                         )?,
                         in_proj_ab: None,
+                        in_proj_qkvz: None,
                     }
-                    .fuse_ab(gpu)?,
+                    .fuse_ab(gpu)?
+                    .fuse_qkvz(gpu)?,
                 )
             } else {
                 let sa = format!("{lp}.self_attn");

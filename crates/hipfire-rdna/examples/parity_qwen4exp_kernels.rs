@@ -932,6 +932,7 @@ fn main() {
             norm_weight: vec1(&mut gpu, d.value_head_dim, 115),
             out_proj: mat(&mut gpu, cfg.hidden, d.z_dim(), 117),
             in_proj_ab: None,
+            in_proj_qkvz: None,
         };
         let mut st = GdnState::zeros(&mut gpu, &cfg).unwrap();
         let mut sc = GdnScratch::new(&mut gpu, &cfg).unwrap();
