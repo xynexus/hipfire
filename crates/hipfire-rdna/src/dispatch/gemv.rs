@@ -7018,7 +7018,9 @@ impl Gpu {
     #[allow(clippy::too_many_arguments)]
     /// Short-K Q8_0 GEMV over a block-major repack (`q` = [k/32][m][32] int8,
     /// `s` = [k/32][m] f32) for `nr <= GEMV_ROWS_MAX` rows: x `[nr, k]`, y
-    /// `[nr, m]`. Built for K <= ~1K (the activations sit in LDS).
+    /// `[nr, m]`. Built for K <= ~1K (the activations sit in LDS). `interleave`
+    /// > 0: the repack's rows are interleaved by that many streams (y stays in
+    /// natural order).
     #[allow(clippy::too_many_arguments)]
     pub fn gemv_q8_0_bm_rows(
         &mut self,
@@ -7031,9 +7033,11 @@ impl Gpu {
         nr: usize,
         in_silu_scale: Option<f32>,
         sigmoid_out: bool,
+        interleave: usize,
     ) -> HipResult<()> {
         self.bind_thread()?;
         assert!((1..=Self::GEMV_ROWS_MAX).contains(&nr) && k % 32 == 0);
+        assert!(interleave == 0 || m % interleave == 0);
         self.ensure_kernel(
             "gemv_q8_0_bm_rows",
             kernels::GEMV_ROWS_SRC,
@@ -7046,7 +7050,48 @@ impl Gpu {
             (nr * k * 4) as u32,
             &kernargs![ptr q.buf.as_ptr(), ptr s.buf.as_ptr(), ptr x.buf.as_ptr(),
                        ptr y.buf.as_ptr(), i32 m as i32, i32 k as i32, i32 nr as i32,
-                       f32 in_silu_scale.unwrap_or(0.0), i32 sigmoid_out as i32],
+                       f32 in_silu_scale.unwrap_or(0.0), i32 sigmoid_out as i32,
+                       i32 interleave as i32],
+        )
+    }
+
+    /// The hyper-connection read's tail for `nr` rows in one launch
+    /// (`hc_mixup_inj_bm`): `mix = sigmoid(mix_up . silu(lowrank * inv))` over
+    /// the block-major `mix_up` (`q`, `s`), then [`Self::hc_input_map_inj_g`]
+    /// on it. hc 4, `hidden % 256 == 0`; `k` the low rank.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_mixup_inj_bm(
+        &mut self,
+        q: &GpuTensor,
+        s: &GpuTensor,
+        lowrank: &GpuTensor,
+        normed: &GpuTensor,
+        part: &GpuTensor,
+        x_out: &GpuTensor,
+        inject: Option<&GpuTensor>,
+        hidden: usize,
+        k: usize,
+        nr: usize,
+        inv: f32,
+        eps: f32,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        assert!((1..=Self::GEMV_ROWS_MAX).contains(&nr) && k % 32 == 0 && hidden % 256 == 0);
+        self.ensure_kernel(
+            "gemv_q8_0_bm_rows",
+            kernels::GEMV_ROWS_SRC,
+            "hc_mixup_inj_bm",
+        )?;
+        let inj = inject.map_or(std::ptr::null_mut(), |t| t.buf.as_ptr());
+        self.launch_kernargs(
+            "hc_mixup_inj_bm",
+            [(hidden / 64) as u32, 1, 1],
+            [256, 1, 1],
+            (nr * (k + 4 * (hidden / 256) * 5) * 4) as u32,
+            &kernargs![ptr q.buf.as_ptr(), ptr s.buf.as_ptr(), ptr lowrank.buf.as_ptr(),
+                       ptr normed.buf.as_ptr(), ptr part.buf.as_ptr(), ptr x_out.buf.as_ptr(),
+                       ptr inj, i32 hidden as i32, i32 k as i32, i32 nr as i32, f32 inv,
+                       f32 eps, i32 inject.is_some() as i32],
         )
     }
 

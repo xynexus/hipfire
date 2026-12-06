@@ -315,10 +315,13 @@ __launch_bounds__(256)
 extern "C" __global__ void gemv_q8_0_bm_rows(
     const int8_t* __restrict__ Q, const float* __restrict__ S,
     const float* __restrict__ X, float* __restrict__ Y,
-    int M, int K, int nr, float in_scale, int sig_out
+    int M, int K, int nr, float in_scale, int sig_out, int inter
 ) {
     // Optional HC gate epilogues, the same arithmetic as hc_scaled_silu /
     // hc_sigmoid: x -> silu(x * in_scale) when in_scale != 0, y -> sigmoid(y).
+    // inter > 0: Q/S rows are interleaved by `inter` streams (row d * inter +
+    // st holds st * (M / inter) + d, hc_mixup_inj_bm's layout); y is written
+    // in natural order.
     extern __shared__ float xl[]; // [nr][K]
     for (int i = threadIdx.x; i < nr * K; i += 256) {
         float v = X[i];
@@ -353,9 +356,103 @@ extern "C" __global__ void gemv_q8_0_bm_rows(
             }
         }
     }
+    const int yrow = inter > 0 ? (row % inter) * (M / inter) + row / inter : row;
     #pragma unroll
     for (int r = 0; r < GR_MAXR; ++r)
-        if (r < nr) Y[(long long)r * M + row] = sig_out ? 1.0f / (1.0f + __expf(-acc[r])) : acc[r];
+        if (r < nr) Y[(long long)r * M + yrow] = sig_out ? 1.0f / (1.0f + __expf(-acc[r])) : acc[r];
+}
+
+// The hyper-connection read's tail in one launch: gemv_q8_0_bm_rows over the
+// block-major mix_up (silu(lowrank * inv) in, sigmoid out) followed by
+// hc_input_map_inj_g, same arithmetic in the same order. Block 256 = hc 4 x 64
+// elements: thread (st, e) owns mix row st * hidden + d, so the four streams of
+// an element meet in LDS and the mix never goes to memory. grid [hidden / 64].
+// Q/S must be the stream-interleaved block-major repack (HcWeights::repack).
+__launch_bounds__(256)
+extern "C" __global__ void hc_mixup_inj_bm(
+    const int8_t* __restrict__ Q, const float* __restrict__ S,
+    const float* __restrict__ X,       // [nr, K] lowrank, raw
+    const float* __restrict__ normed,  // [nr, 4 * hidden] unscaled
+    const float* __restrict__ part,    // [nr, 4, hidden / 256, 5]
+    float* __restrict__ x_out,         // [nr, hidden]
+    float* __restrict__ inject,        // [nr, 4]
+    int hidden, int K, int nr, float inv, float eps, int has_inject
+) {
+    // LDS: x [nr][K], then the partials [nr][4][ngp][5] — loaded by the whole
+    // block (a few threads walking them with dependent loads held every block
+    // ~8 us before its first weight load).
+    extern __shared__ float xl[];
+    const int ngp = hidden >> 8;
+    float* pl = xl + nr * K;
+    __shared__ float sc[GR_MAXR][4];
+    __shared__ float ms[4][GR_MAXR][64];
+    for (int i = threadIdx.x; i < nr * 4 * ngp * 5; i += 256) pl[i] = part[i];
+    for (int i = threadIdx.x; i < nr * K; i += 256) {
+        float v = X[i] * inv;
+        xl[i] = v / (1.0f + __expf(-v));
+    }
+    __syncthreads();
+    if ((int)threadIdx.x < nr * 4) {
+        const int r = threadIdx.x >> 2, st = threadIdx.x & 3;
+        const float* pr = pl + r * 4 * ngp * 5;
+        float t = 0.0f;
+        for (int g = 0; g < ngp; ++g) t += pr[(st * ngp + g) * 5];
+        sc[r][st] = rsqrtf(t / (float)hidden + eps);
+    }
+    __syncthreads();
+    if (has_inject && blockIdx.x == 0 && (int)threadIdx.x < nr * 4) {
+        const int r = threadIdx.x >> 2, j = threadIdx.x & 3;
+        const float* pr = pl + r * 4 * ngp * 5;
+        float t = 0.0f;
+        for (int st = 0; st < 4; ++st) {
+            float u = 0.0f;
+            for (int g = 0; g < ngp; ++g) u += pr[(st * ngp + g) * 5 + 1 + j];
+            t = fmaf(sc[r][st], u, t);
+        }
+        inject[r * 4 + j] = 2.0f / (1.0f + __expf(-t * inv));
+    }
+    const int st = threadIdx.x & 3, e = threadIdx.x >> 2;
+    const int d = blockIdx.x * 64 + e;
+    const int M = 4 * hidden;
+    const int row = blockIdx.x * 256 + threadIdx.x;
+    const int nb = K >> 5;
+    float acc[GR_MAXR];
+    #pragma unroll
+    for (int r = 0; r < GR_MAXR; ++r) acc[r] = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const int4* q4 = (const int4*)(Q + ((long long)b * M + row) * 32);
+        const int4 w0 = q4[0], w1 = q4[1];
+        const float scb = S[(long long)b * M + row];
+        const int wd[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+        float q[32];
+        #pragma unroll
+        for (int dd = 0; dd < 8; ++dd)
+            #pragma unroll
+            for (int n = 0; n < 4; ++n) q[4 * dd + n] = GR_SXT8(wd[dd], n);
+        #pragma unroll
+        for (int r = 0; r < GR_MAXR; ++r) {
+            if (r < nr) {
+                const float* x = xl + r * K + b * 32;
+                float dot = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 32; ++i) dot += q[i] * x[i];
+                acc[r] += dot * scb;
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < GR_MAXR; ++r)
+        if (r < nr) ms[st][r][e] = (1.0f / (1.0f + __expf(-acc[r]))) * sc[r][st];
+    __syncthreads();
+    if (st == 0) {
+        for (int r = 0; r < nr; ++r) {
+            const float* nr_ = normed + (long long)r * M + d;
+            float a = 0.0f;
+            #pragma unroll
+            for (int s2 = 0; s2 < 4; ++s2) a = fmaf(ms[s2][r][e], nr_[s2 * hidden], a);
+            x_out[(long long)r * hidden + d] = a / 4.0f;
+        }
+    }
 }
 
 // W8A8 twin of gemv_oq8_rows: x arrives quantized per 256-group

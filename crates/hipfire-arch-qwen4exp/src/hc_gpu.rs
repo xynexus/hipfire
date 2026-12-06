@@ -34,12 +34,20 @@ pub struct HcWeights {
     /// past hc_count) for the fused prefill read (`hc_norm_read_rows`): one
     /// 8-byte load per element instead of hc scattered ones.
     pub block_inject_t: Option<GpuTensor>,
+    /// `mix_up_bm` rows are stream-interleaved (hc 4) for [`Self::mix_inj_rows`];
+    /// the plain block-major GEMV reads it with `interleave` 4.
+    pub mix_up_bm_interleaved: bool,
+}
+
+fn mix_inj_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("HIPFIRE_QWEN4EXP_HC_MIXINJ").as_deref() != Ok("0"))
 }
 
 impl HcWeights {
     /// Build the block-major `mix_up` copy when it is Q8_0 with K <= 1024 (the
     /// decode / small-verify GEMV reads it; large prefill chunks keep `mix_up`).
-    pub fn repack(mut self, gpu: &mut Gpu) -> HipResult<Self> {
+    pub fn repack(mut self, gpu: &mut Gpu, hc: usize) -> HipResult<Self> {
         if let Some(bi) = self.block_inject.as_ref() {
             if bi.gpu_dtype == DType::F16 && bi.m <= 4 {
                 let raw = gpu.download_raw(&bi.buf, bi.m * bi.k * 2)?;
@@ -59,20 +67,76 @@ impl HcWeights {
         }
         let (m, nb) = (w.m, w.k / 32);
         let raw = gpu.download_raw(&w.buf, m * nb * 34)?;
+        // Stream-interleaved (row `d * hc + st` for `st * hidden + d`) when the
+        // fused tail can read it: its blocks then take one contiguous run.
+        let inter = mix_inj_enabled() && hc == 4 && m % 256 == 0;
+        let hidden = m / 4;
         let mut q = vec![0u8; nb * m * 32];
         let mut sc = vec![0f32; nb * m];
         for r in 0..m {
+            let rr = if inter {
+                (r % hidden) * 4 + r / hidden
+            } else {
+                r
+            };
             for b in 0..nb {
                 let blk = &raw[(r * nb + b) * 34..(r * nb + b + 1) * 34];
-                sc[b * m + r] =
+                sc[b * m + rr] =
                     hipfire_runtime::quant::f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
-                q[(b * m + r) * 32..(b * m + r + 1) * 32].copy_from_slice(&blk[2..34]);
+                q[(b * m + rr) * 32..(b * m + rr + 1) * 32].copy_from_slice(&blk[2..34]);
             }
         }
         let qt = gpu.upload_raw(&q, &[q.len()])?;
         let st = gpu.upload_f32(&sc, &[sc.len()])?;
         self.mix_up_bm = Some((qt, st));
+        self.mix_up_bm_interleaved = inter;
         Ok(self)
+    }
+
+    /// The split read's whole tail in one launch ([`Gpu::hc_mixup_inj_bm`]):
+    /// the gate GEMV and the input map, the mix kept on chip. False, having
+    /// launched nothing, when it does not apply (the caller runs
+    /// [`Self::mix_gate_rows`] and `hc_input_map_inj_g`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mix_inj_rows(
+        &self,
+        gpu: &mut Gpu,
+        lowrank: &GpuTensor,
+        normed: &GpuTensor,
+        part: &GpuTensor,
+        x_out: &GpuTensor,
+        inject: Option<&GpuTensor>,
+        n: usize,
+        hidden: usize,
+        hc: usize,
+        inv: f32,
+        eps: f32,
+    ) -> HipResult<bool> {
+        let Some((q, s)) = self.mix_up_bm.as_ref() else {
+            return Ok(false);
+        };
+        if !self.mix_up_bm_interleaved
+            || hc != 4
+            || n > Gpu::GEMV_ROWS_MAX
+            || self.mix_up.m != hc * hidden
+        {
+            return Ok(false);
+        }
+        gpu.hc_mixup_inj_bm(
+            q,
+            s,
+            lowrank,
+            normed,
+            part,
+            x_out,
+            inject,
+            hidden,
+            self.mix_up.k,
+            n,
+            inv,
+            eps,
+        )?;
+        Ok(true)
     }
 
     /// The low-rank gate's tail over `n` rows: `mix = sigmoid(mix_up(silu(lowrank
@@ -91,7 +155,8 @@ impl HcWeights {
             if n <= Gpu::GEMV_ROWS_MAX
                 && std::env::var("HIPFIRE_QWEN4EXP_HC_BM").as_deref() != Ok("0")
             {
-                return gpu.gemv_q8_0_bm_rows(q, s, lowrank, mix, m, k, n, Some(inv), true);
+                let inter = if self.mix_up_bm_interleaved { 4 } else { 0 };
+                return gpu.gemv_q8_0_bm_rows(q, s, lowrank, mix, m, k, n, Some(inv), true, inter);
             }
         }
         gpu.hc_scaled_silu(lowrank, lowrank, (n * k) as i32, inv)?;
@@ -228,8 +293,25 @@ pub fn hc_read_owed(
             hidden,
             cfg.rms_norm_eps,
         )?;
-        w.mix_gate_rows(gpu, &s.lowrank, &s.mix, 1, inv)?;
         s.inject_raw_inv = None;
+        let eps = cfg.rms_norm_eps;
+        let inject = inj.then_some(&s.inject);
+        if w.mix_inj_rows(
+            gpu,
+            &s.lowrank,
+            &s.normed,
+            &s.inj_part,
+            mixed_out,
+            inject,
+            1,
+            hidden,
+            hc,
+            inv,
+            eps,
+        )? {
+            return Ok(());
+        }
+        w.mix_gate_rows(gpu, &s.lowrank, &s.mix, 1, inv)?;
         return gpu.hc_input_map_inj_g(
             &s.mix,
             &s.normed,
@@ -342,6 +424,7 @@ impl HcWeights {
             block_inject,
             mix_up_bm,
             block_inject_t,
+            mix_up_bm_interleaved: _,
         } = self;
         if let Some(t) = block_inject_t {
             let _ = gpu.free_tensor(t);

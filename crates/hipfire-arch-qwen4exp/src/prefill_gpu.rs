@@ -410,6 +410,24 @@ fn hc_read_rows(
             hidden,
             cfg.rms_norm_eps,
         )?;
+        let x_out = rows(mixed_out, n, hidden);
+        let inject = inj.then_some(&b.hc_inject);
+        let eps = cfg.rms_norm_eps;
+        if w.mix_inj_rows(
+            gpu,
+            &b.hc_lowrank,
+            &normed,
+            &b.hc_inj_part,
+            &x_out,
+            inject,
+            n,
+            hidden,
+            hc,
+            inv,
+            eps,
+        )? {
+            return Ok(());
+        }
         w.mix_gate_rows(gpu, &b.hc_lowrank, &b.hc_mix, n, inv)?;
         return gpu.hc_input_map_inj_g(
             &b.hc_mix,
