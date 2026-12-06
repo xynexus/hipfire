@@ -87,6 +87,77 @@ extern "C" __global__ void gemv_oq4_grouped_slots(
     if (lane == 0) Y[row] = facc;
 }
 
+// gemv_oq4_grouped_slots, G256 only, R weight rows per wave: each lane loads
+// 16 bytes (32 weights) per step and x as float4, so a wave keeps R x
+// (K / 32 / lanes-per-row) 16-byte loads in flight where v1 issued one dword
+// per lane per group. A row spans lpr = min(32, K/32) lanes; a K=512 row is 16
+// lanes, so a wave covers 32/lpr rows per pass. Sums per 32-weight chunk (v1
+// per 8), so results differ from v1 by f32 rounding.
+template <int R>
+__device__ __forceinline__ void oq4s_v2_body(
+    const uint8_t* W, const float* __restrict__ X, float* __restrict__ Y, int M, int K
+) {
+    typedef const __attribute__((address_space(1))) uint4 g_u4;
+    typedef const __attribute__((address_space(1))) float g_f32;
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * 8 + wave) * R;
+    if (row0 >= M) return;
+    const int cpr = K >> 5;                    // 16-byte chunks per row
+    const int lpr = cpr < 32 ? cpr : 32;       // lanes per row
+    const int sub = 32 / lpr;                  // rows per pass
+    const int lr = lane % lpr, rs = lane / lpr;
+    const int ng = K >> 8;
+    g_f32* Ws = (g_f32*)(W + (long long)M * (K / 2));
+    float acc[R];
+    #pragma unroll
+    for (int p = 0; p < R; ++p) acc[p] = 0.0f;
+    #pragma unroll
+    for (int p = 0; p < R; ++p) {
+        if (p * sub >= R) break;
+        const int row = row0 + p * sub + rs;
+        if (p * sub + rs >= R || row >= M) continue;
+        g_u4* wr = (g_u4*)(W + (long long)row * (K / 2));
+        g_f32* sr = Ws + (long long)row * ng;
+        #pragma unroll 2
+        for (int c = lr; c < cpr; c += lpr) {
+            const uint4 w = wr[c];
+            const float4* xp = (const float4*)(X + c * 32);
+            const uint32_t wd[4] = {w.x, w.y, w.z, w.w};
+            float sum = 0.0f;
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const float4 a = xp[2 * q], b = xp[2 * q + 1];
+                const float xs[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+                #pragma unroll
+                for (int n = 0; n < 8; ++n)
+                    sum += (float)((int)(wd[q] << (28 - 4 * n)) >> 28) * xs[n];
+            }
+            acc[p] += sum * sr[c >> 3];
+        }
+    }
+    #pragma unroll
+    for (int p = 0; p < R; ++p) {
+        if (p * sub >= R) break;
+        float v = acc[p];
+        for (int off = 16; off > 0; off >>= 1)
+            if (off < lpr) v += __shfl_xor(v, off);
+        const int row = row0 + p * sub + rs;
+        if (lr == 0 && p * sub + rs < R && row < M) Y[row] = v;
+    }
+}
+#define OQ4S_V2(R)                                                                 \
+    __launch_bounds__(256) extern "C" __global__ void gemv_oq4_grouped_slots_v2_r##R( \
+        GMS_PTRS, const unsigned long long* __restrict__ table,                  \
+        const int* __restrict__ ids, const float* __restrict__ X, int x_stride,   \
+        int x_group, float* __restrict__ Y, int M, int K) {                       \
+        const int s = blockIdx.y;                                                 \
+        const uint8_t* W = table ? (const uint8_t*)table[ids[s]] : gms_pick(s, GMS_ARGS); \
+        oq4s_v2_body<R>(W, X + (long long)(s / x_group) * x_stride, Y + (long long)s * M, M, K); \
+    }
+OQ4S_V2(1)
+OQ4S_V2(2)
+OQ4S_V2(4)
+
 static __device__ __forceinline__ float gms_f16(const uint8_t* p) {
     return (float)(*(const _Float16*)p);
 }

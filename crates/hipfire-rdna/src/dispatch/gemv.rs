@@ -6241,6 +6241,25 @@ impl Gpu {
         k: usize,
         group: usize,
     ) -> HipResult<()> {
+        // v2 (G256): R rows a wave, 16-byte loads. Cache-cold, 8 experts on
+        // gfx1151: gate_up 1024x2048 r1 45 us (v1 94), down 2048x512 r4 28 us
+        // (v1 38); a long row already fills the wave, a short one wants rows in
+        // flight. HIPFIRE_OQ4_SLOTS_R=0 keeps v1.
+        let r = std::env::var("HIPFIRE_OQ4_SLOTS_R")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(if k >= 1024 { 1 } else { 4 });
+        if group == 256 && k % 256 == 0 && matches!(r, 1 | 2 | 4) {
+            let func = [
+                "",
+                "gemv_oq4_grouped_slots_v2_r1",
+                "gemv_oq4_grouped_slots_v2_r2",
+                "",
+                "gemv_oq4_grouped_slots_v2_r4",
+            ][r];
+            let tail = kernargs![i32 m as i32, i32 k as i32];
+            return self.gemv_slots_launch_cfg(func, weights, x, x_stride, y, m, &tail, 8 * r, 0);
+        }
         let tail = kernargs![i32 m as i32, i32 k as i32, i32 group as i32];
         self.gemv_slots_launch("gemv_oq4_grouped_slots", weights, x, x_stride, y, m, &tail)
     }
