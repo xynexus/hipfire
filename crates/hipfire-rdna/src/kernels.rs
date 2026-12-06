@@ -2993,6 +2993,11 @@ pub const L2_NORM_SRC: &str = include_str!("../../../kernels/src/l2_norm.hip");
 pub const FUSED_QK_L2_NORM_SCALE_SRC: &str =
     include_str!("../../../kernels/src/fused_qk_l2_norm_scale.hip");
 
+/// One decode token's GatedDeltaNet prep (gates, conv + SiLU split, Q/K
+/// l2-norm, repeat to the V heads) in one launch. See kernel header.
+#[cfg(feature = "deltanet")]
+pub const GDN_DECODE_PREP_SRC: &str = include_str!("../../../kernels/src/gdn_decode_prep.hip");
+
 /// Fused sigmoid(dn_beta) + alpha_gate(dn_alpha). Two back-to-back
 /// scalar ops in the DeltaNet preamble merged into one launch.
 #[cfg(feature = "deltanet")]

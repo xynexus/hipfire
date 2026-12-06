@@ -605,6 +605,48 @@ fn hc_write_rows(
     )
 }
 
+/// [`gdn_rows`]' gates, conv + SiLU split and Q/K norms as separate launches
+/// (Q/K left at the key-head count in `g_q_raw` / `g_k_raw`).
+#[allow(clippy::too_many_arguments)]
+fn gdn_rows_prep_unfused(
+    gpu: &mut Gpu,
+    cfg: &Qwen4ExpConfig,
+    w: &GdnWeights,
+    b: &BatchScratch,
+    st: &GdnState,
+    n: usize,
+    snap: Option<(&GpuTensor, &GpuTensor, Option<&GpuTensor>)>,
+) -> HipResult<()> {
+    let d = &cfg.deltanet;
+    let hd = d.key_head_dim;
+    let vh = d.value_heads;
+    gpu.fused_sigmoid_alpha_gate_f32_batched(&b.g_beta, &b.g_alpha, &w.dt_bias, &w.a_log, vh, n)?;
+    // With `snap`, the per-row state checkpoints land in it (row t's state
+    // AFTER token t), which is what speculative rollback restores from.
+    gpu.conv1d_silu_split_f32_n_opts(
+        &b.g_q_raw,
+        &b.g_k_raw,
+        &b.g_v,
+        &b.g_qkv,
+        &w.conv_weight,
+        &st.conv,
+        d.key_heads * hd,
+        d.z_dim(),
+        n,
+        snap.map(|(_, conv, _)| conv),
+    )?;
+    gpu.fused_qk_l2_norm_scale_f32_batched(
+        &b.g_q_raw,
+        &b.g_k_raw,
+        d.key_heads,
+        hd,
+        1.0 / (hd as f32).sqrt(),
+        cfg.rms_norm_eps,
+        n,
+    )?;
+    Ok(())
+}
+
 /// Batched [`crate::gdn::gdn_decode_step`]: the recurrence and the conv ring both
 /// advance `n` steps inside one launch, in token order.
 #[allow(clippy::too_many_arguments)]
@@ -637,40 +679,40 @@ fn gdn_rows(
         n,
         Some(16),
     )?;
-    gpu.fused_sigmoid_alpha_gate_f32_batched(&b.g_beta, &b.g_alpha, &w.dt_bias, &w.a_log, vh, n)?;
-
-    // With `snap`, the per-row state checkpoints land in it (row t's state
-    // AFTER token t), which is what speculative rollback restores from.
-    gpu.conv1d_silu_split_f32_n_opts(
-        &b.g_q_raw,
-        &b.g_k_raw,
-        &b.g_v,
-        &b.g_qkv,
-        &w.conv_weight,
-        &st.conv,
-        d.key_heads * hd,
-        d.z_dim(),
-        n,
-        snap.map(|(_, conv, _)| conv),
-    )?;
-    gpu.fused_qk_l2_norm_scale_f32_batched(
-        &b.g_q_raw,
-        &b.g_k_raw,
-        d.key_heads,
-        hd,
-        1.0 / (hd as f32).sqrt(),
-        cfg.rms_norm_eps,
-        n,
-    )?;
     let ratio = d.value_per_key();
+    // Where the chunked WMMA recurrence below cannot run, the gates, conv,
+    // norms and interleave are one launch (bit-identical).
+    let wmma_ok = snap.is_none() && n >= 64 && hd == 128 && d.value_head_dim == 128;
+    let prep = !wmma_ok && crate::gdn::gdn_prep_ok(cfg);
+    if prep {
+        gpu.gdn_decode_prep_f32(
+            &b.g_q,
+            &b.g_k,
+            &b.g_v,
+            &b.g_qkv,
+            &w.conv_weight,
+            &st.conv,
+            &b.g_beta,
+            &b.g_alpha,
+            &w.dt_bias,
+            &w.a_log,
+            d.key_heads,
+            vh,
+            hd,
+            1.0 / (hd as f32).sqrt(),
+            cfg.rms_norm_eps,
+            n,
+            snap.map(|(_, conv, _)| conv),
+        )?;
+    } else {
+        gdn_rows_prep_unfused(gpu, cfg, w, b, st, n, snap)?;
+    }
+
     // The chunked WMMA recurrence (the qwen35 prefill kernel, same 48/16-head
     // d=128 geometry) reads the normalized key-head q/k directly, so neither the
     // interleave copy nor the serial per-token kernel runs. Speculative verify
     // (`snap`) keeps the serial kernel's per-token checkpoints.
-    let ran_wmma = snap.is_none()
-        && n >= 64
-        && hd == 128
-        && d.value_head_dim == 128
+    let ran_wmma = wmma_ok
         && gpu.gated_delta_net_f32_chunk_wmma(
             &b.g_q_raw,
             &b.g_k_raw,
@@ -687,7 +729,7 @@ fn gdn_rows(
             cfg.rms_norm_eps,
             None,
         )?;
-    if ran_wmma {
+    if ran_wmma || prep {
     } else if ratio > 1 {
         gpu.repeat_interleave_qk_f32_batched(
             &b.g_q_raw,

@@ -142,6 +142,30 @@ pub fn gdn_decode_step(
         ],
     )?;
 
+    if gdn_prep_ok(cfg) {
+        // The four launches below as one, bit-identical.
+        gpu.gdn_decode_prep_f32(
+            &s.q,
+            &s.k,
+            &s.v,
+            &s.qkv,
+            &w.conv_weight,
+            &st.conv,
+            &s.beta,
+            &s.alpha,
+            &w.dt_bias,
+            &w.a_log,
+            d.key_heads,
+            d.value_heads,
+            hd,
+            1.0 / (hd as f32).sqrt(),
+            cfg.rms_norm_eps,
+            1,
+            None,
+        )?;
+        return gdn_decode_finish(gpu, cfg, w, s, st, y);
+    }
+
     // beta = sigmoid(b); alpha = softplus(a + dt_bias) * -exp(A_log).
     gpu.fused_sigmoid_alpha_gate_f32(&s.beta, &s.alpha, &w.dt_bias, &w.a_log, d.value_heads)?;
 
@@ -179,7 +203,32 @@ pub fn gdn_decode_step(
         gpu.memcpy_dtod_auto(&s.q.buf, &s.q_raw.buf, bytes)?;
         gpu.memcpy_dtod_auto(&s.k.buf, &s.k_raw.buf, bytes)?;
     }
+    gdn_decode_finish(gpu, cfg, w, s, st, y)
+}
 
+/// Whether [`Gpu::gdn_decode_prep_f32`] covers this geometry (and
+/// `HIPFIRE_QWEN4EXP_GDN_PREP=0`, the debug A/B, is not set).
+pub(crate) fn gdn_prep_ok(cfg: &Qwen4ExpConfig) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let d = &cfg.deltanet;
+    let hd = d.key_head_dim;
+    *ON.get_or_init(|| std::env::var("HIPFIRE_QWEN4EXP_GDN_PREP").as_deref() != Ok("0"))
+        && hd == d.value_head_dim
+        && hd % 32 == 0
+        && hd <= 256
+        && d.value_heads % d.key_heads == 0
+}
+
+/// The recurrence, output gate and `out_proj` of [`gdn_decode_step`].
+fn gdn_decode_finish(
+    gpu: &mut Gpu,
+    cfg: &Qwen4ExpConfig,
+    w: &GdnWeights,
+    s: &mut GdnScratch,
+    st: &mut GdnState,
+    y: &GpuTensor,
+) -> HipResult<()> {
+    let d = &cfg.deltanet;
     gpu.gated_delta_net_f32(
         &s.q,
         &s.k,

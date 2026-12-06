@@ -2130,6 +2130,57 @@ impl Gpu {
         }
         result
     }
+    /// One decode token's GatedDeltaNet prep in one launch
+    /// (`gdn_decode_prep_f32`): `fused_sigmoid_alpha_gate_f32`,
+    /// `conv1d_silu_split_f32`, `fused_qk_l2_norm_scale_f32` and
+    /// `repeat_interleave_qk_f32`, bit-identical. Q/K come out at
+    /// `key_heads * ratio` heads; key and value heads `hd` wide (multiple of
+    /// 32, <= 256). `n_tokens` rows in token order (the `_batched` / `_n_opts`
+    /// forms), with `snapshots` the conv ring after each token.
+    #[cfg(feature = "deltanet")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_decode_prep_f32(
+        &mut self,
+        q_out: &GpuTensor,
+        k_out: &GpuTensor,
+        v_out: &GpuTensor,
+        input: &GpuTensor,
+        conv_weight: &GpuTensor,
+        conv_state: &GpuTensor,
+        beta: &GpuTensor,
+        alpha: &GpuTensor,
+        dt_bias: &GpuTensor,
+        a_log: &GpuTensor,
+        key_heads: usize,
+        value_heads: usize,
+        hd: usize,
+        q_scale: f32,
+        eps: f32,
+        n_tokens: usize,
+        snapshots: Option<&GpuTensor>,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        assert!(hd % 32 == 0 && hd <= 256 && value_heads % key_heads == 0 && n_tokens >= 1);
+        self.ensure_kernel(
+            "gdn_decode_prep",
+            kernels::GDN_DECODE_PREP_SRC,
+            "gdn_decode_prep_f32",
+        )?;
+        self.launch_kernargs(
+            "gdn_decode_prep_f32",
+            [(key_heads + value_heads) as u32, 1, 1],
+            [hd as u32, 1, 1],
+            0,
+            &kernargs![ptr q_out.buf.as_ptr(), ptr k_out.buf.as_ptr(), ptr v_out.buf.as_ptr(),
+                       ptr input.buf.as_ptr(), ptr conv_weight.buf.as_ptr(),
+                       ptr conv_state.buf.as_ptr(), ptr beta.buf.as_ptr(), ptr alpha.buf.as_ptr(),
+                       ptr dt_bias.buf.as_ptr(), ptr a_log.buf.as_ptr(), i32 key_heads as i32,
+                       i32 (value_heads / key_heads) as i32, i32 hd as i32, f32 q_scale, f32 eps,
+                       i32 n_tokens as i32,
+                       ptr snapshots.map_or(std::ptr::null_mut(), |t| t.buf.as_ptr())],
+        )
+    }
+
     /// Fused L2-norm(Q) + L2-norm(K) + scale(Q). Replaces three back-to-back
     /// launches in DeltaNet's attention path with one — ~2 launches saved per
     /// linear-attention layer, so on Qwen3.5 (18-32 LA layers) we shave ~36-64
