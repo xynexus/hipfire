@@ -6412,7 +6412,9 @@ impl Gpu {
 
     /// [`Self::moe_combine_slots`] for `rows` rows in one launch: out
     /// `[rows][n]`, src `[rows][n_slots][n]`, weights `[rows][n_slots]`;
-    /// `shared` is `(sh [rows][n], g [rows])`.
+    /// `shared` is `(sh [rows][n], g [rows])`. `lead`: src rows are
+    /// `[rows][1 + n_slots][n]` with the shared expert's output in slot 0, so
+    /// only `shared`'s `g` is read.
     pub fn moe_combine_slots_rows(
         &mut self,
         out: &GpuTensor,
@@ -6422,6 +6424,7 @@ impl Gpu {
         n_slots: usize,
         rows: usize,
         shared: Option<(&GpuTensor, &GpuTensor)>,
+        lead: bool,
     ) -> HipResult<()> {
         self.bind_thread()?;
         self.ensure_kernel(
@@ -6438,7 +6441,7 @@ impl Gpu {
             [256, 1, 1],
             0,
             &kernargs![ptr out.buf.as_ptr(), ptr src.buf.as_ptr(), ptr weights.buf.as_ptr(),
-                       i32 n as i32, i32 n_slots as i32, ptr sh, ptr g],
+                       i32 n as i32, i32 n_slots as i32, ptr sh, ptr g, i32 lead as i32],
         )
     }
 
@@ -6454,6 +6457,7 @@ impl Gpu {
         n_slots: usize,
         shared: Option<(&GpuTensor, &GpuTensor)>,
     ) -> HipResult<()> {
+        let lead = false;
         self.bind_thread()?;
         self.ensure_kernel(
             "gemv_moe_slots",
@@ -6469,7 +6473,7 @@ impl Gpu {
             [256, 1, 1],
             0,
             &kernargs![ptr out.buf.as_ptr(), ptr src.buf.as_ptr(), ptr weights.buf.as_ptr(),
-                       i32 n as i32, i32 n_slots as i32, ptr sh, ptr g],
+                       i32 n as i32, i32 n_slots as i32, ptr sh, ptr g, i32 lead as i32],
         )
     }
 

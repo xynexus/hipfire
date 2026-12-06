@@ -185,16 +185,17 @@ impl BatchScratch {
             q_ix_q: z(gpu, ix.n_heads * ix.head_dim)?,
             q_gated: z(gpu, nh * hd)?,
             m_logits: z(gpu, m.num_experts)?,
-            m_idx: z(gpu, m.experts_per_tok)?,
+            m_idx: z(gpu, m.experts_per_tok + 1)?,
             m_w: z(gpu, m.experts_per_tok)?,
             m_rows: z(gpu, m.experts_per_tok)?,
             m_scale: z(gpu, m.experts_per_tok)?,
-            // Sized for every routed row of the chunk at once (k per token):
-            // the grouped path runs all experts in one launch.
+            // Sized for every routed row of the chunk at once (k per token, +1
+            // for the small-rows path's shared slot): the grouped path runs all
+            // experts in one launch.
             m_x: z(gpu, m.experts_per_tok * cfg.hidden)?,
-            m_gu: z(gpu, m.experts_per_tok * 2 * m.intermediate)?,
+            m_gu: z(gpu, (m.experts_per_tok + 1) * 2 * m.intermediate)?,
             m_inter: z(gpu, m.experts_per_tok * m.intermediate)?,
-            m_eo: z(gpu, m.experts_per_tok * cfg.hidden)?,
+            m_eo: z(gpu, (m.experts_per_tok + 1) * cfg.hidden)?,
             m_x16: z(gpu, m.experts_per_tok * cfg.hidden / 2)?,
             m_inv: z(gpu, m.experts_per_tok)?,
             // {ptr, row0|nrows} u64 pairs, at most one tile per routed row plus
@@ -1132,21 +1133,28 @@ fn moe_small_rows(
     }
     let m = &cfg.moe;
     let (hidden, ne, k) = (cfg.hidden, m.num_experts, m.experts_per_tok);
+    // The table carries the shared expert: it runs as slot 0 of every row.
+    let fold = crate::moe_gpu::table_has_shared(sm, layer);
     weight_gemm(gpu, &w.router, x, &b.m_logits, n)?;
     gpu.moe_softmax_topk_renorm_rows(
         &rows(&b.m_logits, n, ne),
-        &rows(&b.m_idx, n, k),
+        &rows(&b.m_idx, n, k + fold as usize),
         &rows(&b.m_w, n, k),
         ne,
         m.norm_topk_prob,
         k,
         n,
+        fold.then_some(ne),
     )?;
     // The shared expert first (m_x is free until the routed rotation), added by
-    // the routed combine.
+    // the routed combine; folded, only its gate.
     let (sh, sg) = (rows(&b.m_sh, n, hidden), rows(&b.m_sgate, n, 1));
-    let bufs = [&b.m_x, &b.m_gu, &b.m_sinter];
-    crate::moe_gpu::shared_expert_rows(gpu, cfg, w, x, n, bufs, &sh, &sg)?;
+    if fold {
+        weight_gemm(gpu, &w.shared_expert_gate, x, &sg, n)?;
+    } else {
+        let bufs = [&b.m_x, &b.m_gu, &b.m_sinter];
+        crate::moe_gpu::shared_expert_rows(gpu, cfg, w, x, n, bufs, &sh, &sg)?;
+    }
     crate::moe_gpu::moe_routed_rows_table(
         gpu,
         cfg,
@@ -1159,6 +1167,7 @@ fn moe_small_rows(
         &b.m_w,
         [&b.m_x, &b.m_gu, &b.m_x16, &b.m_eo],
         Some((&sh, &sg)),
+        fold,
     )?;
     page_timing::admission(n * k);
     Ok(true)
@@ -1202,6 +1211,7 @@ fn moe_rows(
         m.norm_topk_prob,
         k,
         n,
+        None,
     )?;
     let idx: Vec<usize> = gpu.download_f32(&rows(&b.m_idx, n, k))?[..n * k]
         .iter()

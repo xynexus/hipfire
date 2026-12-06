@@ -1247,9 +1247,13 @@ pub(crate) fn moe_routed_rows_table(
     wts: &GpuTensor,
     [xr, gu, rot, eo]: [&GpuTensor; 4],
     shared: Option<(&GpuTensor, &GpuTensor)>,
+    fold: bool,
 ) -> HipResult<()> {
     let m = &cfg.moe;
     let (hidden, mi, k) = (cfg.hidden, m.intermediate, m.experts_per_tok);
+    // fold: `idx` rows are [shared | k ids] (see `table_has_shared`), each row
+    // runs k + 1 slots and the combine reads the shared output from slot 0.
+    let kk = k + fold as usize;
     let t = &s.tables[layer];
     let (gu_t, dn_t, df, gf) = (
         t.gu.as_ref().expect("ensure_moe_table first"),
@@ -1257,7 +1261,7 @@ pub(crate) fn moe_routed_rows_table(
         t.dn_fmt,
         t.gu_fmt,
     );
-    let slots = n * k;
+    let slots = n * kk;
     gpu.ensure_mq_signs()?;
     gpu.ensure_mq_signs_128()?;
     let xr = xr.sub_offset(0, n * hidden);
@@ -1269,7 +1273,7 @@ pub(crate) fn moe_routed_rows_table(
             table: gu_t,
             ids: idx,
             n_slots: slots,
-            x_group: k,
+            x_group: kk,
         },
         &x.sub_offset(0, n * hidden),
         &xr,
@@ -1288,5 +1292,13 @@ pub(crate) fn moe_routed_rows_table(
         x_group: 1,
     };
     down_slots(gpu, df, dn, &gu, &rot, &eo, mi, hidden, slots, n)?;
-    gpu.moe_combine_slots_rows(out, &eo, wts, hidden, k, n, shared)
+    gpu.moe_combine_slots_rows(out, &eo, wts, hidden, k, n, shared, fold)
+}
+
+/// The layer's current expert table carries the shared expert (entry
+/// `num_experts`; see `ensure_moe_table`).
+pub(crate) fn table_has_shared(s: &MoeScratch, layer: usize) -> bool {
+    s.tables
+        .get(layer)
+        .is_some_and(|t| t.gu.is_some() && t.shared)
 }

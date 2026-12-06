@@ -36,13 +36,22 @@ __global__ void moe_softmax_topk_renorm(
     float*       __restrict__ topk_w,      // [k_top]
     int n_exp,
     int norm_topk,                          // 0 = keep raw probs, 1 = renormalize
-    int k_top                               // clamped to [1, MAX_K]
+    int k_top,                              // clamped to [1, MAX_K]
+    // >= 0: each idx row is [lead_id | k_top ids] (stride k_top + 1), so a
+    // slot launch can run that row's shared expert as slot 0. Weights keep k_top.
+    int lead_id
 ) {
     const int K_TOP = (k_top < 1) ? 1 : ((k_top > MAX_K) ? MAX_K : k_top);
     // Row-batched: workgroup x handles row x (one launch per token row in
     // batched prefill); a [1] grid is the single-row call it always was.
     logits_in += (long long)blockIdx.x * n_exp;
-    topk_idx += (long long)blockIdx.x * k_top;
+    if (lead_id >= 0) {
+        topk_idx += (long long)blockIdx.x * (k_top + 1);
+        if (threadIdx.x == 0) topk_idx[0] = lead_id;
+        topk_idx += 1;
+    } else {
+        topk_idx += (long long)blockIdx.x * k_top;
+    }
     topk_w += (long long)blockIdx.x * k_top;
     __shared__ float smem_v[MAX_NEXP];
     __shared__ int   smem_i[MAX_NEXP];

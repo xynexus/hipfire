@@ -239,12 +239,18 @@ extern "C" __global__ void moe_combine_slots(
     int n, int n_slots,
     // Optional shared expert, added as `+ sh * sigmoid(g)` (moe_shared_gate then
     // add_inplace_f32, same expressions, same order): sh [n], g [1] per row.
-    const float* __restrict__ sh, const float* __restrict__ g
+    const float* __restrict__ sh, const float* __restrict__ g,
+    // 1: each row's src is [shared | n_slots routed] and slot 0 is `sh`.
+    int lead
 ) {
     const int i = blockIdx.x * 256 + threadIdx.x;
     if (i >= n) return;
     out += (long long)blockIdx.y * n;
-    src += (long long)blockIdx.y * n_slots * n;
+    src += (long long)blockIdx.y * (n_slots + lead) * n;
+    if (lead) {
+        sh = src - (long long)blockIdx.y * n;  // sh[blockIdx.y * n + i] == src[i]
+        src += n;
+    }
     weights += (long long)blockIdx.y * n_slots;
     float acc = weights[0] * src[i];
     for (int s = 1; s < n_slots; ++s) {
