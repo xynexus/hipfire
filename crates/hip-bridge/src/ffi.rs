@@ -280,6 +280,7 @@ pub struct HipRuntime {
 
     // Streams
     fn_stream_create: unsafe extern "C" fn(*mut HipStream) -> u32,
+    fn_stream_create_with_flags: unsafe extern "C" fn(*mut HipStream, u32) -> u32,
     fn_stream_synchronize: unsafe extern "C" fn(HipStream) -> u32,
     fn_stream_query: unsafe extern "C" fn(HipStream) -> u32,
     fn_stream_destroy: unsafe extern "C" fn(HipStream) -> u32,
@@ -558,6 +559,11 @@ impl HipRuntime {
                     lib,
                     "hipStreamCreate",
                     unsafe extern "C" fn(*mut HipStream) -> u32
+                ),
+                fn_stream_create_with_flags: load_fn!(
+                    lib,
+                    "hipStreamCreateWithFlags",
+                    unsafe extern "C" fn(*mut HipStream, u32) -> u32
                 ),
                 fn_stream_synchronize: load_fn!(
                     lib,
@@ -1512,6 +1518,15 @@ impl HipRuntime {
         let mut stream: HipStream = ptr::null_mut();
         let code = unsafe { (self.fn_stream_create)(&mut stream) };
         self.check(code, "hipStreamCreate")?;
+        Ok(Stream(stream))
+    }
+
+    /// A stream that does NOT synchronize with the legacy null stream
+    /// (`hipStreamNonBlocking`), so work on it can overlap null-stream work.
+    pub fn stream_create_nonblocking(&self) -> HipResult<Stream> {
+        let mut stream: HipStream = ptr::null_mut();
+        let code = unsafe { (self.fn_stream_create_with_flags)(&mut stream, 1) };
+        self.check(code, "hipStreamCreateWithFlags")?;
         Ok(Stream(stream))
     }
 

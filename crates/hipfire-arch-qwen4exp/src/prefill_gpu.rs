@@ -1279,11 +1279,29 @@ fn moe_small_rows(
         rsg.map(|_| &sg),
     )?;
     // The shared expert first (m_x is free until the routed rotation), added by
-    // the routed combine; folded, only its gate.
+    // the routed combine; folded, only its gate. Unfolded, it runs on the side
+    // stream with its own scratch, overlapping the routed launches; the routed
+    // call joins before its combine. HIPFIRE_QWEN4EXP_SHARED_PAR=0 keeps it in line.
     let gate = rsg.is_none().then_some(&sg);
+    let mut par_bufs = None;
     if !fold {
-        let bufs = [&b.m_x, &b.m_gu, &b.m_sinter];
-        crate::moe_gpu::shared_expert_rows(gpu, cfg, w, x, n, bufs, &sh, gate)?;
+        if shared_par_enabled() && gpu.aux_fork()? {
+            let smi = m.shared_intermediate;
+            let t = [
+                gpu.alloc_tensor(&[n * hidden], hipfire_rdna::DType::F32)?,
+                gpu.alloc_tensor(&[n * 2 * smi], hipfire_rdna::DType::F32)?,
+                gpu.alloc_tensor(&[n * smi], hipfire_rdna::DType::F32)?,
+            ];
+            let bufs = [&t[0], &t[1], &t[2]];
+            crate::moe_gpu::shared_expert_rows(gpu, cfg, w, x, n, bufs, &sh, gate)?;
+            par_bufs = Some(t);
+            // Back to the null stream for the routed work; the join is pending.
+            let s = gpu.active_stream.take();
+            gpu.aux_park(s);
+        } else {
+            let bufs = [&b.m_x, &b.m_gu, &b.m_sinter];
+            crate::moe_gpu::shared_expert_rows(gpu, cfg, w, x, n, bufs, &sh, gate)?;
+        }
     } else if let Some(g) = gate {
         weight_gemm(gpu, &w.shared_expert_gate, x, g, n)?;
     }
@@ -1300,9 +1318,20 @@ fn moe_small_rows(
         [&b.m_x, &b.m_gu, &b.m_x16, &b.m_eo],
         Some((&sh, &sg)),
         fold,
+        par_bufs.is_some(),
     )?;
+    for t in par_bufs.into_iter().flatten() {
+        gpu.free_tensor(t)?;
+    }
     page_timing::admission(n * k);
     Ok(true)
+}
+
+/// `HIPFIRE_QWEN4EXP_SHARED_PAR=0`: the verify's shared expert in line, not on
+/// the side stream.
+fn shared_par_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("HIPFIRE_QWEN4EXP_SHARED_PAR").as_deref() != Ok("0"))
 }
 
 fn moe_rows(

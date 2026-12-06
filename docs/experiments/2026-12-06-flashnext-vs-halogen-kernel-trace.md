@@ -80,6 +80,26 @@ memsets separated by multi-ms host gaps before the first decode step.
 - 0441d5f65: qkv and z in one GEMV (plain decode 30.35 -> 30.0 ms/token).
 - Earlier in the day (2a9c7ecb9) a and b were fused the same way.
 - A SwiGLU folded into the shared expert's Q8_0 down GEMV measured flat.
+- Verify-rows shared expert on a non-blocking side stream, overlapping the
+  routed launches (joined before the combine; same kernels, tokens identical):
+  `spec_decode_mtp` scripted k=1/3 36.5-38.0/46.8-50.9 -> 35.1/45.3 ms per
+  verify, MTP_K=7 48.8-51.1 -> 52.7 tok/s. `HIPFIRE_QWEN4EXP_SHARED_PAR=0`
+  keeps it in line.
+
+Negative: smaller MTP heads. halogen's drafter is a 4-bit head; ours is oq8.
+With the same MTP_K=7 chain (oq8 head: 2.29 tokens per verify, 52.7 tok/s):
+
+| head | tokens / verify | tok/s |
+|---|---|---|
+| oq8 (shipping) | 2.29 | 52.7 |
+| oq4 throughout | 2.06 | 48.7 |
+| experts oq4, rest oq8 | 1.54 | 39.4-40.3 |
+| attention/trunk oq4, experts oq8 | 1.80 | 45.5-46.3 |
+
+Acceptance is the head's whole value; the ~2.4 ms per round a 4-bit head saves
+does not pay for it. A reduced draft vocabulary (halogen's
+`draft-vocab.lists`) covered 88% of greedy targets at 32K ids, 93.4% with
+the prompt's own ids added: too low to keep acceptance either.
 
 Ranked follow-ups for the served path: fold router + top-k + shared expert
 into fewer launches; a reduced draft vocabulary for the head's coarse pass;

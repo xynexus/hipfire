@@ -1312,6 +1312,7 @@ pub(crate) fn moe_routed_rows_table(
     [xr, gu, rot, eo]: [&GpuTensor; 4],
     shared: Option<(&GpuTensor, &GpuTensor)>,
     fold: bool,
+    join_aux: bool,
 ) -> HipResult<()> {
     let m = &cfg.moe;
     let (hidden, mi, k) = (cfg.hidden, m.intermediate, m.experts_per_tok);
@@ -1356,6 +1357,10 @@ pub(crate) fn moe_routed_rows_table(
         x_group: 1,
     };
     down_slots(gpu, df, dn, &gu, &rot, &eo, mi, hidden, slots, n)?;
+    // The shared expert ran on the side stream; the combine is its consumer.
+    if join_aux {
+        gpu.aux_join()?;
+    }
     gpu.moe_combine_slots_rows(out, &eo, wts, hidden, k, n, shared, fold)
 }
 

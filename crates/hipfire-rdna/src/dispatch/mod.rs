@@ -577,6 +577,16 @@ pub struct Gpu {
     pub capture_names: HashMap<usize, String>,
     /// When set, all kernel launches go to this stream instead of null stream.
     pub active_stream: Option<hip_bridge::Stream>,
+    /// [`Gpu::aux_fork`]'s non-blocking side stream and its fork/join events,
+    /// created on first use. The stream is `None` while it is the active one.
+    aux: Option<(
+        Option<hip_bridge::Stream>,
+        hip_bridge::Event,
+        hip_bridge::Event,
+    )>,
+    /// Buffers freed while the side stream was the active one: its kernels may
+    /// still read them, so they return to the pool only at [`Gpu::aux_join`].
+    aux_quarantine: Vec<DeviceBuffer>,
     /// Task #93 Phase A (2026-04-24): optional secondary streams for
     /// inter-cycle pipelining. `draft_stream` is where a speculatively-
     /// launched draft N+1 runs concurrently with verify N on
@@ -1118,6 +1128,8 @@ impl Gpu {
             active_capture: None,
             capture_names: HashMap::new(),
             active_stream: None,
+            aux: None,
+            aux_quarantine: Vec::new(),
             draft_stream: None,
             verify_stream: None,
             mq_signs1: None,
@@ -1611,6 +1623,57 @@ impl Gpu {
         self.replay_warmed_up.clear();
         self.replay_capturing_n = None;
         self.maybe_release_staging_scratch_keepalive();
+    }
+
+    /// Run what follows on a side stream, concurrently with the null stream's
+    /// queued and later work, until [`Gpu::aux_join`]. The side stream starts
+    /// after everything queued so far. False, changing nothing, when another
+    /// stream is active (capture, graphs) or a fork is already open: the
+    /// caller then runs the work in line. The work must not share scratch
+    /// with null-stream work between the fork and the join.
+    pub fn aux_fork(&mut self) -> HipResult<bool> {
+        self.bind_thread()?;
+        if self.active_stream.is_some() || self.capture_mode {
+            return Ok(false);
+        }
+        if self.aux.is_none() {
+            let s = self.hip.stream_create_nonblocking()?;
+            let (f, j) = (self.hip.event_create()?, self.hip.event_create()?);
+            self.aux = Some((Some(s), f, j));
+        }
+        let (slot, fork, _) = self.aux.as_mut().unwrap();
+        let Some(s) = slot.take() else {
+            return Ok(false);
+        };
+        self.hip.event_record(fork, None)?;
+        self.hip.stream_wait_event(&s, fork)?;
+        self.active_stream = Some(s);
+        Ok(true)
+    }
+
+    /// Hand the null stream back while a fork stays open: work launched from
+    /// here runs on the null stream, concurrently with the side stream's,
+    /// until [`Gpu::aux_join`].
+    pub fn aux_park(&mut self, s: Option<hip_bridge::Stream>) {
+        let s = s.expect("aux_park: the side stream was not active");
+        let (slot, _, _) = self.aux.as_mut().expect("aux_park without aux_fork");
+        *slot = Some(s);
+    }
+
+    /// Close [`Gpu::aux_fork`] (after [`Gpu::aux_park`]): the null stream's
+    /// later work waits for the side stream's.
+    pub fn aux_join(&mut self) -> HipResult<()> {
+        self.bind_thread()?;
+        let (slot, _, join) = self.aux.as_ref().expect("aux_join without aux_fork");
+        let s = slot.as_ref().expect("aux_join: park the side stream first");
+        self.hip.event_record(join, Some(s))?;
+        self.hip
+            .stream_wait_event(&hip_bridge::Stream::null(), join)?;
+        // Null-stream work from here on is ordered after the side stream's.
+        for buf in std::mem::take(&mut self.aux_quarantine) {
+            self.dispose(buf);
+        }
+        Ok(())
     }
 
     /// D→D copy with offsets that picks async (on the active stream) when
@@ -2490,6 +2553,11 @@ impl Gpu {
     /// tagging the buffer. Infallible: a failing `hipFree` at teardown is worth
     /// a warning, not an unwind through a Drop or a mailbox drain.
     fn dispose(&mut self, buf: DeviceBuffer) {
+        // The side stream is active (its slot is empty): hold the buffer.
+        if matches!(&self.aux, Some((None, _, _))) && buf.origin() != BufferOrigin::NonOwning {
+            self.aux_quarantine.push(buf);
+            return;
+        }
         match buf.origin() {
             BufferOrigin::Pooled => self.pool.free(&self.hip, buf),
             BufferOrigin::Direct => {
