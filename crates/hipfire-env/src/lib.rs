@@ -500,6 +500,11 @@ env_vars! {
          conditioning at once, so a conditioned arm could lose on the encoder \
          change alone — this holds the encoder fixed across arms.";
 
+    QTIP_ROWROT = "HIPFIRE_QTIP_ROWROT", Developer,
+        "Set 1 (simulation trellis only) to also rotate each column's rows with \
+         an FWHT-256, spreading row outliers the way the input rotation spreads \
+         column ones. Ignored for the served qtip4-real format.";
+
     QTIP_BBT_ALPHA = "HIPFIRE_QTIP_BBT_ALPHA", Developer,
         "BBT spectral influence exponent (SpectralLLM): per-channel scaling by \
          spectral activation energy from the calibration Hessian before the \

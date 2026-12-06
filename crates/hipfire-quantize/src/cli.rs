@@ -4951,9 +4951,7 @@ fn quantize_hfq_source_tensor(
             // each column's rows -- so row outliers spread like column ones do.
             // The Hessian is per input column, so it applies unchanged.
             let m_rows = f32_data.len() / k;
-            let rowrot = !real
-                && std::env::var("HIPFIRE_QTIP_ROWROT").as_deref() == Ok("1")
-                && m_rows % 256 == 0;
+            let rowrot = !real && hipfire_env::QTIP_ROWROT.flag() && m_rows % 256 == 0;
             let (rs1, rs2) = (gen_fwht_signs(7, 256), gen_fwht_signs(1007, 256));
             let rows_fwht = |w: &mut [f32], a: &[f32], b: &[f32]| {
                 use rayon::prelude::*;
