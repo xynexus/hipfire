@@ -431,15 +431,50 @@ pub(crate) fn g128_stride(t: &WeightTensor) -> Option<usize> {
     (blocks > 0 && t.buf.byte_size() % blocks == 0).then(|| t.buf.byte_size() / blocks)
 }
 
-/// The gate_up storage the slot/tile kernels cover, `[2*mi, hidden]`, no AWQ.
-pub(crate) fn gu_fmt(gu: &WeightTensor, mi: usize, hidden: usize) -> Option<GuFmt> {
-    if gu.awq_scale.is_some() || (gu.m, gu.k) != (2 * mi, hidden) {
+/// The expert storage the slot kernels cover for an `[m, k]` projection, no AWQ.
+pub(crate) fn slot_fmt(t: &WeightTensor, m: usize, k: usize) -> Option<GuFmt> {
+    if t.awq_scale.is_some() || (t.m, t.k) != (m, k) {
         return None;
     }
-    match gu.gpu_dtype {
-        DType::Oq4G256 => Some(GuFmt::Oq4),
-        DType::OqCompactG128 => g128_stride(gu).map(GuFmt::Compact128),
+    match t.gpu_dtype {
+        DType::Oq4G256 if k % 256 == 0 => Some(GuFmt::Oq4),
+        DType::OqCompactG128 => g128_stride(t).map(GuFmt::Compact128),
         _ => None,
+    }
+}
+
+/// The gate_up storage the slot/tile kernels cover, `[2*mi, hidden]`, no AWQ.
+pub(crate) fn gu_fmt(gu: &WeightTensor, mi: usize, hidden: usize) -> Option<GuFmt> {
+    slot_fmt(gu, 2 * mi, hidden)
+}
+
+/// SwiGLU of the slots' interleaved gate_up rows, rotated into down's frame,
+/// then down for every slot (`rows` input rows: the WMMA kernel's grouping).
+#[allow(clippy::too_many_arguments)]
+fn down_slots(
+    gpu: &mut Gpu,
+    fmt: GuFmt,
+    weights: hipfire_rdna::SlotWeights<'_>,
+    gu: &GpuTensor,
+    rot: &GpuTensor,
+    out: &GpuTensor,
+    mi: usize,
+    hidden: usize,
+    slots: usize,
+    rows: usize,
+) -> HipResult<()> {
+    match fmt {
+        GuFmt::Oq4 => {
+            gpu.swiglu_rotate_x_mq(gu, rot, mi, slots)?;
+            gpu.gemv_oq4_grouped_slots(weights, rot, mi, out, hidden, mi, 256)
+        }
+        GuFmt::Compact128(bs) => {
+            gpu.swiglu_rotate_x_mq_128(gu, rot, mi, slots)?;
+            if gpu.gemm_oqc128_slots_wmma(weights, rot, mi, out, hidden, mi, bs, rows)? {
+                return Ok(());
+            }
+            gpu.gemv_oq_compact_grouped_slots(weights, rot, mi, out, hidden, mi, 128, bs)
+        }
     }
 }
 
@@ -479,7 +514,7 @@ fn gate_up_slots(
 pub struct ExpertTables {
     gu: Option<GpuTensor>,
     dn: Option<GpuTensor>,
-    block_stride: usize,
+    dn_fmt: GuFmt,
     gu_fmt: GuFmt,
     evictions: u64,
     /// Decode steps until the next build attempt after one failed.
@@ -728,10 +763,10 @@ fn moe_forward_table(
     let m = &cfg.moe;
     let (hidden, mi, k) = (cfg.hidden, m.intermediate, m.experts_per_tok);
     let t = &s.tables[l];
-    let (gu_t, dn_t, bs, gf) = (
+    let (gu_t, dn_t, df, gf) = (
         t.gu.as_ref().unwrap(),
         t.dn.as_ref().unwrap(),
-        t.block_stride,
+        t.dn_fmt,
         t.gu_fmt,
     );
     gpu.ensure_mq_signs()?;
@@ -756,23 +791,14 @@ fn moe_forward_table(
         hidden,
     )?;
     let rot = s.slot_rot.sub_offset(0, k * mi);
-    gpu.swiglu_rotate_x_mq_128(&gu_out, &rot, mi, k)?;
     let eo = s.slot_out.sub_offset(0, k * hidden);
-    gpu.gemv_oq_compact_grouped_slots(
-        hipfire_rdna::SlotWeights::Table {
-            table: dn_t,
-            ids,
-            n_slots: k,
-            x_group: 1,
-        },
-        &rot,
-        mi,
-        &eo,
-        hidden,
-        mi,
-        128,
-        bs,
-    )?;
+    let dn = hipfire_rdna::SlotWeights::Table {
+        table: dn_t,
+        ids,
+        n_slots: k,
+        x_group: 1,
+    };
+    down_slots(gpu, df, dn, &gu_out, &rot, &eo, mi, hidden, k, 1)?;
     gpu.moe_combine_slots(out, &eo, &s.topk_w, hidden, k, Some(shared))?;
     if telemetry::moe_router_histogram_active() {
         // Recorded by `moe_flush_trace` at the end of the token.
@@ -834,24 +860,21 @@ pub(crate) fn ensure_moe_table(
         t.retry_in = 64;
         let mut gu_ptrs = Vec::with_capacity(ne);
         let mut dn_ptrs = Vec::with_capacity(ne);
-        let mut stride = None;
+        let mut dfmt = None;
         let mut gfmt = None;
         for e in 0..ne {
             let (gu, dn) = ExpertStack::expert_pair(&w.gate_up, &w.down, gpu, e)?;
-            let bs = g128_stride(&dn);
+            let df = slot_fmt(&dn, hidden, mi);
             let gf = gu_fmt(&gu, mi, hidden);
             let ok = gf.is_some()
                 && (gfmt.is_none() || gfmt == gf)
-                && dn.gpu_dtype == DType::OqCompactG128
-                && dn.awq_scale.is_none()
-                && (dn.m, dn.k) == (hidden, mi)
-                && bs.is_some()
-                && (stride.is_none() || stride == bs);
+                && df.is_some()
+                && (dfmt.is_none() || dfmt == df);
             if !ok {
                 t.retry_in = u32::MAX;
                 return Ok(false);
             }
-            stride = bs;
+            dfmt = df;
             gfmt = gf;
             gu_ptrs.push(gu.buf.buf.as_ptr() as u64);
             dn_ptrs.push(dn.buf.buf.as_ptr() as u64);
@@ -866,7 +889,7 @@ pub(crate) fn ensure_moe_table(
         };
         t.gu = Some(up(gpu, &gu_ptrs)?);
         t.dn = Some(up(gpu, &dn_ptrs)?);
-        t.block_stride = stride.unwrap();
+        t.dn_fmt = dfmt.unwrap();
         t.gu_fmt = gfmt.unwrap();
         t.evictions = evictions;
     }
@@ -927,7 +950,7 @@ fn moe_slots_enabled() -> bool {
 /// slots' hidden rows, down for all slots, and the weighted combine. Each
 /// expert's arithmetic is the single-expert kernels' (bit-identical output).
 /// Returns false, having launched nothing, when the experts are not the shapes
-/// it covers (Oq4G256 gate_up + compact G128 down, no AWQ sidecar) or a
+/// it covers (Oq4G256 or compact G128 gate_up and down, no AWQ sidecar) or a
 /// calibration capture needs per-expert taps.
 fn moe_forward_slots(
     gpu: &mut Gpu,
@@ -953,18 +976,13 @@ fn moe_forward_slots(
             e.max(0) as usize,
         )?);
     }
-    const G_DOWN: usize = 128;
-    let bs = g128_stride(&pairs[0].1);
+    let df = slot_fmt(&pairs[0].1, hidden, mi);
     let gf = gu_fmt(&pairs[0].0, mi, hidden);
-    let fits = bs.is_some()
+    let fits = df.is_some()
         && gf.is_some()
-        && pairs.iter().all(|(gu, dn)| {
-            gu_fmt(gu, mi, hidden) == gf
-                && dn.gpu_dtype == DType::OqCompactG128
-                && dn.awq_scale.is_none()
-                && (dn.m, dn.k) == (hidden, mi)
-                && g128_stride(dn) == bs
-        });
+        && pairs
+            .iter()
+            .all(|(gu, dn)| gu_fmt(gu, mi, hidden) == gf && slot_fmt(dn, hidden, mi) == df);
     if !fits {
         return Ok(false);
     }
@@ -985,21 +1003,12 @@ fn moe_forward_slots(
         mi,
         hidden,
     )?;
-    // FWHT-128 signs index within each 128-group and mi % 128 == 0, so one
-    // rotation over all slots equals one per slot.
+    // The FWHT signs index within each group and mi is a multiple of it, so
+    // one rotation over all slots equals one per slot.
     let rot = s.slot_rot.sub_offset(0, n * mi);
-    gpu.swiglu_rotate_x_mq_128(&gu_out, &rot, mi, n)?;
     let eo = s.slot_out.sub_offset(0, n * hidden);
-    gpu.gemv_oq_compact_grouped_slots(
-        hipfire_rdna::SlotWeights::List(&dns),
-        &rot,
-        mi,
-        &eo,
-        hidden,
-        mi,
-        G_DOWN,
-        bs.unwrap(),
-    )?;
+    let dn = hipfire_rdna::SlotWeights::List(&dns);
+    down_slots(gpu, df.unwrap(), dn, &gu_out, &rot, &eo, mi, hidden, n, 1)?;
     gpu.moe_combine_slots(out, &eo, &s.topk_w, hidden, n, Some(shared))?;
     Ok(true)
 }
@@ -1178,10 +1187,10 @@ pub(crate) fn moe_routed_rows_table(
     let m = &cfg.moe;
     let (hidden, mi, k) = (cfg.hidden, m.intermediate, m.experts_per_tok);
     let t = &s.tables[layer];
-    let (gu_t, dn_t, bs, gf) = (
+    let (gu_t, dn_t, df, gf) = (
         t.gu.as_ref().expect("ensure_moe_table first"),
         t.dn.as_ref().expect("ensure_moe_table first"),
-        t.block_stride,
+        t.dn_fmt,
         t.gu_fmt,
     );
     let slots = n * k;
@@ -1207,7 +1216,6 @@ pub(crate) fn moe_routed_rows_table(
         hidden,
     )?;
     let rot = rot.sub_offset(0, slots * mi);
-    gpu.swiglu_rotate_x_mq_128(&gu, &rot, mi, slots)?;
     let eo = eo.sub_offset(0, slots * hidden);
     let dn = hipfire_rdna::SlotWeights::Table {
         table: dn_t,
@@ -1215,8 +1223,6 @@ pub(crate) fn moe_routed_rows_table(
         n_slots: slots,
         x_group: 1,
     };
-    if !gpu.gemm_oqc128_slots_wmma(dn, &rot, mi, &eo, hidden, mi, bs, n)? {
-        gpu.gemv_oq_compact_grouped_slots(dn, &rot, mi, &eo, hidden, mi, 128, bs)?;
-    }
+    down_slots(gpu, df, dn, &gu, &rot, &eo, mi, hidden, slots, n)?;
     gpu.moe_combine_slots_rows(out, &eo, wts, hidden, k, n, shared)
 }

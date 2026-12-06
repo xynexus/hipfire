@@ -138,6 +138,60 @@ __global__ void mq_rotate_x(
     x_out_b[base + 7] = v7 * s * signs2[d0 + 7];
 }
 
+// mq_rotate_x over the SwiGLU of an interleaved gate_up result:
+// x[r, c] = silu(gu[r, c]) * gu[r, inter + c] (zaya_silu_mul_gate_up_f32's
+// expression), rotated per 256-group; `inter % 256 == 0`. Bit-identical to the
+// two-launch sequence. Grid: [total / 256, 1, 1], 32 threads.
+extern "C" __launch_bounds__(32, 16)
+__global__ void mq_rotate_x_swiglu(
+    const float* __restrict__ gate_up,
+    float* __restrict__ x_out,
+    const float* __restrict__ signs1,
+    const float* __restrict__ signs2,
+    int inter,
+    int total
+) {
+    const int group = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (group >= total / 256) return;
+    const int d0 = tid * 8;
+    const int i0 = group * 256 + d0;
+    const int r = i0 / inter;
+    const int c = i0 - r * inter;
+    const float* row = gate_up + (long long)r * 2 * inter;
+    float v[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float g = row[c + i];
+        v[i] = ((g / (1.0f + expf(-g))) * row[inter + c + i]) * signs1[d0 + i];
+    }
+    float t;
+    #pragma unroll
+    for (int h = 1; h < 8; h <<= 1) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if ((i & h) == 0) { t = v[i]; v[i] = v[i] + v[i + h]; v[i + h] = t - v[i + h]; }
+        }
+    }
+    #define WBFLY(x, pat, str) do { \
+        float _p = __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(x), (pat))); \
+        if (tid & (str)) { (x) = _p - (x); } else { (x) = (x) + _p; } \
+    } while (0)
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) WBFLY(v[i], 0x041F, 1);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) WBFLY(v[i], 0x081F, 2);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) WBFLY(v[i], 0x101F, 4);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) WBFLY(v[i], 0x201F, 8);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) WBFLY(v[i], 0x401F, 16);
+    #undef WBFLY
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) x_out[i0 + i] = v[i] * 0.0625f * signs2[d0 + i];
+}
+
 // mq_rotate_x fused with quantize_act_oq8 (group 256 = this block's group):
 // writes the rotated f32 row AND its int8 + per-group scale, the quantizer's
 // expressions on the same stored values, so both outputs are bit-identical to

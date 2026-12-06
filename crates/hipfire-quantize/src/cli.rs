@@ -10344,8 +10344,10 @@ pub fn main() {
         }
     };
 
-    // Read tokenizer if present
-    let tokenizer_str = read_sidecar("tokenizer.json");
+    // Read tokenizer if present. Qwen4 ships a tiktoken tokenizer at the root
+    // and the HF `tokenizer.json` only under `tokenizer-compat/`.
+    let tokenizer_str =
+        read_sidecar("tokenizer.json").or_else(|| read_sidecar("tokenizer-compat/tokenizer.json"));
 
     // Read tokenizer_config.json (has chat_template)
     let tokenizer_config: Option<serde_json::Value> =

@@ -42,6 +42,35 @@ impl Gpu {
         result
     }
     /// Batched `rotate_x_mq`. Grid.y is the batch dim.
+    /// [`Self::swiglu_rotate_x_mq_128`] in the FWHT-256 frame (`inter % 256 == 0`).
+    pub fn swiglu_rotate_x_mq(
+        &mut self,
+        gate_up: &GpuTensor,
+        out: &GpuTensor,
+        inter: usize,
+        rows: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        self.ensure_mq_signs()?;
+        self.ensure_kernel(
+            "gemv_mq4g256",
+            kernels::GEMV_MQ4G256_SRC,
+            "mq_rotate_x_swiglu",
+        )?;
+        assert!(inter % 256 == 0, "swiglu_rotate_x_mq: inter {inter}");
+        let s1 = self.mq_signs1.as_ref().unwrap().buf.as_ptr();
+        let s2 = self.mq_signs2.as_ref().unwrap().buf.as_ptr();
+        let total = inter * rows;
+        self.launch_kernargs(
+            "mq_rotate_x_swiglu",
+            [(total / 256) as u32, 1, 1],
+            [32, 1, 1],
+            0,
+            &kernargs![ptr gate_up.buf.as_ptr(), ptr out.buf.as_ptr(), ptr s1, ptr s2,
+                       i32 inter as i32, i32 total as i32],
+        )
+    }
+
     /// FWHT-128 of the SwiGLU of an interleaved `[rows, 2*inter]` gate_up
     /// result (`zaya_silu_mul_gate_up_f32` then `rotate_x_mq_128`, one launch):
     /// `out` is `[rows, inter]`, `inter % 128 == 0`.
