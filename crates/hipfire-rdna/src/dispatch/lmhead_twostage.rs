@@ -140,8 +140,8 @@ pub fn build_lmhead_coarse_rows(
 
 /// The 1-bit tier: each row's sign in the signed-FWHT-128 basis, scaled by
 /// the row's mean |w| (the L1-optimal scale of a sign code), packed for
-/// `gemv_q1_f32_xs5` (see the kernel for the lane-major layout; `hidden` must
-/// be 2560). Offline on Flash-Next reply rows the exact argmax stays inside a
+/// `gemv_q1_f32_xs{4,5}` (see the kernel for the lane-major layout; `hidden`
+/// must be 2048 or 2560). Offline on Flash-Next reply rows the exact argmax stays inside a
 /// 64-row shortlist 99.9% of the time (100% at 128, and on every row whose top
 /// probability is >= 0.5), so it serves a draft head, not an exact consumer.
 fn build_sign_tier(
@@ -150,17 +150,18 @@ fn build_sign_tier(
     hidden: usize,
     mut fill_row: impl FnMut(usize, &mut [f32]),
 ) -> Result<LmheadCoarse, String> {
-    if hidden != 2560 {
+    if hidden != 2560 && hidden != 2048 {
         return Err(format!(
-            "lmhead coarse: 1-bit tier needs hidden 2560, got {hidden}"
+            "lmhead coarse: 1-bit tier needs hidden 2048 or 2560, got {hidden}"
         ));
     }
+    let xw = hidden / 512; // 16-dim slices a lane owns; 2 xw words a 4-row group
     let (s1, s2) = (
         hipfire_primitives::fwht::gen_fwht_signs(43, 128),
         hipfire_primitives::fwht::gen_fwht_signs(1043, 128),
     );
     let groups = vocab.div_ceil(4);
-    let mut words = vec![0u32; groups * 32 * 10];
+    let mut words = vec![0u32; groups * 32 * 2 * xw];
     let mut scales = vec![0f32; groups * 4];
     let mut wv = vec![0f32; hidden];
     for v in 0..vocab {
@@ -174,8 +175,8 @@ fn build_sign_tier(
             if x >= 0.0 {
                 let (c, j) = (d / 16, d % 16);
                 let (l, t) = (c % 32, c / 32);
-                let b = i * 80 + t * 16 + j;
-                words[(g * 32 + l) * 10 + b / 32] |= 1 << (b % 32);
+                let b = i * 16 * xw + t * 16 + j;
+                words[(g * 32 + l) * 2 * xw + b / 32] |= 1 << (b % 32);
             }
         }
     }

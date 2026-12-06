@@ -343,14 +343,17 @@ fn prefill_chunk() -> usize {
 const MTP_FUSION: crate::mtp::Fusion = crate::mtp::Fusion::BroadcastAllStreams;
 
 /// Shortlist size of the draft head's two-stage lm_head;
-/// `HIPFIRE_QWEN4EXP_MTP_COARSE_TOPK=0` keeps the full GEMV.
+/// `HIPFIRE_QWEN4EXP_MTP_COARSE_TOPK=0` keeps the full GEMV. 128: with the
+/// 1-bit draft tier, 64 rows lost draft hits on Qwen4-35B-A3B (MTP_K=7 1-bit
+/// 64 / 2-bit 64 / 1-bit 128: 67.3 / 67.1 / 68.9 tok/s, the last with the
+/// 2-bit tier's acceptance); the extra 64 rescored rows are ~0.3 MB.
 fn mtp_coarse_topk() -> usize {
     static K: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *K.get_or_init(|| {
         std::env::var("HIPFIRE_QWEN4EXP_MTP_COARSE_TOPK")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(64)
+            .unwrap_or(128)
     })
 }
 

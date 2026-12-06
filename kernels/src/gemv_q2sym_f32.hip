@@ -202,34 +202,35 @@ Q2SYM_ROWS(2)
 Q2SYM_ROWS(3)
 Q2SYM_ROWS(4)
 
-// 1-bit (sign) coarse lm_head tier, K = 2560: y[m] = scale[m] * sum_k s[m,k] x[k]
+// 1-bit (sign) coarse lm_head tier, K = 512 XW: y[m] = scale[m] * sum_k s[m,k] x[k]
 // with s = +1 where the code bit is set, -1 where clear (x already in the tier's
 // signed-FWHT-128 basis). x-stationary like gemv_q2l_f32_xs5: lane l keeps the
-// 80 x values of dims 16*(l+32t)+j (t < 5, j < 16) in registers. The codes are
-// packed for that mapping, 4 rows at a time: row group g, lane l owns 10
-// contiguous words (40 B) holding bit i*80 + t*16 + j = row 4g+i, dim
-// 16*(l+32t)+j, so a wave's 4-row step is one contiguous 1280-byte read. M is
+// 16 XW x values of dims 16*(l+32t)+j (t < XW, j < 16) in registers. The codes
+// are packed for that mapping, 4 rows at a time: row group g, lane l owns 2 XW
+// contiguous words holding bit i*16XW + t*16 + j = row 4g+i, dim 16*(l+32t)+j,
+// so a wave's 4-row step is one contiguous read. M is
 // padded to a multiple of 4 by the builder. Half the bytes of the 2-bit tier;
 // only a draft head, which needs its argmax inside a rescored shortlist, uses it.
-extern "C" __global__ __launch_bounds__(256) void gemv_q1_f32_xs5(
+template <int XW>
+__device__ __forceinline__ void gemv_q1_body(
     const unsigned int* __restrict__ w1, const float* __restrict__ scale,
-    const float* __restrict__ x, float* __restrict__ y, int M, int K
+    const float* __restrict__ x, float* __restrict__ y, int M
 ) {
-    (void)K;
+    constexpr int NW = 2 * XW;  // words a lane owns per 4-row group
     const int lane = threadIdx.x & 31;
-    float xv[5][16];
+    float xv[XW][16];
 #pragma unroll
-    for (int t = 0; t < 5; ++t)
+    for (int t = 0; t < XW; ++t)
 #pragma unroll
         for (int j = 0; j < 16; ++j) xv[t][j] = x[16 * (lane + 32 * t) + j];
     const int wave = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     const int waves = gridDim.x * (blockDim.x >> 5);
     const int groups = (M + 3) >> 2;
     for (int g = wave; g < groups; g += waves) {
-        const uint2* p = reinterpret_cast<const uint2*>(w1 + ((size_t)g * 32 + lane) * 10);
-        unsigned int wd[10];
+        const uint2* p = reinterpret_cast<const uint2*>(w1 + ((size_t)g * 32 + lane) * NW);
+        unsigned int wd[NW];
 #pragma unroll
-        for (int q = 0; q < 5; ++q) {
+        for (int q = 0; q < XW; ++q) {
             const uint2 v = p[q];
             wd[2 * q] = v.x;
             wd[2 * q + 1] = v.y;
@@ -238,10 +239,10 @@ extern "C" __global__ __launch_bounds__(256) void gemv_q1_f32_xs5(
         for (int i = 0; i < 4; ++i) {
             float sum = 0.0f;
 #pragma unroll
-            for (int t = 0; t < 5; ++t)
+            for (int t = 0; t < XW; ++t)
 #pragma unroll
                 for (int j = 0; j < 16; ++j) {
-                    const int b = i * 80 + t * 16 + j;
+                    const int b = i * 16 * XW + t * 16 + j;
                     const float v = xv[t][j];
                     sum += ((wd[b >> 5] >> (b & 31)) & 1u) ? v : -v;
                 }
@@ -250,4 +251,19 @@ extern "C" __global__ __launch_bounds__(256) void gemv_q1_f32_xs5(
             if (lane == 0 && r < M) y[r] = scale[r] * sum;
         }
     }
+}
+extern "C" __global__ __launch_bounds__(256) void gemv_q1_f32_xs5(
+    const unsigned int* __restrict__ w1, const float* __restrict__ scale,
+    const float* __restrict__ x, float* __restrict__ y, int M, int K
+) {
+    (void)K;
+    gemv_q1_body<5>(w1, scale, x, y, M);
+}
+// K = 2048 (Qwen4-35B-A3B): lane l, 64 x values, 8 words a 4-row group.
+extern "C" __global__ __launch_bounds__(256) void gemv_q1_f32_xs4(
+    const unsigned int* __restrict__ w1, const float* __restrict__ scale,
+    const float* __restrict__ x, float* __restrict__ y, int M, int K
+) {
+    (void)K;
+    gemv_q1_body<4>(w1, scale, x, y, M);
 }

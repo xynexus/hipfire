@@ -5551,8 +5551,11 @@ impl Gpu {
         k: usize,
     ) -> HipResult<()> {
         self.bind_thread()?;
-        assert_eq!(k, 2560, "gemv_q1_f32: only the K = 2560 kernel exists");
-        let func = "gemv_q1_f32_xs5";
+        let func = match k {
+            2560 => "gemv_q1_f32_xs5",
+            2048 => "gemv_q1_f32_xs4",
+            _ => panic!("gemv_q1_f32: K {k} (kernels for 2048 and 2560)"),
+        };
         self.ensure_kernel("gemv_q2sym_f32", kernels::GEMV_Q2SYM_F32_SRC, func)?;
         let (wp, sp, xp, yp) = (
             w1.buf.as_ptr(),
