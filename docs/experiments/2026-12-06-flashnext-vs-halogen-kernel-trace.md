@@ -159,6 +159,15 @@ experts +2.7 ms, the 8-bit trunk rows +0.4, hyper-connection mixes +0.2,
 GatedDeltaNet +0.15, the rest small; ~4.3 ms a row, about what halogen's
 round times imply for theirs. A draft step adds ~2 ms more per draft.
 
+The hyper-connection read's two small kernels looked slow in the verify
+trace: the 320 x 10240 mix-down (`gemv_oq4_rows_w4s`) ran 20 blocks at
+~104 GB/s, held to 2 waves a row group by an even-split rule, and
+`hc_mixup_inj_bm` ran 40 blocks, one thread a mix row. Letting the mix-down
+split 8 ways (uneven: some waves take one more chunk step) gives plain decode
+33.28 -> 33.6-33.8 tok/s, kept. A 2-way K split of the mixup (80 blocks)
+measured nothing. Neither moved MTP_K=7 (45.2-45.7 tok/s across all four
+combinations, within one build).
+
 Ranked follow-ups for the served path: fold router + top-k + shared expert
 into fewer launches; a reduced draft vocabulary for the head's coarse pass;
 fused hyper-connection read (needs a grid-wide barrier); then the 4-bit

@@ -6112,10 +6112,14 @@ impl Gpu {
     ) -> HipResult<()> {
         assert!(oq4_rows_w4_ok(k, nr), "gemv_oq4_rows_w4: k {k} nr {nr}");
         let groups = m.div_ceil(4);
+        // Waves per row group. Any S covers every 32-lane chunk once (the
+        // chunk loop strides by 32 * S); when K / 1024 is not a multiple of S
+        // some waves take one chunk step more. Flash-Next's 320 x 10240 mix-down
+        // was held to S = 2 by an even-split rule: 20 blocks, ~104 GB/s.
         let s = (2048 / groups.max(1))
             .next_power_of_two()
             .clamp(1, 8)
-            .min(1usize << (k / 1024).trailing_zeros().min(3));
+            .min((k / 1024).next_power_of_two());
         let name = [
             "",
             "gemv_oq4_rows_w4_1",
@@ -6161,10 +6165,14 @@ impl Gpu {
             "gemv_oq4_rows_w4s: k {k} nr {nr} group {group}"
         );
         let groups = m.div_ceil(4);
+        // Waves per row group. Any S covers every 32-lane chunk once (the
+        // chunk loop strides by 32 * S); when K / 1024 is not a multiple of S
+        // some waves take one chunk step more. Flash-Next's 320 x 10240 mix-down
+        // was held to S = 2 by an even-split rule: 20 blocks, ~104 GB/s.
         let s = (2048 / groups.max(1))
             .next_power_of_two()
             .clamp(1, 8)
-            .min(1usize << (k / 1024).trailing_zeros().min(3));
+            .min((k / 1024).next_power_of_two());
         let name = [
             "",
             "gemv_oq4_rows_w4s_1",
