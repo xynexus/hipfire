@@ -1388,8 +1388,9 @@ fn moe_rows_grouped(
     use crate::moe_gpu::{g128_stride, gu_fmt, GuFmt};
     let bs = g128_stride(&pairs[0].1);
     let gf = gu_fmt(&pairs[0].0, mi, hidden);
+    // The tile kernels take Oq4G256 / compact G128 gate_up only.
     let fits = bs.is_some()
-        && gf.is_some()
+        && matches!(gf, Some(GuFmt::Oq4 | GuFmt::Compact128(_)))
         && pairs.iter().all(|(gu, dn)| {
             gu_fmt(gu, mi, hidden) == gf
                 && dn.gpu_dtype == DType::OqCompactG128
@@ -1411,6 +1412,7 @@ fn moe_rows_grouped(
         GuFmt::Oq4 => hipfire_rdna::moe_tile_rows_gu(),
         // The compact LDS tile kernel takes entries of up to 64 rows.
         GuFmt::Compact128(_) => 64,
+        GuFmt::Oq8(_) => unreachable!("rejected by `fits`"),
     };
     for (&(_, start, cnt), (gu, dn)) in spans.iter().zip(&pairs) {
         for r in (0..cnt).step_by(gu_rows) {
@@ -1454,6 +1456,7 @@ fn moe_rows_grouped(
         GuFmt::Compact128(_) => {
             gpu.rotate_x_mq_128(&x.sub_offset(0, n * hidden), &xr, n * hidden)?
         }
+        GuFmt::Oq8(_) => unreachable!("rejected by `fits`"),
     }
     let xh = b.m_x.sub_offset(0, n * hidden / 2);
     gpu.convert_f32_to_f16_into(&xr, &xh, n * hidden)?;
@@ -1466,6 +1469,7 @@ fn moe_rows_grouped(
             GuFmt::Compact128(block_stride) => {
                 hipfire_rdna::MoeTileWeights::OqCompactG128 { block_stride }
             }
+            GuFmt::Oq8(_) => unreachable!("rejected by `fits`"),
         },
         &b.m_tiles_gu,
         n_tiles,

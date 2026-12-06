@@ -436,6 +436,9 @@ pub(crate) enum GuFmt {
     /// `OqCompactG128` with this block stride: FWHT-128 frame, f16 scale and
     /// overlay entries per 128 (the format `down` already uses).
     Compact128(usize),
+    /// `Oq8G256` / `Oq8G128` (this group): int8 rows, f32 scale per group. The
+    /// decode slot kernels only (the MTP head's experts).
+    Oq8(usize),
 }
 
 /// Bytes per 128-column block of a compact G128 tensor, when it divides evenly.
@@ -452,6 +455,8 @@ pub(crate) fn slot_fmt(t: &WeightTensor, m: usize, k: usize) -> Option<GuFmt> {
     match t.gpu_dtype {
         DType::Oq4G256 if k % 256 == 0 => Some(GuFmt::Oq4),
         DType::OqCompactG128 => g128_stride(t).map(GuFmt::Compact128),
+        DType::Oq8G256 if k % 256 == 0 => Some(GuFmt::Oq8(256)),
+        DType::Oq8G128 if k % 128 == 0 => Some(GuFmt::Oq8(128)),
         _ => None,
     }
 }
@@ -488,6 +493,14 @@ fn down_slots(
             }
             gpu.gemv_oq_compact_grouped_slots(weights, rot, mi, out, hidden, mi, 128, bs)
         }
+        GuFmt::Oq8(g) => {
+            if g == 256 {
+                gpu.swiglu_rotate_x_mq(gu, rot, mi, slots)?;
+            } else {
+                gpu.swiglu_rotate_x_mq_128(gu, rot, mi, slots)?;
+            }
+            gpu.gemv_oq8_grouped_slots(weights, rot, mi, out, hidden, mi, g)
+        }
     }
 }
 
@@ -517,6 +530,14 @@ fn gate_up_slots(
                 return Ok(());
             }
             gpu.gemv_oq_compact_grouped_slots(weights, xr, x_stride, out, 2 * mi, hidden, 128, bs)
+        }
+        GuFmt::Oq8(g) => {
+            if g == 256 {
+                gpu.rotate_x_mq(x, xr, rows * hidden)?;
+            } else {
+                gpu.rotate_x_mq_128(x, xr, rows * hidden)?;
+            }
+            gpu.gemv_oq8_grouped_slots(weights, xr, x_stride, out, 2 * mi, hidden, g)
         }
     }
 }

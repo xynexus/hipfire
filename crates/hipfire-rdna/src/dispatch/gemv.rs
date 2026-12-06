@@ -6264,6 +6264,36 @@ impl Gpu {
         self.gemv_slots_launch("gemv_oq4_grouped_slots", weights, x, x_stride, y, m, &tail)
     }
 
+    /// Oq8G256 / Oq8G128 (`group`) GEMV for every expert slot in one launch
+    /// (`x` already rotated into the group's frame).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_oq8_grouped_slots(
+        &mut self,
+        weights: SlotWeights<'_>,
+        x: &GpuTensor,
+        x_stride: usize,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        group: usize,
+    ) -> HipResult<()> {
+        assert!(
+            (group == 256 || group == 128) && k % group == 0,
+            "gemv_oq8_grouped_slots: group {group}, k {k}"
+        );
+        let r = if k >= 1024 { 1 } else { 4 };
+        let func = [
+            "",
+            "gemv_oq8_grouped_slots_v2_r1",
+            "gemv_oq8_grouped_slots_v2_r2",
+            "",
+            "gemv_oq8_grouped_slots_v2_r4",
+        ][r];
+        let gshift = if group == 256 { 4 } else { 3 };
+        let tail = kernargs![i32 m as i32, i32 k as i32, i32 gshift];
+        self.gemv_slots_launch_cfg(func, weights, x, x_stride, y, m, &tail, 8 * r, 0)
+    }
+
     /// [`Self::gemv_oq_compact_grouped`] (v1 body) for every expert slot in one
     /// launch. All slots share `block_stride`.
     #[allow(clippy::too_many_arguments)]

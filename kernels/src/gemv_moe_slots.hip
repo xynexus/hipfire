@@ -158,6 +158,77 @@ OQ4S_V2(1)
 OQ4S_V2(2)
 OQ4S_V2(4)
 
+// Oq8G256 / Oq8G128 (int8 rows, then f32 scales per `group`): R weight rows
+// per wave, 16 bytes (16 weights) per lane per step, x as float4. A row spans
+// lpr = min(32, K/16) lanes. Sums per 16-weight chunk, so results differ from
+// gemv_oq8_grouped by f32 rounding. (The MTP head's experts are Oq8.)
+template <int R>
+__device__ __forceinline__ void oq8s_v2_body(
+    const uint8_t* W, const float* __restrict__ X, float* __restrict__ Y, int M, int K,
+    int gshift
+) {
+    typedef const __attribute__((address_space(1))) uint4 g_u4;
+    typedef const __attribute__((address_space(1))) float g_f32;
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * 8 + wave) * R;
+    if (row0 >= M) return;
+    const int cpr = K >> 4;                    // 16-byte chunks per row
+    const int lpr = cpr < 32 ? cpr : 32;       // lanes per row
+    const int sub = 32 / lpr;                  // rows per pass
+    const int lr = lane % lpr, rs = lane / lpr;
+    const int ng = K >> (gshift + 4);
+    g_f32* Ws = (g_f32*)(W + (long long)M * K);
+    float acc[R];
+    #pragma unroll
+    for (int p = 0; p < R; ++p) acc[p] = 0.0f;
+    #pragma unroll
+    for (int p = 0; p < R; ++p) {
+        if (p * sub >= R) break;
+        const int row = row0 + p * sub + rs;
+        if (p * sub + rs >= R || row >= M) continue;
+        g_u4* wr = (g_u4*)(W + (long long)row * K);
+        g_f32* sr = Ws + (long long)row * ng;
+        #pragma unroll 2
+        for (int c = lr; c < cpr; c += lpr) {
+            const uint4 w = wr[c];
+            const float4* xp = (const float4*)(X + c * 16);
+            const uint32_t wd[4] = {w.x, w.y, w.z, w.w};
+            float sum = 0.0f;
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const float4 a = xp[q];
+                const float xs[4] = {a.x, a.y, a.z, a.w};
+                #pragma unroll
+                for (int n = 0; n < 4; ++n)
+                    sum += (float)((int)(wd[q] << (24 - 8 * n)) >> 24) * xs[n];
+            }
+            acc[p] += sum * sr[c >> gshift];
+        }
+    }
+    #pragma unroll
+    for (int p = 0; p < R; ++p) {
+        if (p * sub >= R) break;
+        float v = acc[p];
+        for (int off = 16; off > 0; off >>= 1)
+            if (off < lpr) v += __shfl_xor(v, off);
+        const int row = row0 + p * sub + rs;
+        if (lr == 0 && p * sub + rs < R && row < M) Y[row] = v;
+    }
+}
+// gshift = log2(group / 16): 4 for G256, 3 for G128.
+#define OQ8S_V2(R)                                                                 \
+    __launch_bounds__(256) extern "C" __global__ void gemv_oq8_grouped_slots_v2_r##R( \
+        GMS_PTRS, const unsigned long long* __restrict__ table,                  \
+        const int* __restrict__ ids, const float* __restrict__ X, int x_stride,   \
+        int x_group, float* __restrict__ Y, int M, int K, int gshift) {           \
+        const int s = blockIdx.y;                                                 \
+        const uint8_t* W = table ? (const uint8_t*)table[ids[s]] : gms_pick(s, GMS_ARGS); \
+        oq8s_v2_body<R>(W, X + (long long)(s / x_group) * x_stride, Y + (long long)s * M, M, K, gshift); \
+    }
+OQ8S_V2(1)
+OQ8S_V2(2)
+OQ8S_V2(4)
+
 static __device__ __forceinline__ float gms_f16(const uint8_t* p) {
     return (float)(*(const _Float16*)p);
 }
