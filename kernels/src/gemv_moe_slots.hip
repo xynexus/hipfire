@@ -158,6 +158,84 @@ OQ4S_V2(1)
 OQ4S_V2(2)
 OQ4S_V2(4)
 
+// x-stationary Oq4G256 slots. v2 re-reads 128 B of x from cache for every
+// 16 B of nibbles (one row a wave at K = 2048), so the cache, not DRAM, bounds
+// it. Here lane l keeps x for the chunks it owns (chunk c = 32 weights, lane
+// lr owns c = lr + j * LPR, j < NC) in registers and streams RW rows past
+// them; a row spans LPR lanes (32 / LPR rows a pass). Requires K / 32 ==
+// LPR * NC. f32 reassociation vs v2 only.
+template <int LPR, int NC, int RW>
+__device__ __forceinline__ void oq4s_xs_body(
+    const uint8_t* W, const float* __restrict__ X, float* __restrict__ Y, int M, int K
+) {
+    typedef const __attribute__((address_space(1))) uint4 g_u4;
+    typedef const __attribute__((address_space(1))) float g_f32;
+    constexpr int RPP = 32 / LPR;
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int lr = lane % LPR, rs = lane / LPR;
+    const int ng = K >> 8;
+    float xv[NC][32];
+    #pragma unroll
+    for (int j = 0; j < NC; ++j) {
+        const float4* xp = (const float4*)(X + (lr + j * LPR) * 32);
+        #pragma unroll
+        for (int q = 0; q < 8; ++q) {
+            const float4 t = xp[q];
+            xv[j][4 * q] = t.x; xv[j][4 * q + 1] = t.y; xv[j][4 * q + 2] = t.z; xv[j][4 * q + 3] = t.w;
+        }
+    }
+    g_f32* Ws = (g_f32*)(W + (long long)M * (K / 2));
+    const int row_base = (blockIdx.x * 8 + wave) * RW * RPP;
+    // Every row's nibbles and scales are requested before any arithmetic:
+    // RW * NC 16-byte loads in flight per lane.
+    uint4 wv[RW][NC];
+    float sv[RW][NC];
+    #pragma unroll
+    for (int i = 0; i < RW; ++i) {
+        const long long rr = min(row_base + i * RPP + rs, M - 1);
+        g_u4* wr = (g_u4*)(W + rr * (K / 2));
+        #pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            wv[i][j] = wr[lr + j * LPR];
+            sv[i][j] = Ws[rr * ng + ((lr + j * LPR) >> 3)];
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < RW; ++i) {
+        const int row = row_base + i * RPP + rs;
+        float acc = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            const uint32_t wd[4] = {wv[i][j].x, wv[i][j].y, wv[i][j].z, wv[i][j].w};
+            float sum = 0.0f;
+            #pragma unroll
+            for (int q = 0; q < 4; ++q)
+                #pragma unroll
+                for (int n = 0; n < 8; ++n)
+                    sum += (float)((int)(wd[q] << (28 - 4 * n)) >> 28) * xv[j][8 * q + n];
+            acc += sum * sv[i][j];
+        }
+        #pragma unroll
+        for (int off = LPR / 2; off > 0; off >>= 1) acc += __shfl_xor(acc, off);
+        if (lr == 0 && row < M) Y[row] = acc;
+    }
+}
+#define OQ4S_XS(NAME, LPR, NC, RW)                                                \
+    __launch_bounds__(256) extern "C" __global__ void NAME(                       \
+        GMS_PTRS, const unsigned long long* __restrict__ table,                  \
+        const int* __restrict__ ids, const float* __restrict__ X, int x_stride,   \
+        int x_group, float* __restrict__ Y, int M, int K) {                       \
+        const int s = blockIdx.y;                                                 \
+        const uint8_t* W = table ? (const uint8_t*)table[ids[s]] : gms_pick(s, GMS_ARGS); \
+        oq4s_xs_body<LPR, NC, RW>(W, X + (long long)(s / x_group) * x_stride, Y + (long long)s * M, M, K); \
+    }
+OQ4S_XS(gemv_oq4_slots_xs_l32c2_r1, 32, 2, 1)
+OQ4S_XS(gemv_oq4_slots_xs_l32c2_r2, 32, 2, 2)
+OQ4S_XS(gemv_oq4_slots_xs_l32c2_r4, 32, 2, 4)
+OQ4S_XS(gemv_oq4_slots_xs_l16c1_r1, 16, 1, 1)
+OQ4S_XS(gemv_oq4_slots_xs_l16c1_r2, 16, 1, 2)
+OQ4S_XS(gemv_oq4_slots_xs_l16c1_r4, 16, 1, 4)
+
 // Oq8G256 / Oq8G128 (int8 rows, then f32 scales per `group`): R weight rows
 // per wave, 16 bytes (16 weights) per lane per step, x as float4. A row spans
 // lpr = min(32, K/16) lanes. Sums per 16-weight chunk, so results differ from

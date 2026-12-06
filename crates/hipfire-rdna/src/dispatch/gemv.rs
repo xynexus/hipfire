@@ -6409,8 +6409,40 @@ impl Gpu {
         // gfx1151: gate_up 1024x2048 r1 45 us (v1 94), down 2048x512 r4 28 us
         // (v1 38); a long row already fills the wave, a short one wants rows in
         // flight. HIPFIRE_OQ4_SLOTS_R=0 keeps v1.
-        let r = std::env::var("HIPFIRE_OQ4_SLOTS_R")
-            .ok()
+        let rsel = std::env::var("HIPFIRE_OQ4_SLOTS_R").ok();
+        // xs: x for a lane's 32-weight chunks in registers, every row's loads
+        // issued before any arithmetic. Cache-cold, 8 experts: gate_up
+        // 1024x2048 45.7 -> 43.1 us (1 row a wave), down 2048x512 27.5 -> 21.9
+        // (2 rows a wave, two rows a pass). `HIPFIRE_OQ4_SLOTS_R=v2` keeps v2's
+        // choice, `1|2|4` picks a v2 row count, `x1|x2|x4` an xs one.
+        let cpr = k / 32;
+        let xs_rw = match rsel.as_deref() {
+            None => Some(if cpr == 16 { 2 } else { 1 }),
+            Some(v) => v.strip_prefix('x').and_then(|r| r.parse::<usize>().ok()),
+        };
+        let xs_stem = match cpr {
+            64 => Some(("gemv_oq4_slots_xs_l32c2", 1)),
+            16 => Some(("gemv_oq4_slots_xs_l16c1", 2)),
+            _ => None,
+        };
+        if let (Some(rw), Some((stem, rpp))) = (xs_rw, xs_stem) {
+            if group == 256 && matches!(rw, 1 | 2 | 4) {
+                let func = format!("{stem}_r{rw}");
+                let tail = kernargs![i32 m as i32, i32 k as i32];
+                return self.gemv_slots_launch_cfg(
+                    &func,
+                    weights,
+                    x,
+                    x_stride,
+                    y,
+                    m,
+                    &tail,
+                    8 * rw * rpp,
+                    0,
+                );
+            }
+        }
+        let r = rsel
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(if k >= 1024 { 1 } else { 4 });
         if group == 256 && k % 256 == 0 && matches!(r, 1 | 2 | 4) {

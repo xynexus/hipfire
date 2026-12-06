@@ -39,7 +39,7 @@ fn main() {
             .map(|_| std::array::from_fn(|_| (rnd() as usize) % n_pool))
             .collect();
         let mut outs = Vec::new();
-        for r in ["0", "1", "2", "4"] {
+        for r in ["0", "1", "2", "4", "x1", "x2", "x4"] {
             std::env::set_var("HIPFIRE_OQ4_SLOTS_R", r);
             let run = |g: &mut Gpu, p: &[usize; NE]| {
                 let ws: Vec<&GpuTensor> = p.iter().map(|&i| &pool[i]).collect();
