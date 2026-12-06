@@ -390,9 +390,15 @@ pub struct MoeWeights {
 
 pub struct MoeScratch {
     logits: GpuTensor,
+    /// `[num_experts as id bits | topk_idx | topk_w]`. Element 0 is the shared
+    /// expert's table id (constant), so `[0, k]` is the id list of the table
+    /// path's shared-in-slot-0 launch. The fields below are views of it.
+    topk_all: GpuTensor,
     /// `[topk_idx | topk_w]`, the trace record's layout, so staging the
-    /// router telemetry is one copy. The two fields below are views of it.
+    /// router telemetry is one copy.
     topk_both: GpuTensor,
+    /// `[shared | topk_idx]`: k + 1 slot ids.
+    topk_ids1: GpuTensor,
     topk_idx: GpuTensor,
     topk_w: GpuTensor,
     gu: GpuTensor,
@@ -523,6 +529,9 @@ pub struct ExpertTables {
     dn: Option<GpuTensor>,
     dn_fmt: GuFmt,
     gu_fmt: GuFmt,
+    /// Entry `num_experts` of both tables is the shared expert (fused gate_up,
+    /// down), same shapes and format as the routed ones.
+    shared: bool,
     evictions: u64,
     /// Decode steps until the next build attempt after one failed.
     retry_in: u32,
@@ -533,14 +542,19 @@ impl MoeScratch {
         let m = &cfg.moe;
         let z = |g: &mut Gpu, n: usize| g.zeros(&[n], DType::F32);
         let k = m.experts_per_tok;
-        let topk_both = z(gpu, 2 * k)?;
+        let mut init = vec![0.0f32; 2 * k + 1];
+        init[0] = f32::from_bits(m.num_experts as u32);
+        let topk_all = gpu.upload_f32(&init, &[2 * k + 1])?;
+        let topk_both = topk_all.sub_offset(1, 2 * k);
         Ok(Self {
             logits: z(gpu, m.num_experts)?,
             // No I32 dtype in this tree: integer buffers ride f32 storage and are
             // read back through `to_bits`, the same convention the QSA slot list uses.
             topk_idx: topk_both.sub_offset(0, k),
             topk_w: topk_both.sub_offset(k, k),
+            topk_ids1: topk_all.sub_offset(0, k + 1),
             topk_both,
+            topk_all,
             gu: z(gpu, 2 * m.intermediate)?,
             inter: z(gpu, m.intermediate)?,
             expert_out: z(gpu, cfg.hidden)?,
@@ -550,10 +564,11 @@ impl MoeScratch {
             sout: z(gpu, cfg.hidden)?,
             sgate: z(gpu, 1)?,
             x_rot: z(gpu, cfg.hidden)?,
-            slot_gu: z(gpu, m.experts_per_tok * 2 * m.intermediate)?,
+            // k + 1: the table path runs the shared expert as slot 0.
+            slot_gu: z(gpu, (k + 1) * 2 * m.intermediate)?,
             slot_inter: z(gpu, m.experts_per_tok * m.intermediate)?,
-            slot_rot: z(gpu, m.experts_per_tok * m.intermediate)?,
-            slot_out: z(gpu, m.experts_per_tok * cfg.hidden)?,
+            slot_rot: z(gpu, (k + 1) * m.intermediate)?,
+            slot_out: z(gpu, (k + 1) * cfg.hidden)?,
             tables: (0..cfg.layers).map(|_| ExpertTables::default()).collect(),
             trace_buf: z(gpu, cfg.layers * 2 * m.experts_per_tok)?,
             trace_pending: Vec::new(),
@@ -637,12 +652,21 @@ pub fn moe_forward(
         m.experts_per_tok,
     )?;
     // The shared expert first, so the routed combine can add it (one launch
-    // for the gate, the add and the combine).
+    // for the gate, the add and the combine). A current table that carries it
+    // runs it as slot 0 of the routed launches instead; only its gate is here.
+    let evictions = w.gate_up.evictions()?;
+    let fold = layer
+        .and_then(|l| s.tables.get(l))
+        .is_some_and(|t| t.gu.is_some() && t.shared && t.evictions == evictions);
     let bufs = [&s.x_rot, &s.sg, &s.sinter];
-    shared_expert_rows(gpu, cfg, w, x, 1, bufs, &s.sout, &s.sgate)?;
+    if fold {
+        weight_gemv(gpu, &w.shared_expert_gate, x, &s.sgate)?;
+    } else {
+        shared_expert_rows(gpu, cfg, w, x, 1, bufs, &s.sout, &s.sgate)?;
+    }
     let (sh, sg) = (s.sout.sub_offset(0, cfg.hidden), s.sgate.sub_offset(0, 1));
     let shared = (&sh, &sg);
-    if moe_forward_table(gpu, cfg, w, s, x, out, layer, shared)? {
+    if moe_forward_table(gpu, cfg, w, s, x, out, layer, shared, fold)? {
         // One "admission" per layer, matching qwen35's cadence, so the shared
         // dump threshold means the same thing on both paths.
         hipfire_runtime::weight_pager::page_timing::admission(m.experts_per_tok);
@@ -664,6 +688,11 @@ pub fn moe_forward(
     if let Some(t) = ROUTING_TRACE.lock().unwrap().as_mut() {
         t.ids.extend(idx.iter().map(|&e| e as u16));
         t.logits.extend(gpu.download_f32(&s.logits)?);
+    }
+    if fold {
+        // The table fell through after all: the shared expert still owes.
+        let bufs = [&s.x_rot, &s.sg, &s.sinter];
+        shared_expert_rows(gpu, cfg, w, x, 1, bufs, &s.sout, &s.sgate)?;
     }
     if !moe_forward_slots(gpu, cfg, w, s, x, out, &idx, shared)? {
         moe_forward_per_expert(gpu, cfg, w, s, x, out, &idx, layer)?;
@@ -761,6 +790,7 @@ fn moe_forward_table(
     out: &GpuTensor,
     layer: Option<usize>,
     shared: (&GpuTensor, &GpuTensor),
+    fold: bool,
 ) -> HipResult<bool> {
     use hipfire_runtime::dispatch::moe_telemetry as telemetry;
     if !ensure_moe_table(gpu, cfg, w, s, layer)? {
@@ -778,15 +808,20 @@ fn moe_forward_table(
     );
     gpu.ensure_mq_signs()?;
     gpu.ensure_mq_signs_128()?;
-    let gu_out = s.slot_gu.sub_offset(0, k * 2 * mi);
-    let ids = &s.topk_idx;
+    // fold: slot 0 is the shared expert, slots 1..=k the routed ones.
+    let (n, ids) = if fold {
+        (k + 1, &s.topk_ids1)
+    } else {
+        (k, &s.topk_idx)
+    };
+    let gu_out = s.slot_gu.sub_offset(0, n * 2 * mi);
     gate_up_slots(
         gpu,
         gf,
         hipfire_rdna::SlotWeights::Table {
             table: gu_t,
             ids,
-            n_slots: k,
+            n_slots: n,
             x_group: 1,
         },
         x,
@@ -797,16 +832,21 @@ fn moe_forward_table(
         mi,
         hidden,
     )?;
-    let rot = s.slot_rot.sub_offset(0, k * mi);
-    let eo = s.slot_out.sub_offset(0, k * hidden);
+    let rot = s.slot_rot.sub_offset(0, n * mi);
+    let eo = s.slot_out.sub_offset(0, n * hidden);
     let dn = hipfire_rdna::SlotWeights::Table {
         table: dn_t,
         ids,
-        n_slots: k,
+        n_slots: n,
         x_group: 1,
     };
-    down_slots(gpu, df, dn, &gu_out, &rot, &eo, mi, hidden, k, 1)?;
-    gpu.moe_combine_slots(out, &eo, &s.topk_w, hidden, k, Some(shared))?;
+    down_slots(gpu, df, dn, &gu_out, &rot, &eo, mi, hidden, n, 1)?;
+    if fold {
+        let (sh, eo) = (eo.sub_offset(0, hidden), eo.sub_offset(hidden, k * hidden));
+        gpu.moe_combine_slots(out, &eo, &s.topk_w, hidden, k, Some((&sh, shared.1)))?;
+    } else {
+        gpu.moe_combine_slots(out, &eo, &s.topk_w, hidden, k, Some(shared))?;
+    }
     if telemetry::moe_router_histogram_active() {
         // Recorded by `moe_flush_trace` at the end of the token.
         let off = l * 2 * k * 4;
@@ -886,6 +926,20 @@ pub(crate) fn ensure_moe_table(
             gu_ptrs.push(gu.buf.buf.as_ptr() as u64);
             dn_ptrs.push(dn.buf.buf.as_ptr() as u64);
         }
+        // The shared expert as table entry `ne` when it is a routed expert's
+        // twin (Oq4G256 both ways, the fused gate_up, smi == mi).
+        let shared = match (&w.shared_gu, gfmt, dfmt) {
+            (Some(cat), Some(GuFmt::Oq4), Some(GuFmt::Oq4))
+                if m.shared_intermediate == mi
+                    && slot_fmt(&w.shared_down, hidden, mi) == Some(GuFmt::Oq4)
+                    && std::env::var("HIPFIRE_QWEN4EXP_SHARED_SLOT").as_deref() != Ok("0") =>
+            {
+                gu_ptrs.push(cat.buf.as_ptr() as u64);
+                dn_ptrs.push(w.shared_down.buf.buf.as_ptr() as u64);
+                true
+            }
+            _ => false,
+        };
         // Paging the cold ones in must not have evicted any of the others.
         if !w.gate_up.missing(&all)?.is_empty() || w.gate_up.evictions()? != evictions {
             return Ok(false);
@@ -898,6 +952,7 @@ pub(crate) fn ensure_moe_table(
         t.dn = Some(up(gpu, &dn_ptrs)?);
         t.dn_fmt = dfmt.unwrap();
         t.gu_fmt = gfmt.unwrap();
+        t.shared = shared;
         t.evictions = evictions;
     }
     Ok(true)
@@ -1134,7 +1189,9 @@ impl MoeScratch {
     pub fn free(self, gpu: &mut Gpu) {
         let Self {
             logits,
-            topk_both,
+            topk_all,
+            topk_both: _,
+            topk_ids1: _,
             topk_idx: _,
             topk_w: _,
             gu,
@@ -1161,7 +1218,7 @@ impl MoeScratch {
             }
         }
         for t in [
-            logits, topk_both, gu, inter, expert_out, sg, sinter, sout, sgate, x_rot, slot_gu,
+            logits, topk_all, gu, inter, expert_out, sg, sinter, sout, sgate, x_rot, slot_gu,
             slot_inter, slot_rot, slot_out,
         ] {
             let _ = gpu.free_tensor(t);
