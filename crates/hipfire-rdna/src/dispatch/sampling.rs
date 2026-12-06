@@ -263,6 +263,58 @@ impl Gpu {
         Ok(out.into_iter().map(|v| v as u32).collect())
     }
 
+    /// `result[0]` = argmax of `data[..n]` (lowest index on ties), one launch
+    /// spread over the device (see `argmax_f32_grid` in argmax.hip). No readback.
+    pub fn argmax_f32_grid(
+        &mut self,
+        data: &GpuTensor,
+        result: &GpuTensor,
+        n: usize,
+    ) -> HipResult<()> {
+        self.argmax_grid_launch(data, result, None, n)
+    }
+
+    /// [`Self::argmax_f32_grid`] that also writes `out[1]` = the top-1 softmax
+    /// probability ([`Self::softmax_top1_prob`]'s value) in the same pass:
+    /// `out[0]` = argmax as i32 bits, `out[1]` = probability.
+    pub fn argmax_prob_f32_grid(
+        &mut self,
+        data: &GpuTensor,
+        out: &GpuTensor,
+        n: usize,
+    ) -> HipResult<()> {
+        self.argmax_grid_launch(data, out, Some(&out.sub_offset(1, 1)), n)
+    }
+
+    fn argmax_grid_launch(
+        &mut self,
+        data: &GpuTensor,
+        result: &GpuTensor,
+        prob: Option<&GpuTensor>,
+        n: usize,
+    ) -> HipResult<()> {
+        const BLOCKS: usize = 64; // ARGMAX_GRID_BLOCKS
+        self.bind_thread()?;
+        self.ensure_kernel("argmax_f32", kernels::ARGMAX_SRC, "argmax_f32_grid")?;
+        if self.argmax_grid_scratch.is_none() {
+            self.argmax_grid_scratch = Some(self.zeros(&[3 * BLOCKS + 1], crate::DType::F32)?);
+        }
+        let sc = self.argmax_grid_scratch.as_ref().unwrap().buf.as_ptr() as usize;
+        let pp = prob.map_or(0, |t| t.buf.as_ptr() as usize);
+        self.launch_kernargs(
+            "argmax_f32_grid",
+            [BLOCKS as u32, 1, 1],
+            [256, 1, 1],
+            0,
+            &kernargs![ptr data.buf.as_ptr(), ptr result.buf.as_ptr(), i32 n as i32,
+                       ptr pp as *mut std::ffi::c_void,
+                       ptr sc as *mut std::ffi::c_void,
+                       ptr (sc + BLOCKS * 4) as *mut std::ffi::c_void,
+                       ptr (sc + 2 * BLOCKS * 4) as *mut std::ffi::c_void,
+                       ptr (sc + 3 * BLOCKS * 4) as *mut std::ffi::c_void],
+        )
+    }
+
     /// GPU-side argmax: returns index of max value. Avoids downloading full logits.
     pub fn argmax_f32(&mut self, data: &GpuTensor, n: usize) -> HipResult<u32> {
         self.bind_thread()?;
@@ -374,14 +426,7 @@ impl Gpu {
         let penalised = repeat_window > 0
             && (repeat_penalty > 1.0 || presence_penalty > 0.0 || frequency_penalty > 0.0);
         if temperature <= 1e-6 && !penalised && !self.arch_caps.is_gfx1103() {
-            self.ensure_kernel("argmax_f32", kernels::ARGMAX_SRC, "argmax_f32")?;
-            self.launch_kernargs(
-                "argmax_f32",
-                [1, 1, 1],
-                [1024, 1, 1],
-                1024 * 8,
-                &kernargs![ptr logits.buf.as_ptr(), ptr result_buf.buf.as_ptr(), i32 vocab_size as i32],
-            )?;
+            self.argmax_f32_grid(logits, result_buf, vocab_size)?;
             let mut out = [0u8; 4];
             self.hip.memcpy_dtoh(&mut out, &result_buf.buf)?;
             return Ok((u32::from_ne_bytes(out), rng_state));

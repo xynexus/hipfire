@@ -1061,13 +1061,13 @@ impl Qwen4ExpBackend {
                         )
                         .map_err(ge)?,
                     }
-                    gpu.argmax_f32_batched(&m.logits, &m.pick, vocab, 1)
-                        .map_err(ge)?;
                     let gate = tau > 0.0 || mtp_log_on();
                     if gate {
-                        gpu.softmax_top1_prob(&m.logits, &m.pick.sub_offset(1, 1), vocab)
-                            .map_err(ge)?;
+                        gpu.argmax_prob_f32_grid(&m.logits, &m.pick, vocab)
+                    } else {
+                        gpu.argmax_f32_grid(&m.logits, &m.pick, vocab)
                     }
+                    .map_err(ge)?;
                     let pk = gpu.download_f32(&m.pick).map_err(ge)?;
                     prev = pk[0].to_bits();
                     // Calibrated: a draft below `tau` is accepted under ~half the

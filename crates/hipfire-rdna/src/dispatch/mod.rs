@@ -606,6 +606,8 @@ pub struct Gpu {
     pub oq4_xs: Option<GpuTensor>, // per-group f32 activation scales, K/256
     pub oq4_xr: Option<GpuTensor>, // rotated f32 activation (Raw paths), K
     pub oq4_ytmp: Option<GpuTensor>, // f32 residual GEMM scratch, M
+    /// Grid argmax partials + last-block counter (`argmax_f32_grid`), zeroed once.
+    pub argmax_grid_scratch: Option<GpuTensor>,
     // Batched-prefill counterparts: int4-quantized activation for N tokens at
     // once (W4A4 oq4 batched WMMA path). Sized lazily to hold N*K/2 packed
     // nibbles / N*K/256 f32 scales / M*N f32 residual scratch; grown (never
@@ -1129,6 +1131,7 @@ impl Gpu {
             oq4_xs: None,
             oq4_xr: None,
             oq4_ytmp: None,
+            argmax_grid_scratch: None,
             oq4_xq_batch: None,
             oq4_xs_batch: None,
             oq4_ytmp_batch: None,
