@@ -134,6 +134,25 @@ fn fuse_inputs(
     )?;
     weight_gemv(gpu, &w.fc_embedding, &s.normed_emb, &s.proj_emb)?;
 
+    // Every stream through fc_hidden in one rows GEMV (the weight read once,
+    // not hc times), straight into `wide`. HIPFIRE_QWEN4EXP_MTP_FC_ROWS=0 runs
+    // it stream by stream.
+    if fc_rows_enabled() && (2..=Gpu::GEMV_ROWS_MAX).contains(&hc) {
+        hipfire_runtime::weights::weight_gemm_rows_shared_x(
+            gpu,
+            &s.normed_wide.sub_offset(0, hc * hidden),
+            &[(&w.fc_hidden, &s.wide.sub_offset(0, hc * hidden))],
+            &[],
+            hc,
+            None,
+        )?;
+        for st in 0..hc {
+            if fusion == Fusion::BroadcastAllStreams || st == 0 {
+                gpu.add_inplace_f32(&s.wide.sub_offset(st * hidden, hidden), &s.proj_emb)?;
+            }
+        }
+        return Ok(());
+    }
     for st in 0..hc {
         let src = s.normed_wide.sub_offset(st * hidden, hidden);
         let dst = s.wide.sub_offset(st * hidden, hidden);
@@ -269,4 +288,9 @@ impl MtpScratchGpu {
             let _ = gpu.free_tensor(t);
         }
     }
+}
+
+fn fc_rows_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("HIPFIRE_QWEN4EXP_MTP_FC_ROWS").as_deref() != Ok("0"))
 }
