@@ -127,6 +127,44 @@ pub fn oq4_to_oq8_combined(data: &[u8], m: usize, k: usize) -> Vec<u8> {
 /// instead of needing a dedicated W3 GEMV — the same trade `expand_oq2_to_oq8`
 /// already makes for W2. Runtime VRAM is int8; the 3-bit win is on disk and on
 /// the DMA path that reads it.
+/// Oq6G256 (`[f16 scale][192 B: 4 signed 6-bit weights per 3 bytes]` per
+/// group) expanded to the OQ8 combined layout, exactly (int6 fits int8). The
+/// same rotation as OQ8, so the OQ8 kernels serve it unchanged; 8-bit resident.
+pub fn oq6_to_oq8_combined(data: &[u8], m: usize, k: usize) -> Vec<u8> {
+    const GROUP: usize = 256;
+    const BLOCK: usize = 194;
+    assert_eq!(k % GROUP, 0, "OQ6->OQ8 requires K % 256 == 0 (got K={k})");
+    let ng = k / GROUP;
+    assert_eq!(
+        data.len(),
+        m * ng * BLOCK,
+        "OQ6->OQ8 weight byte length (M={m} K={k})"
+    );
+    let sext6 = |q: u8| -> u8 {
+        let q = (q & 0x3f) as i32;
+        (if q > 31 { q - 64 } else { q }) as i8 as u8
+    };
+    let mut combined = vec![0u8; m * k + m * ng * 4];
+    for r in 0..m {
+        for g in 0..ng {
+            let src = (r * ng + g) * BLOCK;
+            let dst = r * k + g * GROUP;
+            for j in 0..64 {
+                let bo = src + 2 + j * 3;
+                let (b0, b1, b2) = (data[bo], data[bo + 1], data[bo + 2]);
+                combined[dst + 4 * j] = sext6(b0 & 0x3f);
+                combined[dst + 4 * j + 1] = sext6((b0 >> 6) | ((b1 & 0xf) << 2));
+                combined[dst + 4 * j + 2] = sext6((b1 >> 4) | ((b2 & 0x3) << 4));
+                combined[dst + 4 * j + 3] = sext6(b2 >> 2);
+            }
+            let scale = f16_to_f32(u16::from_le_bytes([data[src], data[src + 1]]));
+            let so = m * k + (r * ng + g) * 4;
+            combined[so..so + 4].copy_from_slice(&scale.to_le_bytes());
+        }
+    }
+    combined
+}
+
 pub fn oq3_to_oq8_combined(data: &[u8], m: usize, k: usize) -> Vec<u8> {
     const GROUP: usize = 256;
     const BLOCK: usize = 98; // 2 (f16 scale) + 8 × 12 (three u32 bit-planes)
@@ -582,6 +620,7 @@ fn oq8_arch_load_inner(
             return Some((expanded, DType::Oq8G128));
         }
         c if c == QuantType::Oq3G256.code() => oq3_to_oq8_combined(data, m, k),
+        c if c == QuantType::Oq6G256.code() => oq6_to_oq8_combined(data, m, k),
         _ => return None,
     };
     Some((bytes, DType::Oq8G256))
@@ -961,5 +1000,26 @@ mod overlay_normalize_tests {
             "high nibble of byte 2 not zeroed"
         );
         assert_eq!(before, oqplus_compact_to_oq8_combined(&blocks, m, k));
+    }
+
+    #[test]
+    fn oq6_expands_signed_six_bit() {
+        use super::{oq8_arch_load, DType, QuantType};
+        // One 256-group: weights cycle -31..=31; packed 4 per 3 bytes, low first.
+        let q: Vec<i32> = (0..256).map(|i| (i % 63) as i32 - 31).collect();
+        let mut data = vec![0u8; 194];
+        data[..2].copy_from_slice(&0x3c00u16.to_le_bytes()); // f16 1.0
+        for j in 0..64 {
+            let b = |k: usize| (q[4 * j + k] as i8 as u8) & 0x3f;
+            data[2 + 3 * j] = b(0) | (b(1) << 6);
+            data[3 + 3 * j] = (b(1) >> 2) | (b(2) << 4);
+            data[4 + 3 * j] = (b(2) >> 4) | (b(3) << 2);
+        }
+        let (bytes, dt) = oq8_arch_load(QuantType::Oq6G256.code(), &data, 1, 256).unwrap();
+        assert_eq!(dt, DType::Oq8G256);
+        for (i, &v) in q.iter().enumerate() {
+            assert_eq!(bytes[i] as i8 as i32, v, "weight {i}");
+        }
+        assert_eq!(f32::from_le_bytes(bytes[256..260].try_into().unwrap()), 1.0);
     }
 }
