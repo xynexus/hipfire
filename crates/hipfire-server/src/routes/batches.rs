@@ -11,10 +11,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::routes::{
-    chat::{
-        execute_blocking_chat_for_principal, openai_chat_completion_response_with_tool_calls_json,
-        ChatRequest,
-    },
+    chat::{execute_blocking_chat_for_principal, ChatRequest},
     files::store_generated_file,
     responses::{execute_responses_for_principal, ResponsesRequest},
 };
@@ -277,15 +274,7 @@ async fn execute_batch_entry(
             )?;
             let result =
                 execute_blocking_chat_for_principal(state, request, principal, &accounting).await?;
-            Ok(openai_chat_completion_response_with_tool_calls_json(
-                &result.req_id,
-                result.created,
-                &result.model,
-                &result.text,
-                &result.tool_calls,
-                &result.done,
-                result.request_max_tokens,
-            ))
+            Ok(result.response_json())
         }
         "/v1/responses" => {
             let request: ResponsesRequest = serde_json::from_value(body).map_err(

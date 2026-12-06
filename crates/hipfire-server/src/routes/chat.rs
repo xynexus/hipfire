@@ -380,6 +380,46 @@ pub(crate) struct BlockingChatResult {
     /// The request rendered an OPEN think block (`open_think`), so the reply
     /// began as reasoning. See [`cut_off_in_think`].
     pub(crate) opened_think: bool,
+    /// The reply's reasoning, for `message.reasoning_content` (see
+    /// [`reasoning_of`]). Empty when there was none or it stays inline.
+    pub(crate) reasoning: String,
+}
+
+impl BlockingChatResult {
+    /// The OpenAI chat-completion body for this result.
+    pub(crate) fn response_json(&self) -> Value {
+        let mut body = openai_chat_completion_response_with_tool_calls_json(
+            &self.req_id,
+            self.created,
+            &self.model,
+            &self.text,
+            &self.tool_calls,
+            &self.done,
+            self.request_max_tokens,
+        );
+        if !self.reasoning.is_empty() {
+            body["choices"][0]["message"]["reasoning_content"] =
+                Value::String(self.reasoning.clone());
+        }
+        body
+    }
+}
+
+/// The reasoning a non-streamed reply carries in `reasoning_content`, the
+/// counterpart of the streamed `reasoning_content` deltas. Empty under
+/// `preserve_thinking`, where the reasoning stays inline in `content`. Read only
+/// up to the first tool call: a call's arguments may quote `</think>`.
+fn reasoning_of(raw: &str, preserve: bool, opened_think: bool, finish: Option<&str>) -> String {
+    if preserve {
+        return String::new();
+    }
+    let reasoning = if cut_off_in_think(raw, opened_think, finish) {
+        raw.replace("<|im_end|>", "").trim().to_string()
+    } else {
+        let before_tools = raw.split("<tool_call>").next().unwrap_or_default();
+        crate::routes::responses::split_thinking(before_tools, true).0
+    };
+    hipfire_model::tokenizer::unmark_literal(&reasoning).into_owned()
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1911,11 +1951,14 @@ fn strip_visible_thinking_outside(
     preserve: bool,
     started_in_think: bool,
 ) -> String {
-    if preserve {
-        return content.replace("<|im_end|>", "").trim().to_string();
-    }
+    // The template opened the block in the prompt, so the reply carries only
+    // the closer; put the opener back so the block reads whole -- in the text a
+    // preserving client keeps, and in what the split below reads.
     if started_in_think && !content.contains("<think>") && content.contains("</think>") {
         content = format!("<think>{content}");
+    }
+    if preserve {
+        return content.replace("<|im_end|>", "").trim().to_string();
     }
 
     let mut out = String::with_capacity(content.len());
@@ -1980,7 +2023,13 @@ impl ThinkStreamFilter {
 
     pub(crate) fn observe(&mut self, text: &str, preserve: bool) -> Vec<AssistantDelta> {
         if preserve {
-            let text = text.replace("<|im_end|>", "");
+            let mut text = text.replace("<|im_end|>", "");
+            // The stream began inside a think block the template opened, so the
+            // opener never appears in it: emit it once, ahead of the first token.
+            if self.in_think {
+                self.in_think = false;
+                text.insert_str(0, "<think>");
+            }
             return (!text.is_empty())
                 .then_some(AssistantDelta::Content(text))
                 .into_iter()
@@ -2566,6 +2615,12 @@ where
             .and_then(Value::as_u64)
             .map(|n| n as u32);
         let opened_think = opens_think(&controls, loaded.thinks);
+        let reasoning = reasoning_of(
+            &text,
+            preserve_thinking,
+            opened_think,
+            Some(finish_reason.as_str()),
+        );
         let final_text = if !preserve_thinking
             && cut_off_in_think(&text, opened_think, Some(finish_reason.as_str()))
         {
@@ -2611,6 +2666,7 @@ where
             tool_calls,
             request_max_tokens,
             opened_think,
+            reasoning,
         }));
     }
 
@@ -2710,6 +2766,12 @@ where
     match result {
         Ok(Some(done)) => {
             let raw_reply = raw_text.clone();
+            let reasoning = reasoning_of(
+                &raw_text,
+                preserve_thinking,
+                opened_think,
+                done.finish_reason.as_deref(),
+            );
             let mut text = if !preserve_thinking
                 && cut_off_in_think(&raw_text, opened_think, done.finish_reason.as_deref())
             {
@@ -2737,6 +2799,7 @@ where
                 tool_calls,
                 request_max_tokens,
                 opened_think,
+                reasoning,
             }))
         }
         Ok(None) => {
@@ -2781,15 +2844,7 @@ fn legacy_failure(worker_alive: bool, message: &str) -> Value {
 
 fn blocking_chat_response_json(result: Result<BlockingChatResult, Value>) -> Value {
     match result {
-        Ok(result) => openai_chat_completion_response_with_tool_calls_json(
-            &result.req_id,
-            result.created,
-            &result.model,
-            &result.text,
-            &result.tool_calls,
-            &result.done,
-            result.request_max_tokens,
-        ),
+        Ok(result) => result.response_json(),
         Err(e) => e,
     }
 }
@@ -2957,16 +3012,7 @@ async fn blocking_chat_preflight_error(
 #[allow(dead_code)]
 async fn blocking_chat_buffered_for_tests(state: SharedState, body: ChatRequest) -> Response {
     match execute_blocking_chat(state, body).await {
-        Ok(result) => Json(openai_chat_completion_response_with_tool_calls_json(
-            &result.req_id,
-            result.created,
-            &result.model,
-            &result.text,
-            &result.tool_calls,
-            &result.done,
-            result.request_max_tokens,
-        ))
-        .into_response(),
+        Ok(result) => Json(result.response_json()).into_response(),
         Err(e) => crate::routes::responses::error_response(e),
     }
 }
@@ -3528,6 +3574,55 @@ mod tests {
             Some("length")
         ));
         assert!(!cut_off_in_think("a<think>b", true, Some("length")));
+    }
+
+    #[test]
+    fn non_stream_reasoning_goes_to_reasoning_content() {
+        // Template opened <think>: only the closer is in the reply.
+        assert_eq!(
+            reasoning_of("why</think>\n\nanswer<|im_end|>", false, true, Some("stop")),
+            "why"
+        );
+        // preserve_thinking keeps it inline instead, so no duplicate field.
+        assert_eq!(
+            reasoning_of("why</think>answer", true, true, Some("stop")),
+            ""
+        );
+        // Cut off mid-thought: all of it is reasoning.
+        assert_eq!(
+            reasoning_of("still weighing", false, true, Some("length")),
+            "still weighing"
+        );
+        // No think block at all.
+        assert_eq!(reasoning_of("plain answer", false, false, Some("stop")), "");
+        // A `</think>` quoted inside a tool call is not the end of reasoning.
+        assert_eq!(
+            reasoning_of(
+                "plan</think><tool_call>{\"a\":\"x</think>y\"}</tool_call>",
+                false,
+                true,
+                Some("stop")
+            ),
+            "plan"
+        );
+    }
+
+    #[test]
+    fn preserved_thinking_gets_the_opener_the_template_emitted() {
+        assert_eq!(
+            strip_visible_thinking("why</think>answer".to_string(), true, true),
+            "<think>why</think>answer"
+        );
+        let mut filter = ThinkStreamFilter::started_in_think();
+        let first = filter.observe("why", true);
+        let rest = filter.observe("</think>answer", true);
+        assert!(matches!(&first[..], [AssistantDelta::Content(s)] if s == "<think>why"));
+        assert!(matches!(&rest[..], [AssistantDelta::Content(s)] if s == "</think>answer"));
+        // A stream that did not start in think gets no opener.
+        let mut plain = ThinkStreamFilter::default();
+        assert!(
+            matches!(&plain.observe("hi", true)[..], [AssistantDelta::Content(s)] if s == "hi")
+        );
     }
 
     #[test]
