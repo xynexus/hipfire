@@ -14,10 +14,7 @@ use uuid::Uuid;
 
 use crate::{
     routes::{
-        chat::{
-            execute_blocking_chat, openai_chat_completion_response_with_tool_calls_json,
-            ChatRequest,
-        },
+        chat::{execute_blocking_chat, ChatRequest},
         responses::{execute_responses, ResponsesRequest},
         sdapi::{post_img2img, post_txt2img, SdGenerationRequest},
     },
@@ -579,15 +576,7 @@ async fn execute_http_post(
             let generated = execute_blocking_chat(state, request)
                 .await
                 .map_err(|error| error.to_string())?;
-            Ok(openai_chat_completion_response_with_tool_calls_json(
-                &generated.req_id,
-                generated.created,
-                &generated.model,
-                &generated.text,
-                &generated.tool_calls,
-                &generated.done,
-                generated.request_max_tokens,
-            ))
+            Ok(generated.response_json())
         }
         "/v1/responses" => {
             let mut request = serde_json::from_value::<ResponsesRequest>(body)
