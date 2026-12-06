@@ -150,3 +150,55 @@ extern "C" __global__ void hc_input_map_inj(
     }
     x_out[d] = acc / (float)hc_mult;
 }
+
+// hc_input_map_inj over hc_read_split_g's outputs: `normed` is the UNSCALED
+// u = v * (1 + weight) and `part` [rows, hc, hidden / 256, 5] the per-group
+// (sum v^2, 4 inject dots of u). Applies each stream's rms factor
+// rsqrt(sum v^2 / hidden + eps) to the mix and to the inject dots.
+// Grid: (ceil(hidden / 256), rows). Block = 256.
+extern "C" __launch_bounds__(BLOCK_HIDDEN)
+__global__ void hc_input_map_inj_g(
+    const float* __restrict__ mix,       // [rows, hc_mult, hidden] post-sigmoid
+    const float* __restrict__ normed,    // [rows, hc_mult, hidden] unscaled
+    float*       __restrict__ x_out,     // [rows, hidden]
+    const float* __restrict__ part,      // [rows, hc_mult, hidden / 256, 5]
+    float*       __restrict__ inject,    // [rows, hc_mult]
+    int hidden,
+    int hc_mult,
+    float inv_scale,
+    float eps,
+    int has_inject
+) {
+    __shared__ float sc[4];
+    const long long r = blockIdx.y;
+    const int ngp = hidden >> 8;
+    const float* pr = part + r * hc_mult * ngp * 5;
+    if ((int)threadIdx.x < hc_mult) {
+        const int st = threadIdx.x;
+        float t = 0.0f;
+        for (int g = 0; g < ngp; ++g) t += pr[(st * ngp + g) * 5];
+        sc[st] = rsqrtf(t / (float)hidden + eps);
+    }
+    __syncthreads();
+    if (has_inject && blockIdx.x == 0 && (int)threadIdx.x < hc_mult) {
+        const int j = threadIdx.x;
+        float t = 0.0f;
+        for (int st = 0; st < hc_mult; ++st) {
+            float u = 0.0f;
+            for (int g = 0; g < ngp; ++g) u += pr[(st * ngp + g) * 5 + 1 + j];
+            t = fmaf(sc[st], u, t);
+        }
+        inject[r * hc_mult + j] = 2.0f / (1.0f + __expf(-t * inv_scale));
+    }
+    const int d = blockIdx.x * BLOCK_HIDDEN + threadIdx.x;
+    if (d >= hidden) return;
+    mix += r * hc_mult * hidden;
+    normed += r * hc_mult * hidden;
+    x_out += r * hidden;
+    float acc = 0.0f;
+    for (int s = 0; s < hc_mult; ++s) {
+        const long long i = (long long)s * hidden + d;
+        acc = fmaf(mix[i] * sc[s], normed[i], acc);
+    }
+    x_out[d] = acc / (float)hc_mult;
+}

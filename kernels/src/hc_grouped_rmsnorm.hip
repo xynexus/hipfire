@@ -365,3 +365,116 @@ extern "C" __global__ void hc_read_split_rows(
     }
     #undef HRS_BFLY
 }
+
+// hc_read_split_rows with the work split one block per 256-group instead of
+// one per stream: the per-stream rms scale s is NOT applied here. Writes the
+// unscaled u = v * (1 + weight) to `normed`, FWHT-256(u) to `xrot`, and per
+// group partials [rows, hc, groups, 5] = (sum v^2, 4 inject dots of u) to
+// `part`; consumers apply s = rsqrt(sum_g part[.,0] / group + eps) (both
+// outputs are linear in it). 32 threads, 8 elements each: one load round, no
+// barriers. Grid: [group / 256, hc, rows].
+extern "C" __launch_bounds__(32)
+__global__ void hc_read_split_g(
+    float*          __restrict__ streams,    // [rows, hc * group]
+    const float*    __restrict__ block_out,  // [rows, group] or null
+    const float*    __restrict__ inj_prev,   // [rows, hc] gated, with block_out
+    const float*    __restrict__ weight,     // [hc * group]
+    const float*    __restrict__ signs1,     // [256]
+    const float*    __restrict__ signs2,     // [256]
+    const _Float16* __restrict__ inject_w,   // [hc * group, 4] or null
+    float*          __restrict__ normed,     // [rows, hc * group] unscaled
+    float*          __restrict__ xrot,       // [rows, hc * group] unscaled
+    float*          __restrict__ part,       // [rows, hc, group / 256, 5]
+    int   group,
+    int   hc
+) {
+    const int gi = blockIdx.x, st = blockIdx.y;
+    const long long r = blockIdx.z;
+    const int lane = threadIdx.x, d0 = lane * 8;
+    const int width = group * hc;
+    const int col = st * group + gi * 256 + d0;
+    const long long base = r * width + col;
+    const float gate = block_out ? inj_prev[r * hc + st] : 0.0f;
+    float v[8];
+    const float4 a0 = *(const float4*)(streams + base);
+    const float4 a1 = *(const float4*)(streams + base + 4);
+    v[0] = a0.x; v[1] = a0.y; v[2] = a0.z; v[3] = a0.w;
+    v[4] = a1.x; v[5] = a1.y; v[6] = a1.z; v[7] = a1.w;
+    if (block_out) {
+        const float* bo = block_out + r * group + gi * 256 + d0;
+        const float4 b0 = *(const float4*)bo;
+        const float4 b1 = *(const float4*)(bo + 4);
+        v[0] = fmaf(gate, b0.x, v[0]); v[1] = fmaf(gate, b0.y, v[1]);
+        v[2] = fmaf(gate, b0.z, v[2]); v[3] = fmaf(gate, b0.w, v[3]);
+        v[4] = fmaf(gate, b1.x, v[4]); v[5] = fmaf(gate, b1.y, v[5]);
+        v[6] = fmaf(gate, b1.z, v[6]); v[7] = fmaf(gate, b1.w, v[7]);
+        *(float4*)(streams + base) = make_float4(v[0], v[1], v[2], v[3]);
+        *(float4*)(streams + base + 4) = make_float4(v[4], v[5], v[6], v[7]);
+    }
+    float ss = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) ss = fmaf(v[i], v[i], ss);
+    const float4 w0 = *(const float4*)(weight + col);
+    const float4 w1 = *(const float4*)(weight + col + 4);
+    const float wv[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+    float u[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) u[i] = v[i] * (1.0f + wv[i]);
+    float* nb = normed + base;
+    *(float4*)nb = make_float4(u[0], u[1], u[2], u[3]);
+    *(float4*)(nb + 4) = make_float4(u[4], u[5], u[6], u[7]);
+    float a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (inject_w != nullptr) {
+        const uint4* iw = (const uint4*)(inject_w + 4LL * col);
+        #pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const uint4 q = iw[h];  // elements 2h, 2h+1: 4 f16 each
+            const uint32_t qa[4] = {q.x, q.y, q.z, q.w};
+            #pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                const float x = u[2 * h + e];
+                a[0] = fmaf(x, (float)__builtin_bit_cast(_Float16, (uint16_t)(qa[2 * e] & 0xffffu)), a[0]);
+                a[1] = fmaf(x, (float)__builtin_bit_cast(_Float16, (uint16_t)(qa[2 * e] >> 16)), a[1]);
+                a[2] = fmaf(x, (float)__builtin_bit_cast(_Float16, (uint16_t)(qa[2 * e + 1] & 0xffffu)), a[2]);
+                a[3] = fmaf(x, (float)__builtin_bit_cast(_Float16, (uint16_t)(qa[2 * e + 1] >> 16)), a[3]);
+            }
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        ss += __shfl_xor(ss, off);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) a[j] += __shfl_xor(a[j], off);
+    }
+    if (lane < 5) {
+        const float pv = lane == 0 ? ss : a[lane - 1];
+        part[((r * hc + st) * (group >> 8) + gi) * 5 + lane] = pv;
+    }
+    float t;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) u[i] *= signs1[d0 + i];
+    #pragma unroll
+    for (int h = 1; h < 8; h <<= 1) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if ((i & h) == 0) { t = u[i]; u[i] = u[i] + u[i + h]; u[i + h] = t - u[i + h]; }
+        }
+    }
+    #define HSG_BFLY(x, pat, str) do { \
+        float _p = __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(x), (pat))); \
+        if (lane & (str)) { (x) = _p - (x); } else { (x) = (x) + _p; } \
+    } while (0)
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) HSG_BFLY(u[i], 0x041F, 1);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) HSG_BFLY(u[i], 0x081F, 2);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) HSG_BFLY(u[i], 0x101F, 4);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) HSG_BFLY(u[i], 0x201F, 8);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) HSG_BFLY(u[i], 0x401F, 16);
+    #undef HSG_BFLY
+    float* o = xrot + base;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) o[i] = u[i] * 0.0625f * signs2[d0 + i];
+}

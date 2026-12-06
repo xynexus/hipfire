@@ -4414,6 +4414,84 @@ impl Gpu {
         )
     }
 
+    /// [`Self::hc_read_split_rows`] split one 32-thread block per 256-group
+    /// (`hc_read_split_g`): `normed` / `xrot` come out WITHOUT the per-stream
+    /// rms scale, and `part` [rows, hc, group / 256, 5] holds each group's
+    /// sum of squares and four unscaled inject dots for the consumers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_read_split_g(
+        &mut self,
+        streams: &GpuTensor,
+        prev: Option<(&GpuTensor, &GpuTensor)>,
+        weight: &GpuTensor,
+        inject_w: Option<&GpuTensor>,
+        normed: &GpuTensor,
+        xrot: &GpuTensor,
+        part: &GpuTensor,
+        group: usize,
+        hc: usize,
+        rows: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        self.ensure_mq_signs()?;
+        self.ensure_kernel(
+            "hc_grouped_rmsnorm",
+            kernels::HC_GROUPED_RMSNORM_SRC,
+            "hc_read_split_g",
+        )?;
+        assert!(group % 256 == 0);
+        let s1 = self.mq_signs1.as_ref().unwrap().buf.as_ptr();
+        let s2 = self.mq_signs2.as_ref().unwrap().buf.as_ptr();
+        let null = std::ptr::null_mut();
+        let (bo, ip) = prev.map_or((null, null), |(b, i)| (b.buf.as_ptr(), i.buf.as_ptr()));
+        let iw = inject_w.map_or(null, |t| t.buf.as_ptr());
+        self.launch_kernargs(
+            "hc_read_split_g",
+            [(group / 256) as u32, hc as u32, rows as u32],
+            [32, 1, 1],
+            0,
+            &kernargs![ptr streams.buf.as_ptr(), ptr bo, ptr ip, ptr weight.buf.as_ptr(),
+                       ptr s1, ptr s2, ptr iw, ptr normed.buf.as_ptr(), ptr xrot.buf.as_ptr(),
+                       ptr part.buf.as_ptr(), i32 group as i32, i32 hc as i32],
+        )
+    }
+
+    /// [`Self::hc_input_map_inj_rows`] over [`Self::hc_read_split_g`]'s
+    /// unscaled `normed` and group partials `part`; `inject` is written when
+    /// `has_inject`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_input_map_inj_g(
+        &mut self,
+        mix: &GpuTensor,
+        normed: &GpuTensor,
+        x_out: &GpuTensor,
+        part: &GpuTensor,
+        inject: &GpuTensor,
+        has_inject: bool,
+        hidden: usize,
+        hc: usize,
+        inv: f32,
+        eps: f32,
+        rows: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        self.ensure_kernel(
+            "hc_input_map_perchannel",
+            kernels::HC_INPUT_MAP_PERCHANNEL_SRC,
+            "hc_input_map_inj_g",
+        )?;
+        assert!(hc <= 4 && hidden % 256 == 0);
+        self.launch_kernargs(
+            "hc_input_map_inj_g",
+            [hidden.div_ceil(256) as u32, rows as u32, 1],
+            [256, 1, 1],
+            0,
+            &kernargs![ptr mix.buf.as_ptr(), ptr normed.buf.as_ptr(), ptr x_out.buf.as_ptr(),
+                       ptr part.buf.as_ptr(), ptr inject.buf.as_ptr(), i32 hidden as i32,
+                       i32 hc as i32, f32 inv, f32 eps, i32 has_inject as i32],
+        )
+    }
+
     /// [`Self::hc_input_map_perchannel_rows`] that also finishes the write gates
     /// from [`Self::hc_read_split_rows`]'s `inj_part` (null: no inject).
     #[allow(clippy::too_many_arguments)]

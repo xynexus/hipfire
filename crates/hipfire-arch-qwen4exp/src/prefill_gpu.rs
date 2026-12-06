@@ -159,7 +159,9 @@ impl BatchScratch {
             hc_mix: z(gpu, width)?,
             hc_inject: z(gpu, hc)?,
             hc_scale: z(gpu, hc)?,
-            hc_inj_part: z(gpu, hc * 4)?,
+            // hc_read_split_g's group partials (hidden / 256 per stream, 5 each);
+            // hc_read_split_rows uses the first hc * 4.
+            hc_inj_part: z(gpu, hc * (cfg.hidden / 256).max(1) * 5)?,
             ple_key: z(gpu, width)?,
             ple_value: z(gpu, cfg.hidden)?,
             ple_out: z(gpu, width)?,
@@ -331,6 +333,17 @@ fn hc_read_fused_ok(gpu: &mut Gpu, w: &HcWeights, n: usize, hidden: usize, hc: u
 /// few rows, an unscaled Oq4 mix_down (fed pre-rotated) and an F16
 /// (transposed) or absent inject projection. `HIPFIRE_QWEN4EXP_HC_SPLIT=0` is
 /// the debug A/B.
+/// The split read's per-group form (`hc_read_split_g`: one block per 256-group,
+/// the rms scale applied by the mix-down GEMV and the input map). One block per
+/// stream ran ~14.6 us in a Flash-Next verify, latency-bound on four CUs.
+/// `HIPFIRE_QWEN4EXP_HC_SPLIT_G=0` is the debug A/B.
+pub(crate) fn hc_read_split_g_ok(w: &HcWeights, n: usize) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("HIPFIRE_QWEN4EXP_HC_SPLIT_G").as_deref() != Ok("0"))
+        && (1..=4).contains(&n)
+        && w.mix_down.k % 1024 == 0
+}
+
 pub(crate) fn hc_read_split_ok(w: &HcWeights, n: usize, hidden: usize, hc: usize) -> bool {
     let width = hc * hidden;
     let md = &w.mix_down;
@@ -366,6 +379,52 @@ fn hc_read_rows(
     let width = hc * hidden;
     let inv = 1.0 / hc as f32;
 
+    if hc_read_split_ok(w, n, hidden, hc) && hc_read_split_g_ok(w, n) {
+        let (normed, xrot) = (rows(&b.hc_normed, n, width), rows(&b.hc_mix, n, width));
+        let inj = w.block_inject.is_some();
+        gpu.hc_read_split_g(
+            &rows(streams, n, width),
+            owed.then_some((&b.block_out, &b.hc_inject)),
+            &w.hc_norm,
+            w.block_inject_t.as_ref().filter(|_| inj),
+            &normed,
+            &xrot,
+            &b.hc_inj_part,
+            hidden,
+            hc,
+            n,
+        )?;
+        let md = &w.mix_down;
+        let ws = md
+            .buf
+            .sub_offset(md.m * (md.k / 2), md.m * (md.k / 256) * 4);
+        gpu.gemv_oq4_rows_w4s(
+            &md.buf,
+            &ws,
+            &xrot,
+            &b.hc_lowrank,
+            md.m,
+            md.k,
+            n,
+            &b.hc_inj_part,
+            hidden,
+            cfg.rms_norm_eps,
+        )?;
+        w.mix_gate_rows(gpu, &b.hc_lowrank, &b.hc_mix, n, inv)?;
+        return gpu.hc_input_map_inj_g(
+            &b.hc_mix,
+            &normed,
+            &rows(mixed_out, n, hidden),
+            &b.hc_inj_part,
+            &b.hc_inject,
+            inj,
+            hidden,
+            hc,
+            inv,
+            cfg.rms_norm_eps,
+            n,
+        );
+    }
     if hc_read_split_ok(w, n, hidden, hc) {
         // Write + norm + rotation + inject dots in one (stream, row)-split
         // pass; the rotated rows borrow `hc_mix` (consumed by mix_down before

@@ -127,7 +127,11 @@ impl HcScratch {
             mix: gpu.zeros(&[width], DType::F32)?,
             inject: gpu.zeros(&[cfg.gated_residual.count], DType::F32)?,
             inject_raw_inv: None,
-            inj_part: gpu.zeros(&[cfg.gated_residual.count * 4], DType::F32)?,
+            // hc_read_split_g's group partials; hc_read_split_rows uses hc * 4.
+            inj_part: gpu.zeros(
+                &[cfg.gated_residual.count * (cfg.hidden / 256).max(1) * 5],
+                DType::F32,
+            )?,
         })
     }
 }
@@ -195,6 +199,51 @@ pub fn hc_read_owed(
         owed = false;
     }
     let inj = w.block_inject.is_some();
+    if crate::prefill_gpu::hc_read_split_g_ok(w, 1) {
+        gpu.hc_read_split_g(
+            streams,
+            owed.then_some((block_out, &s.inject)),
+            &w.hc_norm,
+            w.block_inject_t.as_ref().filter(|_| inj),
+            &s.normed,
+            &s.mix,
+            &s.inj_part,
+            hidden,
+            hc,
+            1,
+        )?;
+        let md = &w.mix_down;
+        let ws = md
+            .buf
+            .sub_offset(md.m * (md.k / 2), md.m * (md.k / 256) * 4);
+        gpu.gemv_oq4_rows_w4s(
+            &md.buf,
+            &ws,
+            &s.mix,
+            &s.lowrank,
+            md.m,
+            md.k,
+            1,
+            &s.inj_part,
+            hidden,
+            cfg.rms_norm_eps,
+        )?;
+        w.mix_gate_rows(gpu, &s.lowrank, &s.mix, 1, inv)?;
+        s.inject_raw_inv = None;
+        return gpu.hc_input_map_inj_g(
+            &s.mix,
+            &s.normed,
+            mixed_out,
+            &s.inj_part,
+            &s.inject,
+            inj,
+            hidden,
+            hc,
+            inv,
+            cfg.rms_norm_eps,
+            1,
+        );
+    }
     // The rotated row borrows `mix` (consumed by mix_down before mix_gate_rows
     // writes it).
     gpu.hc_read_split_rows(

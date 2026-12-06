@@ -6077,6 +6077,56 @@ impl Gpu {
         )
     }
 
+    /// [`Self::gemv_oq4_rows_w4`] over `hc_read_split_g`'s unscaled rotated
+    /// streams (`K / group` of them): each stream's chunk dots are scaled by its
+    /// rms factor, rebuilt from the group partials in `part`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_oq4_rows_w4s(
+        &mut self,
+        w: &GpuTensor,
+        ws: &GpuTensor,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        nr: usize,
+        part: &GpuTensor,
+        group: usize,
+        eps: f32,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        assert!(
+            k % 1024 == 0
+                && (1..=4).contains(&nr)
+                && group % 256 == 0
+                && k % group == 0
+                && k / group <= 4,
+            "gemv_oq4_rows_w4s: k {k} nr {nr} group {group}"
+        );
+        let groups = m.div_ceil(4);
+        let s = (2048 / groups.max(1))
+            .next_power_of_two()
+            .clamp(1, 8)
+            .min(1usize << (k / 1024).trailing_zeros().min(3));
+        let name = [
+            "",
+            "gemv_oq4_rows_w4s_1",
+            "gemv_oq4_rows_w4s_2",
+            "gemv_oq4_rows_w4s_3",
+            "gemv_oq4_rows_w4s_4",
+        ][nr];
+        self.ensure_kernel(name, kernels::GEMV_ROWS_SRC, name)?;
+        self.launch_kernargs(
+            name,
+            [groups.div_ceil(8 / s) as u32, 1, 1],
+            [256, 1, 1],
+            0,
+            &kernargs![ptr w.buf.as_ptr(), ptr ws.buf.as_ptr(), ptr x.buf.as_ptr(),
+                       ptr y.buf.as_ptr(), i32 m as i32, i32 k as i32, i32 s as i32,
+                       ptr part.buf.as_ptr(), i32 group as i32, f32 eps],
+        )
+    }
+
     pub fn gemv_oq4_grouped(
         &mut self,
         w_i4: &GpuTensor,

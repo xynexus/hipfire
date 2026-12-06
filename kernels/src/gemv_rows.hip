@@ -529,11 +529,15 @@ GR_Q8R4(8)
 // f32 x ~13 MB per activation row through L2 for 1.6 MB of weights. Lane
 // layout per row as v2 (32 weights a lane a step, 32 lanes span 1024); a
 // row group may be split over S waves (S | 8). NR = activation rows (<= 4).
-template <int NR>
+// SC: x is hc_read_split_g's UNSCALED rotation of hc = K / group streams;
+// each 32-weight chunk's dot is scaled by its stream's rms factor
+// rsqrt(sum_g part[r, st, g, 0] / group + eps) (part [NR, hc, group / 256, 5]).
+template <int NR, bool SC>
 __device__ __forceinline__ void oq4_rows_w4_body(
     const uint8_t* __restrict__ W, const float* __restrict__ Ws,
     const float* __restrict__ X, float* __restrict__ Y,
-    int M, int K, int S
+    int M, int K, int S,
+    const float* __restrict__ part, int group, float eps
 ) {
     constexpr int R = 4;
     typedef const __attribute__((address_space(1))) uint4 g_u4;
@@ -548,8 +552,23 @@ __device__ __forceinline__ void oq4_rows_w4_body(
     for (int rr = 0; rr < R; ++rr)
         #pragma unroll
         for (int r = 0; r < NR; ++r) acc[rr][r] = 0.0f;
+    // Lane r * 4 + st holds row r's stream-st scale (hc <= 4).
+    float sv = 0.0f;
+    if (SC) {
+        const int hcs = K / group, ngp = group >> 8;
+        const int r = lane >> 2, st = lane & 3;
+        if (r < NR && st < hcs) {
+            float t = 0.0f;
+            for (int g = 0; g < ngp; ++g) t += part[((r * hcs + st) * ngp + g) * 5];
+            sv = rsqrtf(t / (float)group + eps);
+        }
+    }
     if (row0 < M) {
         for (int c = lane + j * 32; c < cpr; c += 32 * S) {
+            float cs[NR];
+            #pragma unroll
+            for (int r = 0; r < NR; ++r)
+                cs[r] = SC ? __shfl(sv, r * 4 + (c * 32) / group) : 1.0f;
             float4 xv[NR][8];
             #pragma unroll
             for (int r = 0; r < NR; ++r) {
@@ -580,7 +599,7 @@ __device__ __forceinline__ void oq4_rows_w4_body(
                         s1 += q[16 + 4 * i] * xv[r][4 + i].x + q[17 + 4 * i] * xv[r][4 + i].y
                             + q[18 + 4 * i] * xv[r][4 + i].z + q[19 + 4 * i] * xv[r][4 + i].w;
                     }
-                    acc[rr][r] += s0 + s1;
+                    acc[rr][r] = SC ? fmaf(s0 + s1, cs[r], acc[rr][r]) : acc[rr][r] + (s0 + s1);
                 }
             }
         }
@@ -598,18 +617,18 @@ __device__ __forceinline__ void oq4_rows_w4_body(
                     for (int r = 0; r < NR; ++r) Y[(long long)r * M + row0 + rr] = acc[rr][r];
         return;
     }
-    __shared__ float part[8][R * NR];
+    __shared__ float wpart[8][R * NR];
     if (lane == 0)
         #pragma unroll
         for (int rr = 0; rr < R; ++rr)
             #pragma unroll
-            for (int r = 0; r < NR; ++r) part[wave][rr * NR + r] = acc[rr][r];
+            for (int r = 0; r < NR; ++r) wpart[wave][rr * NR + r] = acc[rr][r];
     __syncthreads();
     if (j == 0 && lane < R * NR) {
         const int rr = lane / NR, r = lane % NR;
         if (row0 + rr < M) {
             float t = 0.0f;
-            for (int i = 0; i < S; ++i) t += part[wave + i][lane];
+            for (int i = 0; i < S; ++i) t += wpart[wave + i][lane];
             Y[(long long)r * M + row0 + rr] = t;
         }
     }
@@ -619,7 +638,13 @@ __device__ __forceinline__ void oq4_rows_w4_body(
     __launch_bounds__(256) extern "C" __global__ void gemv_oq4_rows_w4_##NR(          \
         const uint8_t* __restrict__ W, const float* __restrict__ Ws,                  \
         const float* __restrict__ X, float* __restrict__ Y, int M, int K, int S) {    \
-        oq4_rows_w4_body<NR>(W, Ws, X, Y, M, K, S);                                   \
+        oq4_rows_w4_body<NR, false>(W, Ws, X, Y, M, K, S, nullptr, 1, 0.0f);          \
+    }                                                                                 \
+    __launch_bounds__(256) extern "C" __global__ void gemv_oq4_rows_w4s_##NR(         \
+        const uint8_t* __restrict__ W, const float* __restrict__ Ws,                  \
+        const float* __restrict__ X, float* __restrict__ Y, int M, int K, int S,      \
+        const float* __restrict__ part, int group, float eps) {                       \
+        oq4_rows_w4_body<NR, true>(W, Ws, X, Y, M, K, S, part, group, eps);           \
     }
 OQ4_ROWS_W4(1)
 OQ4_ROWS_W4(2)
