@@ -484,16 +484,21 @@ pub fn qsa_decode_step(
 
     // Query and its output gate share one doubled projection, per head.
     // q, k, v and the indexer read the same x: one rotation for all four.
-    weight_gemv_shared_x(
-        gpu,
-        x,
-        &[
-            (&w.q_proj, &s.qg),
-            (&w.k_proj, &s.k),
-            (&w.v_proj, &s.v),
-            (&w.ix_qk_proj, &s.ix_qk),
-        ],
-    )?;
+    // The F16 indexer (640 x 2560) on the one-workgroup-per-row GEMV, as the
+    // verify rows use: the generic F16 route is a fill, a convert and a WMMA
+    // GEMM, three launches and ~33 us.
+    // HIPFIRE_QWEN4EXP_IX_WIDE=0 is the debug A/B.
+    static IX_WIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let ix_f16 = w.ix_qk_proj.gpu_dtype == DType::F16
+        && *IX_WIDE.get_or_init(|| std::env::var("HIPFIRE_QWEN4EXP_IX_WIDE").as_deref() != Ok("0"));
+    let mut outs = vec![(&w.q_proj, &s.qg), (&w.k_proj, &s.k), (&w.v_proj, &s.v)];
+    if ix_f16 {
+        let p = &w.ix_qk_proj;
+        gpu.gemv_f16_xf32_wide(&p.buf, x, &s.ix_qk, p.m, p.k)?;
+    } else {
+        outs.push((&w.ix_qk_proj, &s.ix_qk));
+    }
+    weight_gemv_shared_x(gpu, x, &outs)?;
     gpu.qsa_split_query_gate(&s.qg, &s.query, &s.gate, nh as i32, hd as i32)?;
     gpu.rms_norm_heads_shared_w(&s.query, &w.q_norm, &s.qn, hd as i32, nh as i32, eps)?;
     gpu.rms_norm_heads_shared_w(&s.k, &w.k_norm, &s.kn, hd as i32, nkv as i32, eps)?;

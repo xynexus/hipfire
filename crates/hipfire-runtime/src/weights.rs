@@ -455,10 +455,10 @@ fn trace_rotation(gpu: &mut Gpu, tag: &str, w: &WeightTensor, x: &GpuTensor, xr:
     );
 }
 
-/// [`weight_gemv`] for several weights reading the same `x`. When every weight
-/// is Oq4G256/Oq8G256 without AWQ (one FWHT-256 sign set, so one rotated `x`),
-/// `x` is rotated once instead of once per weight; otherwise, or with a
-/// calibration capture armed, it is `weight_gemv` per weight.
+/// [`weight_gemv`] for several weights reading the same `x`. The weights that
+/// are Oq4G256/Oq8G256/Qtip4G256 without AWQ (one FWHT-256 sign set, so one
+/// rotated `x`) share one rotation when there are two or more; the others, or
+/// all of them with a calibration capture armed, run `weight_gemv` each.
 pub fn weight_gemv_shared_x(
     gpu: &mut Gpu,
     x: &GpuTensor,
@@ -466,27 +466,32 @@ pub fn weight_gemv_shared_x(
 ) -> HipResult<()> {
     const GROUP: usize = 256;
     let k = outs.first().map_or(0, |(w, _)| w.k);
-    let shared = gpu.active_capture.is_none()
-        && outs.iter().all(|(w, _)| {
-            matches!(
-                w.gpu_dtype,
-                DType::Oq4G256 | DType::Oq8G256 | DType::Qtip4G256
-            ) && w.awq_scale.is_none()
-                && w.k == k
-                && k % GROUP == 0
-        });
-    if !shared {
+    let rotated = |w: &WeightTensor| {
+        matches!(
+            w.gpu_dtype,
+            DType::Oq4G256 | DType::Oq8G256 | DType::Qtip4G256
+        ) && w.awq_scale.is_none()
+            && w.k == k
+            && k % GROUP == 0
+    };
+    // Members outside the shared-rotation formats run on their own; the rest
+    // still share one rotation (a mixed group used to give it up entirely).
+    let n_rot = outs.iter().filter(|(w, _)| rotated(w)).count();
+    if gpu.active_capture.is_some() || n_rot < 2 {
         for (w, y) in outs {
             weight_gemv(gpu, w, x, y)?;
         }
         return Ok(());
+    }
+    for (w, y) in outs.iter().filter(|(w, _)| !rotated(w)) {
+        weight_gemv(gpu, w, x, y)?;
     }
     gpu.ensure_mq_signs()?;
     gpu.ensure_oq4_scratch()?;
     let xr = gpu.mq_x_rot_f32();
     gpu.rotate_x_mq(x, &xr, k)?;
     let ng = k / GROUP;
-    for (w, y) in outs {
+    for (w, y) in outs.iter().filter(|(w, _)| rotated(w)) {
         if w.gpu_dtype == DType::Qtip4G256 {
             gpu.gemv_qtip4g256(&w.buf, &xr, y, w.m, k)?;
         } else if w.gpu_dtype == DType::Oq4G256 {
