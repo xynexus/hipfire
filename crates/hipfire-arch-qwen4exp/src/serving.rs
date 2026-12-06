@@ -217,9 +217,16 @@ fn mtp_log(p: &Pending, accepted: usize) {
     });
     if let Some(f) = f {
         use std::io::Write;
+        // `t`: microseconds since the first logged verify, so a log gives the
+        // served wall time per round by width (host + GPU, as a client sees it).
+        static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let t = T0
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_micros();
         let _ = writeln!(
             f.lock().unwrap(),
-            "{{\"p\":{:?},\"acc\":{accepted}}}",
+            "{{\"p\":{:?},\"acc\":{accepted},\"t\":{t}}}",
             p.probs
         );
     }
@@ -335,7 +342,7 @@ fn mtp_coarse_topk() -> usize {
     })
 }
 
-/// Coarse Q4 tier of a Q8_0 `[vocab, hidden]` head, built once on the host from
+/// Coarse Q2 tier of a Q8_0 `[vocab, hidden]` head, built once on the host from
 /// the resident blocks. None for any other dtype or on failure: the draft then
 /// reads the full head as before.
 fn build_q8_coarse(
@@ -348,8 +355,20 @@ fn build_q8_coarse(
     let (vocab, hidden) = (w.m, w.k);
     let nb = hidden / 32;
     let bytes = gpu.download_raw(&w.buf, vocab * nb * 34).ok()?;
-    let built =
-        hipfire_rdna::lmhead_twostage::build_lmhead_coarse_rows(gpu, vocab, hidden, 4, |v, dst| {
+    // 2-bit: the coarse tier only has to keep the argmax inside the top-K the
+    // Q8 pass rescores exactly; at 2 bits it reads half the bytes of the 4-bit
+    // tier per draft step (Flash-Next served +3-4%, acceptance unchanged).
+    // HIPFIRE_QWEN4EXP_MTP_COARSE_BITS=4 is the diagnostic way back.
+    let bits = std::env::var("HIPFIRE_QWEN4EXP_MTP_COARSE_BITS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2);
+    let built = hipfire_rdna::lmhead_twostage::build_lmhead_coarse_rows(
+        gpu,
+        vocab,
+        hidden,
+        bits,
+        |v, dst| {
             let row = &bytes[v * nb * 34..(v + 1) * nb * 34];
             for b in 0..nb {
                 let blk = &row[b * 34..(b + 1) * 34];
@@ -358,11 +377,12 @@ fn build_q8_coarse(
                     dst[b * 32 + i] = (blk[2 + i] as i8) as f32 * s;
                 }
             }
-        });
+        },
+    );
     match built {
         Ok(c) => {
             eprintln!(
-                "qwen4_exp: MTP draft head two-stage (coarse q4 [{vocab}, {hidden}], top-K {})",
+                "qwen4_exp: MTP draft head two-stage (coarse q{bits} [{vocab}, {hidden}], top-K {})",
                 mtp_coarse_topk()
             );
             Some(c)

@@ -5403,6 +5403,22 @@ impl Gpu {
             y.buf.as_ptr(),
         );
         let (mv, kv) = (m as i32, k as i32);
+        // K = 2560: the x-stationary kernel (x slice in registers, 4 rows in
+        // flight per wave); HIPFIRE_Q2SYM_XS=0 keeps the one-wave-per-row one.
+        if k == 2560 && std::env::var("HIPFIRE_Q2SYM_XS").map_or(true, |v| v != "0") {
+            self.ensure_kernel(
+                "gemv_q2sym_f32_xs5",
+                kernels::GEMV_Q2SYM_F32_SRC,
+                "gemv_q2sym_f32_xs5",
+            )?;
+            return self.launch_kernargs(
+                "gemv_q2sym_f32_xs5",
+                [(m.div_ceil(32) as u32).clamp(1, 1024), 1, 1],
+                [256, 1, 1],
+                0,
+                &kernargs![ptr w2p, ptr sp, ptr xp, ptr yp, i32 mv, i32 kv],
+            );
+        }
         // One block per row (see gemv_q4sym_f32) — grid=M for full MLP, not capped.
         let grid = (m as u32).max(1);
         self.launch_kernargs(
