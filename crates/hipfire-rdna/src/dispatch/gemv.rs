@@ -2332,13 +2332,32 @@ impl Gpu {
             ];
             let f = NAMES[nr - 2];
             self.ensure_kernel("gemv_qtip4g256", kernels::GEMV_QTIP4G256_SRC, f)?;
+            // One block per CU (bench_qtip4_rows_rpb, gfx1151): the grid is
+            // small and LDS caps blocks per CU, so a fixed 128 rows per block
+            // left a mostly empty last round (12288x2560 at 3 rows 141 us,
+            // 99 at 320 rows per block; 10240 at 4 rows 119 -> 89).
+            // HIPFIRE_QTIP4_ROWS_RPB overrides for A/Bs.
+            static CUS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            // ponytail: first device's CU count; per-device if mixed GPUs ever share a process.
+            let cus = *CUS.get_or_init(|| {
+                let mp = self
+                    .hip
+                    .multiprocessor_count(self.device_id)
+                    .unwrap_or(20)
+                    .max(1) as u32;
+                crate::profiler::hip_mp_count_to_cu_count(&self.arch, mp) as usize
+            });
+            let rpb: usize = std::env::var("HIPFIRE_QTIP4_ROWS_RPB")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or_else(|| m.div_ceil(cus).next_multiple_of(32));
             return self.launch_kernargs(
                 f,
-                [m.div_ceil(128) as u32, 1, 1],
+                [m.div_ceil(rpb) as u32, 1, 1],
                 [256, 1, 1],
                 lds as u32,
                 &kernargs![ptr a_raw.buf.as_ptr(), ptr x.buf.as_ptr(), ptr y.buf.as_ptr(),
-                           i32 m as i32, i32 k as i32],
+                           i32 m as i32, i32 k as i32, i32 rpb as i32],
             );
         }
         let func = "gemv_qtip4g256_lut_rows";
@@ -6304,7 +6323,8 @@ impl Gpu {
     /// W4A16: not bit-identical to the scalar slot kernels. `rows` is the
     /// verify's row count (an expert has at most that many slots; a block
     /// takes up to min(rows, 8) and its LDS is sized for that). Returns false
-    /// (nothing launched) below 3 rows or when the shape or arch does not apply.
+    /// (nothing launched) below 3 rows (4 for gate_up's K) or when the shape or
+    /// arch does not apply.
     /// HIPFIRE_SLOTS_WMMA=0 is the debug A/B.
     #[allow(clippy::too_many_arguments)]
     pub fn gemm_oqc128_slots_wmma(
@@ -6337,11 +6357,12 @@ impl Gpu {
         }
         // Cache-cold on gfx1151 (bench_moe_slots_rows_wmma, ~27 distinct experts
         // at 4 rows): at 2 rows the scalar kernel ties or wins (L2 absorbs its
-        // duplicate expert reads); from 3 rows the grouped kernel pulls ahead,
+        // duplicate expert reads); the grouped kernel pulls ahead from 3 rows
+        // for down (104 -> 90 us) and from 4 for gate_up (3 rows: 201 vs 214),
         // gate_up 1280x2560 513 -> 392 us and down 2560x640 263 -> 177 us at 8.
         // Waves per block by shape: fewer, smaller blocks balance better at
         // low distinct-expert counts.
-        if rows < 3 {
+        if rows < if k >= 2048 { 4 } else { 3 } {
             return Ok(false);
         }
         let maxm = rows.min(8);

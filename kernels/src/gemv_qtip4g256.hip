@@ -576,7 +576,7 @@ QTIP4_V4(gemv_qtip4g256_v4_r1j5_residual, true, 1, 5)
 template <int NR>
 __device__ __forceinline__ void qtip4_rows_v2_body(
     const char* __restrict__ A, const float* __restrict__ x,
-    float* __restrict__ y, int M, int K
+    float* __restrict__ y, int M, int K, int rpb
 ) {
     constexpr int R = 4;
     extern __shared__ _Float16 smem[];
@@ -603,8 +603,8 @@ __device__ __forceinline__ void qtip4_rows_v2_body(
     const int ng = K / 256;
     typedef const __attribute__((address_space(1))) uint4 g_u4;
     typedef const __attribute__((address_space(1))) float g_f32;
-    const int r0 = blockIdx.x * QTIP4_ROWS_V2_ROWS;
-    const int r1 = min(M, r0 + QTIP4_ROWS_V2_ROWS);
+    const int r0 = blockIdx.x * rpb;
+    const int r1 = min(M, r0 + rpb);
     for (int rb = r0 + wave * R; rb < r1; rb += 8 * R) {
         float acc[R][NR];
         #pragma unroll
@@ -678,9 +678,9 @@ __device__ __forceinline__ void qtip4_rows_v2_body(
 __launch_bounds__(256)                                                       \
 extern "C" __global__ void gemv_qtip4g256_rows_v2_##N(                       \
     const char* __restrict__ A, const float* __restrict__ x,                 \
-    float* __restrict__ y, int M, int K                                      \
+    float* __restrict__ y, int M, int K, int rpb                             \
 ) {                                                                          \
-    qtip4_rows_v2_body<N>(A, x, y, M, K);                                    \
+    qtip4_rows_v2_body<N>(A, x, y, M, K, rpb);                               \
 }
 QTIP4_ROWS_V2(2)
 QTIP4_ROWS_V2(3)

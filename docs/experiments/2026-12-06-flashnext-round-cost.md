@@ -197,6 +197,31 @@ compute-only probe (all lanes on one row). That probe put the 4-row
 gate_up floor at 157 us against a 200 us memory floor, so this kernel is
 close to both.
 
+## Trellis rows: one block per CU
+
+`gemv_qtip4g256_rows_v2_<nr>` ran 128 weight rows per block: 96 blocks at
+12288 rows. LDS (x rows plus the LUT) caps a CU at 1-3 such blocks, so the
+grid often ran a second, mostly empty round. That explained the timing
+anomalies (12288x2560 at 3 rows 141 us against 94 at 2; 10240 at 4 rows 119
+against 83 at 3). Sweeping rows per block (`bench_qtip4_rows_rpb`), the best
+grid at every shape and width is about one block per CU. `ceil(m / CUs)`
+rounded up to 32 rows is within 2% of the best of nine sizes in all 21 cases:
+
+| shape | rows | 128/block (us) | one block per CU (us) |
+|---|---|---|---|
+| 12288x2560 | 3 | 141 | 99 |
+| 12288x2560 | 8 | 170 | 134 |
+| 10240x2560 | 4 | 119 | 89 |
+| 6144x2560 | 8 | 113 | 74 |
+
+Each row is still computed by one wave, so outputs are bit-identical.
+`SCRIPT_K` verifies at 1 / 2 / 3 / 6 drafts: 40.2 / 46.2 / 51.9 / 67.0 ->
+40.0 / 45.3 / 50.2 / 64.6 ms (two interleaved pairs agree).
+
+The same width scan moved the grouped gate_up slots to 4+ rows: at 3 rows the
+scalar kernel still wins (201 vs 214 us), while the grouped down slots win
+from 3 (104 -> 90 us).
+
 ## Host sync in decode attention
 
 The single-row sparse-attention path downloaded the selected-slot count

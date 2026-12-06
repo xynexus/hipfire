@@ -58,7 +58,7 @@ fn main() {
             .flat_map(|t| (t.buf.as_ptr() as u64).to_le_bytes())
             .collect();
         let table = gpu.upload_raw(&ptrs, &[ptrs.len()]).unwrap();
-        for rows in [2usize, 4, 8] {
+        for rows in [2usize, 3, 4, 8] {
             let slots = rows * K_TOP;
             // gate_up: one x per row (x_group = k); down: one per slot.
             let (x_group, nx) = if name == "gate_up" {
