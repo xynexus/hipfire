@@ -7250,24 +7250,36 @@ impl Gpu {
         nr: usize,
         inv: f32,
         eps: f32,
+        oq4: bool,
     ) -> HipResult<()> {
         self.bind_thread()?;
         assert!((1..=Self::GEMV_ROWS_MAX).contains(&nr) && k % 32 == 0 && hidden % 256 == 0);
-        self.ensure_kernel(
-            "gemv_q8_0_bm_rows",
-            kernels::GEMV_ROWS_SRC,
-            "hc_mixup_inj_bm",
-        )?;
+        assert!(!oq4 || k % 256 == 0);
+        let func = if oq4 {
+            "hc_mixup_inj_bm4"
+        } else {
+            "hc_mixup_inj_bm"
+        };
+        self.ensure_kernel("gemv_q8_0_bm_rows", kernels::GEMV_ROWS_SRC, func)?;
+        let (s1, s2) = if oq4 {
+            self.ensure_mq_signs()?;
+            (
+                self.mq_signs1.as_ref().unwrap().buf.as_ptr(),
+                self.mq_signs2.as_ref().unwrap().buf.as_ptr(),
+            )
+        } else {
+            (std::ptr::null_mut(), std::ptr::null_mut())
+        };
         let inj = inject.map_or(std::ptr::null_mut(), |t| t.buf.as_ptr());
         self.launch_kernargs(
-            "hc_mixup_inj_bm",
+            func,
             [(hidden / 64) as u32, 1, 1],
             [256, 1, 1],
             (nr * (k + 4 * (hidden / 256) * 5) * 4) as u32,
             &kernargs![ptr q.buf.as_ptr(), ptr s.buf.as_ptr(), ptr lowrank.buf.as_ptr(),
                        ptr normed.buf.as_ptr(), ptr part.buf.as_ptr(), ptr x_out.buf.as_ptr(),
                        ptr inj, i32 hidden as i32, i32 k as i32, i32 nr as i32, f32 inv,
-                       f32 eps, i32 inject.is_some() as i32],
+                       f32 eps, i32 inject.is_some() as i32, ptr s1, ptr s2],
         )
     }
 

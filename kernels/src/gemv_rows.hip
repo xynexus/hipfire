@@ -378,15 +378,16 @@ extern "C" __global__ void gemv_q8_0_bm_rows(
 // elements: thread (st, e) owns mix row st * hidden + d, so the four streams of
 // an element meet in LDS and the mix never goes to memory. grid [hidden / 64].
 // Q/S must be the stream-interleaved block-major repack (HcWeights::repack).
-__launch_bounds__(256)
-extern "C" __global__ void hc_mixup_inj_bm(
+template <bool OQ4>
+__device__ __forceinline__ void hc_mixup_inj_body(
     const int8_t* __restrict__ Q, const float* __restrict__ S,
     const float* __restrict__ X,       // [nr, K] lowrank, raw
     const float* __restrict__ normed,  // [nr, 4 * hidden] unscaled
     const float* __restrict__ part,    // [nr, 4, hidden / 256, 5]
     float* __restrict__ x_out,         // [nr, hidden]
     float* __restrict__ inject,        // [nr, 4]
-    int hidden, int K, int nr, float inv, float eps, int has_inject
+    int hidden, int K, int nr, float inv, float eps, int has_inject,
+    const float* __restrict__ signs1, const float* __restrict__ signs2
 ) {
     // LDS: x [nr][K], then the partials [nr][4][ngp][5] — loaded by the whole
     // block (a few threads walking them with dependent loads held every block
@@ -402,6 +403,32 @@ extern "C" __global__ void hc_mixup_inj_bm(
         xl[i] = v / (1.0f + __expf(-v));
     }
     __syncthreads();
+    if (OQ4) {
+        // mq_rotate_x on each 256-group of the staged rows, same arithmetic:
+        // wave w takes groups w, w + 8, ...
+        const int lane = threadIdx.x & 31, d0 = lane * 8;
+        for (int g = threadIdx.x >> 5; g < nr * (K >> 8); g += 8) {
+            float* xg = xl + g * 256 + d0;
+            float v[8];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) v[i] = xg[i] * signs1[d0 + i];
+            float t;
+            #pragma unroll
+            for (int h = 1; h < 8; h <<= 1) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i)
+                    if ((i & h) == 0) { t = v[i]; v[i] = v[i] + v[i + h]; v[i + h] = t - v[i + h]; }
+            }
+            #define HMBFLY(pat, str) _Pragma("unroll") for (int i = 0; i < 8; ++i) { \
+                float _p = __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v[i]), (pat))); \
+                v[i] = (lane & (str)) ? _p - v[i] : v[i] + _p; }
+            HMBFLY(0x041F, 1) HMBFLY(0x081F, 2) HMBFLY(0x101F, 4) HMBFLY(0x201F, 8) HMBFLY(0x401F, 16)
+            #undef HMBFLY
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) xg[i] = v[i] * 0.0625f * signs2[d0 + i];
+        }
+        __syncthreads();
+    }
     if ((int)threadIdx.x < nr * 4) {
         const int r = threadIdx.x >> 2, st = threadIdx.x & 3;
         const float* pr = pl + r * 4 * ngp * 5;
@@ -430,15 +457,28 @@ extern "C" __global__ void hc_mixup_inj_bm(
     #pragma unroll
     for (int r = 0; r < GR_MAXR; ++r) acc[r] = 0.0f;
     for (int b = 0; b < nb; ++b) {
-        const int4* q4 = (const int4*)(Q + ((long long)b * M + row) * 32);
-        const int4 w0 = q4[0], w1 = q4[1];
-        const float scb = S[(long long)b * M + row];
-        const int wd[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
         float q[32];
-        #pragma unroll
-        for (int dd = 0; dd < 8; ++dd)
+        float scb;
+        if (OQ4) {
+            // [nb][M][16 B] signed nibbles (element 8t + n = nibble n of word
+            // t), S [K / 256][M].
+            const int4 w0 = *(const int4*)(Q + ((long long)b * M + row) * 16);
+            scb = S[(long long)(b >> 3) * M + row];
+            const int wd[4] = {w0.x, w0.y, w0.z, w0.w};
             #pragma unroll
-            for (int n = 0; n < 4; ++n) q[4 * dd + n] = GR_SXT8(wd[dd], n);
+            for (int t = 0; t < 4; ++t)
+                #pragma unroll
+                for (int n = 0; n < 8; ++n) q[8 * t + n] = (float)((wd[t] << (28 - 4 * n)) >> 28);
+        } else {
+            const int4* q4 = (const int4*)(Q + ((long long)b * M + row) * 32);
+            const int4 w0 = q4[0], w1 = q4[1];
+            scb = S[(long long)b * M + row];
+            const int wd[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+            #pragma unroll
+            for (int dd = 0; dd < 8; ++dd)
+                #pragma unroll
+                for (int n = 0; n < 4; ++n) q[4 * dd + n] = GR_SXT8(wd[dd], n);
+        }
         #pragma unroll
         for (int r = 0; r < GR_MAXR; ++r) {
             if (r < nr) {
@@ -463,6 +503,29 @@ extern "C" __global__ void hc_mixup_inj_bm(
             x_out[(long long)r * hidden + d] = a / 4.0f;
         }
     }
+}
+
+__launch_bounds__(256)
+extern "C" __global__ void hc_mixup_inj_bm(
+    const int8_t* __restrict__ Q, const float* __restrict__ S, const float* __restrict__ X,
+    const float* __restrict__ normed, const float* __restrict__ part, float* __restrict__ x_out,
+    float* __restrict__ inject, int hidden, int K, int nr, float inv, float eps, int has_inject
+) {
+    hc_mixup_inj_body<false>(Q, S, X, normed, part, x_out, inject, hidden, K, nr, inv, eps,
+                             has_inject, nullptr, nullptr);
+}
+// Oq4G256 mix_up (Qwen4-35B-A3B): the block-major nibble repack, x rotated
+// in LDS (the weight is stored in the FWHT-256 frame). Replaces hc_scaled_silu,
+// mq_rotate_x, gemv_oq4_rows_v2, hc_sigmoid and hc_input_map_inj_g.
+__launch_bounds__(256)
+extern "C" __global__ void hc_mixup_inj_bm4(
+    const int8_t* __restrict__ Q, const float* __restrict__ S, const float* __restrict__ X,
+    const float* __restrict__ normed, const float* __restrict__ part, float* __restrict__ x_out,
+    float* __restrict__ inject, int hidden, int K, int nr, float inv, float eps, int has_inject,
+    const float* __restrict__ signs1, const float* __restrict__ signs2
+) {
+    hc_mixup_inj_body<true>(Q, S, X, normed, part, x_out, inject, hidden, K, nr, inv, eps,
+                            has_inject, signs1, signs2);
 }
 
 // W8A8 twin of gemv_oq8_rows: x arrives quantized per 256-group

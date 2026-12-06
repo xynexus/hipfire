@@ -46,7 +46,8 @@ fn mix_inj_enabled() -> bool {
 
 impl HcWeights {
     /// Build the block-major `mix_up` copy when it is Q8_0 with K <= 1024 (the
-    /// decode / small-verify GEMV reads it; large prefill chunks keep `mix_up`).
+    /// decode / small-verify GEMV reads it; large prefill chunks keep `mix_up`),
+    /// or Oq4G256 (read only by the fused tail, `hc_mixup_inj_bm4`).
     pub fn repack(mut self, gpu: &mut Gpu, hc: usize) -> HipResult<Self> {
         if let Some(bi) = self.block_inject.as_ref() {
             if bi.gpu_dtype == DType::F16 && bi.m <= 4 {
@@ -62,6 +63,41 @@ impl HcWeights {
             }
         }
         let w = &self.mix_up;
+        if w.gpu_dtype == DType::Oq4G256
+            && mix_inj_enabled()
+            && hc == 4
+            && w.k % 256 == 0
+            && w.k <= 1024
+            && w.m % 256 == 0
+        {
+            // Block-major, stream-interleaved nibbles for hc_mixup_inj_bm4:
+            // Q [K/32][M][16 B], S [K/256][M] (codes stay in the FWHT frame).
+            let (m, k) = (w.m, w.k);
+            let raw = gpu.download_raw(&w.buf, m * k / 2 + m * (k / 256) * 4)?;
+            let (codes, scales) = raw.split_at(m * k / 2);
+            let hidden = m / 4;
+            let (nb, ng) = (k / 32, k / 256);
+            let mut q = vec![0u8; nb * m * 16];
+            let mut sc = vec![0f32; ng * m];
+            for r in 0..m {
+                let rr = (r % hidden) * 4 + r / hidden;
+                for b in 0..nb {
+                    let src = r * (k / 2) + b * 16;
+                    q[(b * m + rr) * 16..(b * m + rr + 1) * 16]
+                        .copy_from_slice(&codes[src..src + 16]);
+                }
+                for g in 0..ng {
+                    let i = (r * ng + g) * 4;
+                    sc[g * m + rr] = f32::from_le_bytes(scales[i..i + 4].try_into().unwrap());
+                }
+            }
+            self.mix_up_bm = Some((
+                gpu.upload_raw(&q, &[q.len()])?,
+                gpu.upload_f32(&sc, &[sc.len()])?,
+            ));
+            self.mix_up_bm_interleaved = true;
+            return Ok(self);
+        }
         if w.gpu_dtype != DType::Q8_0 || w.k % 32 != 0 || w.k > 1024 {
             return Ok(self);
         }
@@ -135,6 +171,7 @@ impl HcWeights {
             n,
             inv,
             eps,
+            self.mix_up.gpu_dtype == DType::Oq4G256,
         )?;
         Ok(true)
     }
@@ -151,7 +188,11 @@ impl HcWeights {
         inv: f32,
     ) -> HipResult<()> {
         let (m, k) = (self.mix_up.m, self.mix_up.k);
-        if let Some((q, s)) = self.mix_up_bm.as_ref() {
+        if let Some((q, s)) = self
+            .mix_up_bm
+            .as_ref()
+            .filter(|_| self.mix_up.gpu_dtype == DType::Q8_0)
+        {
             if n <= Gpu::GEMV_ROWS_MAX
                 && std::env::var("HIPFIRE_QWEN4EXP_HC_BM").as_deref() != Ok("0")
             {
