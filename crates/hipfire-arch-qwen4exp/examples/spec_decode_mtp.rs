@@ -123,7 +123,12 @@ fn main() {
         }
         return;
     }
-    m.attach_mtp(&mut gpu, Path::new(mtp), 1)
+    // MTP_K=<k>: drafts per verify for the timed run (default 1).
+    let mk = std::env::var("MTP_K")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    m.attach_mtp(&mut gpu, Path::new(mtp), mk)
         .expect("attach mtp");
     let _ = generate(&mut m, &mut gpu, prompt, 4);
     let before = m.mtp_stats().expect("attached");

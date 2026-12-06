@@ -255,6 +255,11 @@ struct MtpState {
     /// of reading the whole 0.68 GB Q8_0 head per step.
     coarse: bool,
     pending: Option<Pending>,
+    /// Head-cache rows HITs still owe: `(first verify row, first position,
+    /// tokens)`, consecutive. Written by [`Qwen4ExpBackend::mtp_flush_owed`] as
+    /// one batched `mtp_cache_rows` before anything reads the head cache or
+    /// overwrites the verify rows (one per HIT cost a head forward each).
+    owed: Option<(usize, usize, Vec<u32>)>,
     /// Test hook: drafts by absolute position instead of the head's.
     script: Option<Vec<u32>>,
     stats: MtpStats,
@@ -274,6 +279,7 @@ impl MtpState {
             chain,
             coarse: _,
             pending: _,
+            owed: _,
             script: _,
             stats: _,
         } = self;
@@ -825,6 +831,7 @@ impl Qwen4ExpBackend {
                 self.weights.lm_coarse.is_some()
             },
             pending: None,
+            owed: None,
             script: None,
             stats: MtpStats::default(),
         };
@@ -936,22 +943,19 @@ impl Qwen4ExpBackend {
                 )
                 .map_err(ge)?;
                 // The head drafted pos from its own stream, not the trunk's;
-                // write its cache at pos-1 from the trunk row that now stands.
-                let row = m.vb.wide_row(&self.cfg, i - 1);
-                let e = self.embed[token as usize * hidden..(token as usize + 1) * hidden].to_vec();
-                crate::prefill_gpu::mtp_cache_rows(
-                    gpu,
-                    &self.cfg,
-                    &m.head,
-                    &m.hb,
-                    &mut m.cache,
-                    &row,
-                    &e,
-                    pos - 1,
-                    1,
-                    MTP_FUSION,
-                )
-                .map_err(|e| format!("qwen4_exp mtp fill: {e:?}"))?;
+                // its cache at pos-1 is rewritten from the trunk row that now
+                // stands, batched with the other HITs of this verify.
+                match m.owed.as_mut() {
+                    Some((_, p0, toks)) if *p0 + toks.len() == pos - 1 => toks.push(token),
+                    _ => {
+                        debug_assert!(m.owed.is_none(), "owed head rows not contiguous");
+                        m.owed = Some((i - 1, pos - 1, vec![token]));
+                    }
+                }
+                if !mtp_batch_hits() {
+                    self.mtp_flush_owed(gpu)?;
+                }
+                let m = self.mtp.as_mut().expect("spec_decode_step needs a head");
                 if i + 1 < n {
                     p.next = i + 1;
                     m.pending = Some(p);
@@ -962,6 +966,8 @@ impl Qwen4ExpBackend {
             }
             // Rows 0..i matched the history; row i's draft did not.
             m.stats.misses += 1;
+            self.mtp_flush_owed(gpu)?;
+            let m = self.mtp.as_mut().expect("spec_decode_step needs a head");
             mtp_log(&p, i - 1);
             m.ckpt
                 .restore(gpu, &mut self.state, pos, i, n)
@@ -975,6 +981,8 @@ impl Qwen4ExpBackend {
             .map_err(ge)?;
         }
 
+        self.mtp_flush_owed(gpu)?;
+        let m = self.mtp.as_mut().expect("spec_decode_step needs a head");
         // Chain length: what the checkpoint holds, and what still fits.
         let k = (m.ckpt.rows - 1)
             .min(self.max_seq.saturating_sub(pos + 1))
@@ -1110,10 +1118,47 @@ impl Qwen4ExpBackend {
         .map_err(ge)
     }
 
+    /// Write the head-cache rows HITs owe (see `MtpState::owed`) in one call.
+    fn mtp_flush_owed(&mut self, gpu: &mut Gpu) -> Result<(), String> {
+        let Some(m) = self.mtp.as_mut() else {
+            return Ok(());
+        };
+        let Some((r0, p0, toks)) = m.owed.take() else {
+            return Ok(());
+        };
+        let (hidden, n) = (self.cfg.hidden, toks.len());
+        let width = self.cfg.gated_residual.count * hidden;
+        let e: Vec<f32> = toks
+            .iter()
+            .flat_map(|&t| {
+                self.embed[t as usize * hidden..(t as usize + 1) * hidden]
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        let wide =
+            m.vb.wide_rows(&self.cfg, r0 + n)
+                .sub_offset(r0 * width, n * width);
+        crate::prefill_gpu::mtp_cache_rows(
+            gpu,
+            &self.cfg,
+            &m.head,
+            &m.hb,
+            &mut m.cache,
+            &wide,
+            &e,
+            p0,
+            n,
+            MTP_FUSION,
+        )
+        .map_err(|e| format!("qwen4_exp mtp fill: {e:?}"))
+    }
+
     /// Drop speculation state at a sequence boundary.
     fn mtp_reset(&mut self) {
         if let Some(m) = self.mtp.as_mut() {
             m.pending = None;
+            m.owed = None;
             m.cache.reset();
         }
     }
@@ -1185,6 +1230,7 @@ impl SimpleAr for Qwen4ExpBackend {
         if self.mtp.is_some() && pos >= 1 && pos + 1 < self.max_seq {
             return self.spec_decode_step(gpu, token, pos);
         }
+        self.mtp_flush_owed(gpu)?;
         if let Some(m) = self.mtp.as_mut() {
             // Out of room to speculate: a pending draft can no longer be
             // honoured, so undo it before taking the plain step.
@@ -1896,6 +1942,13 @@ fn mtp_dump_rows(
         .open(path)
         .and_then(|mut f| f.write_all(&buf))
         .map_err(|e| format!("mtp dump {path}: {e}"))
+}
+
+/// `HIPFIRE_QWEN4EXP_MTP_BATCH_HITS=0` writes each HIT's head-cache row at
+/// once instead of batching them (`MtpState::owed`); diagnostic A/B only.
+fn mtp_batch_hits() -> bool {
+    static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *B.get_or_init(|| std::env::var("HIPFIRE_QWEN4EXP_MTP_BATCH_HITS").map_or(true, |v| v != "0"))
 }
 
 fn mtp_tau() -> f32 {
