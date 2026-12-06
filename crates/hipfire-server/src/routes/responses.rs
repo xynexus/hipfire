@@ -609,10 +609,7 @@ async fn stream_responses(
             }
         };
 
-        let model_arg = {
-            let cfg = state.config.lock().await;
-            body.model.clone().or(cfg.default_model.clone())
-        };
+        let model_arg = crate::model::discovery::request_model(&state, body.model.as_ref()).await;
         let Some(model_arg) = model_arg else {
             let _ = tx
                 .send(Ok(sse_json_event(

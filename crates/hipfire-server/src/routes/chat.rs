@@ -2414,10 +2414,7 @@ where
         .unwrap_or_else(|| Uuid::new_v4().to_string());
     let created = now_unix_seconds();
 
-    let model_arg = {
-        let cfg = state.config.lock().await;
-        body.model.clone().or(cfg.default_model.clone())
-    };
+    let model_arg = crate::model::discovery::request_model(&state, body.model.as_ref()).await;
 
     let Some(model_arg) = model_arg else {
         return Err(
@@ -2941,10 +2938,7 @@ async fn document_model_without_image(
     state: &SharedState,
     body: &ChatRequest,
 ) -> Option<(StatusCode, Value)> {
-    let model_arg = {
-        let cfg = state.config.lock().await;
-        body.model.clone().or(cfg.default_model.clone())
-    }?;
+    let model_arg = crate::model::discovery::request_model(state, body.model.as_ref()).await?;
     let path = find_model(
         &model_arg,
         &state.models_dir,
@@ -2972,10 +2966,7 @@ async fn blocking_chat_preflight_error(
     state: &SharedState,
     body: &ChatRequest,
 ) -> Option<(StatusCode, Value)> {
-    let model_arg = {
-        let cfg = state.config.lock().await;
-        body.model.clone().or(cfg.default_model.clone())
-    };
+    let model_arg = crate::model::discovery::request_model(state, body.model.as_ref()).await;
     let Some(model_arg) = model_arg else {
         return Some((
             StatusCode::BAD_REQUEST,
@@ -3032,10 +3023,7 @@ async fn stream_chat(
             .unwrap_or_else(|| Uuid::new_v4().to_string());
         let created = now_unix_seconds();
 
-        let model_arg = {
-            let cfg = state.config.lock().await;
-            body.model.clone().or(cfg.default_model.clone())
-        };
+        let model_arg = crate::model::discovery::request_model(&state, body.model.as_ref()).await;
 
         let model_arg = match model_arg {
             Some(m) => m,
