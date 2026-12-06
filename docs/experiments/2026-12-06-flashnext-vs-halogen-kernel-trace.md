@@ -86,6 +86,38 @@ memsets separated by multi-ms host gaps before the first decode step.
   verify, MTP_K=7 48.8-51.1 -> 52.7 tok/s. `HIPFIRE_QWEN4EXP_SHARED_PAR=0`
   keeps it in line.
 
+- Verify rows run GatedDeltaNet's qkv|z (Qtip4G256) and a|b (Oq8G256) as
+  one launch each over the row-concatenated weights the decode path already
+  used; the rows kernels take a second output for the rows past the split.
+  72 fewer launches per verify; scripted k=1 / k=3 35.25 / 45.6 -> 34.55 /
+  44.8 ms, MTP_K=7 52.55 -> 53.3 tok/s, tokens identical. Served FN
+  68.4/68.3/45.7 -> 69.4/69.0/46.4.
+
+Where a served round now goes (MTP_K=7 example, 35 rounds traced): 46.7 ms,
+drafting 6.9 ms (2.31 draft steps of ~3 ms; the draft coarse lm_head is
+0.71 ms of each, at ~223 GB/s), verify 39.8 ms. Idle gaps over 20 us are
+~1 ms per round served, mostly host syncs around the per-step pick download
+and embedding upload, and the two-stage head's histogram readback.
+
+Acceptance per prompt, served, 256 tokens (ours) against halogen's trace
+(128 tokens):
+
+| prompt | ours tok/round | drafted/round | accepted | halogen tok/round | drafted/round | accepted |
+|---|---|---|---|---|---|---|
+| code | 3.35 | 2.65 | 88% | 4.06 | 3.84 | 80% |
+| proof | 4.11 | 3.49 | 89% | | | |
+| prose | 2.13 | 1.70 | 66% | 2.21 | 1.71 | 70% |
+
+On code halogen's head drafts deeper and still lands 80%: 21% more tokens a
+round. Our chain stops at tau 0.85, which earlier served sweeps (0.5-0.85, and
+8 held-out prompts) kept as best, so the gap there is the head's confidence,
+not the gate.
+
+Negative: `Gpu::zeros` with an async memset (the blocking hipMemset drains
+the queue on each call). Flat in the example and served, and unsafe: callers
+that fill a zeroed buffer from another stream or the host can have the memset
+land after their data. Reverted.
+
 Negative: smaller MTP heads. halogen's drafter is a 4-bit head; ours is oq8.
 With the same MTP_K=7 chain (oq8 head: 2.29 tokens per verify, 52.7 tok/s):
 
