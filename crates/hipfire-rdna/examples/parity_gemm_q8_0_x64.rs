@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 hipfire contributors
 // hipfire — see LICENSE and NOTICE in the project root.
-//! `gemm_q8_0_batched_chunked` at prefill widths (the 16x64 WMMA tile for the
-//! 64-aligned rows, the scalar kernel for the rest) against the scalar
+//! `gemm_q8_0_batched_chunked` at prefill widths (every row on the 16x64 WMMA
+//! tile, a partial last tile bounds-checked) against the scalar
 //! `gemm_q8_0_batched` alone, at the Qwen3.6-35B-A3B router (256x2048) and
-//! shared-expert gate (1x2048) shapes, with B both a multiple of 64 and not. The
-//! WMMA tile reads activations and weights as f16, so the gate is error relative to
-//! the output scale at the f16 floor; rows past the aligned prefix must be
-//! bit-identical (they take the scalar kernel either way).
+//! shared-expert gate (1x2048) shapes and a Flash-Next shared-expert-like shape,
+//! with B a multiple of 64, not, and short (9..63). The WMMA tile reads
+//! activations and weights as f16, so the gate is error relative to the output
+//! scale at the f16 floor.
 //!
 //!   cargo run --release -p hipfire-rdna --example parity_gemm_q8_0_x64
 
@@ -26,6 +26,9 @@ fn main() {
         (256, 2048, 1000),
         (1, 2048, 4096),
         (1, 2048, 300),
+        (1024, 2560, 71),
+        (1024, 2560, 31),
+        (256, 2048, 9),
     ] {
         // Q8_0: per 32 weights, an f16 scale then 32 int8.
         let mut w = vec![0u8; m * (k / 32) * 34];
@@ -69,15 +72,10 @@ fn main() {
             .zip(&g)
             .fold(0f32, |a, (x, y)| a.max((x - y).abs()))
             / scale;
-        let tail = b / 64 * 64 * m;
-        let tail_exact = r[tail..]
-            .iter()
-            .zip(&g[tail..])
-            .all(|(x, y)| x.to_bits() == y.to_bits());
-        let pass = err <= 2e-3 && tail_exact;
+        let pass = err <= 2e-3;
         ok &= pass;
         println!(
-            "M={m} K={k} B={b}: max_err/scale={err:.2e} tail_bit_exact={tail_exact} -> {}",
+            "M={m} K={k} B={b}: max_err/scale={err:.2e} -> {}",
             if pass { "PASS" } else { "FAIL" }
         );
         for t in [xd, yr, yg, wd] {

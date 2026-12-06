@@ -1088,21 +1088,21 @@ impl Gpu {
         // RDNA3/3.5 at prefill widths: the scalar kernel below is one wave per
         // output row re-reading all of X, launched per 64 rows -- 682 us a call
         // and 3.5 s of a 4096-token Qwen3.6-35B-A3B prefill, for the MoE router
-        // (256x2048) and shared-expert gate (1x2048). The 64-aligned rows take the
-        // 16x64 WMMA tile instead (f16 inputs, as RDNA4's default Q8_0 path already
-        // is; parity_gemm_q8_0_x64), the remainder the scalar kernel. Decode and
-        // speculative-verify widths (< 256) are untouched. HIPFIRE_Q8_WMMA_X64=0
-        // keeps every width on the scalar kernel.
-        let mut off = 0;
+        // (256x2048) and shared-expert gate (1x2048). Every row takes the 16x64
+        // WMMA tile instead (f16 inputs, as RDNA4's default Q8_0 path already
+        // is; parity_gemm_q8_0_x64); the kernel bounds-checks a partial last
+        // tile. Short prompts too: at 71 rows Flash-Next's shared expert spent
+        // 95 ms of a 430 ms TTFT in the scalar kernel (now 333 ms). Widths up to
+        // GEMV_ROWS_MAX normally reach the multi-row GEMVs first; the scalar
+        // kernel keeps n < 9. HIPFIRE_Q8_WMMA_X64=0 keeps every width on it.
+        let mut off = 0usize;
         if !use_legacy
             && (self.arch_caps.is_rdna3() || self.arch_caps.is_rdna3p5())
             && k % 32 == 0
-            && n >= 256
+            && n > Self::GEMV_ROWS_MAX
             && std::env::var("HIPFIRE_Q8_WMMA_X64").as_deref() != Ok("0")
         {
-            off = n / 64 * 64;
-            let (xa, ya) = (x.sub_offset(0, off * k), y.sub_offset(0, off * m));
-            self.gemm_q8_0_wmma_x64(a_raw, &xa, &ya, m, k, off)?;
+            return self.gemm_q8_0_wmma_x64(a_raw, x, y, m, k, n);
         }
 
         const MAX_BATCH: usize = 64;
@@ -1120,7 +1120,8 @@ impl Gpu {
     /// issues 4 back-to-back WMMAs sharing one A fragment against 4
     /// different B fragments — 4× weight reuse per block.
     ///
-    /// Caller-checked: K % 32 == 0 AND N % 64 == 0.
+    /// Caller-checked: K % 32 == 0. Any N: a partial last 64-column tile is
+    /// bounds-checked in the kernel.
     pub fn gemm_q8_0_wmma_x64(
         &mut self,
         a: &GpuTensor,
@@ -1132,7 +1133,6 @@ impl Gpu {
     ) -> HipResult<()> {
         self.bind_thread()?;
         debug_assert_eq!(k % 32, 0, "gemm_q8_0_wmma_x64: K must be %32");
-        debug_assert_eq!(batch_size % 64, 0, "gemm_q8_0_wmma_x64: N must be %64");
         self.ensure_kernel(
             "gemm_q8_0_wmma_x64",
             kernels::GEMM_Q8_0_WMMA_X64_SRC,
