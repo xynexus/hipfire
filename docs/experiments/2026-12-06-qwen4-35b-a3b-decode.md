@@ -37,6 +37,45 @@ Served (kvarn8 KV, MTP on with up to 7 drafts, two-stage lm_head q2:4096),
 warm, code/proof/prose tok/s: 64.8/65.3/60.2 -> 72.3/68.3/62.4.
 Flash-Next served was unchanged within noise (62.5/62.0/43.4).
 
+## 2026-12-07: load hoisting and launch fusion
+
+State box as above. Every change below is either bit-identical or
+reorders f32 rounding only. The lesson that carried across all of them:
+on gfx1151 the small GEMVs are bound by bytes in flight per wave, so
+issuing all of a wave's loads before any arithmetic wins, while more rows
+per wave with compiler-scheduled loads loses.
+
+| commit | change | effect |
+|---|---|---|
+| 8d443011f | Oq4G256 expert slots: all rows' loads before the math (`gemv_oq4_slots_xs_*`) | gate_up 45.7 -> 43.1 us, down 27.5 -> 21.9 (cache-cold); plain +2.1%, MTP +2.4% |
+| 6e2e0f08e | Oq8 trunk at K 2048/4096: two pair-steps a wave, loads hoisted (decode `skp2`, verify `a8p2`) | 8192x2048 80.9 -> 75.6 us; verifies at 2/4/8 rows 23.8/28.1/37.2 -> 22.8/27.2/36.0 ms |
+| 1c4055532 | 1-bit draft tier at hidden 2048, draft shortlist 128 | MTP_K=7 67.0 -> 68.9 tok/s (64 rows lost draft hits) |
+| e1a60bfbc | 2-bit coarse lm_head scorers at K 2048 (1-row `xs4`, verify `rows4`) | the served verify ran the one-wave kernel once per row: 1 row 724 -> 596 us, 4 rows 2896 -> 861 |
+| 516a48bbd | bf16 x f32 GEMV, loads hoisted (routers, MTP fc) | 2048x2048 107 -> 72 us; MTP +1% |
+| 63e3b3964 | fused hyper-connection tail for the Oq4 `mix_up` (`hc_mixup_inj_bm4`, x rotated in LDS) | 5 launches -> 1 per residual read; serial 19.15 -> 18.4 ms/token |
+
+Served (kvarn8, MTP up to 7 drafts, two-stage head q2:4096), code/proof/prose
+tok/s: 72.3/68.3/62.4 -> 82.8/80.0/74.3 (first three) -> 86.5/83.1/77.1
+(coarse scorers) -> 90.8/86.8/80.5 (fused tail). The wt2 KLD battery reads
+0.1085 / PPL 6.461 before and after, but it runs batched prefill and does not
+exercise the decode path; greedy decode matched the old chain for 62 of 64
+tokens before a near-tie.
+
+A 2-row verify is now 24.6 ms over 1176 launches (was ~1500), 3.5 ms idle.
+The Oq8 trunk rows (6.1 ms) and expert slots (5.3 ms) run at ~215 GB/s; the
+rest is ~2 us kernels and ~2 us gaps. Trunk bytes are the remaining large
+lever: `gemv_qtip4g256` beats the Oq8 decode GEMV by 24-32% at the trunk
+shapes (8192x2048 75.6 -> 51 us; the trellis decode holds it to ~145-170
+GB/s), worth ~1.8 ms of an 18.4 ms token if a QTIP trunk holds quality.
+
+Draft-chain confidence cutoff (`HIPFIRE_QWEN4EXP_MTP_TAU`, default 0.85 from
+Flash-Next), served, warm: 0.6 84.5/86.2/78.8, 0.7 88.3/88.0/79.6, 0.78
+92.1/89.8/79.9, 0.85 90.8/86.8/80.5. A draft costs Qwen4 relatively less
+than Flash-Next (one verify row ~2.25 ms + a draft step ~1 ms on a ~19.6 ms
+base), but 0.78's edge is +1.4% on three prompts with a different proof
+trajectory and a slower prose one: not separable from trajectory noise, so
+the default stays.
+
 ## Negative results
 
 - **Grouped WMMA expert slots for Oq4G256** (port of the compact G128
