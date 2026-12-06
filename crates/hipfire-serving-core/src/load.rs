@@ -1330,6 +1330,7 @@ pub fn load_model(
             eviction: None,
             asst_turn_cache: std::collections::HashMap::new(),
             decoded_vocab: None,
+            slot_hfq: None,
             model_path: path.to_string(),
             memory: model_memory,
             #[cfg(feature = "arch-lfm2moe")]
@@ -1488,6 +1489,7 @@ pub fn load_model(
             eviction: None,
             asst_turn_cache: std::collections::HashMap::new(),
             decoded_vocab: None,
+            slot_hfq: None,
             model_path: path.to_string(),
             memory: model_memory,
             #[cfg(feature = "arch-lfm2moe")]
@@ -1604,6 +1606,7 @@ pub fn load_model(
             eviction: None,
             asst_turn_cache: std::collections::HashMap::new(),
             decoded_vocab: None,
+            slot_hfq: None,
             model_path: path.to_string(),
             memory: model_memory,
             #[cfg(feature = "arch-lfm2moe")]
@@ -1704,6 +1707,7 @@ pub fn load_model(
             eviction: None,
             asst_turn_cache: std::collections::HashMap::new(),
             decoded_vocab: None,
+            slot_hfq: None,
             model_path: path.to_string(),
             memory: model_memory,
             #[cfg(feature = "arch-lfm2moe")]
@@ -1835,6 +1839,7 @@ pub fn load_model(
             eviction: None,
             asst_turn_cache: std::collections::HashMap::new(),
             decoded_vocab: None,
+            slot_hfq: None,
             model_path: path.to_string(),
             memory: model_memory,
             #[cfg(feature = "arch-lfm2moe")]
@@ -1938,6 +1943,7 @@ pub fn load_model(
             eviction: None,
             asst_turn_cache: std::collections::HashMap::new(),
             decoded_vocab: None,
+            slot_hfq: None,
             model_path: path.to_string(),
             memory: model_memory,
             #[cfg(feature = "arch-lfm2moe")]
@@ -2054,6 +2060,7 @@ pub fn load_model(
             eviction: None,
             asst_turn_cache: std::collections::HashMap::new(),
             decoded_vocab: None,
+            slot_hfq: None,
             model_path: path.to_string(),
             memory: model_memory,
             #[cfg(feature = "arch-lfm2moe")]
@@ -2157,6 +2164,7 @@ pub fn load_model(
             eviction: None,
             asst_turn_cache: std::collections::HashMap::new(),
             decoded_vocab: None,
+            slot_hfq: None,
             model_path: path.to_string(),
             memory: model_memory,
             #[cfg(feature = "arch-lfm2moe")]
@@ -2281,6 +2289,7 @@ pub fn load_model(
             eviction: None,
             asst_turn_cache: std::collections::HashMap::new(),
             decoded_vocab: None,
+            slot_hfq: None,
             model_path: path.to_string(),
             memory: model_memory,
             #[cfg(feature = "arch-lfm2moe")]
@@ -2411,6 +2420,7 @@ pub fn load_model(
             eviction: None,
             asst_turn_cache: std::collections::HashMap::new(),
             decoded_vocab: None,
+            slot_hfq: None,
             model_path: path.to_string(),
             memory: model_memory,
             #[cfg(feature = "arch-lfm2moe")]
@@ -2659,6 +2669,7 @@ pub fn load_model(
                 eviction,
                 asst_turn_cache: std::collections::HashMap::new(),
                 decoded_vocab: None,
+                slot_hfq: None,
                 model_path: path.to_string(),
                 memory: model_memory,
                 #[cfg(feature = "arch-lfm2moe")]
@@ -3064,6 +3075,7 @@ pub fn load_model(
             eviction,
             asst_turn_cache: std::collections::HashMap::new(),
             decoded_vocab: None,
+            slot_hfq: None,
             model_path: path.to_string(),
             memory: model_memory,
             #[cfg(feature = "arch-lfm2moe")]
@@ -3218,6 +3230,7 @@ pub fn load_model(
             eviction: None,
             asst_turn_cache: std::collections::HashMap::new(),
             decoded_vocab: None,
+            slot_hfq: None,
             model_path: path.to_string(),
             memory: model_memory,
             #[cfg(feature = "arch-lfm2moe")]
@@ -3701,6 +3714,7 @@ pub fn load_model_pp(
         eviction: None,
         asst_turn_cache: std::collections::HashMap::new(),
         decoded_vocab: None,
+        slot_hfq: None,
         model_path: path.to_string(),
         memory: model_memory,
         #[cfg(feature = "arch-lfm2moe")]

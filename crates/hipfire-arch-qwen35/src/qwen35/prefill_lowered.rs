@@ -1471,7 +1471,16 @@ impl<'a> Qwen35PrefillBindings<'a> {
                 .map_err(|e| HipError::new(0, &e.to_string()))?;
         }
 
-        qwen35_apply_fa_gate(gpu, config, &pbs.fa_attn_out_batch, &pbs.fa_gate_batch)?;
+        // Live rows only: the scratch keeps its prefill size (as prefill_batch's
+        // two gate calls note), so the whole buffer is ~60x the work at verify
+        // widths and ~0.6 ms a layer on a short prompt.
+        let q_len = n * qwen35_fa_q_dim(config);
+        qwen35_apply_fa_gate(
+            gpu,
+            config,
+            &pbs.fa_attn_out_batch.sub_offset(0, q_len),
+            &pbs.fa_gate_batch.sub_offset(0, q_len),
+        )?;
         if let Some(tape) = gdn_tape.as_ref() {
             if delta_layer_idx < tape.fa_bridge_valid.len() && tape.fa_bridge_valid[delta_layer_idx]
             {

@@ -196,9 +196,14 @@ pub fn generate_mtp(
             m.q35_weights = Some($t.weights);
             put_qwen35_state_into_model(m, $t.kv_cache, $t.dn_state);
             m.q35_scratch = Some($t.scratch);
+            m.slot_hfq = Some($t.hfq);
         }};
     }
-    let hfq = match HfqFile::open(Path::new(&m.model_path)) {
+    let hfq_r = match m.slot_hfq.take() {
+        Some(h) => Ok(h),
+        None => HfqFile::open(Path::new(&m.model_path)),
+    };
+    let hfq = match hfq_r {
         Ok(h) => h,
         Err(e) => {
             write_error(stdout, id, &format!("reopen model: {e}"));
@@ -648,7 +653,11 @@ pub fn generate_dflash(
     let weights = m.q35_weights.take().expect("q35 weights");
     let (kv_cache, dn_state) = take_qwen35_state_from_model(&mut m.active.sequence_state);
     let scratch = m.q35_scratch.take().expect("q35 scratch");
-    let hfq = match HfqFile::open(Path::new(&m.model_path)) {
+    let hfq_r = match m.slot_hfq.take() {
+        Some(h) => Ok(h),
+        None => HfqFile::open(Path::new(&m.model_path)),
+    };
+    let hfq = match hfq_r {
         Ok(h) => h,
         Err(e) => {
             let _ = writeln!(
@@ -703,6 +712,7 @@ pub fn generate_dflash(
         m.q35_weights = Some(target.weights);
         put_qwen35_state_into_model(m, target.kv_cache, target.dn_state);
         m.q35_scratch = Some(target.scratch);
+        m.slot_hfq = Some(target.hfq);
         return;
     }
     if m.eviction.is_none() && prompt_tokens.len() + max_tokens + df.block_size > ctx_capacity {
@@ -715,6 +725,7 @@ pub fn generate_dflash(
         m.q35_weights = Some(target.weights);
         put_qwen35_state_into_model(m, target.kv_cache, target.dn_state);
         m.q35_scratch = Some(target.scratch);
+        m.slot_hfq = Some(target.hfq);
         return;
     }
 
@@ -738,6 +749,7 @@ pub fn generate_dflash(
         m.q35_weights = Some(target.weights);
         put_qwen35_state_into_model(m, target.kv_cache, target.dn_state);
         m.q35_scratch = Some(target.scratch);
+        m.slot_hfq = Some(target.hfq);
         return;
     }
     // Prime the draft's GPU target_hidden buffer from the prompt rows so the
@@ -776,6 +788,7 @@ pub fn generate_dflash(
             m.q35_weights = Some(target.weights);
             put_qwen35_state_into_model(m, target.kv_cache, target.dn_state);
             m.q35_scratch = Some(target.scratch);
+            m.slot_hfq = Some(target.hfq);
             return;
         }
     };
@@ -1378,6 +1391,7 @@ pub fn generate_dflash(
     m.q35_weights = Some(target.weights);
     put_qwen35_state_into_model(m, target.kv_cache, target.dn_state);
     m.q35_scratch = Some(target.scratch);
+    m.slot_hfq = Some(target.hfq);
     m.active.cursor.seq_pos = position;
     m.active.cursor.conversation_tokens = emitted.clone();
 

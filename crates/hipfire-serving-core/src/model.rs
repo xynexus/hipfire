@@ -651,10 +651,13 @@ pub struct LoadedModel {
     /// to every tool-using turn. `None` until first build; cleared by
     /// `unload_model` via `LoadedModel` drop.
     pub decoded_vocab: Option<std::sync::Arc<Vec<String>>>,
-    // Target model file path — cached so the DFlash fast path can reopen the
-    // HfqFile mmap to construct a transient ModelSlot without reloading
-    // weights. `HfqFile::open` is a cheap mmap operation.
+    // Target model file path — the DFlash/MTP fast paths open it once to
+    // build a transient ModelSlot without reloading weights.
     pub model_path: String,
+    // That ModelSlot's `HfqFile`, kept between requests. Opening it reads and
+    // parses the whole header + metadata (tokenizer JSON included): 46 ms per
+    // request on Qwen3.8-27B, inside served time-to-first-token.
+    pub slot_hfq: Option<hipfire_runtime::hfq::HfqFile>,
     pub memory: ModelArtifactMemory,
     // DFlash speculative decoding state (populated when load supplied a draft).
     pub dflash: Option<DflashState>,
