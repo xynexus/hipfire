@@ -6969,6 +6969,33 @@ impl Gpu {
         self.ensure_kernel(kernel, kernels::GEMV_ROWS_SRC, kernel)?;
         let (mi, ki, ni) = (m as i32, k as i32, nr as i32);
         match ws {
+            Some(ws) if kernel == "gemv_oq4_rows" && oq4_rows_v2_enabled() => {
+                // v2: 16-byte loads, short rows packed several to a wave, long
+                // rows split over S waves toward ~16K waves in flight.
+                let cpr = k / 32;
+                let sub = 32 / cpr.min(32);
+                let split = if cpr >= 32 {
+                    let cap = (16384 / m.max(1)).next_power_of_two().clamp(1, 8);
+                    let chunks = cpr / 32;
+                    1usize << cap.min(chunks.max(1)).ilog2()
+                } else {
+                    1
+                };
+                let rows_per_block = 8 / split * sub;
+                self.ensure_kernel(
+                    "gemv_oq4_rows_v2",
+                    kernels::GEMV_ROWS_SRC,
+                    "gemv_oq4_rows_v2",
+                )?;
+                self.launch_kernargs(
+                    "gemv_oq4_rows_v2",
+                    [m.div_ceil(rows_per_block) as u32, 1, 1],
+                    [256, 1, 1],
+                    0,
+                    &kernargs![ptr w.buf.as_ptr(), ptr ws.buf.as_ptr(), ptr x.buf.as_ptr(),
+                               ptr y.buf.as_ptr(), i32 mi, i32 ki, i32 ni, i32 split as i32],
+                )
+            }
             Some(ws) => {
                 // Waves per row, as the decode GEMV picks them (gemv_oq8_grouped).
                 let split: usize = match k / 256 {
@@ -7469,4 +7496,10 @@ fn moe_k8_slots(topk_indices: &GpuTensor) -> u32 {
 fn rows4_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("HIPFIRE_GEMV_ROWS4").as_deref() != Ok("0"))
+}
+
+/// `HIPFIRE_OQ4_ROWS_V2=0` keeps gemv_oq4_rows v1.
+fn oq4_rows_v2_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("HIPFIRE_OQ4_ROWS_V2").as_deref() != Ok("0"))
 }

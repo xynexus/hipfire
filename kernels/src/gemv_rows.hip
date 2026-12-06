@@ -139,6 +139,76 @@ extern "C" __global__ void gemv_oq4_rows(
     gr_store(acc, Y, M, nr, row, wave, lane, j, S);
 }
 
+// gemv_oq4_rows v2: each lane loads 16 bytes (32 weights) per step. A row
+// spans lpr = min(32, K/32) lanes, so a short row (K = 256: 8 lanes) packs
+// 32/lpr rows into a wave instead of idling half of it; a long row (lpr 32)
+// may be split over S waves (S | 8; S > 1 needs lpr == 32). Sums per
+// 32-weight chunk (v1 per 16), so results differ from v1 by f32 rounding.
+__launch_bounds__(256)
+extern "C" __global__ void gemv_oq4_rows_v2(
+    const uint8_t* __restrict__ W, const float* __restrict__ Ws,
+    const float* __restrict__ X, float* __restrict__ Y,
+    int M, int K, int nr, int S
+) {
+    typedef const __attribute__((address_space(1))) uint4 g_u4;
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int cpr = K >> 5;
+    const int lpr = cpr < 32 ? cpr : 32;
+    const int sub = 32 / lpr;
+    const int lr = lane % lpr, rs = lane / lpr;
+    const int row = blockIdx.x * ((8 / S) * sub) + (wave / S) * sub + rs;
+    const int j = wave % S;
+    const int ng = K >> 8;
+    float acc[GR_MAXR];
+    #pragma unroll
+    for (int r = 0; r < GR_MAXR; ++r) acc[r] = 0.0f;
+    if (row < M) {
+        g_u4* wr = (g_u4*)(W + (long long)row * (K / 2));
+        const float* sr = Ws + (long long)row * ng;
+        for (int c = lr + j * lpr; c < cpr; c += lpr * S) {
+            const uint4 w = wr[c];
+            const float sc = sr[c >> 3];
+            const uint32_t wd[4] = {w.x, w.y, w.z, w.w};
+            float q[32];
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                #pragma unroll
+                for (int n = 0; n < 8; ++n)
+                    q[8 * t + n] = (float)((int)(wd[t] << (28 - 4 * n)) >> 28) * sc;
+            }
+            #pragma unroll
+            for (int r = 0; r < GR_MAXR; ++r)
+                if (r < nr) {
+                    const float* x = X + (long long)r * K + c * 32;
+                    acc[r] += gr_dot16(q, x) + gr_dot16(q + 16, x + 16);
+                }
+        }
+    }
+    __shared__ float part[8][GR_MAXR];
+    #pragma unroll
+    for (int r = 0; r < GR_MAXR; ++r) {
+        if (r < nr) {
+            float v = acc[r];
+            for (int off = 16; off > 0; off >>= 1)
+                if (off < lpr) v += __shfl_xor(v, off);
+            acc[r] = v;
+        }
+    }
+    if (S == 1) {
+        if (lr == 0 && row < M)
+            for (int r = 0; r < nr; ++r) Y[(long long)r * M + row] = acc[r];
+        return;
+    }
+    if (lane == 0)
+        for (int r = 0; r < nr; ++r) part[wave][r] = acc[r];
+    __syncthreads();
+    if (j == 0 && lane < nr && row < M) {
+        float t = 0.0f;
+        for (int i = 0; i < S; ++i) t += part[wave + i][lane];
+        Y[(long long)lane * M + row] = t;
+    }
+}
+
 // Q8_0: blocks of 32 weights, f16 scale + 32 int8 (34 bytes), [M][K/32].
 // 8 waves per block, one row per wave per iteration. Four lanes share a block
 // (8 weights each) so a short row (K = 320: 10 blocks) still fills the wave.
