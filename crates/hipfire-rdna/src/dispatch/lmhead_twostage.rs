@@ -31,7 +31,7 @@ pub struct LmheadCoarse {
     pub q4: GpuTensor,
     pub scales: GpuTensor,
     pub kdim: usize,
-    pub bits: usize, // 2 or 4
+    pub bits: usize, // 1, 2 or 4
     /// 2-bit tiers: rows stored in the signed-FWHT-128 basis of
     /// `rotate_x_mq_128` (seeds 43/1043), so the scorer rotates x first. The
     /// rotation spreads the hidden state's massive-activation dims (one
@@ -54,8 +54,11 @@ pub fn build_lmhead_coarse_rows(
     bits: usize,
     mut fill_row: impl FnMut(usize, &mut [f32]),
 ) -> Result<LmheadCoarse, String> {
+    if bits == 1 {
+        return build_sign_tier(gpu, vocab, hidden, fill_row);
+    }
     if bits != 2 && bits != 4 {
-        return Err(format!("lmhead coarse: bits must be 2 or 4, got {bits}"));
+        return Err(format!("lmhead coarse: bits must be 1, 2 or 4, got {bits}"));
     }
     let kdim = hidden; // no low-rank projection in the minimal path.
                        // Global symmetric quant range + packing density for the chosen bit-width.
@@ -135,6 +138,63 @@ pub fn build_lmhead_coarse_rows(
     })
 }
 
+/// The 1-bit tier: each row's sign in the signed-FWHT-128 basis, scaled by
+/// the row's mean |w| (the L1-optimal scale of a sign code), packed for
+/// `gemv_q1_f32_xs5` (see the kernel for the lane-major layout; `hidden` must
+/// be 2560). Offline on Flash-Next reply rows the exact argmax stays inside a
+/// 64-row shortlist 99.9% of the time (100% at 128, and on every row whose top
+/// probability is >= 0.5), so it serves a draft head, not an exact consumer.
+fn build_sign_tier(
+    gpu: &mut Gpu,
+    vocab: usize,
+    hidden: usize,
+    mut fill_row: impl FnMut(usize, &mut [f32]),
+) -> Result<LmheadCoarse, String> {
+    if hidden != 2560 {
+        return Err(format!(
+            "lmhead coarse: 1-bit tier needs hidden 2560, got {hidden}"
+        ));
+    }
+    let (s1, s2) = (
+        hipfire_primitives::fwht::gen_fwht_signs(43, 128),
+        hipfire_primitives::fwht::gen_fwht_signs(1043, 128),
+    );
+    let groups = vocab.div_ceil(4);
+    let mut words = vec![0u32; groups * 32 * 10];
+    let mut scales = vec![0f32; groups * 4];
+    let mut wv = vec![0f32; hidden];
+    for v in 0..vocab {
+        fill_row(v, &mut wv);
+        for g in wv.chunks_exact_mut(128) {
+            hipfire_primitives::fwht::signed_fwht(g, &s1, &s2);
+        }
+        scales[v] = wv.iter().map(|x| x.abs()).sum::<f32>() / hidden as f32;
+        let (g, i) = (v / 4, v % 4);
+        for (d, &x) in wv.iter().enumerate() {
+            if x >= 0.0 {
+                let (c, j) = (d / 16, d % 16);
+                let (l, t) = (c % 32, c / 32);
+                let b = i * 80 + t * 16 + j;
+                words[(g * 32 + l) * 10 + b / 32] |= 1 << (b % 32);
+            }
+        }
+    }
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let q4 = gpu
+        .upload_raw(&bytes, &[bytes.len()])
+        .map_err(|e| format!("lmhead coarse upload q1: {e:?}"))?;
+    let scbuf = gpu
+        .upload_f32(&scales, &[scales.len()])
+        .map_err(|e| format!("lmhead coarse upload scales: {e:?}"))?;
+    Ok(LmheadCoarse {
+        q4,
+        scales: scbuf,
+        kdim: hidden,
+        bits: 1,
+        rot128: true,
+    })
+}
+
 /// Build the coarse tier from the model's bf16 lm_head weight `[vocab, hidden]`.
 ///
 /// Downloads the bf16 rows once and hands them to [`build_lmhead_coarse_rows`].
@@ -172,7 +232,23 @@ pub fn coarse_score(
     let coarse = gpu
         .zeros(&[vocab], DType::F32)
         .map_err(|e| format!("lmhead coarse alloc: {e:?}"))?;
-    if c.bits == 2 {
+    if c.bits == 1 {
+        let xr = rotated_rows(gpu, c, fnorm, 1)?;
+        let r = gpu
+            .gemv_q1_f32(
+                &c.q4,
+                &c.scales,
+                xr.as_ref().unwrap_or(fnorm),
+                &coarse,
+                vocab,
+                kdim,
+            )
+            .map_err(|e| format!("lmhead coarse gemv q1: {e:?}"));
+        if let Some(t) = xr {
+            let _ = gpu.free_tensor(t);
+        }
+        r?;
+    } else if c.bits == 2 {
         let xr = rotated_rows(gpu, c, fnorm, 1)?;
         let r = gpu
             .gemv_q2l_f32(

@@ -254,6 +254,12 @@ struct MtpState {
     /// The draft scores a shortlist of the trunk's `lm_coarse` exactly instead
     /// of reading the whole 0.68 GB Q8_0 head per step.
     coarse: bool,
+    /// The draft's own 1-bit (sign) tier: half the bytes of the 2-bit one per
+    /// draft step, and the draft only needs its argmax inside the rescored
+    /// shortlist (Flash-Next MTP_K=7: 45.3 -> 45.85 tok/s). The trunk's verify,
+    /// which must be exact, keeps the 2-bit `lm_coarse`.
+    /// `HIPFIRE_QWEN4EXP_MTP_DRAFT_BITS=2` is the debug way back.
+    draft_tier: Option<hipfire_rdna::lmhead_twostage::LmheadCoarse>,
     pending: Option<Pending>,
     /// Head-cache rows HITs still owe: `(first verify row, first position,
     /// tokens)`, consecutive. Written by [`Qwen4ExpBackend::mtp_flush_owed`] as
@@ -278,12 +284,17 @@ impl MtpState {
             ckpt,
             chain,
             coarse: _,
+            draft_tier,
             pending: _,
             owed: _,
             script: _,
             stats: _,
         } = self;
         let _ = gpu.free_tensor(chain);
+        if let Some(c) = draft_tier {
+            let _ = gpu.free_tensor(c.q4);
+            let _ = gpu.free_tensor(c.scales);
+        }
         head.free(gpu);
         scratch.free(gpu);
         cache.free(gpu);
@@ -343,12 +354,13 @@ fn mtp_coarse_topk() -> usize {
     })
 }
 
-/// Coarse Q2 tier of a Q8_0 `[vocab, hidden]` head, built once on the host from
-/// the resident blocks. None for any other dtype or on failure: the draft then
-/// reads the full head as before.
+/// Coarse tier of a Q8_0 `[vocab, hidden]` head, built once on the host from
+/// the resident blocks: 2-bit for the trunk, 1-bit when `draft_only`. None for
+/// any other dtype or on failure: the reader falls back as before.
 fn build_q8_coarse(
     gpu: &mut Gpu,
     w: &hipfire_runtime::weights::WeightTensor,
+    draft_only: bool,
 ) -> Option<hipfire_rdna::lmhead_twostage::LmheadCoarse> {
     if w.gpu_dtype != hipfire_rdna::DType::Q8_0 || w.k % 32 != 0 {
         return None;
@@ -360,10 +372,14 @@ fn build_q8_coarse(
     // Q8 pass rescores exactly; at 2 bits it reads half the bytes of the 4-bit
     // tier per draft step (Flash-Next served +3-4%, acceptance unchanged).
     // HIPFIRE_QWEN4EXP_MTP_COARSE_BITS=4 is the diagnostic way back.
-    let bits = std::env::var("HIPFIRE_QWEN4EXP_MTP_COARSE_BITS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(2);
+    let bits = if draft_only {
+        1
+    } else {
+        std::env::var("HIPFIRE_QWEN4EXP_MTP_COARSE_BITS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2)
+    };
     let built = hipfire_rdna::lmhead_twostage::build_lmhead_coarse_rows(
         gpu,
         vocab,
@@ -826,10 +842,14 @@ impl Qwen4ExpBackend {
                 .map_err(e)?,
             coarse: mtp_coarse_topk() > 0 && {
                 if self.weights.lm_coarse.is_none() {
-                    self.weights.lm_coarse = build_q8_coarse(gpu, &self.weights.lm_head);
+                    self.weights.lm_coarse = build_q8_coarse(gpu, &self.weights.lm_head, false);
                 }
                 self.weights.lm_coarse.is_some()
             },
+            draft_tier: (mtp_coarse_topk() > 0
+                && std::env::var("HIPFIRE_QWEN4EXP_MTP_DRAFT_BITS").as_deref() != Ok("2"))
+            .then(|| build_q8_coarse(gpu, &self.weights.lm_head, true))
+            .flatten(),
             pending: None,
             owed: None,
             script: None,
@@ -1047,7 +1067,8 @@ impl Qwen4ExpBackend {
                     );
                     gpu.free_tensor(g_emb).map_err(ge)?;
                     r.map_err(ge)?;
-                    match self.weights.lm_coarse.as_ref().filter(|_| m.coarse) {
+                    let tier = m.draft_tier.as_ref().or(self.weights.lm_coarse.as_ref());
+                    match tier.filter(|_| m.coarse) {
                         Some(c) => {
                             hipfire_rdna::lmhead_twostage::lmhead_twostage_serve_q8(
                                 gpu,

@@ -133,6 +133,32 @@ does not pay for it. A reduced draft vocabulary (halogen's
 `draft-vocab.lists`) covered 88% of greedy targets at 32K ids, 93.4% with
 the prompt's own ids added: too low to keep acceptance either.
 
+Time to first token on the ~30-token scoreboard prompts was 256-280 ms
+against halogen's 116-147. A daemon trace of a warm 71-token prefill put
+95 ms of its 430 in `gemm_q8_0_batched_rows`: the shared expert's Q8_0
+gate/up/down below 256 rows ran the scalar one-wave-per-output-row kernel,
+which is compute-bound. fb064d555 sends every width above 8 rows to the
+16x64 WMMA tile already used from 256 rows up (it bounds-checks a partial
+tile): 71-token TTFT 428 -> 332 ms, served scoreboard 220-230 ms, 2.7K
+prefill unchanged at 813 tok/s. What is left is mostly the routed experts'
+gate_up/down tiles (2.7 + 1.2 ms a layer at 71 tokens), which read most of
+each layer's experts and run near the bandwidth ceiling.
+
+A draft step (served trace, 2.05 ms, 100 launches) spends 0.71 ms in the
+coarse 2-bit lm_head pass. The draft only needs its argmax inside the
+shortlist the Q8_0 pass rescores, so it now has its own 1-bit (sign) tier,
+half the bytes. Offline on 3000 Flash-Next reply rows the exact argmax stays
+in a 64-row 1-bit shortlist 99.9% of the time (100% at 128, and on every row
+with top probability >= 0.5; the 2-bit tier: 100%). `spec_decode_mtp`
+MTP_K=7: 45.31/45.37 -> 45.80/45.90 tok/s; a 128-row shortlist adds nothing.
+The trunk's verify keeps the 2-bit tier, since it has to be exact.
+`HIPFIRE_QWEN4EXP_MTP_DRAFT_BITS=2` restores the shared tier.
+
+Per extra verify row (scripted 2- vs 4-row verifies, kernel time): routed
+experts +2.7 ms, the 8-bit trunk rows +0.4, hyper-connection mixes +0.2,
+GatedDeltaNet +0.15, the rest small; ~4.3 ms a row, about what halogen's
+round times imply for theirs. A draft step adds ~2 ms more per draft.
+
 Ranked follow-ups for the served path: fold router + top-k + shared expert
 into fewer launches; a reduced draft vocabulary for the head's coarse pass;
 fused hyper-connection read (needs a grid-wide barrier); then the 4-bit

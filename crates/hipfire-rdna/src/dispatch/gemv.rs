@@ -5539,6 +5539,37 @@ impl Gpu {
         self.gemv_q2_launch(true, w2, scale, x, y, m, k)
     }
 
+    /// 1-bit sign tier scorer (`gemv_q1_f32_xs5`, K = 2560 only): `w1` is the
+    /// lane-major packing `build_lmhead_coarse_rows` writes for `bits == 1`.
+    pub fn gemv_q1_f32(
+        &mut self,
+        w1: &GpuTensor,
+        scale: &GpuTensor,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        assert_eq!(k, 2560, "gemv_q1_f32: only the K = 2560 kernel exists");
+        let func = "gemv_q1_f32_xs5";
+        self.ensure_kernel("gemv_q2sym_f32", kernels::GEMV_Q2SYM_F32_SRC, func)?;
+        let (wp, sp, xp, yp) = (
+            w1.buf.as_ptr(),
+            scale.buf.as_ptr(),
+            x.buf.as_ptr(),
+            y.buf.as_ptr(),
+        );
+        let (mv, kv) = (m as i32, k as i32);
+        self.launch_kernargs(
+            func,
+            [(m.div_ceil(32) as u32).clamp(1, 1024), 1, 1],
+            [256, 1, 1],
+            0,
+            &kernargs![ptr wp, ptr sp, ptr xp, ptr yp, i32 mv, i32 kv],
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn gemv_q2_launch(
         &mut self,
