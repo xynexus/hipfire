@@ -331,7 +331,7 @@ fn hc_read_fused_ok(gpu: &mut Gpu, w: &HcWeights, n: usize, hidden: usize, hc: u
 /// few rows, an unscaled Oq4 mix_down (fed pre-rotated) and an F16
 /// (transposed) or absent inject projection. `HIPFIRE_QWEN4EXP_HC_SPLIT=0` is
 /// the debug A/B.
-fn hc_read_split_ok(w: &HcWeights, n: usize, hidden: usize, hc: usize) -> bool {
+pub(crate) fn hc_read_split_ok(w: &HcWeights, n: usize, hidden: usize, hc: usize) -> bool {
     let width = hc * hidden;
     let md = &w.mix_down;
     n <= Gpu::GEMV_ROWS_MAX

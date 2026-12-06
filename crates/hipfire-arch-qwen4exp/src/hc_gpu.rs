@@ -114,6 +114,8 @@ pub struct HcScratch {
     /// Set by [`hc_read`] when `inject` holds the RAW projection and
     /// [`hc_write`] applies the gate (with this 1/hc) itself.
     inject_raw_inv: Option<f32>,
+    /// `[hc_count * 4]` inject partial dots of the split read ([`hc_read_owed`]).
+    inj_part: GpuTensor,
 }
 
 impl HcScratch {
@@ -125,6 +127,7 @@ impl HcScratch {
             mix: gpu.zeros(&[width], DType::F32)?,
             inject: gpu.zeros(&[cfg.gated_residual.count], DType::F32)?,
             inject_raw_inv: None,
+            inj_part: gpu.zeros(&[cfg.gated_residual.count * 4], DType::F32)?,
         })
     }
 }
@@ -160,6 +163,71 @@ pub fn hc_read(
     // MEAN over streams of the per-channel-gated normed streams.
     gpu.hc_input_map_perchannel(&s.mix, &s.normed, mixed_out, cfg.hidden as i32, hc as i32)?;
     hc_inject(gpu, w, s, inv)
+}
+
+/// [`hc_read`] that may owe the previous block's [`hc_write`] (`block_out`
+/// gated by the previous read's `inject`): the split read (decode's twin of the
+/// verify path's `hc_read_split_rows`, where it applies) folds that write, the
+/// norm, the mix_down rotation and the inject dots into one launch; otherwise
+/// the write is applied first and the plain read runs.
+#[allow(clippy::too_many_arguments)]
+pub fn hc_read_owed(
+    gpu: &mut Gpu,
+    cfg: &Qwen4ExpConfig,
+    w: &HcWeights,
+    s: &mut HcScratch,
+    streams: &GpuTensor,
+    block_out: &GpuTensor,
+    mixed_out: &GpuTensor,
+    mut owed: bool,
+) -> HipResult<()> {
+    let (hidden, hc) = (cfg.hidden, cfg.gated_residual.count);
+    let inv = 1.0 / hc as f32;
+    if !crate::prefill_gpu::hc_read_split_ok(w, 1, hidden, hc) || gpu.active_capture.is_some() {
+        if owed {
+            hc_write(gpu, cfg, s, streams, block_out)?;
+        }
+        return hc_read(gpu, cfg, w, s, streams, mixed_out);
+    }
+    // A raw projection left by a plain read is gated by `hc_write`, not here.
+    if owed && s.inject_raw_inv.is_some() {
+        hc_write(gpu, cfg, s, streams, block_out)?;
+        owed = false;
+    }
+    let inj = w.block_inject.is_some();
+    // The rotated row borrows `mix` (consumed by mix_down before mix_gate_rows
+    // writes it).
+    gpu.hc_read_split_rows(
+        streams,
+        owed.then_some((block_out, &s.inject)),
+        &w.hc_norm,
+        w.block_inject_t.as_ref().filter(|_| inj),
+        &s.normed,
+        &s.mix,
+        &s.inj_part,
+        hidden,
+        hc,
+        cfg.rms_norm_eps,
+        1,
+    )?;
+    let md = &w.mix_down;
+    let ws = md
+        .buf
+        .sub_offset(md.m * (md.k / 2), md.m * (md.k / 256) * 4);
+    gpu.gemv_oq4_grouped(&md.buf, &ws, &s.mix, &s.lowrank, md.m, md.k, 256)?;
+    w.mix_gate_rows(gpu, &s.lowrank, &s.mix, 1, inv)?;
+    s.inject_raw_inv = None;
+    gpu.hc_input_map_inj_rows(
+        &s.mix,
+        &s.normed,
+        mixed_out,
+        inj.then_some(&s.inj_part),
+        &s.inject,
+        hidden,
+        hc,
+        inv,
+        1,
+    )
 }
 
 fn hc_inject(gpu: &mut Gpu, w: &HcWeights, s: &mut HcScratch, inv: f32) -> HipResult<()> {
@@ -251,8 +319,9 @@ impl HcScratch {
             mix,
             inject,
             inject_raw_inv: _,
+            inj_part,
         } = self;
-        for t in [normed, lowrank, mix, inject] {
+        for t in [normed, lowrank, mix, inject, inj_part] {
             let _ = gpu.free_tensor(t);
         }
     }

@@ -20,7 +20,7 @@
 use crate::attn_gpu::{qsa_decode_step, QsaCache, QsaScratch, QsaWeights};
 use crate::config::{LayerType, Qwen4ExpConfig};
 use crate::gdn::{gdn_decode_step, GdnScratch, GdnState, GdnWeights};
-use crate::hc_gpu::{hc_read, hc_write, HcScratch, HcWeights};
+use crate::hc_gpu::{hc_read_owed, hc_write, HcScratch, HcWeights};
 use crate::moe_gpu::{moe_forward, ExpertPager, MoeScratch, MoeWeights};
 use crate::ngram::NgramHasher;
 use crate::ple_gpu::{ple_step, PleScratch, PleWeights};
@@ -1089,10 +1089,17 @@ pub fn decode_step_into(
 
     let visible: Vec<usize> = (0..=pos).collect();
 
+    // Each block's residual write is left to the next read (`hc_read_owed`),
+    // which folds it into its first pass where it can.
+    let mut owed = false;
     for l in 0..cfg.layers {
         let lw = &w.layers[l];
 
         // PLE is additive on the WIDE stream, before the residual read.
+        if owed && lw.ple.is_some() {
+            hc_write(gpu, cfg, &s.hc, &s.wide, &s.block_out)?;
+            owed = false;
+        }
         if let (Some(pw), Some(ps), Some(n), Some(src)) = (
             lw.ple.as_ref(),
             st.ple[l].as_mut(),
@@ -1119,7 +1126,17 @@ pub fn decode_step_into(
         }
 
         // Token mixer, then MoE — same residual shape both times.
-        hc_read(gpu, cfg, &lw.attn_hc, &mut s.hc, &s.wide, &s.mixed)?;
+        let o = std::mem::take(&mut owed);
+        hc_read_owed(
+            gpu,
+            cfg,
+            &lw.attn_hc,
+            &mut s.hc,
+            &s.wide,
+            &s.block_out,
+            &s.mixed,
+            o,
+        )?;
         match &lw.mixer {
             TokenMixer::Gdn(gw) => {
                 let gs = st.gdn[l].as_mut().expect("gdn state on a linear layer");
@@ -1140,9 +1157,16 @@ pub fn decode_step_into(
                 )?;
             }
         }
-        hc_write(gpu, cfg, &s.hc, &s.wide, &s.block_out)?;
-
-        hc_read(gpu, cfg, &lw.mlp_hc, &mut s.hc, &s.wide, &s.mixed)?;
+        hc_read_owed(
+            gpu,
+            cfg,
+            &lw.mlp_hc,
+            &mut s.hc,
+            &s.wide,
+            &s.block_out,
+            &s.mixed,
+            true,
+        )?;
         moe_forward(
             gpu,
             cfg,
@@ -1152,11 +1176,20 @@ pub fn decode_step_into(
             &s.block_out,
             Some(l),
         )?;
-        hc_write(gpu, cfg, &s.hc, &s.wide, &s.block_out)?;
+        owed = true;
     }
 
     // The mixer's own norm is the LAST normalisation — there is no `model.norm`.
-    hc_read(gpu, cfg, &w.mixer, &mut s.hc, &s.wide, &s.collapsed)?;
+    hc_read_owed(
+        gpu,
+        cfg,
+        &w.mixer,
+        &mut s.hc,
+        &s.wide,
+        &s.block_out,
+        &s.collapsed,
+        owed,
+    )?;
     lm_head_rows(gpu, w, &s.collapsed, &s.logits, 1)?;
     crate::moe_gpu::moe_flush_trace(gpu, cfg, &mut s.moe)
 }
