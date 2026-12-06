@@ -290,13 +290,14 @@ extern "C" __global__ void hc_read_split_rows(
             acc = fmaf(v, v, acc);
         }
     }
-    red[0][tid] = acc;
+    // Wave sums, then the 8 wave partials (one barrier, not a log2(BLOCK) tree).
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor(acc, off);
+    if ((tid & 31) == 0) red[0][tid >> 5] = acc;
     __syncthreads();
-    for (int s = BLOCK / 2; s > 0; s >>= 1) {
-        if (tid < s) red[0][tid] += red[0][tid + s];
-        __syncthreads();
-    }
-    const float scale = rsqrtf(red[0][0] / (float)group + eps);
+    float tot = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < BLOCK / 32; ++w) tot += red[0][w];
+    const float scale = rsqrtf(tot / (float)group + eps);
     float a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     #pragma unroll
     for (int jj = 0; jj < HNR_MAXJ; ++jj) {
@@ -314,19 +315,21 @@ extern "C" __global__ void hc_read_split_rows(
             }
         }
     }
-    __syncthreads();  // red[0][0] read by every thread; nl complete
     if (inject_w != nullptr) {
         #pragma unroll
-        for (int j = 0; j < 4; ++j) red[j][tid] = a[j];
-        __syncthreads();
-        for (int s = BLOCK / 2; s > 0; s >>= 1) {
-            if (tid < s) {
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) red[j][tid] += red[j][tid + s];
-            }
-            __syncthreads();
+        for (int j = 0; j < 4; ++j)
+            for (int off = 16; off > 0; off >>= 1) a[j] += __shfl_xor(a[j], off);
+        if ((tid & 31) == 0) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) red[1 + (j & 1)][(tid >> 5) + 8 * (j >> 1)] = a[j];
         }
-        if (tid < 4) inj_part[(r * hc + g) * 4 + tid] = red[tid][0];
+    }
+    __syncthreads();  // nl complete; wave inject partials staged
+    if (inject_w != nullptr && tid < 4) {
+        float t = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < BLOCK / 32; ++w) t += red[1 + (tid & 1)][w + 8 * (tid >> 1)];
+        inj_part[(r * hc + g) * 4 + tid] = t;
     }
     const int lane = tid & 31;
     const int d0 = lane * 8;
