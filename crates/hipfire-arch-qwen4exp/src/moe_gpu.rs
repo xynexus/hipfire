@@ -465,6 +465,9 @@ fn gate_up_slots(
         }
         GuFmt::Compact128(bs) => {
             gpu.rotate_x_mq_128(x, xr, rows * hidden)?;
+            if gpu.gemm_oqc128_slots_wmma(weights, xr, x_stride, out, 2 * mi, hidden, bs, rows)? {
+                return Ok(());
+            }
             gpu.gemv_oq_compact_grouped_slots(weights, xr, x_stride, out, 2 * mi, hidden, 128, bs)
         }
     }
@@ -1212,20 +1215,14 @@ pub(crate) fn moe_routed_rows_table(
     let rot = rot.sub_offset(0, slots * mi);
     gpu.rotate_x_mq_128(&inter, &rot, slots * mi)?;
     let eo = eo.sub_offset(0, slots * hidden);
-    gpu.gemv_oq_compact_grouped_slots(
-        hipfire_rdna::SlotWeights::Table {
-            table: dn_t,
-            ids: idx,
-            n_slots: slots,
-            x_group: 1,
-        },
-        &rot,
-        mi,
-        &eo,
-        hidden,
-        mi,
-        128,
-        bs,
-    )?;
+    let dn = hipfire_rdna::SlotWeights::Table {
+        table: dn_t,
+        ids: idx,
+        n_slots: slots,
+        x_group: 1,
+    };
+    if !gpu.gemm_oqc128_slots_wmma(dn, &rot, mi, &eo, hidden, mi, bs, n)? {
+        gpu.gemv_oq_compact_grouped_slots(dn, &rot, mi, &eo, hidden, mi, 128, bs)?;
+    }
     gpu.moe_combine_slots_rows(out, &eo, wts, hidden, k, n, shared)
 }

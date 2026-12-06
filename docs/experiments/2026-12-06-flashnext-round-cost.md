@@ -146,6 +146,67 @@ Tried and dropped on the verify rows: a flat-chunk rows kernel (spilled,
 3-6x slower) and a runtime rows-per-block for the trellis rows kernel (moved
 individual shapes both ways, no consistent win).
 
+## Expert slots grouped by expert (WMMA)
+
+A verify of n rows x top-10 has 10n routed slots but far fewer distinct
+experts (4 rows: ~26.5). The scalar slot kernels pay each slot's unpack and
+FMA separately, and four attempts to group members onto one scalar block lost
+to serialization (see below). `gemm_oqc128_slots_wmma_*` (RDNA3) puts the
+members on the N dimension of `v_wmma_f32_16x16x16_f16` instead:
+
+- A block leads when its slot is the first (or 9th, 17th...) of its expert's
+  slots; it finds its up to 8 members by scanning the device `ids`, so no
+  grouping launch is needed.
+- Each lane decodes its weight row's group (signed int4 times the f16 scale,
+  folded into the f16 operand). The member inputs are staged as f16 in LDS in
+  the order a packed nibble decode produces (nibbles i and i+4 of a word side
+  by side), so the dot product is unchanged.
+- The overlay entries become an exact f32 correction `sc * (val - nib) *
+  x[idx]`. It is accumulated per (row, member) in the decoding lane and
+  transposed onto the D tile once at the end. Doing it per group with
+  shuffles cost 74 us of 322 at 4 rows.
+
+The kernel is W4A16, so it is not bit-identical to the scalar slots. Max
+|diff| is 3e-3 against outputs of 15 (a broken overlay shows ~0.8).
+
+Cache-cold, distinct experts per window as a verify sees them
+(`bench_moe_slots_rows_wmma`), us:
+
+| shape | rows | scalar | WMMA |
+|---|---|---|---|
+| gate_up 1280x2560, 3 entries | 2 | 138 | 169 |
+| | 4 | 264 | 251 |
+| | 8 | 513 | 392-438 |
+| down 2560x640, 1 entry | 2 | 71 | 71 |
+| | 4 | 135 | 103 |
+| | 8 | 263 | 177 |
+
+At 2 rows the scalar kernel already runs at ~215 GB/s of distinct bytes,
+because L2 absorbs its duplicate reads; the grouped kernel tops out near
+200-215 GB/s, so it only wins once the slot count outgrows L2. It runs from 3
+rows up.
+
+`spec_decode_mtp` `SCRIPT_K` verifies at 1 / 3 / 6 / 7 drafts: 40.1 / 53.2 /
+72.3 / 78.0 -> 40.1 / 52.0 / 67.0 / 71.1 ms. The speculative greedy output
+was token-identical to the scalar path on the bench prompt.
+
+Tried on the way: decoding the unsigned nibble and applying the scale and the
+`-8 sum(x)` offset per group in f32 (cheaper decode, but slower overall: the
+per-group sums and shuffles cost more than the multiply they saved), and a
+compute-only probe (all lanes on one row). That probe put the 4-row
+gate_up floor at 157 us against a 200 us memory floor, so this kernel is
+close to both.
+
+## Host sync in decode attention
+
+The single-row sparse-attention path downloaded the selected-slot count
+before every gather, once per QSA layer per token. `qsa_topk_mask` selects
+exactly `min(k, n_blocks)` blocks (the tied band is filled up to k), and the
+ragged tail is always visible, so the host now computes the count itself
+(asserted against the device in debug builds). The profiled draft step lost
+a 1.3 ms idle gap; un-profiled, the change is within noise (plain 33.3 ->
+33.1 ms/token), because the host was mostly ahead of the GPU anyway.
+
 ## Negative results
 
 - **Device-only top-K** (threshold scanned on the GPU, preallocated buffers,

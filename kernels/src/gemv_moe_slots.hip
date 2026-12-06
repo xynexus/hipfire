@@ -373,3 +373,171 @@ GMS2_KERNEL(gemv_oqc128_slots_v2_o1_r2, 1, 2)
 GMS2_KERNEL(gemv_oqc128_slots_v2_o1_r4, 1, 4)
 GMS2_KERNEL(gemv_oqc128_slots_v2_o3_r2, 3, 2)
 GMS2_KERNEL(gemv_oqc128_slots_v2_o3_r4, 3, 4)
+
+// Multi-row verify, RDNA3 wave32 WMMA: routed slots grouped by EXPERT. A
+// verify of n rows x top-k touches far fewer distinct experts than slots (4
+// rows x 10: ~26.5), and the per-slot kernels above pay each slot's unpack
+// and FMA separately; concentrating a scalar kernel's members on one block
+// serialized them (four dedup variants lost). Here the members are the N
+// dimension of v_wmma_f32_16x16x16_f16, so up to 8 cost the same as one.
+//
+// Block (8 waves, 128 weight rows) for slot s leads when s is the first of
+// its expert's slots (or the 9th, 17th...); it takes that slot and the next 7
+// with the same expert. Each lane decodes its weight row's group (signed int4
+// -> f16 * scale, packed: nibbles i and i+4 of a word land side by side), and
+// the member inputs are staged as f16 in LDS in that same order, so the dot
+// product is unchanged. The overlay (the group's int8 entries) is an exact f32
+// correction sc * (val - nib) * x[idx] on the D tile. x and the folded weight
+// are f16 (W4A16), so a slot's output is not bit-identical to the scalar
+// kernels. LDS: maxm * (K + 16) * 2 B, maxm <= 8 members per block.
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
+typedef _Float16 gmw_h16 __attribute__((ext_vector_type(16)));
+typedef _Float16 gmw_h2 __attribute__((ext_vector_type(2)));
+typedef float gmw_f8 __attribute__((ext_vector_type(8)));
+typedef unsigned int gmw_u8 __attribute__((ext_vector_type(8)));
+
+template <int NOUT>
+__device__ __forceinline__ void gmw_body(
+    const unsigned long long* __restrict__ table, const int* __restrict__ ids,
+    const float* __restrict__ X, int x_stride, int x_group,
+    float* __restrict__ Y, int M, int K, int n_slots, int maxm
+) {
+    extern __shared__ _Float16 gmw_xs[];
+    __shared__ int mslot[8];
+    __shared__ int s_nm;
+    const int s = blockIdx.y;
+    const int e = ids[s];
+    int c = 0;
+    for (int i = 0; i < s; ++i) c += ids[i] == e;
+    if (c % maxm) return;
+    if (threadIdx.x == 0) {
+        int nm = 0;
+        for (int i = s; i < n_slots && nm < maxm; ++i)
+            if (ids[i] == e) mslot[nm++] = i;
+        s_nm = nm;
+    }
+    __syncthreads();
+    const int nm = s_nm;
+    const int KP = K + 16;
+    for (int m = 0; m < nm; ++m) {
+        const float* xm = X + (long long)(mslot[m] / x_group) * x_stride;
+        for (int i = threadIdx.x * 8; i < K; i += blockDim.x * 8) {
+            const float4 a = *(const float4*)(xm + i);
+            const float4 b = *(const float4*)(xm + i + 4);
+            gmw_h2 p0 = {(_Float16)a.x, (_Float16)b.x}, p1 = {(_Float16)a.y, (_Float16)b.y};
+            gmw_h2 p2 = {(_Float16)a.z, (_Float16)b.z}, p3 = {(_Float16)a.w, (_Float16)b.w};
+            uint4 v;
+            v.x = __builtin_bit_cast(unsigned int, p0); v.y = __builtin_bit_cast(unsigned int, p1);
+            v.z = __builtin_bit_cast(unsigned int, p2); v.w = __builtin_bit_cast(unsigned int, p3);
+            *(uint4*)(gmw_xs + m * KP + i) = v;
+        }
+    }
+    __syncthreads();
+    const int lane = threadIdx.x & 31, l16 = lane & 15, hi = lane >> 4;
+    const int row0 = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * 16;
+    if (row0 >= M) return;
+    const uint8_t* W = (const uint8_t*)table[e];
+    const int ng = K >> 7;
+    constexpr int SB = 2 + 2 * NOUT;
+    typedef const __attribute__((address_space(1))) uint4 g_u4;
+    typedef const __attribute__((address_space(1))) uint16_t g_u16;
+    const int arow = min(row0 + l16, M - 1);
+    const uint8_t* wr = W + (long long)arow * ng * 64;
+    const uint8_t* sr = W + (long long)M * ng * 64 + (long long)arow * ng * SB;
+    const bool live = l16 < nm;
+    const _Float16* xb = gmw_xs + (live ? l16 : 0) * KP;
+    // Overlay corrections, accumulated per (this lane's row, member hi*4+i).
+    float corr[4] = {0.f, 0.f, 0.f, 0.f};
+    gmw_f8 acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    const gmw_h2 off = {(_Float16)1032.0f, (_Float16)1032.0f};
+    uint4 nw[4];
+    uint16_t nsd[1 + NOUT];
+    #pragma unroll
+    for (int p = 0; p < 4; ++p) nw[p] = *(g_u4*)(wr + p * 16);
+    #pragma unroll
+    for (int q = 0; q <= NOUT; ++q) nsd[q] = ((g_u16*)sr)[q];
+    for (int g = 0; g < ng; ++g) {
+        const unsigned int wd[16] = {nw[0].x, nw[0].y, nw[0].z, nw[0].w, nw[1].x, nw[1].y, nw[1].z, nw[1].w,
+                                     nw[2].x, nw[2].y, nw[2].z, nw[2].w, nw[3].x, nw[3].y, nw[3].z, nw[3].w};
+        uint16_t sd[1 + NOUT];
+        #pragma unroll
+        for (int q = 0; q <= NOUT; ++q) sd[q] = nsd[q];
+        if (g + 1 < ng) {
+            #pragma unroll
+            for (int p = 0; p < 4; ++p) nw[p] = *(g_u4*)(wr + (g + 1) * 64 + p * 16);
+            #pragma unroll
+            for (int q = 0; q <= NOUT; ++q) nsd[q] = ((g_u16*)(sr + (g + 1) * SB))[q];
+        }
+        const _Float16 sch = __builtin_bit_cast(_Float16, sd[0]);
+        const gmw_h2 sc2 = {sch, sch};
+        #pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            gmw_u8 au;
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const unsigned int x0 = wd[2 * t + h] ^ 0x88888888u;
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    gmw_h2 hv = __builtin_bit_cast(gmw_h2, ((x0 >> (4 * q)) & 0x000F000Fu) | 0x64006400u);
+                    hv = (hv - off) * sc2;
+                    au[h * 4 + q] = __builtin_bit_cast(unsigned int, hv);
+                }
+            }
+            gmw_h16 b = {};
+            if (live) b = *(const gmw_h16*)(xb + g * 128 + t * 16);
+            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(__builtin_bit_cast(gmw_h16, au), b, acc);
+        }
+        #pragma unroll
+        for (int q = 0; q < NOUT; ++q) {
+            const int idx = sd[1 + q] & 0xff;
+            const int val = (int)(int8_t)(sd[1 + q] >> 8);
+            bool sup = idx >= 128;   // out of the group: the scalar kernels skip it too
+            #pragma unroll
+            for (int q2 = q + 1; q2 < NOUT; ++q2) sup |= (sd[1 + q2] & 0xff) == idx;
+            unsigned int ws = 0u;
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) ws = (idx >> 3) == i ? wd[i] : ws;
+            const int nib = gms_sext4((int)((ws >> (4 * (idx & 7))) & 0xf));
+            const float d = sup ? 0.0f : (float)sch * (float)(val - nib);
+            const int ix = g * 128 + ((idx & 0x78) | ((idx & 3) << 1) | ((idx >> 2) & 1));
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+                if (hi * 4 + i < nm) corr[i] += d * (float)gmw_xs[(hi * 4 + i) * KP + ix];
+        }
+    }
+    // D lane (member l16, hi) holds rows 2j+hi; row r's member m correction
+    // sits in lane r + 16 * (m >> 2), element m & 3.
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int src = 2 * j + hi + 16 * ((l16 >> 2) & 1);
+        float v = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float t = __shfl(corr[i], src);
+            v = (l16 & 3) == i ? t : v;
+        }
+        acc[j] += v;
+    }
+    if (live) {
+        float* y = Y + (long long)mslot[l16] * M;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int r = row0 + 2 * j + hi;
+            if (r < M) y[r] = acc[j];
+        }
+    }
+}
+
+#define GMW_KERNEL(NAME, NOUT)                                                         \
+__launch_bounds__(256)                                                                 \
+extern "C" __global__ void NAME(                                                       \
+    const unsigned long long* __restrict__ table, const int* __restrict__ ids,         \
+    const float* __restrict__ X, int x_stride, int x_group,                            \
+    float* __restrict__ Y, int M, int K, int n_slots, int maxm                         \
+) {                                                                                    \
+    gmw_body<NOUT>(table, ids, X, x_stride, x_group, Y, M, K, n_slots, maxm);          \
+}
+GMW_KERNEL(gemm_oqc128_slots_wmma_o1, 1)
+GMW_KERNEL(gemm_oqc128_slots_wmma_o3, 3)
+#undef GMW_KERNEL
+#endif

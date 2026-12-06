@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // hipfire — see LICENSE and NOTICE in the project root.
-//! Routed-expert decode slot GEMVs, cache-cold: 8 random experts per call from a
+//! Routed-expert decode slot GEMVs, cache-cold: NE random experts per call from a
 //! pool larger than the 32 MB last-level cache. Compact G128 (1 or 3 overlay
 //! entries) s4/generic vs v2, and Oq4G256 gate_up for reference.
 //!
 //!   cargo run --release -p hipfire-rdna --example bench_moe_slots_bw
 use hipfire_rdna::{Gpu, GpuTensor, SlotWeights};
+
+/// Experts per call: Flash-Next routes 10 per token.
+const NE: usize = 10;
 
 fn main() {
     let mut gpu = Gpu::init().unwrap();
@@ -41,7 +44,12 @@ fn main() {
                     wb[o + 3 + 2 * e] = rnd() as u8;
                 }
             }
-            let n_pool = (384 << 20) / bytes + 8;
+            // BENCH_POOL_MB: a pool past the GPU TLB's reach shows translation cost.
+            let pool_mb: usize = std::env::var("BENCH_POOL_MB")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(384);
+            let n_pool = (pool_mb << 20) / bytes + 8;
             let pool: Vec<GpuTensor> = (0..n_pool)
                 .map(|_| gpu.upload_raw(&wb, &[bytes]).unwrap())
                 .collect();
@@ -49,15 +57,15 @@ fn main() {
                 .map(|_| (rnd() % 2001) as f32 / 1000.0 - 1.0)
                 .collect();
             let x = gpu.upload_f32(&xv, &[k]).unwrap();
-            let y = gpu.upload_f32(&vec![0.0f32; 8 * m], &[8 * m]).unwrap();
-            let picks: Vec<[usize; 8]> = (0..64)
+            let y = gpu.upload_f32(&vec![0.0f32; NE * m], &[NE * m]).unwrap();
+            let picks: Vec<[usize; NE]> = (0..64)
                 .map(|_| std::array::from_fn(|_| (rnd() as usize) % n_pool))
                 .collect();
             let mut outs = Vec::new();
             for (label, v2, r) in [("old", "0", "2"), ("v2 r2", "1", "2"), ("v2 r4", "1", "4")] {
                 std::env::set_var("HIPFIRE_SLOTS_V2", v2);
                 std::env::set_var("HIPFIRE_SLOTS_V2_R", r);
-                let run = |g: &mut Gpu, p: &[usize; 8]| {
+                let run = |g: &mut Gpu, p: &[usize; NE]| {
                     let ws: Vec<&GpuTensor> = p.iter().map(|&i| &pool[i]).collect();
                     g.gemv_oq_compact_grouped_slots(
                         SlotWeights::List(&ws),
@@ -71,7 +79,7 @@ fn main() {
                     )
                     .unwrap();
                 };
-                run(&mut gpu, &[0, 1, 2, 3, 4, 5, 6, 7]);
+                run(&mut gpu, &std::array::from_fn(|i| i));
                 gpu.hip.device_synchronize().unwrap();
                 outs.push(gpu.download_f32(&y).unwrap());
                 for i in 0..300 {
@@ -87,7 +95,7 @@ fn main() {
                 let us = t.elapsed().as_secs_f64() * 1e6 / n as f64;
                 println!(
                     "  {name} {m}x{k} stride {stride} {label:6}: {us:7.1} us  {:6.1} GB/s",
-                    8.0 * bytes as f64 / us / 1e3
+                    NE as f64 * bytes as f64 / us / 1e3
                 );
             }
             let base = &outs[0];

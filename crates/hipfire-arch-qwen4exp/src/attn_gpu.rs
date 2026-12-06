@@ -657,7 +657,13 @@ pub fn qsa_select_attend(
         n_blocks as i32,
         ix.compress_ratio as i32,
     )?;
-    let n_sel = gpu.download_f32(&s.count)?[0].to_bits() as usize;
+    // qsa_topk_mask selects exactly min(k, n_blocks) blocks (the tied band is
+    // filled up to k), and the ragged tail is always visible, so the count is
+    // known here. Downloading it drained the queue once per QSA layer per
+    // token (0.3-1.3 ms of idle GPU each).
+    let n_sel =
+        ix.block_topk().min(n_blocks) * ix.compress_ratio + (n_vis - n_blocks * ix.compress_ratio);
+    debug_assert_eq!(n_sel, gpu.download_f32(&s.count)?[0].to_bits() as usize);
 
     // ── gather + attend ─────────────────────────────────────────────────────
     cache.gather(gpu, cfg, &s.slots, n_sel, &s.gath_k, &s.gath_v)?;

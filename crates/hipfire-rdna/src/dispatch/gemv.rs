@@ -6298,6 +6298,78 @@ impl Gpu {
         )
     }
 
+    /// Multi-row verify slots on RDNA3: [`Self::gemv_oq_compact_grouped_slots`]
+    /// (G128, 1 or 3 overlay entries, table mode) grouped by expert, the
+    /// members riding the WMMA N dimension (`gemm_oqc128_slots_wmma_*`).
+    /// W4A16: not bit-identical to the scalar slot kernels. `rows` is the
+    /// verify's row count (an expert has at most that many slots; a block
+    /// takes up to min(rows, 8) and its LDS is sized for that). Returns false
+    /// (nothing launched) below 3 rows or when the shape or arch does not apply.
+    /// HIPFIRE_SLOTS_WMMA=0 is the debug A/B.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_oqc128_slots_wmma(
+        &mut self,
+        weights: SlotWeights<'_>,
+        x: &GpuTensor,
+        x_stride: usize,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        block_stride: usize,
+        rows: usize,
+    ) -> HipResult<bool> {
+        let SlotWeights::Table {
+            table,
+            ids,
+            n_slots,
+            x_group,
+        } = weights
+        else {
+            return Ok(false);
+        };
+        if !self.arch_caps.has_wmma_w32()
+            || k % 128 != 0
+            || m % 16 != 0
+            || !(block_stride == 68 || block_stride == 72)
+            || std::env::var("HIPFIRE_SLOTS_WMMA").as_deref() == Ok("0")
+        {
+            return Ok(false);
+        }
+        // Cache-cold on gfx1151 (bench_moe_slots_rows_wmma, ~27 distinct experts
+        // at 4 rows): at 2 rows the scalar kernel ties or wins (L2 absorbs its
+        // duplicate expert reads); from 3 rows the grouped kernel pulls ahead,
+        // gate_up 1280x2560 513 -> 392 us and down 2560x640 263 -> 177 us at 8.
+        // Waves per block by shape: fewer, smaller blocks balance better at
+        // low distinct-expert counts.
+        if rows < 3 {
+            return Ok(false);
+        }
+        let maxm = rows.min(8);
+        let wv: usize = match (k >= 2048, rows >= 6, rows >= 5) {
+            (true, true, _) => 8,
+            (true, false, _) => 4,
+            (false, _, true) => 4,
+            (false, _, false) => 2,
+        };
+        let func = if block_stride == 72 {
+            "gemm_oqc128_slots_wmma_o3"
+        } else {
+            "gemm_oqc128_slots_wmma_o1"
+        };
+        self.bind_thread()?;
+        self.ensure_kernel("gemv_moe_slots", kernels::GEMV_MOE_SLOTS_SRC, func)?;
+        self.launch_kernargs(
+            func,
+            [m.div_ceil(16 * wv) as u32, n_slots as u32, 1],
+            [32 * wv as u32, 1, 1],
+            (maxm * (k + 16) * 2) as u32,
+            &kernargs![ptr table.buf.as_ptr(), ptr ids.buf.as_ptr(), ptr x.buf.as_ptr(),
+                       i32 x_stride as i32, i32 x_group.max(1) as i32, ptr y.buf.as_ptr(),
+                       i32 m as i32, i32 k as i32, i32 n_slots as i32, i32 maxm as i32],
+        )?;
+        Ok(true)
+    }
+
     /// [`Self::moe_combine_slots`] for `rows` rows in one launch: out
     /// `[rows][n]`, src `[rows][n_slots][n]`, weights `[rows][n_slots]`;
     /// `shared` is `(sh [rows][n], g [rows])`.
