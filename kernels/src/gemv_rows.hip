@@ -536,6 +536,66 @@ GR_A8(6)
 GR_A8(7)
 GR_A8(8)
 
+// gemv_oq8_rows_a8 with NS group-pair steps a wave (S = ng / (2 NS)) and
+// every load of the wave (weights, scales, each row's int8 x) issued before
+// the dot products. Same per-step arithmetic and accumulation order.
+template <int NR, int NS>
+__device__ __forceinline__ void gr_oq8_a8p_body(
+    const int8_t* __restrict__ W, const float* __restrict__ Ws,
+    const int8_t* __restrict__ Xq, const float* __restrict__ Xs, float* __restrict__ Y,
+    int M, int K, int S, float* __restrict__ Y2, int M1
+) {
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.x * (8 / S) + wave / S;
+    const int j = wave % S;
+    const int ng = K >> 8;
+    const int elt = (lane & 15) * 16;
+    const long long rr = min(row, M - 1);
+    const int8_t* w_row = W + rr * K;
+    const float* ws_row = Ws + rr * ng;
+    int4 wv[NS], xv[NS][NR];
+    float sc[NS];
+    #pragma unroll
+    for (int t = 0; t < NS; ++t) {
+        const int gi = 2 * (j + t * S) + (lane >> 4);
+        const int off = gi * 256 + elt;
+        wv[t] = *(const int4*)(w_row + off);
+        sc[t] = ws_row[gi];
+        #pragma unroll
+        for (int r = 0; r < NR; ++r) xv[t][r] = *(const int4*)(Xq + (long long)r * K + off);
+    }
+    float acc[GR_MAXR];
+    #pragma unroll
+    for (int r = 0; r < GR_MAXR; ++r) acc[r] = 0.0f;
+    #pragma unroll
+    for (int t = 0; t < NS; ++t) {
+        const int gi = 2 * (j + t * S) + (lane >> 4);
+        #pragma unroll
+        for (int r = 0; r < NR; ++r) {
+            int d = gr_dot4_i8(wv[t].x, xv[t][r].x, 0);
+            d = gr_dot4_i8(wv[t].y, xv[t][r].y, d);
+            d = gr_dot4_i8(wv[t].z, xv[t][r].z, d);
+            d = gr_dot4_i8(wv[t].w, xv[t][r].w, d);
+            acc[r] += (float)d * (sc[t] * Xs[(long long)r * ng + gi]);
+        }
+    }
+    gr_store_split(acc, Y, M, NR, row, wave, lane, j, S, Y2, M1);
+}
+#define GR_A8P(N, NS)                                                                 \
+__launch_bounds__(256)                                                                \
+extern "C" __global__ void gemv_oq8_rows_a8p##NS##_##N(                               \
+    const int8_t* __restrict__ W, const float* __restrict__ Ws,                       \
+    const int8_t* __restrict__ Xq, const float* __restrict__ Xs, float* __restrict__ Y, \
+    int M, int K, int S, float* __restrict__ Y2, int M1                               \
+) {                                                                                   \
+    gr_oq8_a8p_body<N, NS>(W, Ws, Xq, Xs, Y, M, K, S, Y2, M1);                         \
+}
+#define GR_A8P_ALL(NS) GR_A8P(2, NS) GR_A8P(3, NS) GR_A8P(4, NS) GR_A8P(5, NS) \
+    GR_A8P(6, NS) GR_A8P(7, NS) GR_A8P(8, NS)
+GR_A8P_ALL(1)
+GR_A8P_ALL(2)
+GR_A8P_ALL(4)
+
 // Q8_0 rows, compile-time NR, 4 weight rows per wave, in gemv_q8_0's exact
 // arithmetic order (a lane owns whole 32-weight blocks: s = sum q*x in order,
 // acc += d*s, blocks strided by 32 lanes, shfl_down tree), so every row's

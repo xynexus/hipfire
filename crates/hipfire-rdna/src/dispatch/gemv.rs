@@ -7109,14 +7109,41 @@ impl Gpu {
             "gemv_oq8_rows_a8_7",
             "gemv_oq8_rows_a8_8",
         ];
-        let f = NAMES[nr - 2];
-        self.ensure_kernel(f, kernels::GEMV_ROWS_SRC, f)?;
         let (y2, m1) = split.unwrap_or((y, m));
-        let split: usize = match k / 256 {
+        let mut split: usize = match k / 256 {
             16.. => 4,
             8..=15 => 2,
             _ => 1,
         };
+        // a8p: NS group-pair steps a wave with every load issued before the
+        // dot products. At K 2048 / 4096 two steps keep the split above (same
+        // arithmetic order); Qwen4-35B-A3B scripted verifies, 2 / 4 / 8 rows:
+        // 23.85 / 28.1 / 37.35 -> 22.8 / 27.3 / 36.0 ms. HIPFIRE_OQ8_ROWS_NS
+        // forces NS (1|2|4; 0 keeps the loop kernel).
+        static NS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        let pairs = k / 512;
+        let ns = NS
+            .get_or_init(|| {
+                std::env::var("HIPFIRE_OQ8_ROWS_NS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+            })
+            .or((k % 512 == 0 && matches!(pairs, 4 | 8)).then_some(2));
+        let fp;
+        let f = match ns.filter(|&ns| {
+            matches!(ns, 1 | 2 | 4) && k % 512 == 0 && pairs % ns == 0 && {
+                let s = pairs / ns;
+                s.is_power_of_two() && s <= 8
+            }
+        }) {
+            Some(ns) => {
+                split = pairs / ns;
+                fp = format!("gemv_oq8_rows_a8p{ns}_{nr}");
+                fp.as_str()
+            }
+            None => NAMES[nr - 2],
+        };
+        self.ensure_kernel(f, kernels::GEMV_ROWS_SRC, f)?;
         self.launch_kernargs(
             f,
             [m.div_ceil(8 / split) as u32, 1, 1],
@@ -7410,6 +7437,37 @@ impl Gpu {
                     }
                 }
             };
+            // skp: NS group-pair steps a wave, every load issued before the
+            // arithmetic. Two steps win at K 2048 / 4096 (cache-cold: 8192x2048
+            // 80.9 -> 75.6 us, 4096x2048 42.1 -> 40.3, 2048x4096 42.8 -> 42.1)
+            // and lose a little at Flash-Next's 2560 / 6144. HIPFIRE_OQ8_SKP=NS
+            // = 0 keeps v2_sk.
+            static SKP: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+            let skp = *SKP.get_or_init(|| {
+                std::env::var("HIPFIRE_OQ8_SKP")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+            });
+            let ns_default = (force.is_none() && sk && matches!(pairs, 4 | 8)).then_some(2);
+            if let Some(ns) = skp
+                .or(ns_default)
+                .filter(|&ns| ns == 2 && matches!(pairs, 4 | 8))
+            {
+                let s = pairs / ns;
+                let name = "gemv_oq8_grouped_v2_skp2";
+                self.ensure_kernel(
+                    "gemv_oq8_grouped_v2",
+                    kernels::GEMV_OQ8_GROUPED_V2_SRC,
+                    name,
+                )?;
+                return self.launch_kernargs(
+                    name,
+                    [m.div_ceil(8 / s) as u32, 1, 1],
+                    [256, 1, 1],
+                    0,
+                    &kernargs![ptr wp, ptr wsp, ptr xp, ptr yp, i32 mi, i32 ki, i32 s as i32],
+                );
+            }
             if split > 1 {
                 self.ensure_kernel(
                     "gemv_oq8_grouped_v2",

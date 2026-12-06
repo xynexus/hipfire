@@ -122,3 +122,66 @@ __launch_bounds__(256) extern "C" __global__ void gemv_oq8_grouped_v2_sk(
         Y[row] = t;
     }
 }
+
+// gemv_oq8_grouped_v2_sk with NS group-pair steps a wave and all of a wave's
+// loads (weights, x, scales) issued before any arithmetic.
+// S = ng / (2 NS) waves a row; same per-step arithmetic as v2_sk.
+template <int NS>
+__device__ __forceinline__ void oq8_skp_body(
+    const int8_t* __restrict__ W, const float* __restrict__ Ws,
+    const float* __restrict__ X, float* __restrict__ Y, int M, int K, int S
+) {
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * (8 / S) + wave / S;
+    const int j = wave % S;
+    const int ng = K / 256;
+    const int gir = lane >> 4;
+    const int elt = (lane & 15) * 16;
+    const long long rr = min(row, M - 1);
+    const int8_t* w_row = W + rr * K;
+    const float* ws_row = Ws + rr * ng;
+    int4 wv[NS];
+    float4 xv[NS][4];
+    float sc[NS];
+    #pragma unroll
+    for (int t = 0; t < NS; ++t) {
+        const int gi = 2 * (j + t * S) + gir;
+        const int off = gi * 256 + elt;
+        wv[t] = *(const int4*)(w_row + off);
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) xv[t][q] = *(const float4*)(X + off + 4 * q);
+        sc[t] = ws_row[gi];
+    }
+    float facc = 0.0f;
+    #pragma unroll
+    for (int t = 0; t < NS; ++t) {
+        const int4 w = wv[t];
+        float s = 0.0f;
+        s += (float)OQ8V2_SXT(w.x, 0) * xv[t][0].x + (float)OQ8V2_SXT(w.x, 1) * xv[t][0].y
+           + (float)OQ8V2_SXT(w.x, 2) * xv[t][0].z + (float)OQ8V2_SXT(w.x, 3) * xv[t][0].w;
+        s += (float)OQ8V2_SXT(w.y, 0) * xv[t][1].x + (float)OQ8V2_SXT(w.y, 1) * xv[t][1].y
+           + (float)OQ8V2_SXT(w.y, 2) * xv[t][1].z + (float)OQ8V2_SXT(w.y, 3) * xv[t][1].w;
+        s += (float)OQ8V2_SXT(w.z, 0) * xv[t][2].x + (float)OQ8V2_SXT(w.z, 1) * xv[t][2].y
+           + (float)OQ8V2_SXT(w.z, 2) * xv[t][2].z + (float)OQ8V2_SXT(w.z, 3) * xv[t][2].w;
+        s += (float)OQ8V2_SXT(w.w, 0) * xv[t][3].x + (float)OQ8V2_SXT(w.w, 1) * xv[t][3].y
+           + (float)OQ8V2_SXT(w.w, 2) * xv[t][3].z + (float)OQ8V2_SXT(w.w, 3) * xv[t][3].w;
+        facc += s * sc[t];
+    }
+    for (int off = 16; off > 0; off >>= 1) facc += __shfl_down(facc, off);
+    __shared__ float part[8];
+    if (lane == 0) part[wave] = facc;
+    __syncthreads();
+    if (j == 0 && lane == 0 && row < M) {
+        float t = 0.0f;
+        for (int i = 0; i < S; ++i) t += part[wave + i];
+        Y[row] = t;
+    }
+}
+#define OQ8_SKP(NS)                                                                \
+    __launch_bounds__(256) extern "C" __global__ void gemv_oq8_grouped_v2_skp##NS( \
+        const int8_t* __restrict__ W, const float* __restrict__ Ws,                \
+        const float* __restrict__ X, float* __restrict__ Y, int M, int K, int S) { \
+        oq8_skp_body<NS>(W, Ws, X, Y, M, K, S);                                    \
+    }
+OQ8_SKP(2)
