@@ -35,7 +35,9 @@ use crate::ple_gpu::ple_tail;
 use crate::trunk_gpu::{TokenMixer, TrunkScratch, TrunkState, TrunkWeights};
 use hipfire_rdna::{DType, Gpu, GpuTensor, HipError, HipResult};
 use hipfire_runtime::weight_pager::page_timing;
-use hipfire_runtime::weights::{weight_gemm_oq4_act, weight_gemv, WeightTensor};
+use hipfire_runtime::weights::{
+    weight_gemm_oq4_act, weight_gemm_rows_shared_x, weight_gemv, WeightTensor,
+};
 
 /// Every batched linear in this module. Oq4G256 runs at f16 ACTIVATIONS rather
 /// than `weight_gemm`'s default small-batch int4: on the shipped 180B, held-out
@@ -87,8 +89,6 @@ pub struct BatchScratch {
     // Gated DeltaNet
     g_qkv: GpuTensor,
     g_z: GpuTensor,
-    g_a: GpuTensor,
-    g_b: GpuTensor,
     g_alpha: GpuTensor,
     g_beta: GpuTensor,
     g_q_raw: GpuTensor,
@@ -162,8 +162,6 @@ impl BatchScratch {
             ple_out: z(gpu, width)?,
             g_qkv: z(gpu, d.qkv_dim())?,
             g_z: z(gpu, v_span)?,
-            g_a: z(gpu, d.value_heads)?,
-            g_b: z(gpu, d.value_heads)?,
             g_alpha: z(gpu, d.value_heads)?,
             g_beta: z(gpu, d.value_heads)?,
             g_q_raw: z(gpu, k_span)?,
@@ -248,8 +246,6 @@ impl BatchScratch {
             ple_out,
             g_qkv,
             g_z,
-            g_a,
-            g_b,
             g_alpha,
             g_beta,
             g_q_raw,
@@ -291,10 +287,10 @@ impl BatchScratch {
         } = self;
         for t in [
             wide, mixed, block_out, collapsed, hc_normed, hc_lowrank, hc_mix, hc_inject, hc_scale,
-            ple_key, ple_value, ple_out, g_qkv, g_z, g_a, g_b, g_alpha, g_beta, g_q_raw, g_k_raw,
-            g_v, g_q, g_k, g_attn, g_gated, q_qg, q_query, q_gate, q_qn, q_k, q_kn, q_v, q_ix_qk,
-            q_ix_q, q_gated, m_logits, m_idx, m_w, m_rows, m_scale, m_x, m_gu, m_inter, m_eo, m_sg,
-            m_su, m_sinter, m_sgate, m_sh, m_x16, m_inv, m_tiles_gu, m_tiles_dn,
+            ple_key, ple_value, ple_out, g_qkv, g_z, g_alpha, g_beta, g_q_raw, g_k_raw, g_v, g_q,
+            g_k, g_attn, g_gated, q_qg, q_query, q_gate, q_qn, q_k, q_kn, q_v, q_ix_qk, q_ix_q,
+            q_gated, m_logits, m_idx, m_w, m_rows, m_scale, m_x, m_gu, m_inter, m_eo, m_sg, m_su,
+            m_sinter, m_sgate, m_sh, m_x16, m_inv, m_tiles_gu, m_tiles_dn,
         ]
         .into_iter()
         .chain(logits)
@@ -460,19 +456,26 @@ fn gdn_rows(
     x: &GpuTensor,
     y: &GpuTensor,
     n: usize,
-    snap: Option<(&GpuTensor, &GpuTensor)>,
+    snap: Option<(&GpuTensor, &GpuTensor, Option<&GpuTensor>)>,
 ) -> HipResult<()> {
     let d = &cfg.deltanet;
     let hd = d.key_head_dim;
     let vh = d.value_heads;
 
-    weight_gemm(gpu, &w.in_proj_qkv, x, &b.g_qkv, n)?;
-    weight_gemm(gpu, &w.in_proj_z, x, &b.g_z, n)?;
-    weight_gemm(gpu, &w.in_proj_a, x, &b.g_a, n)?;
-    weight_gemm(gpu, &w.in_proj_b, x, &b.g_b, n)?;
-
-    gpu.memcpy_dtod_auto(&b.g_beta.buf, &b.g_b.buf, n * vh * 4)?;
-    gpu.memcpy_dtod_auto(&b.g_alpha.buf, &b.g_a.buf, n * vh * 4)?;
+    // One rotation of x for all four; a and b land straight in alpha/beta,
+    // which the gate kernel rewrites in place.
+    weight_gemm_rows_shared_x(
+        gpu,
+        x,
+        &[
+            (&w.in_proj_qkv, &b.g_qkv),
+            (&w.in_proj_z, &b.g_z),
+            (&w.in_proj_a, &b.g_alpha),
+            (&w.in_proj_b, &b.g_beta),
+        ],
+        n,
+        Some(16),
+    )?;
     gpu.fused_sigmoid_alpha_gate_f32_batched(&b.g_beta, &b.g_alpha, &w.dt_bias, &w.a_log, vh, n)?;
 
     // With `snap`, the per-row state checkpoints land in it (row t's state
@@ -487,7 +490,7 @@ fn gdn_rows(
         d.key_heads * hd,
         d.z_dim(),
         n,
-        snap.map(|(_, conv)| conv),
+        snap.map(|(_, conv, _)| conv),
     )?;
     gpu.fused_qk_l2_norm_scale_f32_batched(
         &b.g_q_raw,
@@ -554,7 +557,7 @@ fn gdn_rows(
             vh,
             d.value_head_dim,
         )?,
-        Some((rec, _)) => gpu.gated_delta_net_f32_batch_seq_opts(
+        Some((rec, _, pre)) => gpu.gated_delta_net_f32_batch_seq_opts(
             &b.g_q,
             &b.g_k,
             &b.g_v,
@@ -566,6 +569,7 @@ fn gdn_rows(
             vh,
             d.value_head_dim,
             Some(rec),
+            pre,
         )?,
     }
     if d.output_gate_sigmoid {
@@ -841,7 +845,17 @@ fn qsa_project_write(
     let ix_row = (ix.n_heads + ix.kv_heads) * ix.head_dim;
     let ix_qw = ix.n_heads * ix.head_dim;
 
-    weight_gemm(gpu, &w.q_proj, x, &b.q_qg, n)?;
+    weight_gemm_rows_shared_x(
+        gpu,
+        x,
+        &[
+            (&w.q_proj, &b.q_qg),
+            (&w.k_proj, &b.q_k),
+            (&w.v_proj, &b.q_v),
+        ],
+        n,
+        Some(16),
+    )?;
     gpu.qsa_split_query_gate_rows(
         &rows(&b.q_qg, n, 2 * qw),
         &rows(&b.q_query, n, qw),
@@ -859,7 +873,6 @@ fn qsa_project_write(
         (n * nh) as i32,
         eps,
     )?;
-    weight_gemm(gpu, &w.k_proj, x, &b.q_k, n)?;
     gpu.rms_norm_heads_shared_w(
         &rows(&b.q_k, n, kvw),
         &w.k_norm,
@@ -868,7 +881,6 @@ fn qsa_project_write(
         (n * nkv) as i32,
         eps,
     )?;
-    weight_gemm(gpu, &w.v_proj, x, &b.q_v, n)?;
 
     // `visible` is 0..pos0+n in the same i32-as-f32 encoding RoPE reads.
     let pos_buf = visible.sub_offset(pos0, n);
@@ -886,7 +898,18 @@ fn qsa_project_write(
         0,
     )?;
 
-    weight_gemm(gpu, &w.ix_qk_proj, x, &b.q_ix_qk, n)?;
+    // The 640x2560 F16 indexer projection on `weight_gemm`'s small-rows path
+    // is a per-row decode GEMV: per row a fill, an f16 conversion and a
+    // 16-row WMMA tile, with host gaps between rows. The wide GEMV takes all
+    // rows in one launch (the weight stays in cache across them). Only here:
+    // it is not the decode GEMV's arithmetic, and other families' drafters
+    // compare batched hidden states against decode (tiny-prefill-gate).
+    if w.ix_qk_proj.gpu_dtype == DType::F16 && n <= Gpu::GEMV_ROWS_MAX {
+        let p = &w.ix_qk_proj;
+        gpu.gemv_f16_xf32_wide_rows(&p.buf, x, &b.q_ix_qk, p.m, p.k, n)?;
+    } else {
+        weight_gemm(gpu, &w.ix_qk_proj, x, &b.q_ix_qk, n)?;
+    }
     if qsa_batched_write_enabled() {
         cache.write_rows(
             gpu,
@@ -1402,10 +1425,10 @@ pub fn prefill_chunk_into(
     pos0: usize,
     eos: u32,
     all_logits: bool,
-    ckpt: Option<&Row0Checkpoint>,
+    mut ckpt: Option<&mut Row0Checkpoint>,
 ) -> HipResult<()> {
     let n = history.len().saturating_sub(pos0);
-    if let Some(c) = ckpt.filter(|c| n > c.rows) {
+    if let Some(c) = ckpt.as_deref().filter(|c| n > c.rows) {
         return Err(HipError::new(
             0,
             &format!(
@@ -1504,7 +1527,7 @@ pub fn prefill_chunk_into(
                         )?;
                         // The dilated ring is per row, so its per-row checkpoint
                         // is a copy taken right here (slot t = after row t).
-                        if let Some(c) = ckpt.and_then(|c| c.ple[l].as_ref()) {
+                        if let Some(c) = ckpt.as_deref().and_then(|c| c.ple[l].as_ref()) {
                             let bytes = ps.conv_state.numel() * 4;
                             gpu.memcpy_dtod_at_auto(
                                 &c.buf,
@@ -1525,26 +1548,27 @@ pub fn prefill_chunk_into(
             match &lw.mixer {
                 TokenMixer::Gdn(gw) => {
                     let gs = st.gdn[l].as_ref().expect("gdn state on a linear layer");
-                    let snap = ckpt.map(|c| {
+                    // The verify kernel records a delta TAPE, not per-row states
+                    // (#506): the rollback replays it from the state before the
+                    // verify. The kernel advances into `pre` and leaves the
+                    // state as it was; swapping the two handles after it makes
+                    // `pre` the pre-verify state without a copy.
+                    let snap = ckpt.as_deref().map(|c| {
                         (
                             c.rec[l].as_ref().expect("gdn checkpoint"),
                             c.conv[l].as_ref().expect("gdn checkpoint"),
+                            c.pre[l].as_ref(),
                         )
                     });
-                    // The verify kernel records a delta TAPE, not per-row states
-                    // (#506): the rollback replays it from the state before the
-                    // verify, so keep that state.
-                    if let Some(pre) = ckpt.and_then(|c| c.pre[l].as_ref()) {
-                        gpu.memcpy_dtod_auto(
-                            &pre.buf,
-                            &gs.recurrent.buf,
-                            gs.recurrent.numel() * 4,
-                        )?;
-                    }
+                    let swap = snap.is_some_and(|(_, _, p)| p.is_some());
                     if let Some(dir) = gdn_input_dump_dir() {
                         dump_rows(gpu, dir, l, &rows(&b.mixed, n, cfg.hidden))?;
                     }
                     gdn_rows(gpu, cfg, gw, b, gs, &b.mixed, &b.block_out, n, snap)?;
+                    if swap {
+                        let (c, g) = (ckpt.as_deref_mut().unwrap(), st.gdn[l].as_mut().unwrap());
+                        std::mem::swap(&mut g.recurrent, c.pre[l].as_mut().unwrap());
+                    }
                 }
                 TokenMixer::Qsa(qw) => {
                     let cache = st.qsa[l].as_mut().expect("kv cache on a sparse-attn layer");

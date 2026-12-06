@@ -44,6 +44,7 @@ fn main() {
     let out = gpu.alloc_tensor(&[n_el], DType::F32).unwrap();
     let s0d = up(&mut gpu, &s0);
     let sfull = up(&mut gpu, &s0);
+    let snew = up(&mut gpu, &vec![0.0f32; s0.len()]);
     let tape = gpu
         .alloc_tensor(&[NT * NH * (2 * HD + 1)], DType::F32)
         .unwrap();
@@ -59,8 +60,16 @@ fn main() {
         NH,
         HD,
         Some(&tape),
+        Some(&snew),
     )
     .unwrap();
+    // Out of place: the input state is untouched, the advanced one is in `snew`.
+    let bits = |v: Vec<f32>| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    assert_eq!(
+        bits(gpu.download_f32(&sfull).unwrap()),
+        bits(s0.clone()),
+        "out_state call modified its input state"
+    );
     // Kernel fingerprint: outputs, final state and tape. HIPFIRE_GDN_ROWS_REG=0
     // and the default must print the same three hashes.
     let fnv = |v: Vec<f32>| {
@@ -71,7 +80,7 @@ fn main() {
     println!(
         "  hashes out {:016x} state {:016x} tape {:016x}",
         fnv(gpu.download_f32(&out).unwrap()),
-        fnv(gpu.download_f32(&sfull).unwrap()),
+        fnv(gpu.download_f32(&snew).unwrap()),
         fnv(gpu.download_f32(&tape).unwrap())
     );
 
@@ -98,6 +107,12 @@ fn main() {
             a.len()
         );
         ok &= diff == 0;
+        if steps == NT {
+            // ... and equals the in-place call's final state.
+            let same = bits(gpu.download_f32(&snew).unwrap()) == bits(a.clone());
+            println!("  out_state == in-place final state: {same}");
+            ok &= same;
+        }
     }
     if !ok {
         println!("test_gdn_ckpt_tape: FAIL");

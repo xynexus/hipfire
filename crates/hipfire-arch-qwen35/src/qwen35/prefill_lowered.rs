@@ -3382,6 +3382,7 @@ impl<'a> Qwen35PrefillDnBindings<'a> {
                         None
                     }
                 },
+                None,
             )?;
         } else if use_gdn_per_token {
             // FP16 only — the FP32 arm above is batched, and batched

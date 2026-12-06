@@ -743,7 +743,7 @@ impl Qwen4ExpBackend {
                 pos0,
                 *eos,
                 true,
-                Some(&m.ckpt),
+                Some(&mut m.ckpt),
             )
             .map_err(|e| format!("qwen4_exp verify: {e:?}"));
         }

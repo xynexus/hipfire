@@ -105,6 +105,47 @@ and the served replies are byte-identical. A 64-row shortlist served 56.5 /
 55.8 / 42.0, but it is not exact (see above); the wider shortlist costs
 ~0.2 ms per verify.
 
+## Launches a verify did not need
+
+A 4-row verify profiled at 2821 launches against 2155 for a plain step. Four
+of the extra sources were mechanical; together they took `spec_decode_mtp`
+`SCRIPT_K` verifies from 41.9 / 55.5 / 74.9 to 39.9 / 52.9 / 71.5 ms at 1 / 3 /
+6 drafts (2398 launches at 3 drafts), with greedy speculative output
+token-identical:
+
+| change | 1 draft | 3 drafts | 6 drafts |
+|---|---|---|---|
+| before | 41.9 | 55.5 | 74.9 |
+| GDN advances out of place, buffers swap (no pre-verify state copy) | 40.9 | 54.4 | 73.9 |
+| one rotation (and int8 quantization) of x for qkv/z/a/b and q/k/v | 40.3 | 53.9 | 73.4 |
+| indexer projection (F16) on the all-rows wide GEMV | 39.9 | 52.9 | 71.5 |
+
+- **Pre-verify GDN state.** The tape rollback replays from the state before
+  the verify, so every GDN layer copied its 3 MB state first (19 us plus a
+  launch). Storing that state from inside the rows kernel was no better: at
+  load time the stores slowed the token chain (17.6 -> 40 us a layer), at the
+  end they still cost 14.5 us. The kernel now takes an optional `out_state`,
+  advances into it and leaves the input untouched; the verify passes the
+  checkpoint's buffer and swaps the two handles afterwards. No copy, no
+  extra traffic.
+- **Shared x.** In rows mode each of qkv, z, a and b rotated the same x
+  (`weight_gemm_rows_shared_x` now rotates once, quantizes once for the A8
+  OQ8 rows); a and b were also projected into scratch and copied into
+  alpha/beta. The sparse-attention q/k/v projections share x the same way.
+- **Indexer projection.** The 640x2560 F16 weight went through the per-row
+  decode GEMV: per row a fill, an f16 conversion and a 16-row WMMA tile,
+  with 12-15 us host gaps between rows. It now takes the wide GEMV for all
+  rows in one launch. Flash-Next only: the wide GEMV is not the decode GEMV's
+  arithmetic, and other families gate batched hidden states against decode.
+
+The trellis-4 single-row GEMV also gained a flat-chunk variant (`v4`):
+12288x2560 124 -> 82 us, plain decode 34.0 -> 33.3 ms/token. Served rounds
+are all multi-row verifies, so this mostly helps the plain path.
+
+Tried and dropped on the verify rows: a flat-chunk rows kernel (spilled,
+3-6x slower) and a runtime rows-per-block for the trellis rows kernel (moved
+individual shapes both ways, no consistent win).
+
 ## Negative results
 
 - **Device-only top-K** (threshold scanned on the GPU, preallocated buffers,

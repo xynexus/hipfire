@@ -283,7 +283,8 @@ extern "C" __launch_bounds__(256) __global__ void gated_delta_net_f32_rows(
     float* __restrict__ output,
     int n_tokens,
     int n_heads,
-    float* __restrict__ ckpt_tape
+    float* __restrict__ ckpt_tape,
+    float* __restrict__ out_state
 ) {
     const int h = blockIdx.x;
     const int tid = threadIdx.x;
@@ -291,13 +292,15 @@ extern "C" __launch_bounds__(256) __global__ void gated_delta_net_f32_rows(
     const int col = l * 16;
     const int row = blockIdx.y * 32 + (tid >> 3);
     const int stride = n_heads * HD;
-    float4* S = (float4*)(state + ((long long)h * HD + row) * HD + col);
+    const long long soff = ((long long)h * HD + row) * HD + col;
+    float4* S = (float4*)(state + soff);
     float sreg[16], kk[16], qq[16], kn[16], qn[16];
     #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const float4 s4 = S[j];
         sreg[4 * j] = s4.x; sreg[4 * j + 1] = s4.y; sreg[4 * j + 2] = s4.z; sreg[4 * j + 3] = s4.w;
     }
+
     auto load_tok = [&](int t, float* kd, float* qd) {
         const float4* k4 = (const float4*)(k + (long long)t * stride + h * HD + col);
         const float4* q4 = (const float4*)(q + (long long)t * stride + h * HD + col);
@@ -362,7 +365,11 @@ extern "C" __launch_bounds__(256) __global__ void gated_delta_net_f32_rows(
         for (int i = 0; i < 16; i++) { kk[i] = kn[i]; qq[i] = qn[i]; }
         vr = vr_n; gt = gt_n; bt = bt_n;
     }
+    // `out_state` (optional): the advanced state goes there and `state` keeps
+    // the pre-call state a tape rollback replays from -- a buffer swap instead
+    // of a 3 MB copy per layer.
+    float4* So = out_state != nullptr ? (float4*)(out_state + soff) : S;
     #pragma unroll
     for (int j = 0; j < 4; ++j)
-        S[j] = make_float4(sreg[4 * j], sreg[4 * j + 1], sreg[4 * j + 2], sreg[4 * j + 3]);
+        So[j] = make_float4(sreg[4 * j], sreg[4 * j + 1], sreg[4 * j + 2], sreg[4 * j + 3]);
 }

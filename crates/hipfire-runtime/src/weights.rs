@@ -1740,6 +1740,81 @@ fn weight_gemm_small(
     })
 }
 
+/// [`weight_gemv_shared_x`] for 2..=`GEMV_ROWS_MAX` rows (a speculative
+/// verify): x is rotated once -- and quantized to int8 once for A8 OQ8 rows --
+/// for every weight, not once per weight. Anything else (other dtypes, AWQ,
+/// a capture armed, more rows) is [`weight_gemm_oq4_act`] per weight.
+pub fn weight_gemm_rows_shared_x(
+    gpu: &mut Gpu,
+    x: &GpuTensor,
+    outs: &[(&WeightTensor, &GpuTensor)],
+    n: usize,
+    oq4_act_bits: Option<u8>,
+) -> HipResult<()> {
+    const GROUP: usize = 256;
+    let k = outs.first().map_or(0, |(w, _)| w.k);
+    let shared = (2..=Gpu::GEMV_ROWS_MAX).contains(&n)
+        && gemv_rows_enabled()
+        && gpu.active_capture.is_none()
+        && k % GROUP == 0
+        && outs.iter().all(|(w, _)| {
+            w.k == k
+                && w.awq_scale.is_none()
+                && matches!(
+                    w.gpu_dtype,
+                    DType::Oq4G256 | DType::Oq8G256 | DType::Qtip4G256
+                )
+        });
+    if !shared {
+        for (w, y) in outs {
+            weight_gemm_oq4_act(gpu, w, x, y, n, oq4_act_bits)?;
+        }
+        return Ok(());
+    }
+    let ng = k / GROUP;
+    let a8 = gemv_rows_a8_enabled() && outs.iter().any(|(w, _)| w.gpu_dtype == DType::Oq8G256);
+    gpu.ensure_mq_signs()?;
+    let x_rot = gpu.alloc_tensor(&[n * k], DType::F32)?;
+    let q = if a8 {
+        Some((
+            gpu.alloc_tensor(&[n * k], DType::Raw)?,
+            gpu.alloc_tensor(&[n * ng], DType::F32)?,
+        ))
+    } else {
+        None
+    };
+    let r = (|| {
+        gpu.rotate_x_mq_batched(x, &x_rot, k, n)?;
+        if let Some((xq, xs)) = &q {
+            gpu.quantize_act_oq8(&x_rot, xq, xs, n, k, GROUP)?;
+        }
+        for (w, y) in outs {
+            match (w.gpu_dtype, &q) {
+                (DType::Qtip4G256, _) => gpu.gemv_qtip4g256_rows(&w.buf, &x_rot, y, w.m, k, n)?,
+                (DType::Oq8G256, Some((xq, xs))) => {
+                    let ws = w.buf.sub_offset(w.m * k, w.m * ng * 4);
+                    gpu.gemv_oq8_rows_a8(&w.buf, &ws, xq, xs, y, w.m, k, n)?
+                }
+                (DType::Oq8G256, None) => {
+                    let ws = w.buf.sub_offset(w.m * k, w.m * ng * 4);
+                    gpu.gemv_rows("gemv_oq8_rows", &w.buf, Some(&ws), &x_rot, y, w.m, k, n)?
+                }
+                _ => {
+                    let ws = w.buf.sub_offset(w.m * (k / 2), w.m * ng * 4);
+                    gpu.gemv_rows("gemv_oq4_rows", &w.buf, Some(&ws), &x_rot, y, w.m, k, n)?
+                }
+            }
+        }
+        Ok(())
+    })();
+    gpu.free_tensor(x_rot)?;
+    if let Some((xq, xs)) = q {
+        gpu.free_tensor(xq)?;
+        gpu.free_tensor(xs)?;
+    }
+    r
+}
+
 pub fn weight_gemm_oq4_act(
     gpu: &mut Gpu,
     w: &WeightTensor,

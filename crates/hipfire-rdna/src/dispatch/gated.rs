@@ -166,6 +166,7 @@ impl Gpu {
                 n_tokens,
                 n_heads,
                 std::ptr::null_mut(),
+                std::ptr::null_mut(),
             );
         }
         self.ensure_kernel(
@@ -235,9 +236,10 @@ impl Gpu {
         n_heads: usize,
         head_dim: usize,
         snapshots: Option<&GpuTensor>,
+        out_state: Option<&GpuTensor>,
     ) -> HipResult<()> {
         self.gated_delta_net_f32_batch_seq_inner(
-            q, k, v, gate, beta, state, output, n_tokens, n_heads, head_dim, snapshots,
+            q, k, v, gate, beta, state, output, n_tokens, n_heads, head_dim, snapshots, out_state,
         )
     }
 
@@ -259,7 +261,7 @@ impl Gpu {
         head_dim: usize,
     ) -> HipResult<()> {
         self.gated_delta_net_f32_batch_seq_inner(
-            q, k, v, gate, beta, state, output, n_tokens, n_heads, head_dim, None,
+            q, k, v, gate, beta, state, output, n_tokens, n_heads, head_dim, None, None,
         )
     }
 
@@ -292,6 +294,7 @@ impl Gpu {
         n_heads: usize,
         head_dim: usize,
         snapshots: Option<&GpuTensor>,
+        out_state: Option<&GpuTensor>,
     ) -> HipResult<()> {
         self.bind_thread()?;
         Self::ensure_gdn_hd128(head_dim)?;
@@ -319,7 +322,6 @@ impl Gpu {
         let vp = v.buf.as_ptr();
         let gp = gate.buf.as_ptr();
         let bp = beta.buf.as_ptr();
-        let sp = state.buf.as_ptr();
         let op = output.buf.as_ptr();
         let nt = n_tokens as i32;
         let nh = n_heads as i32;
@@ -342,9 +344,21 @@ impl Gpu {
             "gated_delta_net_f32_batch_seq",
             bytes,
         );
-        if !f64_oracle && n_tokens > 1 && Self::gdn_rows_reg() {
+        let rows_path = !f64_oracle && n_tokens > 1 && Self::gdn_rows_reg();
+        // `out_state`: advance into it and leave `state` as it was. Only the
+        // rows kernel writes out of place; the others copy, then run in place.
+        let state = match (out_state, rows_path) {
+            (Some(o), false) => {
+                self.memcpy_dtod_auto(&o.buf, &state.buf, state.numel() * 4)?;
+                o
+            }
+            _ => state,
+        };
+        let sp = state.buf.as_ptr();
+        if rows_path {
+            let out_ptr = out_state.map_or(std::ptr::null_mut(), |o| o.buf.as_ptr());
             let result = self.gdn_f32_rows(
-                q, k, v, gate, beta, state, output, n_tokens, n_heads, snap_null,
+                q, k, v, gate, beta, state, output, n_tokens, n_heads, snap_null, out_ptr,
             );
             if let Some(t) = timer {
                 t.finish(&self.hip);
@@ -389,6 +403,7 @@ impl Gpu {
         n_tokens: usize,
         n_heads: usize,
         tape: *mut std::ffi::c_void,
+        out_state: *mut std::ffi::c_void,
     ) -> HipResult<()> {
         self.ensure_kernel(
             "gated_delta_net",
@@ -402,7 +417,8 @@ impl Gpu {
             0,
             &kernargs![ptr q.buf.as_ptr(), ptr k.buf.as_ptr(), ptr v.buf.as_ptr(),
                        ptr gate.buf.as_ptr(), ptr beta.buf.as_ptr(), ptr state.buf.as_ptr(),
-                       ptr output.buf.as_ptr(), i32 n_tokens as i32, i32 n_heads as i32, ptr tape],
+                       ptr output.buf.as_ptr(), i32 n_tokens as i32, i32 n_heads as i32, ptr tape,
+                       ptr out_state],
         )
     }
 
