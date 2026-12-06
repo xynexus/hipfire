@@ -41,8 +41,11 @@ __device__ __forceinline__ float gr_dot16(const float* q, const float* __restric
 }
 
 // Reduce acc[] over the wave and the row's S waves; write Y.
-__device__ __forceinline__ void gr_store(
-    float* acc, float* Y, int M, int nr, int row, int wave, int lane, int j, int S
+// Rows from M1 on are a second matrix's ([nr][M - M1] at Y2): two weights
+// concatenated by row, one launch. gr_store is the plain M1 = M case.
+__device__ __forceinline__ void gr_store_split(
+    float* acc, float* Y, int M, int nr, int row, int wave, int lane, int j, int S,
+    float* Y2, int M1
 ) {
     __shared__ float part[8][GR_MAXR];
     #pragma unroll
@@ -56,8 +59,15 @@ __device__ __forceinline__ void gr_store(
     if (j == 0 && lane < nr && row < M) {
         float t = 0.0f;
         for (int i = 0; i < S; ++i) t += part[wave + i][lane];
-        Y[(long long)lane * M + row] = t;
+        if (row < M1) Y[(long long)lane * M1 + row] = t;
+        else Y2[(long long)lane * (M - M1) + row - M1] = t;
     }
+}
+
+__device__ __forceinline__ void gr_store(
+    float* acc, float* Y, int M, int nr, int row, int wave, int lane, int j, int S
+) {
+    gr_store_split(acc, Y, M, nr, row, wave, lane, j, S, Y, M);
 }
 
 // Opus 8-bit, group 256: W int8 [M][K], Ws f32 [M][K/256].
@@ -476,7 +486,7 @@ template <int NR>
 __device__ __forceinline__ void gr_oq8_a8_body(
     const int8_t* __restrict__ W, const float* __restrict__ Ws,
     const int8_t* __restrict__ Xq, const float* __restrict__ Xs, float* __restrict__ Y,
-    int M, int K, int S
+    int M, int K, int S, float* __restrict__ Y2, int M1
 ) {
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row = blockIdx.x * (8 / S) + wave / S;
@@ -506,7 +516,7 @@ __device__ __forceinline__ void gr_oq8_a8_body(
             }
         }
     }
-    gr_store(acc, Y, M, NR, row, wave, lane, j, S);
+    gr_store_split(acc, Y, M, NR, row, wave, lane, j, S, Y2, M1);
 }
 
 #define GR_A8(N)                                                                      \
@@ -514,9 +524,9 @@ __launch_bounds__(256)                                                          
 extern "C" __global__ void gemv_oq8_rows_a8_##N(                                      \
     const int8_t* __restrict__ W, const float* __restrict__ Ws,                       \
     const int8_t* __restrict__ Xq, const float* __restrict__ Xs, float* __restrict__ Y, \
-    int M, int K, int S                                                               \
+    int M, int K, int S, float* __restrict__ Y2, int M1                               \
 ) {                                                                                   \
-    gr_oq8_a8_body<N>(W, Ws, Xq, Xs, Y, M, K, S);                                      \
+    gr_oq8_a8_body<N>(W, Ws, Xq, Xs, Y, M, K, S, Y2, M1);                              \
 }
 GR_A8(2)
 GR_A8(3)

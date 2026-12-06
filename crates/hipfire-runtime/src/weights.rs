@@ -1753,10 +1753,15 @@ fn weight_gemm_small(
 /// verify): x is rotated once -- and quantized to int8 once for A8 OQ8 rows --
 /// for every weight, not once per weight. Anything else (other dtypes, AWQ,
 /// a capture armed, more rows) is [`weight_gemm_oq4_act`] per weight.
+///
+/// `cat`: `(i, w)` says `w` is `outs[i]`'s and `outs[i + 1]`'s weights
+/// concatenated by row (same dtype and K); the shared path then runs the pair
+/// as one launch writing both outputs.
 pub fn weight_gemm_rows_shared_x(
     gpu: &mut Gpu,
     x: &GpuTensor,
     outs: &[(&WeightTensor, &GpuTensor)],
+    cat: &[(usize, &WeightTensor)],
     n: usize,
     oq4_act_bits: Option<u8>,
 ) -> HipResult<()> {
@@ -1797,7 +1802,45 @@ pub fn weight_gemm_rows_shared_x(
             Some((xq, xs)) => gpu.rotate_x_mq_q8_batched(x, &x_rot, xq, xs, k, n)?,
             None => gpu.rotate_x_mq_batched(x, &x_rot, k, n)?,
         }
-        for (w, y) in outs {
+        let mut i = 0;
+        while i < outs.len() {
+            let (w, y) = outs[i];
+            i += 1;
+            if let Some(&(_, c)) = cat.iter().find(|(j, _)| *j == i - 1) {
+                let (w2, y2) = outs[i];
+                let one = match (c.gpu_dtype, &q) {
+                    (DType::Qtip4G256, _) => gpu.gemv_qtip4g256_rows_split(
+                        &c.buf,
+                        &x_rot,
+                        y,
+                        Some((y2, w.m)),
+                        c.m,
+                        k,
+                        n,
+                    )?,
+                    (DType::Oq8G256, Some((xq, xs))) => {
+                        let ws = c.buf.sub_offset(c.m * k, c.m * ng * 4);
+                        gpu.gemv_oq8_rows_a8_split(
+                            &c.buf,
+                            &ws,
+                            xq,
+                            xs,
+                            y,
+                            Some((y2, w.m)),
+                            c.m,
+                            k,
+                            n,
+                        )?;
+                        true
+                    }
+                    _ => false,
+                };
+                debug_assert!(c.m == w.m + w2.m && c.gpu_dtype == w.gpu_dtype);
+                if one {
+                    i += 1;
+                    continue;
+                }
+            }
             match (w.gpu_dtype, &q) {
                 (DType::Qtip4G256, _) => gpu.gemv_qtip4g256_rows(&w.buf, &x_rot, y, w.m, k, n)?,
                 (DType::Oq8G256, Some((xq, xs))) => {

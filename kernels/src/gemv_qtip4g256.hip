@@ -576,7 +576,7 @@ QTIP4_V4(gemv_qtip4g256_v4_r1j5_residual, true, 1, 5)
 template <int NR>
 __device__ __forceinline__ void qtip4_rows_v2_body(
     const char* __restrict__ A, const float* __restrict__ x,
-    float* __restrict__ y, int M, int K, int rpb
+    float* __restrict__ y, int M, int K, int rpb, float* __restrict__ y2, int M1
 ) {
     constexpr int R = 4;
     extern __shared__ _Float16 smem[];
@@ -667,7 +667,13 @@ __device__ __forceinline__ void qtip4_rows_v2_body(
             for (int n = 0; n < NR; ++n) {
                 float v = acc[r][n];
                 for (int offset = 16; offset > 0; offset >>= 1) v += __shfl_down(v, offset);
-                if (lane == 0 && rb + r < r1) y[(long long)n * M + rb + r] = v;
+                // Rows from M1 on are a second matrix's ([nr][M - M1] at y2):
+                // two weights concatenated by row, one launch. M1 = M: plain.
+                const int row = rb + r;
+                if (lane == 0 && row < r1) {
+                    if (row < M1) y[(long long)n * M1 + row] = v;
+                    else y2[(long long)n * (M - M1) + row - M1] = v;
+                }
             }
     }
 }
@@ -678,9 +684,10 @@ __device__ __forceinline__ void qtip4_rows_v2_body(
 __launch_bounds__(256)                                                       \
 extern "C" __global__ void gemv_qtip4g256_rows_v2_##N(                       \
     const char* __restrict__ A, const float* __restrict__ x,                 \
-    float* __restrict__ y, int M, int K, int rpb                             \
+    float* __restrict__ y, int M, int K, int rpb,                            \
+    float* __restrict__ y2, int M1                                           \
 ) {                                                                          \
-    qtip4_rows_v2_body<N>(A, x, y, M, K, rpb);                               \
+    qtip4_rows_v2_body<N>(A, x, y, M, K, rpb, y2, M1);                       \
 }
 QTIP4_ROWS_V2(2)
 QTIP4_ROWS_V2(3)

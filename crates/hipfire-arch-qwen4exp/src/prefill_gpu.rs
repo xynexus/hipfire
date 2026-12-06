@@ -676,6 +676,13 @@ fn gdn_rows(
             (&w.in_proj_a, &b.g_alpha),
             (&w.in_proj_b, &b.g_beta),
         ],
+        &[
+            w.in_proj_qkvz.as_ref().map(|c| (0, c)),
+            w.in_proj_ab.as_ref().map(|c| (2, c)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>(),
         n,
         Some(16),
     )?;
@@ -1056,6 +1063,7 @@ fn qsa_project_write(
             (&w.k_proj, &b.q_k),
             (&w.v_proj, &b.q_v),
         ],
+        &[],
         n,
         Some(16),
     )?;

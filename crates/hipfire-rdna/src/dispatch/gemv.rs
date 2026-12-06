@@ -2312,6 +2312,25 @@ impl Gpu {
         k: usize,
         nr: usize,
     ) -> HipResult<()> {
+        self.gemv_qtip4g256_rows_split(a_raw, x, y, None, m, k, nr)
+            .map(|_| ())
+    }
+
+    /// [`Self::gemv_qtip4g256_rows`] over two weights concatenated by row:
+    /// rows `m1..m` land in `y2` as their own `[nr][m - m1]` matrix (`split =
+    /// Some((y2, m1))`). False, launching nothing, when only the kernel without
+    /// a split output fits (one row, or rows past LDS).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_qtip4g256_rows_split(
+        &mut self,
+        a_raw: &GpuTensor,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        split: Option<(&GpuTensor, usize)>,
+        m: usize,
+        k: usize,
+        nr: usize,
+    ) -> HipResult<bool> {
         self.bind_thread()?;
         assert!(
             (1..=Self::GEMV_ROWS_MAX).contains(&nr),
@@ -2351,14 +2370,20 @@ impl Gpu {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or_else(|| m.div_ceil(cus).next_multiple_of(32));
-            return self.launch_kernargs(
+            let (y2, m1) = split.unwrap_or((y, m));
+            self.launch_kernargs(
                 f,
                 [m.div_ceil(rpb) as u32, 1, 1],
                 [256, 1, 1],
                 lds as u32,
                 &kernargs![ptr a_raw.buf.as_ptr(), ptr x.buf.as_ptr(), ptr y.buf.as_ptr(),
-                           i32 m as i32, i32 k as i32, i32 rpb as i32],
-            );
+                           i32 m as i32, i32 k as i32, i32 rpb as i32,
+                           ptr y2.buf.as_ptr(), i32 m1 as i32],
+            )?;
+            return Ok(true);
+        }
+        if split.is_some() {
+            return Ok(false);
         }
         let func = "gemv_qtip4g256_lut_rows";
         self.ensure_kernel("gemv_qtip4g256", kernels::GEMV_QTIP4G256_SRC, func)?;
@@ -2369,7 +2394,8 @@ impl Gpu {
             0,
             &kernargs![ptr a_raw.buf.as_ptr(), ptr x.buf.as_ptr(), ptr y.buf.as_ptr(),
                        i32 m as i32, i32 k as i32, i32 nr as i32],
-        )
+        )?;
+        Ok(true)
     }
 
     /// The LDS-codebook kernels (`*_lut`, 64 rows per 256-thread block) by
@@ -6983,6 +7009,24 @@ impl Gpu {
         k: usize,
         nr: usize,
     ) -> HipResult<()> {
+        self.gemv_oq8_rows_a8_split(w, ws, xq, xs, y, None, m, k, nr)
+    }
+
+    /// [`Self::gemv_oq8_rows_a8`] over two weights concatenated by row: rows
+    /// `m1..m` land in `y2` as their own `[nr][m - m1]` matrix.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_oq8_rows_a8_split(
+        &mut self,
+        w: &GpuTensor,
+        ws: &GpuTensor,
+        xq: &GpuTensor,
+        xs: &GpuTensor,
+        y: &GpuTensor,
+        split: Option<(&GpuTensor, usize)>,
+        m: usize,
+        k: usize,
+        nr: usize,
+    ) -> HipResult<()> {
         self.bind_thread()?;
         assert!((2..=Self::GEMV_ROWS_MAX).contains(&nr) && k % 256 == 0);
         const NAMES: [&str; 7] = [
@@ -6996,6 +7040,7 @@ impl Gpu {
         ];
         let f = NAMES[nr - 2];
         self.ensure_kernel(f, kernels::GEMV_ROWS_SRC, f)?;
+        let (y2, m1) = split.unwrap_or((y, m));
         let split: usize = match k / 256 {
             16.. => 4,
             8..=15 => 2,
@@ -7008,7 +7053,7 @@ impl Gpu {
             0,
             &kernargs![ptr w.buf.as_ptr(), ptr ws.buf.as_ptr(), ptr xq.buf.as_ptr(),
                        ptr xs.buf.as_ptr(), ptr y.buf.as_ptr(), i32 m as i32, i32 k as i32,
-                       i32 split as i32],
+                       i32 split as i32, ptr y2.buf.as_ptr(), i32 m1 as i32],
         )
     }
 
