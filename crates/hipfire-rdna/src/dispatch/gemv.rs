@@ -7057,16 +7057,38 @@ impl Gpu {
         // v2 is G256-ONLY — it hard-requires `group == 256` for its 128-bit load
         // shape, so a G128 weight must take v1 even when K % 512 == 0.
         if group == 256 && k % 512 == 0 {
-            // Waves per row, measured from DRAM on gfx1151: 2560 x 6144 98 -> 69 us
-            // at 4 (16+ groups); K = 2560 rows ~3% faster at 2, slower at 4.
+            // Waves per row (S): aim for ~32K waves in flight, each wave taking
+            // whole group pairs (an uneven split leaves stragglers). Cache-cold
+            // on gfx1151 (examples/bench_oq8_sk): 2048x4096 S4 53.6 -> S8 42.9
+            // us, 4096x2048 S2 45.8 -> S4 42.1, 8192x2048 84.3 -> 80.7;
+            // 2560x6144 (S4) and 10240x2560 (S2) were already best.
+            // HIPFIRE_OQ8_GEMV_SK=0 = one wave a row; HIPFIRE_OQ8_SK_SPLIT forces S.
             static SK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let sk = *SK.get_or_init(|| std::env::var("HIPFIRE_OQ8_GEMV_SK").as_deref() != Ok("0"));
-            let ng = k / 256;
-            let split: usize = match ng {
+            static SPLIT: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+            let force = *SPLIT.get_or_init(|| {
+                std::env::var("HIPFIRE_OQ8_SK_SPLIT")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+            });
+            let pairs = k / 512;
+            let split = match force {
                 _ if !sk => 1,
-                16.. => 4,
-                8..=15 => 2,
-                _ => 1,
+                Some(s) => s,
+                None => {
+                    // A power of two: the kernel packs 8 / S rows per 8 waves.
+                    let cap = (32768 / m.max(1))
+                        .next_power_of_two()
+                        .clamp(1, 8)
+                        .min(pairs);
+                    let s = 1usize << cap.ilog2();
+                    if pairs % s == 0 {
+                        s
+                    } else {
+                        // Largest power of two <= pairs / 2.
+                        1usize << (pairs / 2).max(1).ilog2()
+                    }
+                }
             };
             if split > 1 {
                 self.ensure_kernel(
