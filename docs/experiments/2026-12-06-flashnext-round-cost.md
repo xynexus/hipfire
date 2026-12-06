@@ -256,6 +256,37 @@ a 1.3 ms idle gap; un-profiled, the change is within noise (plain 33.3 ->
   cut would lose ~2-3% of drafts for ~1 ms per draft step. The 2-bit coarse
   tier gets most of that time back with full coverage.
 
+## Fewer verify launches (32ad48267)
+
+A 2-row verify was 2228 launches; with a ~2.1 us command-processor gap each,
+the launch count itself is ~4.7 ms of the round. Three fusions remove ~600:
+
+- **Split residual read.** One block per (stream, row) applies the previous
+  block's deferred residual write, the stream's RMS norm, its FWHT-256 and its
+  share of the inject dots; a second kernel finishes the gates alongside the
+  input map. Seven launches per read (plus the write) become four. Splitting
+  by stream, not by row, is what makes this one win where the fused
+  one-block-per-row read lost (above): 4 x n blocks instead of n.
+  The inject dot is summed per stream, an f32 order different from the wide
+  GEMV it replaces, so greedy tokens can flip at near-ties (bench prompt:
+  first flip at token 61 of 128, both continuations coherent).
+- **FWHT-256 + int8 activation quantize** in one launch (bit-identical).
+- **SwiGLU + FWHT-128** before the routed down slots (bit-identical).
+
+| ms / verify (drafts) | 1 | 2 | 3 | 6 |
+|---|---|---|---|---|
+| before | 40.0 | 45.3 | 50.2 | 64.6 |
+| bit-identical two only | 39.7 | 45.0 | 49.7 | 64.0 |
+| all three | 38.7 | 44.2 | 48.4 | 62.9 |
+
+Served (3 scoreboard prompts, warm) the split read's text changes cost the
+prose prompt acceptance (3.04 -> 2.82 tok/verify overall; prose 45.4 -> 41.8,
+code 62.7 -> 63.2, proof 62.4 -> 63.8), but on 8 held-out prompts it wins 7 of
+8: harmonic mean 52.2 vs 51.8 tok/s with it off. It stays on.
+
+The MTP acceptance tau stays 0.85: on 8 held-out prompts (3 passes each) the
+harmonic-mean decode rate was 51.4 tok/s at 0.85, 51.0 at 0.8, 50.2 at 0.75.
+
 ## Where the rest is
 
 A 2-row verify (rocprofv3, under the profiler) is 47 ms span, 40 ms busy;
