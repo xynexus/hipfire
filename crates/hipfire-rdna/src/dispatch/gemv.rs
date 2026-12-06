@@ -2372,6 +2372,11 @@ impl Gpu {
             Ok("1") => 1,
             Ok("2") => 2,
             Ok("3") => 3,
+            Ok("4") => 4,
+            // v4 (one flat chunk list per wave) where its shape fits, cache-cold
+            // gfx1151: 12288x2560 82 vs 124 us (v2), 10240x2560 70.5 vs 74,
+            // 6144x2560 46.4 vs 48, 2560x5120 36.6 vs 38.9 (v3).
+            _ if k == 2560 || k == 5120 => 4,
             // v3 (4 rows per wave) wins from K=8192 (2560x8192: 62 vs 77 us)
             // and loses at K=2560 (10240x2560: 83 vs 75 us), cache-cold gfx1151.
             _ if k >= 8192 => 3,
@@ -2380,6 +2385,28 @@ impl Gpu {
         // v2/v3 stage x in LDS as f16 next to the 8 KB codebook; past 24K
         // columns that no longer fits, so fall back to the f32-LUT kernel.
         let ver = if ver >= 2 && k > 24576 { 1 } else { ver };
+        // v4: one flat chunk list per wave; needs 8 * ng * R == 32 * 5.
+        let ng = k / 256;
+        if ver == 4 && (ng == 10 || ng == 20) {
+            let func = match (ng, residual) {
+                (10, false) => "gemv_qtip4g256_v4_r2j5",
+                (10, true) => "gemv_qtip4g256_v4_r2j5_residual",
+                (_, false) => "gemv_qtip4g256_v4_r1j5",
+                (_, true) => "gemv_qtip4g256_v4_r1j5_residual",
+            };
+            // Rows per block: 16 balances 6144-12288 rows over the CUs at K=2560.
+            let rpb = if ng == 10 { 16 } else { 64 };
+            self.ensure_kernel("gemv_qtip4g256", kernels::GEMV_QTIP4G256_SRC, func)?;
+            return self.launch_kernargs(
+                func,
+                [m.div_ceil(rpb) as u32, 1, 1],
+                [256, 1, 1],
+                ((4096 + k + k / 16) * 2) as u32,
+                &kernargs![ptr a_raw.buf.as_ptr(), ptr x.buf.as_ptr(), ptr y.buf.as_ptr(),
+                           i32 m as i32, i32 k as i32, i32 rpb as i32],
+            );
+        }
+        let ver = ver.min(3);
         let func = match (ver, residual) {
             (3, false) => "gemv_qtip4g256_v3",
             (3, true) => "gemv_qtip4g256_v3_residual",
@@ -6224,7 +6251,14 @@ impl Gpu {
             && k <= 8192
             && std::env::var("HIPFIRE_SLOTS_V2").as_deref() != Ok("0")
         {
-            let r4 = std::env::var("HIPFIRE_SLOTS_V2_R").as_deref() != Ok("2");
+            // 4 rows per wave for short K (down 2560x640: 36 vs 40 us), 2 for
+            // long K (gate_up 1280x2560 3-entry: 66 vs 68 us);
+            // HIPFIRE_SLOTS_V2_R=2|4 forces one.
+            let r4 = match std::env::var("HIPFIRE_SLOTS_V2_R").as_deref() {
+                Ok("2") => false,
+                Ok("4") => true,
+                _ => k < 2048,
+            };
             let func = match (block_stride == 72, r4) {
                 (false, false) => "gemv_oqc128_slots_v2_o1_r2",
                 (false, true) => "gemv_oqc128_slots_v2_o1_r4",

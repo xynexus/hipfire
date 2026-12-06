@@ -20,7 +20,7 @@ fn main() {
     for (m, k) in shapes {
         let mut outs: Vec<Vec<f32>> = Vec::new();
         let mut keep: Option<(Vec<u8>, Vec<f32>)> = None;
-        for lut in ["2", "3"] {
+        for lut in ["2", "3", "4"] {
             std::env::set_var("HIPFIRE_QTIP4_LUT", lut);
             let bytes = m * (k / 256) * 132;
             // Pseudo-random symbols, unit scales: exercises the decode for parity.
@@ -135,13 +135,18 @@ fn main() {
             let _ = gpu.free_tensor(x);
             let _ = gpu.free_tensor(y);
         }
-        let (a, b) = (&outs[0], &outs[1]);
-        let maxd = a
-            .iter()
-            .zip(b)
-            .map(|(p, q)| (p - q).abs())
-            .fold(0.0f32, f32::max);
+        let a = &outs[0];
         let maxa = a.iter().map(|p| p.abs()).fold(0.0f32, f32::max);
-        println!("    parity: max|diff| {maxd:.3e}  (max|y| {maxa:.3e})");
+        for (i, b) in outs.iter().enumerate().skip(1) {
+            let maxd = a
+                .iter()
+                .zip(b)
+                .map(|(p, q)| (p - q).abs())
+                .fold(0.0f32, f32::max);
+            println!(
+                "    parity v{} vs v2: max|diff| {maxd:.3e}  (max|y| {maxa:.3e})",
+                i + 2
+            );
+        }
     }
 }

@@ -466,6 +466,105 @@ __device__ __forceinline__ void qtip4_gemv_v3_body(
     }
 }
 
+// v4: v2's lane mapping wasted the tail of every row whose group count is not
+// a multiple of 4 (K=2560: 10 groups = 3 steps of 4, the last half dead) and
+// kept one 16-B load per lane in flight. A wave here takes R consecutive rows
+// as ONE flat list of 16-B chunks (rows are contiguous, so chunk i of the
+// list is chunk i of the R*ng groups from rb*ng on) and each lane issues all J
+// of its loads before any decode: K=2560, R=2 -> 160 chunks, 5 per lane, none
+// dead. Requires R*ng*8 == 32*J. `rpb` rows per block (runtime, multiple of
+// 8*R) so the block count can match the CU count.
+template <bool RESIDUAL, int R, int J>
+__device__ __forceinline__ void qtip4_gemv_v4_body(
+    const char* __restrict__ A, const float* __restrict__ x,
+    float* __restrict__ y, int M, int K, int rpb
+) {
+    extern __shared__ _Float16 smem[];
+    _Float16* lut = smem;
+    _Float16* xs = smem + 4096;
+    const int lane = threadIdx.x & 31;
+    const int wave = threadIdx.x >> 5;
+    const int c = lane & 7;
+    const int gl = lane >> 3;
+    const int ng = K / 256;
+    typedef const __attribute__((address_space(1))) uint4 g_u4;
+    typedef const __attribute__((address_space(1))) float g_f32;
+    const int r0 = blockIdx.x * rpb;
+    const int r1 = min(M, r0 + rpb);
+    const long long glast = (long long)r1 * ng - 1;
+    uint4 w[J];
+    float sc[J];
+    auto load = [&](int rb) {
+        const long long gb = (long long)rb * ng + gl;
+        #pragma unroll
+        for (int j = 0; j < J; ++j) {
+            const char* gptr = A + min(gb + 4 * j, glast) * 132;
+            w[j] = *(g_u4*)(gptr + 4 + c * 16);
+            sc[j] = *(g_f32*)gptr;
+        }
+    };
+    for (int r = threadIdx.x; r < 4096; r += 256)
+        lut[r] = (_Float16)qtip_decode(((r & 0xFu) << 8) | (r & 0xF0u) | ((unsigned int)r >> 8));
+    for (int i = threadIdx.x * 4; i < K; i += 1024) {
+        const float4 v = *(const float4*)(x + i);
+        xs[XP(i)] = (_Float16)v.x; xs[XP(i + 1)] = (_Float16)v.y;
+        xs[XP(i + 2)] = (_Float16)v.z; xs[XP(i + 3)] = (_Float16)v.w;
+    }
+    __syncthreads();
+    for (int rb = r0 + wave * R; rb < r1; rb += 8 * R) {
+        load(rb);
+        float acc[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < J; ++j) {
+            const int gi = gl + 4 * j;       // group within the R-row list
+            const int rr = gi / ng;
+            const int g = gi - rr * ng;
+            unsigned int pb = __shfl_up(w[j].w, 1) >> 24;
+            if (c == 0) pb = 0u;
+            const unsigned int words[4] = {w[j].x, w[j].y, w[j].z, w[j].w};
+            const qh2* xg = (const qh2*)(xs + XP(g * 256 + c * 32));
+            float p = 0.0f;
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                const unsigned long long win =
+                    ((unsigned long long)words[t] << 8) | (unsigned long long)(t == 0 ? pb : words[t - 1] >> 24);
+                #pragma unroll
+                for (int jj = 0; jj < 8; jj += 2) {
+                    qh2 wv;
+                    wv.x = lut[(unsigned int)(win >> (4 * jj)) & 0xFFFu];
+                    wv.y = lut[(unsigned int)(win >> (4 * (jj + 1))) & 0xFFFu];
+                    p = __builtin_amdgcn_fdot2(wv, xg[t * 4 + (jj >> 1)], p, false);
+                }
+            }
+            const float v = sc[j] * p;
+            #pragma unroll
+            for (int r = 0; r < R; ++r) acc[r] += rr == r ? v : 0.0f;
+        }
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            float v = acc[r];
+            for (int offset = 16; offset > 0; offset >>= 1) v += __shfl_down(v, offset);
+            if (lane == 0 && rb + r < r1) {
+                if (RESIDUAL) y[rb + r] += v; else y[rb + r] = v;
+            }
+        }
+    }
+}
+
+#define QTIP4_V4(NAME, RES, R, J) \
+__launch_bounds__(256) \
+extern "C" __global__ void NAME( \
+    const char* __restrict__ A, const float* __restrict__ x, \
+    float* __restrict__ y, int M, int K, int rpb \
+) { qtip4_gemv_v4_body<RES, R, J>(A, x, y, M, K, rpb); }
+QTIP4_V4(gemv_qtip4g256_v4_r2j5, false, 2, 5)
+QTIP4_V4(gemv_qtip4g256_v4_r2j5_residual, true, 2, 5)
+QTIP4_V4(gemv_qtip4g256_v4_r1j5, false, 1, 5)
+QTIP4_V4(gemv_qtip4g256_v4_r1j5_residual, true, 1, 5)
+#undef QTIP4_V4
+
 // Verify rows (2-8 x rows): the v1 rows kernel decoded each symbol per x row
 // with a runtime row count and ran 4-bit trellis weights at 40-90 GB/s (5 rows,
 // 12288x2560: 268 us vs 139 for the 8-bit A8 rows kernel at twice the bytes).
