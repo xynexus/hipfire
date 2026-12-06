@@ -42,6 +42,9 @@ pub struct GdnWeights {
     pub norm_weight: GpuTensor,
     /// `[hidden, z_dim]`
     pub out_proj: WeightTensor,
+    /// `in_proj_a` over `in_proj_b` (`[2 * value_heads, hidden]`) when both are
+    /// Oq8G256: decode runs them as one GEMV (see [`GdnWeights::fuse_ab`]).
+    pub in_proj_ab: Option<WeightTensor>,
 }
 
 /// Recurrent state for one sequence in one layer.
@@ -89,13 +92,16 @@ impl GdnScratch {
         let k_span = d.key_heads * d.key_head_dim;
         let v_span = d.z_dim();
         let f32z = |g: &mut Gpu, n: usize| g.zeros(&[n], DType::F32);
+        // One buffer: alpha, then beta as a view of its second half (not freed).
+        let alpha = f32z(gpu, 2 * d.value_heads)?;
+        let beta = alpha.sub_offset(d.value_heads, d.value_heads);
         Ok(Self {
             qkv: f32z(gpu, d.qkv_dim())?,
             z: f32z(gpu, v_span)?,
             a: f32z(gpu, d.value_heads)?,
             b: f32z(gpu, d.value_heads)?,
-            alpha: f32z(gpu, d.value_heads)?,
-            beta: f32z(gpu, d.value_heads)?,
+            alpha,
+            beta,
             q_raw: f32z(gpu, k_span)?,
             k_raw: f32z(gpu, k_span)?,
             v: f32z(gpu, v_span)?,
@@ -129,18 +135,15 @@ pub fn gdn_decode_step(
     let d = &cfg.deltanet;
     let hd = d.key_head_dim;
 
-    weight_gemv_shared_x(
-        gpu,
-        x,
-        &[
-            (&w.in_proj_qkv, &s.qkv),
-            (&w.in_proj_z, &s.z),
-            // a and b land straight in alpha/beta, which the gate kernel
-            // rewrites in place.
-            (&w.in_proj_a, &s.alpha),
-            (&w.in_proj_b, &s.beta),
-        ],
-    )?;
+    // a and b land straight in alpha/beta, which the gate kernel rewrites in
+    // place; `beta` is the second half of `alpha`'s buffer, so the fused a|b
+    // weight fills both with one GEMV.
+    let mut outs = vec![(&w.in_proj_qkv, &s.qkv), (&w.in_proj_z, &s.z)];
+    match &w.in_proj_ab {
+        Some(ab) => outs.push((ab, &s.alpha)),
+        None => outs.extend([(&w.in_proj_a, &s.alpha), (&w.in_proj_b, &s.beta)]),
+    }
+    weight_gemv_shared_x(gpu, x, &outs)?;
 
     if gdn_prep_ok(cfg) {
         // The four launches below as one, bit-identical.
@@ -279,6 +282,40 @@ fn gdn_decode_finish(
 // catch that.
 
 impl GdnWeights {
+    /// Build `in_proj_ab` when a and b are both plain Oq8G256 of one K: rows
+    /// are independent, so the concat is the two int8 planes, then the two
+    /// f32 scale planes. `HIPFIRE_QWEN4EXP_GDN_AB=0` is the debug A/B.
+    pub fn fuse_ab(mut self, gpu: &mut Gpu) -> HipResult<Self> {
+        let (a, b) = (&self.in_proj_a, &self.in_proj_b);
+        let ok = std::env::var("HIPFIRE_QWEN4EXP_GDN_AB").as_deref() != Ok("0")
+            && [a, b].iter().all(|t| {
+                t.gpu_dtype == DType::Oq8G256 && t.awq_scale.is_none() && t.paro.is_none()
+            })
+            && (a.m, a.k) == (b.m, b.k)
+            && a.k % 256 == 0;
+        if !ok {
+            return Ok(self);
+        }
+        let (m, k) = (a.m, a.k);
+        let (q, sc) = (m * k, m * (k / 256) * 4);
+        // Raw (1-byte elements), as the Oq8G256 kernels address it.
+        let cat = gpu.alloc_tensor(&[2 * (q + sc)], DType::Raw)?;
+        gpu.memcpy_dtod_at_auto(&cat.buf, 0, &a.buf.buf, 0, q)?;
+        gpu.memcpy_dtod_at_auto(&cat.buf, q, &b.buf.buf, 0, q)?;
+        gpu.memcpy_dtod_at_auto(&cat.buf, 2 * q, &a.buf.buf, q, sc)?;
+        gpu.memcpy_dtod_at_auto(&cat.buf, 2 * q + sc, &b.buf.buf, q, sc)?;
+        self.in_proj_ab = Some(WeightTensor {
+            buf: cat,
+            gpu_dtype: DType::Oq8G256,
+            m: 2 * m,
+            k,
+            row_stride: 0,
+            paro: None,
+            awq_scale: None,
+        });
+        Ok(self)
+    }
+
     pub fn free(self, gpu: &mut Gpu) {
         let Self {
             in_proj_qkv,
@@ -290,8 +327,12 @@ impl GdnWeights {
             dt_bias,
             norm_weight,
             out_proj,
+            in_proj_ab,
         } = self;
-        for t in [in_proj_qkv, in_proj_z, in_proj_a, in_proj_b, out_proj] {
+        for t in [in_proj_qkv, in_proj_z, in_proj_a, in_proj_b, out_proj]
+            .into_iter()
+            .chain(in_proj_ab)
+        {
             let _ = gpu.free_tensor(t.buf);
         }
         for t in [conv_weight, a_log, dt_bias, norm_weight] {
@@ -350,9 +391,8 @@ impl GdnScratch {
             attn,
             gated,
         } = self;
-        for t in [
-            qkv, z, a, b, alpha, beta, q_raw, k_raw, v, q, k, attn, gated,
-        ] {
+        let _ = beta; // a view of alpha's buffer
+        for t in [qkv, z, a, b, alpha, q_raw, k_raw, v, q, k, attn, gated] {
             let _ = gpu.free_tensor(t);
         }
     }

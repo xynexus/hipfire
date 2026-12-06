@@ -116,6 +116,7 @@ fn main() {
             .unwrap(),
         in_proj_b: hipfire_arch_qwen4exp::trunk_gpu::f32_weight(&mut gpu, &w_b, &[nv, hidden])
             .unwrap(),
+        in_proj_ab: None,
         conv_weight: up(&mut gpu, &w_conv, &[qkv_dim, d.conv_kernel]),
         a_log: up(&mut gpu, &a_log, &[nv]),
         dt_bias: up(&mut gpu, &dt_bias, &[nv]),

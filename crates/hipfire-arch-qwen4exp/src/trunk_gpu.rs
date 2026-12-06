@@ -504,53 +504,57 @@ impl TrunkWeights {
             let lp = format!("{p}.layers.{l}");
             let mixer = if cfg.layer_types[l] == LayerType::LinearAttention {
                 let la = format!("{lp}.linear_attn");
-                TokenMixer::Gdn(GdnWeights {
-                    in_proj_qkv: load_linear(
-                        gpu,
-                        w,
-                        &format!("{la}.in_proj_qkv.weight"),
-                        d.qkv_dim(),
-                        hidden,
-                    )?,
-                    in_proj_z: load_linear(
-                        gpu,
-                        w,
-                        &format!("{la}.in_proj_z.weight"),
-                        d.z_dim(),
-                        hidden,
-                    )?,
-                    in_proj_a: load_linear(
-                        gpu,
-                        w,
-                        &format!("{la}.in_proj_a.weight"),
-                        d.value_heads,
-                        hidden,
-                    )?,
-                    in_proj_b: load_linear(
-                        gpu,
-                        w,
-                        &format!("{la}.in_proj_b.weight"),
-                        d.value_heads,
-                        hidden,
-                    )?,
-                    conv_weight: up2(
-                        gpu,
-                        w,
-                        &format!("{la}.conv1d.weight"),
-                        d.qkv_dim(),
-                        d.conv_kernel,
-                    )?,
-                    a_log: up1(gpu, w, &format!("{la}.A_log"))?,
-                    dt_bias: up1(gpu, w, &format!("{la}.dt_bias"))?,
-                    norm_weight: up1(gpu, w, &format!("{la}.norm.weight"))?,
-                    out_proj: load_linear(
-                        gpu,
-                        w,
-                        &format!("{la}.out_proj.weight"),
-                        hidden,
-                        d.z_dim(),
-                    )?,
-                })
+                TokenMixer::Gdn(
+                    GdnWeights {
+                        in_proj_qkv: load_linear(
+                            gpu,
+                            w,
+                            &format!("{la}.in_proj_qkv.weight"),
+                            d.qkv_dim(),
+                            hidden,
+                        )?,
+                        in_proj_z: load_linear(
+                            gpu,
+                            w,
+                            &format!("{la}.in_proj_z.weight"),
+                            d.z_dim(),
+                            hidden,
+                        )?,
+                        in_proj_a: load_linear(
+                            gpu,
+                            w,
+                            &format!("{la}.in_proj_a.weight"),
+                            d.value_heads,
+                            hidden,
+                        )?,
+                        in_proj_b: load_linear(
+                            gpu,
+                            w,
+                            &format!("{la}.in_proj_b.weight"),
+                            d.value_heads,
+                            hidden,
+                        )?,
+                        conv_weight: up2(
+                            gpu,
+                            w,
+                            &format!("{la}.conv1d.weight"),
+                            d.qkv_dim(),
+                            d.conv_kernel,
+                        )?,
+                        a_log: up1(gpu, w, &format!("{la}.A_log"))?,
+                        dt_bias: up1(gpu, w, &format!("{la}.dt_bias"))?,
+                        norm_weight: up1(gpu, w, &format!("{la}.norm.weight"))?,
+                        out_proj: load_linear(
+                            gpu,
+                            w,
+                            &format!("{la}.out_proj.weight"),
+                            hidden,
+                            d.z_dim(),
+                        )?,
+                        in_proj_ab: None,
+                    }
+                    .fuse_ab(gpu)?,
+                )
             } else {
                 let sa = format!("{lp}.self_attn");
                 let (nh, nkv, hd) = (cfg.n_heads, cfg.n_kv_heads, cfg.head_dim);
