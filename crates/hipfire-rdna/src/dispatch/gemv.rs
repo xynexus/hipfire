@@ -6556,11 +6556,19 @@ impl Gpu {
                 Ok("4") => true,
                 _ => k < 2048,
             };
-            let func = match (block_stride == 72, r4) {
-                (false, false) => "gemv_oqc128_slots_v2_o1_r2",
-                (false, true) => "gemv_oqc128_slots_v2_o1_r4",
-                (true, false) => "gemv_oqc128_slots_v2_o3_r2",
-                (true, true) => "gemv_oqc128_slots_v2_o3_r4",
+            // v2h2: the 2 rows-a-wave body with both group steps' loads issued
+            // first (K 1025..=2048; bit-identical). HIPFIRE_SLOTS_V2H=0 keeps
+            // the loop.
+            let h = !r4
+                && (k / 128).div_ceil(8) == 2
+                && std::env::var("HIPFIRE_SLOTS_V2H").as_deref() != Ok("0");
+            let func = match (block_stride == 72, r4, h) {
+                (false, false, true) => "gemv_oqc128_slots_v2h2_o1_r2",
+                (true, false, true) => "gemv_oqc128_slots_v2h2_o3_r2",
+                (false, false, false) => "gemv_oqc128_slots_v2_o1_r2",
+                (false, true, _) => "gemv_oqc128_slots_v2_o1_r4",
+                (true, false, false) => "gemv_oqc128_slots_v2_o3_r2",
+                (true, true, _) => "gemv_oqc128_slots_v2_o3_r4",
             };
             let tail = kernargs![i32 m as i32, i32 k as i32];
             let lds = ((k + k / 8) * 4) as u32;

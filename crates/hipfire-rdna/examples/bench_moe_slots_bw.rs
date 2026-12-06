@@ -20,7 +20,11 @@ fn main() {
         st
     };
     println!("moe slots on {}", gpu.arch);
-    for &(name, m, k) in &[("gate_up", 1280usize, 2560usize), ("down", 2560, 640)] {
+    for &(name, m, k) in &[
+        ("gate_up", 1280usize, 2560usize),
+        ("gate_up", 1024, 2048),
+        ("down", 2560, 640),
+    ] {
         for &stride in &[68usize, 72] {
             let ng = k / 128;
             let nout = (stride - 66) / 2;
@@ -62,9 +66,15 @@ fn main() {
                 .map(|_| std::array::from_fn(|_| (rnd() as usize) % n_pool))
                 .collect();
             let mut outs = Vec::new();
-            for (label, v2, r) in [("old", "0", "2"), ("v2 r2", "1", "2"), ("v2 r4", "1", "4")] {
+            for (label, v2, r, h) in [
+                ("old", "0", "2", "0"),
+                ("v2 r2", "1", "2", "0"),
+                ("v2 r4", "1", "4", "0"),
+                ("v2h r2", "1", "2", "1"),
+            ] {
                 std::env::set_var("HIPFIRE_SLOTS_V2", v2);
                 std::env::set_var("HIPFIRE_SLOTS_V2_R", r);
+                std::env::set_var("HIPFIRE_SLOTS_V2H", h);
                 let run = |g: &mut Gpu, p: &[usize; NE]| {
                     let ws: Vec<&GpuTensor> = p.iter().map(|&i| &pool[i]).collect();
                     g.gemv_oq_compact_grouped_slots(

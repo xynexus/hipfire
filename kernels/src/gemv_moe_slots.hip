@@ -504,6 +504,42 @@ __device__ __forceinline__ int gms2_nib(const uint4& w, int j) {
     return gms_sext4((int)((word >> (4 * (j & 7))) & 0xf));
 }
 
+// One 128-group's contribution of one weight row (gms2_body's arithmetic).
+template <int NOUT>
+__device__ __forceinline__ float gms2_group(
+    const uint4& wv, const uint16_t* sd, const float* xg, int c, bool live
+) {
+    const uint32_t wd[4] = {wv.x, wv.y, wv.z, wv.w};
+    float4 xv[8];
+    #pragma unroll
+    for (int t = 0; t < 8; ++t) xv[t] = *(const float4*)(xg + 4 * t);
+    float gsum = 0.0f;
+    #pragma unroll
+    for (int t = 0; t < 8; ++t) {
+        const uint32_t w = wd[t >> 1] >> (16 * (t & 1));
+        gsum += (float)gms_sext4((int)(w & 0xf)) * xv[t].x
+              + (float)gms_sext4((int)((w >> 4) & 0xf)) * xv[t].y
+              + (float)gms_sext4((int)((w >> 8) & 0xf)) * xv[t].z
+              + (float)gms_sext4((int)((w >> 12) & 0xf)) * xv[t].w;
+    }
+    #pragma unroll
+    for (int e = 0; e < NOUT; ++e) {
+        const int idx = sd[1 + e] & 0xff;
+        const int val = (int)(int8_t)(sd[1 + e] >> 8);
+        // A later entry for the same index supersedes this one (the
+        // packer pads unused entries with repeats).
+        bool sup = false;
+        #pragma unroll
+        for (int e2 = e + 1; e2 < NOUT; ++e2) sup |= (sd[1 + e2] & 0xff) == idx;
+        if (!sup && (idx >> 5) == c) {
+            const int j = idx & 31;
+            gsum += (float)(val - gms2_nib(wv, j)) * xg[j];
+        }
+    }
+    const float sw = (float)__builtin_bit_cast(_Float16, sd[0]);
+    return live ? gsum * sw : 0.0f;
+}
+
 template <int NOUT, int R>
 __device__ __forceinline__ void gms2_body(
     const uint8_t* __restrict__ W, const float* __restrict__ X,
@@ -542,38 +578,8 @@ __device__ __forceinline__ void gms2_body(
             for (int e = 0; e <= NOUT; ++e) sd[r][e] = sp[e];
         }
         const float* xg = gms2_xs + GMS2_XP(gg * 128 + c * 32);
-        float4 xv[8];
         #pragma unroll
-        for (int t = 0; t < 8; ++t) xv[t] = *(const float4*)(xg + 4 * t);
-        #pragma unroll
-        for (int r = 0; r < R; ++r) {
-            const uint32_t wd[4] = {wv[r].x, wv[r].y, wv[r].z, wv[r].w};
-            float gsum = 0.0f;
-            #pragma unroll
-            for (int t = 0; t < 8; ++t) {
-                const uint32_t w = wd[t >> 1] >> (16 * (t & 1));
-                gsum += (float)gms_sext4((int)(w & 0xf)) * xv[t].x
-                      + (float)gms_sext4((int)((w >> 4) & 0xf)) * xv[t].y
-                      + (float)gms_sext4((int)((w >> 8) & 0xf)) * xv[t].z
-                      + (float)gms_sext4((int)((w >> 12) & 0xf)) * xv[t].w;
-            }
-            #pragma unroll
-            for (int e = 0; e < NOUT; ++e) {
-                const int idx = sd[r][1 + e] & 0xff;
-                const int val = (int)(int8_t)(sd[r][1 + e] >> 8);
-                // A later entry for the same index supersedes this one (the
-                // packer pads unused entries with repeats).
-                bool sup = false;
-                #pragma unroll
-                for (int e2 = e + 1; e2 < NOUT; ++e2) sup |= (sd[r][1 + e2] & 0xff) == idx;
-                if (!sup && (idx >> 5) == c) {
-                    const int j = idx & 31;
-                    gsum += (float)(val - gms2_nib(wv[r], j)) * xg[j];
-                }
-            }
-            const float sw = (float)__builtin_bit_cast(_Float16, sd[r][0]);
-            facc[r] += live ? gsum * sw : 0.0f;
-        }
+        for (int r = 0; r < R; ++r) facc[r] += gms2_group<NOUT>(wv[r], sd[r], xg, c, live);
     }
     #pragma unroll
     for (int r = 0; r < R; ++r) {
@@ -599,6 +605,81 @@ GMS2_KERNEL(gemv_oqc128_slots_v2_o1_r2, 1, 2)
 GMS2_KERNEL(gemv_oqc128_slots_v2_o1_r4, 1, 4)
 GMS2_KERNEL(gemv_oqc128_slots_v2_o3_r2, 3, 2)
 GMS2_KERNEL(gemv_oqc128_slots_v2_o3_r4, 3, 4)
+
+// gms2_body with all NS group steps' loads (nibbles and side bytes, every
+// row) issued before the arithmetic: at K = 2048 / 2560 a wave has 2 / 3
+// steps and the loop issued the second step's loads only after the first's
+// math. Same per-group arithmetic and accumulation order (bit-identical).
+// Cache-cold, 10 experts, gate_up 1024x2048: 59.5 / 61.4 -> 53.9 / 57.0 us
+// (1 / 3 overlay entries); flat at 1280x2560, which v2 already runs at
+// ~231 GB/s, so only K 2048 takes it.
+template <int NOUT, int R, int NS>
+__device__ __forceinline__ void gms2h_body(
+    const uint8_t* __restrict__ W, const float* __restrict__ X,
+    float* __restrict__ Y, int M, int K
+) {
+    extern __shared__ float gms2_xs[];
+    for (int i = threadIdx.x * 4; i < K; i += 1024) {
+        const float4 v = *(const float4*)(X + i);
+        *(float4*)(gms2_xs + GMS2_XP(i)) = v;
+    }
+    __syncthreads();
+    const int row0 = (blockIdx.x * 8 + (threadIdx.x >> 5)) * R;
+    if (row0 >= M) return;
+    const int lane = threadIdx.x & 31;
+    const int c = lane & 3, gs = lane >> 2;
+    const int ng = K >> 7;
+    constexpr int SB = 2 + 2 * NOUT;
+    typedef const __attribute__((address_space(1))) uint4 g_u4;
+    typedef const __attribute__((address_space(1))) uint16_t g_u16;
+    const uint8_t* s_base = W + (long long)M * ng * 64;
+    uint4 wv[NS][R];
+    uint16_t sd[NS][R][1 + NOUT];
+    #pragma unroll
+    for (int t = 0; t < NS; ++t) {
+        const int gg = min(t * 8 + gs, ng - 1);
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const long long row = min(row0 + r, M - 1);
+            wv[t][r] = *(g_u4*)(W + (row * ng + gg) * 64 + c * 16);
+            g_u16* sp = (g_u16*)(s_base + (row * ng + gg) * SB);
+            #pragma unroll
+            for (int e = 0; e <= NOUT; ++e) sd[t][r][e] = sp[e];
+        }
+    }
+    float facc[R];
+    #pragma unroll
+    for (int r = 0; r < R; ++r) facc[r] = 0.0f;
+    #pragma unroll
+    for (int t = 0; t < NS; ++t) {
+        const int g = t * 8 + gs;
+        const bool live = g < ng;
+        const int gg = live ? g : ng - 1;
+        const float* xg = gms2_xs + GMS2_XP(gg * 128 + c * 32);
+        #pragma unroll
+        for (int r = 0; r < R; ++r) facc[r] += gms2_group<NOUT>(wv[t][r], sd[t][r], xg, c, live);
+    }
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        float v = facc[r];
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_down(v, off);
+        if (lane == 0 && row0 + r < M) Y[row0 + r] = v;
+    }
+}
+#define GMS2H_KERNEL(NAME, NOUT, R, NS)                                               \
+__launch_bounds__(256)                                                                \
+extern "C" __global__ void NAME(                                                      \
+    GMS_PTRS,                                                                         \
+    const unsigned long long* __restrict__ table, const int* __restrict__ ids,        \
+    const float* __restrict__ X, int x_stride, int x_group,                           \
+    float* __restrict__ Y, int M, int K                                               \
+) {                                                                                   \
+    const int s = blockIdx.y;                                                         \
+    const uint8_t* W = table ? (const uint8_t*)table[ids[s]] : gms_pick(s, GMS_ARGS);  \
+    gms2h_body<NOUT, R, NS>(W, X + (long long)(s / x_group) * x_stride, Y + (long long)s * M, M, K); \
+}
+GMS2H_KERNEL(gemv_oqc128_slots_v2h2_o1_r2, 1, 2, 2)
+GMS2H_KERNEL(gemv_oqc128_slots_v2h2_o3_r2, 3, 2, 2)
 
 // Multi-row verify, RDNA3 wave32 WMMA: routed slots grouped by EXPERT. A
 // verify of n rows x top-k touches far fewer distinct experts than slots (4

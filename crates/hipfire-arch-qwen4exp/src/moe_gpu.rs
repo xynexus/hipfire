@@ -761,7 +761,7 @@ pub(crate) fn shared_expert_rows(
     match w
         .shared_gu
         .as_ref()
-        .filter(|_| gpu.active_capture.is_none())
+        .filter(|_| gpu.active_capture.is_none() && w.shared_gate.gpu_dtype == DType::Oq4G256)
     {
         Some(cat) => {
             let m = 2 * smi;
@@ -965,11 +965,13 @@ pub(crate) fn ensure_moe_table(
             dn_ptrs.push(dn.buf.buf.as_ptr() as u64);
         }
         // The shared expert as table entry `ne` when it is a routed expert's
-        // twin (Oq4G256 both ways, the fused gate_up, smi == mi).
+        // twin (the routed formats both ways, the fused gate_up, smi == mi).
         let shared = match (&w.shared_gu, gfmt, dfmt) {
-            (Some(cat), Some(GuFmt::Oq4), Some(GuFmt::Oq4))
+            (Some(cat), Some(gf), Some(df))
                 if m.shared_intermediate == mi
-                    && slot_fmt(&w.shared_down, hidden, mi) == Some(GuFmt::Oq4)
+                    && slot_fmt(&w.shared_gate, mi, hidden) == Some(gf)
+                    && slot_fmt(&w.shared_down, hidden, mi) == Some(df)
+                    && matches!(gf, GuFmt::Oq4 | GuFmt::Compact128(_))
                     && std::env::var("HIPFIRE_QWEN4EXP_SHARED_SLOT").as_deref() != Ok("0") =>
             {
                 gu_ptrs.push(cat.buf.as_ptr() as u64);
@@ -1196,17 +1198,25 @@ impl MoeWeights {
             });
         }
         let (g, u) = (&self.shared_gate, &self.shared_up);
-        let ok = std::env::var("HIPFIRE_QWEN4EXP_SHARED_GU").as_deref() != Ok("0")
-            && [g, u]
-                .iter()
-                .all(|t| t.gpu_dtype == DType::Oq4G256 && t.awq_scale.is_none())
+        let on = std::env::var("HIPFIRE_QWEN4EXP_SHARED_GU").as_deref() != Ok("0")
             && (g.m, g.k) == (u.m, u.k)
-            && g.k % 256 == 0;
-        if !ok {
-            return Ok(self);
-        }
+            && g.awq_scale.is_none()
+            && u.awq_scale.is_none();
         let (m, k) = (g.m, g.k);
-        let (nib, sc) = (m * k / 2, m * (k / 256) * 4);
+        // [gate nibbles | up nibbles | gate side | up side]: the layout of a
+        // routed fused gate_up, Oq4G256 (side = f32 scales) or compact G128
+        // (side = the per-block records; read only by the expert table).
+        let (nib, sc) = match (g.gpu_dtype, u.gpu_dtype, g128_stride(g), g128_stride(u)) {
+            (DType::Oq4G256, DType::Oq4G256, ..) if on && k % 256 == 0 => {
+                (m * k / 2, m * (k / 256) * 4)
+            }
+            (DType::OqCompactG128, DType::OqCompactG128, Some(sg), Some(su))
+                if on && sg == su && k % 128 == 0 =>
+            {
+                (m * (k / 128) * 64, m * (k / 128) * (sg - 64))
+            }
+            _ => return Ok(self),
+        };
         // Raw (1-byte elements): `sub_offset` on it then counts bytes.
         let cat = gpu.alloc_tensor(&[2 * (nib + sc)], DType::Raw)?;
         gpu.memcpy_dtod_at_auto(&cat.buf, 0, &g.buf.buf, 0, nib)?;
