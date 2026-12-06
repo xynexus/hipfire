@@ -8,10 +8,18 @@
 //!   HIPFIRE_OQ4_ROWS_V2=0 cargo run --release -p hipfire-rdna --example bench_oq4_rows
 use hipfire_rdna::{DType, Gpu, GpuTensor};
 
-const NR: usize = 4;
-
 fn main() {
     let mut gpu = Gpu::init().unwrap();
+    // BENCH_NR rows (default 4); BENCH_DECODE=1 times gemv_oq4_grouped (1 row).
+    let decode = std::env::var("BENCH_DECODE").as_deref() == Ok("1");
+    let nr: usize = if decode {
+        1
+    } else {
+        std::env::var("BENCH_NR")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4)
+    };
     let mut st = 0x9E3779B97F4A7C15u64;
     let mut rnd = move || {
         st ^= st << 13;
@@ -39,14 +47,14 @@ fn main() {
                 )
             })
             .collect();
-        let xv: Vec<f32> = (0..NR * k)
+        let xv: Vec<f32> = (0..nr * k)
             .map(|_| (rnd() % 2001) as f32 / 1000.0 - 1.0)
             .collect();
-        let x = gpu.upload_f32(&xv, &[NR * k]).unwrap();
-        let y = gpu.zeros(&[NR * m], DType::F32).unwrap();
+        let x = gpu.upload_f32(&xv, &[nr * k]).unwrap();
+        let y = gpu.zeros(&[nr * m], DType::F32).unwrap();
         let run = |g: &mut Gpu, i: usize| {
             let (w, s) = &pool[i % n_pool];
-            g.gemv_rows("gemv_oq4_rows", w, Some(s), &x, &y, m, k, NR)
+            g.gemv_rows("gemv_oq4_rows", w, Some(s), &x, &y, m, k, nr)
                 .unwrap();
         };
         run(&mut gpu, 0);
@@ -66,7 +74,7 @@ fn main() {
         gpu.hip.device_synchronize().unwrap();
         let us = t.elapsed().as_secs_f64() * 1e6 / n as f64;
         println!(
-            "  {m:5}x{k:<5} nr {NR}: {us:6.1} us {:6.1} GB/s  sum {cs:.6e} |sum| {ab:.6e}",
+            "  {m:5}x{k:<5} nr {nr}: {us:6.1} us {:6.1} GB/s  sum {cs:.6e} |sum| {ab:.6e}",
             (m * k / 2 + m * ng * 4) as f64 / us / 1e3
         );
         for (w, s) in pool {
