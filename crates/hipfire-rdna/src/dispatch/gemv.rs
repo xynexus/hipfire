@@ -6034,6 +6034,49 @@ impl Gpu {
     /// sub_offset scale view; `x_f32` is the full-precision rotated activation.
     /// `group` must be 256.
     #[allow(clippy::too_many_arguments)]
+    /// Oq4G256 GEMV, `nr <= 4` activation rows, `K % 1024 == 0`: four weight
+    /// rows a wave from one register copy of x (gemv_rows.hip), where the
+    /// one-row-a-wave kernels re-read x from cache per weight row. Flash-Next's
+    /// hyper-connection mix-down (320 x 10240), gfx1151 cache-cold: 2 rows
+    /// 18.2 -> 12.2 us (gemv_oq4_rows_v2), 1 row 13.5 -> 11.6 us
+    /// (gemv_oq4_grouped_sk). Row groups split over S waves toward ~2K waves; S
+    /// divides the row's 1024-weight chunks (K = 10240 splits 2 ways: split 8
+    /// ways, unevenly, it took 13.9 us).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_oq4_rows_w4(
+        &mut self,
+        w: &GpuTensor,
+        ws: &GpuTensor,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        nr: usize,
+    ) -> HipResult<()> {
+        assert!(oq4_rows_w4_ok(k, nr), "gemv_oq4_rows_w4: k {k} nr {nr}");
+        let groups = m.div_ceil(4);
+        let s = (2048 / groups.max(1))
+            .next_power_of_two()
+            .clamp(1, 8)
+            .min(1usize << (k / 1024).trailing_zeros().min(3));
+        let name = [
+            "",
+            "gemv_oq4_rows_w4_1",
+            "gemv_oq4_rows_w4_2",
+            "gemv_oq4_rows_w4_3",
+            "gemv_oq4_rows_w4_4",
+        ][nr];
+        self.ensure_kernel(name, kernels::GEMV_ROWS_SRC, name)?;
+        self.launch_kernargs(
+            name,
+            [groups.div_ceil(8 / s) as u32, 1, 1],
+            [256, 1, 1],
+            0,
+            &kernargs![ptr w.buf.as_ptr(), ptr ws.buf.as_ptr(), ptr x.buf.as_ptr(),
+                       ptr y.buf.as_ptr(), i32 m as i32, i32 k as i32, i32 s as i32],
+        )
+    }
+
     pub fn gemv_oq4_grouped(
         &mut self,
         w_i4: &GpuTensor,
@@ -6068,6 +6111,12 @@ impl Gpu {
         static SK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let sk = *SK.get_or_init(|| std::env::var("HIPFIRE_OQ4_GEMV_SK").as_deref() != Ok("0"));
         let ng = k / group;
+        // Short wide matrices only (hyper-connection mix-downs): large M is
+        // unmeasured on the four-rows-a-wave kernel.
+        if ng >= 32 && m <= 1024 && oq4_rows_w4_ok(k, 1) {
+            self.bind_thread()?;
+            return self.gemv_oq4_rows_w4(w_i4, w_scales, x_f32, y_f32, m, k, 1);
+        }
         // 4 waves per row measured best at 320 x 10240 (24.0 -> 13.5 us from
         // DRAM); short rows (640 x 2560) are fastest on the one-wave kernel.
         if sk && ng >= 32 {
@@ -6999,6 +7048,9 @@ impl Gpu {
         self.ensure_kernel(kernel, kernels::GEMV_ROWS_SRC, kernel)?;
         let (mi, ki, ni) = (m as i32, k as i32, nr as i32);
         match ws {
+            Some(ws) if kernel == "gemv_oq4_rows" && oq4_rows_w4_ok(k, nr) => {
+                self.gemv_oq4_rows_w4(w, ws, x, y, m, k, nr)
+            }
             Some(ws) if kernel == "gemv_oq4_rows" && oq4_rows_v2_enabled() => {
                 // v2: 16-byte loads, short rows packed several to a wave, long
                 // rows split over S waves toward ~16K waves in flight.
@@ -7529,6 +7581,13 @@ fn rows4_enabled() -> bool {
 }
 
 /// `HIPFIRE_OQ4_ROWS_V2=0` keeps gemv_oq4_rows v1.
+/// `HIPFIRE_OQ4_ROWS_W4=0`: debug A/B for the four-weight-rows-a-wave kernel.
+fn oq4_rows_w4_ok(k: usize, nr: usize) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var("HIPFIRE_OQ4_ROWS_W4").map_or(true, |v| v != "0"));
+    on && k % 1024 == 0 && (1..=4).contains(&nr)
+}
+
 fn oq4_rows_v2_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("HIPFIRE_OQ4_ROWS_V2").as_deref() != Ok("0"))

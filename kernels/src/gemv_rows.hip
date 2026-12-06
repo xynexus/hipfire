@@ -521,3 +521,108 @@ GR_Q8R4(6)
 GR_Q8R4(7)
 GR_Q8R4(8)
 
+
+// gemv_oq4_rows_v2 for long rows (K >= 1024) and few activation rows: each
+// wave computes R = 4 weight rows from ONE register copy of the activation
+// chunk, where v2 re-reads x from cache once per weight row. A short, wide
+// matrix (Flash-Next's hyper-connection mix-down, 320 x 10240) re-read the
+// f32 x ~13 MB per activation row through L2 for 1.6 MB of weights. Lane
+// layout per row as v2 (32 weights a lane a step, 32 lanes span 1024); a
+// row group may be split over S waves (S | 8). NR = activation rows (<= 4).
+template <int NR>
+__device__ __forceinline__ void oq4_rows_w4_body(
+    const uint8_t* __restrict__ W, const float* __restrict__ Ws,
+    const float* __restrict__ X, float* __restrict__ Y,
+    int M, int K, int S
+) {
+    constexpr int R = 4;
+    typedef const __attribute__((address_space(1))) uint4 g_u4;
+    typedef const __attribute__((address_space(1))) float4 g_f4;
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int cpr = K >> 5;
+    const int ng = K >> 8;
+    const int row0 = (blockIdx.x * (8 / S) + wave / S) * R;
+    const int j = wave % S;
+    float acc[R][NR];
+    #pragma unroll
+    for (int rr = 0; rr < R; ++rr)
+        #pragma unroll
+        for (int r = 0; r < NR; ++r) acc[rr][r] = 0.0f;
+    if (row0 < M) {
+        for (int c = lane + j * 32; c < cpr; c += 32 * S) {
+            float4 xv[NR][8];
+            #pragma unroll
+            for (int r = 0; r < NR; ++r) {
+                g_f4* xp = (g_f4*)(X + (long long)r * K + c * 32);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) xv[r][i] = xp[i];
+            }
+            #pragma unroll
+            for (int rr = 0; rr < R; ++rr) {
+                const int row = row0 + rr;
+                if (row >= M) break;
+                const uint4 w = ((g_u4*)(W + (long long)row * (K / 2)))[c];
+                const float sc = Ws[(long long)row * ng + (c >> 3)];
+                const uint32_t wd[4] = {w.x, w.y, w.z, w.w};
+                float q[32];
+                #pragma unroll
+                for (int t = 0; t < 4; ++t)
+                    #pragma unroll
+                    for (int n = 0; n < 8; ++n)
+                        q[8 * t + n] = (float)((int)(wd[t] << (28 - 4 * n)) >> 28) * sc;
+                #pragma unroll
+                for (int r = 0; r < NR; ++r) {
+                    float s0 = 0.0f, s1 = 0.0f;
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        s0 += q[4 * i] * xv[r][i].x + q[4 * i + 1] * xv[r][i].y
+                            + q[4 * i + 2] * xv[r][i].z + q[4 * i + 3] * xv[r][i].w;
+                        s1 += q[16 + 4 * i] * xv[r][4 + i].x + q[17 + 4 * i] * xv[r][4 + i].y
+                            + q[18 + 4 * i] * xv[r][4 + i].z + q[19 + 4 * i] * xv[r][4 + i].w;
+                    }
+                    acc[rr][r] += s0 + s1;
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int rr = 0; rr < R; ++rr)
+        #pragma unroll
+        for (int r = 0; r < NR; ++r) acc[rr][r] = gr_wave_sum(acc[rr][r]);
+    if (S == 1) {
+        if (lane == 0)
+            #pragma unroll
+            for (int rr = 0; rr < R; ++rr)
+                if (row0 + rr < M)
+                    #pragma unroll
+                    for (int r = 0; r < NR; ++r) Y[(long long)r * M + row0 + rr] = acc[rr][r];
+        return;
+    }
+    __shared__ float part[8][R * NR];
+    if (lane == 0)
+        #pragma unroll
+        for (int rr = 0; rr < R; ++rr)
+            #pragma unroll
+            for (int r = 0; r < NR; ++r) part[wave][rr * NR + r] = acc[rr][r];
+    __syncthreads();
+    if (j == 0 && lane < R * NR) {
+        const int rr = lane / NR, r = lane % NR;
+        if (row0 + rr < M) {
+            float t = 0.0f;
+            for (int i = 0; i < S; ++i) t += part[wave + i][lane];
+            Y[(long long)r * M + row0 + rr] = t;
+        }
+    }
+}
+
+#define OQ4_ROWS_W4(NR)                                                              \
+    __launch_bounds__(256) extern "C" __global__ void gemv_oq4_rows_w4_##NR(          \
+        const uint8_t* __restrict__ W, const float* __restrict__ Ws,                  \
+        const float* __restrict__ X, float* __restrict__ Y, int M, int K, int S) {    \
+        oq4_rows_w4_body<NR>(W, Ws, X, Y, M, K, S);                                   \
+    }
+OQ4_ROWS_W4(1)
+OQ4_ROWS_W4(2)
+OQ4_ROWS_W4(3)
+OQ4_ROWS_W4(4)
+#undef OQ4_ROWS_W4
