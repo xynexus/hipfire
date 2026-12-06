@@ -2421,7 +2421,7 @@ impl Gpu {
             // v4 (one flat chunk list per wave) where its shape fits, cache-cold
             // gfx1151: 12288x2560 82 vs 124 us (v2), 10240x2560 70.5 vs 74,
             // 6144x2560 46.4 vs 48, 2560x5120 36.6 vs 38.9 (v3).
-            _ if k == 2560 || k == 5120 => 4,
+            _ if k == 2560 || k == 5120 || k == 2048 => 4,
             // v3 (4 rows per wave) wins from K=8192 (2560x8192: 62 vs 77 us)
             // and loses at K=2560 (10240x2560: 83 vs 75 us), cache-cold gfx1151.
             _ if k >= 8192 => 3,
@@ -2432,6 +2432,27 @@ impl Gpu {
         let ver = if ver >= 2 && k > 24576 { 1 } else { ver };
         // v4: one flat chunk list per wave; needs 8 * ng * R == 32 * 5.
         let ng = k / 256;
+        // K = 2048 (Qwen4-35B-A3B): 2 rows a wave, 16 rows a block. Cache-cold
+        // gfx1151, v2 -> v4: 12288x2048 99 -> 66 us, 8192x2048 50.8 -> 47,
+        // 4096x2048 30.4 -> 27.5 (1 row a wave ties; 4 and 32-64 rows a block
+        // lose).
+        if ver == 4 && ng == 8 {
+            let func = if residual {
+                "gemv_qtip4g256_v4_r2j4_residual"
+            } else {
+                "gemv_qtip4g256_v4_r2j4"
+            };
+            let rpb = 16;
+            self.ensure_kernel("gemv_qtip4g256", kernels::GEMV_QTIP4G256_SRC, func)?;
+            return self.launch_kernargs(
+                func,
+                [m.div_ceil(rpb) as u32, 1, 1],
+                [256, 1, 1],
+                ((4096 + k + k / 16) * 2) as u32,
+                &kernargs![ptr a_raw.buf.as_ptr(), ptr x.buf.as_ptr(), ptr y.buf.as_ptr(),
+                           i32 m as i32, i32 k as i32, i32 rpb as i32],
+            );
+        }
         if ver == 4 && (ng == 10 || ng == 20) {
             let func = match (ng, residual) {
                 (10, false) => "gemv_qtip4g256_v4_r2j5",

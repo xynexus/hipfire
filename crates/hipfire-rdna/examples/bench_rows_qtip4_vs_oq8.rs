@@ -16,7 +16,12 @@ fn main() {
         st ^= st << 17;
         st
     };
-    for &(m, k) in &[(12288usize, 2560usize), (2560, 6144)] {
+    for &(m, k) in &[
+        (12288usize, 2560usize),
+        (2560, 6144),
+        (12288, 2048),
+        (8192, 2048),
+    ] {
         let ng = k / 256;
         let qb: Vec<u8> = (0..m * ng)
             .flat_map(|_| {

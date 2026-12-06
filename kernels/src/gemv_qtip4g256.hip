@@ -563,6 +563,8 @@ QTIP4_V4(gemv_qtip4g256_v4_r2j5, false, 2, 5)
 QTIP4_V4(gemv_qtip4g256_v4_r2j5_residual, true, 2, 5)
 QTIP4_V4(gemv_qtip4g256_v4_r1j5, false, 1, 5)
 QTIP4_V4(gemv_qtip4g256_v4_r1j5_residual, true, 1, 5)
+QTIP4_V4(gemv_qtip4g256_v4_r2j4, false, 2, 4)
+QTIP4_V4(gemv_qtip4g256_v4_r2j4_residual, true, 2, 4)
 #undef QTIP4_V4
 
 // Verify rows (2-8 x rows): the v1 rows kernel decoded each symbol per x row
