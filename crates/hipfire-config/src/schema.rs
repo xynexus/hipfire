@@ -579,7 +579,14 @@ pub static CONFIG_FIELDS: &[ConfigField] = &[
          artifact carries none, costing ~4.2 s charged to TTFT. Breakeven is \
          ~2350 tokens in one generation; at 160 tokens it is 25% worse \
          end-to-end. Quantize with a coarse tier (or cache the built one) and \
-         this becomes a free 2.7%."
+         this becomes a free 2.7%. \
+         \
+         On Qwen3.8-Flash-Next (Q8_0 head, MTP on) it is a WIN, set per model: \
+         the MTP draft head already builds a 2-bit tier, and with this set every \
+         verify row reads that tier once for all rows (one 159 MB pass instead \
+         of 675 MB) and rescores its own shortlist exactly. The tier's `q2`/`q4` \
+         prefix is ignored there; only the shortlist width applies. Greedy \
+         output is token-identical in the measured runs."
     ),
     field!(
         "oq_compact_multicol_wide",

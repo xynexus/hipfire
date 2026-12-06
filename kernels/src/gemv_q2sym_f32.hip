@@ -13,9 +13,16 @@
 // Vectorized: each lane consumes a uint32 (16 2-bit values) per load, so the unpack ALU
 // stops throttling the weight stream (byte-at-a-time sat ~110 GB/s; see gemv_q4sym_f32).
 // Row stride 4-byte aligned (K/4 % 4 == 0 for K a multiple of 16). grid=[M], wave32.
-__device__ __forceinline__ int zq2_sx(int n) { return (n << 30) >> 30; } // sign-extend int2
+//
+// L = true: the Lloyd grid (`gemv_q2l_*`): code n -> level 2n-3 in {-3,-1,1,3},
+// the symmetric 4-level quantizer of a Gaussian (+-0.5, +-1.5 steps; the builder
+// folds the half step into the row scale). The shared two-stage lm_head tier
+// uses it; zaya's own tier keeps the twos-complement codes.
+template <bool L>
+__device__ __forceinline__ int zq2_dec(int n) { return L ? 2 * n - 3 : (n << 30) >> 30; }
 
-__launch_bounds__(32, 16) extern "C" __global__ void gemv_q2sym_f32(
+template <bool L>
+__device__ __forceinline__ void gemv_q2_body(
     const unsigned char* __restrict__ w2,
     const float* __restrict__ scale,
     const float* __restrict__ x,
@@ -33,12 +40,23 @@ __launch_bounds__(32, 16) extern "C" __global__ void gemv_q2sym_f32(
             const float* __restrict__ xr = x + (size_t)16 * i;
 #pragma unroll
             for (int j = 0; j < 16; j++) {
-                sum += (float)zq2_sx((int)((p >> (2 * j)) & 0x3)) * xr[j];
+                sum += (float)zq2_dec<L>((int)((p >> (2 * j)) & 0x3)) * xr[j];
             }
         }
         for (int off = 16; off > 0; off >>= 1) sum += __shfl_down(sum, off);
         if (lane == 0) y[row] = scale[row] * sum;
     }
+}
+
+__launch_bounds__(32, 16) extern "C" __global__ void gemv_q2sym_f32(
+    const unsigned char* __restrict__ w2, const float* __restrict__ scale,
+    const float* __restrict__ x, float* __restrict__ y, int M, int K) {
+    gemv_q2_body<false>(w2, scale, x, y, M, K);
+}
+__launch_bounds__(32, 16) extern "C" __global__ void gemv_q2l_f32(
+    const unsigned char* __restrict__ w2, const float* __restrict__ scale,
+    const float* __restrict__ x, float* __restrict__ y, int M, int K) {
+    gemv_q2_body<true>(w2, scale, x, y, M, K);
 }
 
 // x-stationary variant for K == 32 * 16 * XW (K = 2560 => XW = 5): lane l owns
@@ -47,7 +65,7 @@ __launch_bounds__(32, 16) extern "C" __global__ void gemv_q2sym_f32(
 // load and no x traffic. gemv_q2sym_f32 re-read 64 bytes of x per 4-byte word
 // and was cache-bound (no faster than the 4-bit scorer at half the bytes).
 // 4 rows in flight per wave; grid-strides over row quads. block 256 (8 waves).
-template <int XW>
+template <int XW, bool L>
 __device__ __forceinline__ void gemv_q2sym_xs_body(
     const unsigned char* __restrict__ w2, const float* __restrict__ scale,
     const float* __restrict__ x, float* __restrict__ y, int M
@@ -77,7 +95,7 @@ __device__ __forceinline__ void gemv_q2sym_xs_body(
             for (int t = 0; t < XW; ++t)
 #pragma unroll
                 for (int j = 0; j < 16; ++j)
-                    sum += (float)zq2_sx((int)((p[i][t] >> (2 * j)) & 0x3)) * xv[t][j];
+                    sum += (float)zq2_dec<L>((int)((p[i][t] >> (2 * j)) & 0x3)) * xv[t][j];
             for (int off = 16; off > 0; off >>= 1) sum += __shfl_down(sum, off);
             if (lane == 0 && r0 + i < M) y[r0 + i] = scale[r0 + i] * sum;
         }
@@ -90,5 +108,96 @@ extern "C" __global__ __launch_bounds__(256) void gemv_q2sym_f32_xs5(
     const float* __restrict__ x, float* __restrict__ y, int M, int K
 ) {
     (void)K;
-    gemv_q2sym_xs_body<5>(w2, scale, x, y, M);
+    gemv_q2sym_xs_body<5, false>(w2, scale, x, y, M);
 }
+extern "C" __global__ __launch_bounds__(256) void gemv_q2l_f32_xs5(
+    const unsigned char* __restrict__ w2, const float* __restrict__ scale,
+    const float* __restrict__ x, float* __restrict__ y, int M, int K
+) {
+    (void)K;
+    gemv_q2sym_xs_body<5, true>(w2, scale, x, y, M);
+}
+
+// R rows of x (K = 2560) against the same 2-bit rows: x staged once in LDS (4
+// floats of padding per 16 so a lane's 16-float slice reads conflict-free),
+// each weight word decoded once and applied to every row. y is [R][M]. The
+// verify of a speculative chain scores every row's coarse logits for one read
+// of the 2-bit tier instead of one per row.
+#define Q2R_XP(i) ((i) + (((i) >> 4) << 2))
+template <int XW, int R>
+__device__ __forceinline__ void gemv_q2sym_rows_body(
+    const unsigned char* __restrict__ w2, const float* __restrict__ scale,
+    const float* __restrict__ x, float* __restrict__ y, int M
+) {
+    constexpr int K = 32 * 16 * XW, KP = K + K / 4;
+    __shared__ float xs[R * KP];
+    for (int i = threadIdx.x * 4; i < R * K; i += blockDim.x * 4) {
+        const int r = i / K, c = i - r * K;
+        *(float4*)(xs + r * KP + Q2R_XP(c)) = *(const float4*)(x + i);
+    }
+    __syncthreads();
+    const int lane = threadIdx.x & 31;
+    const int wave = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int waves = gridDim.x * (blockDim.x >> 5);
+    for (int r0 = wave * 4; r0 < M; r0 += waves * 4) {
+        unsigned int p[4][XW];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const unsigned int* w32 = reinterpret_cast<const unsigned int*>(
+                w2 + (size_t)min(r0 + i, M - 1) * (K / 4));
+#pragma unroll
+            for (int t = 0; t < XW; ++t) p[i][t] = w32[lane + 32 * t];
+        }
+        float sum[4][R];
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int r = 0; r < R; ++r) sum[i][r] = 0.0f;
+        // Rolled over the x slices (unrolled, the compiler hoists every slice's
+        // LDS reads and spills); the weight words rotate so p[i][0] is always
+        // the current slice's.
+#pragma unroll 1
+        for (int t = 0; t < XW; ++t) {
+            float xv[R][16];
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const float* xr = xs + r * KP + Q2R_XP(16 * (lane + 32 * t));
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const float4 v = *(const float4*)(xr + 4 * q);
+                    xv[r][4 * q] = v.x; xv[r][4 * q + 1] = v.y;
+                    xv[r][4 * q + 2] = v.z; xv[r][4 * q + 3] = v.w;
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+#pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    const float wq = (float)zq2_dec<true>((int)((p[i][0] >> (2 * j)) & 0x3));
+#pragma unroll
+                    for (int r = 0; r < R; ++r) sum[i][r] += wq * xv[r][j];
+                }
+#pragma unroll
+                for (int u = 0; u + 1 < XW; ++u) p[i][u] = p[i][u + 1];
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                float s = sum[i][r];
+                for (int off = 16; off > 0; off >>= 1) s += __shfl_down(s, off);
+                if (lane == 0 && r0 + i < M) y[(size_t)r * M + r0 + i] = scale[r0 + i] * s;
+            }
+    }
+}
+
+#define Q2SYM_ROWS(R)                                                                 \
+extern "C" __global__ __launch_bounds__(1024) void gemv_q2l_f32_rows5_##R(          \
+    const unsigned char* __restrict__ w2, const float* __restrict__ scale,            \
+    const float* __restrict__ x, float* __restrict__ y, int M) {                      \
+    gemv_q2sym_rows_body<5, R>(w2, scale, x, y, M);                                   \
+}
+Q2SYM_ROWS(2)
+Q2SYM_ROWS(3)
+Q2SYM_ROWS(4)

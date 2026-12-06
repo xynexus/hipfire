@@ -32,6 +32,13 @@ pub struct LmheadCoarse {
     pub scales: GpuTensor,
     pub kdim: usize,
     pub bits: usize, // 2 or 4
+    /// 2-bit tiers: rows stored in the signed-FWHT-128 basis of
+    /// `rotate_x_mq_128` (seeds 43/1043), so the scorer rotates x first. The
+    /// rotation spreads the hidden state's massive-activation dims (one
+    /// Flash-Next dim sits at 35x the row RMS) over 128 dims; unrotated, the
+    /// 2-bit error on those few weight columns times the outlier dominated the
+    /// score and the true argmax fell outside a 1024-row shortlist.
+    pub rot128: bool,
 }
 
 /// Build the coarse tier from any source of f32 weight rows.
@@ -62,13 +69,39 @@ pub fn build_lmhead_coarse_rows(
     let unit_scale = 3.0f32 / (max_mag * (kdim as f32).sqrt());
     let inv = 1.0 / unit_scale;
     let kb = kdim / per_byte;
+    let rot128 = bits == 2 && kdim % 128 == 0;
+    let (s1, s2) = (
+        hipfire_primitives::fwht::gen_fwht_signs(43, 128),
+        hipfire_primitives::fwht::gen_fwht_signs(1043, 128),
+    );
     let mut q4 = vec![0u8; vocab * kb];
     let mut scales = vec![0f32; vocab];
     let mut wv = vec![0f32; hidden];
     for v in 0..vocab {
         fill_row(v, &mut wv);
+        if rot128 {
+            for g in wv.chunks_exact_mut(128) {
+                hipfire_primitives::fwht::signed_fwht(g, &s1, &s2);
+            }
+        }
         let norm = wv.iter().map(|&x| x * x).sum::<f32>().sqrt();
         let q = &mut q4[v * kb..(v + 1) * kb];
+        if norm > 0.0 && bits == 2 {
+            // Symmetric 4-level grid, the Lloyd-Max quantizer of a Gaussian:
+            // levels (2n-3)*step/2 for codes n = 0..3, step ~= sigma (the
+            // kernel decodes 2n-3, so the row scale is step/2). The old
+            // {-2,-1,0,1} grid at a 1.5 sigma step zeroed most components and
+            // clipped positives at +1; its top-1024 shortlist could miss the
+            // true argmax of a real Flash-Next row.
+            let step = 0.9957 * norm / (kdim as f32).sqrt();
+            let qz = |d: usize| ((wv[d] / step).floor() + 2.0).clamp(0.0, 3.0) as u8;
+            for i in 0..kb {
+                q[i] =
+                    qz(4 * i) | (qz(4 * i + 1) << 2) | (qz(4 * i + 2) << 4) | (qz(4 * i + 3) << 6);
+            }
+            scales[v] = 0.5 * step;
+            continue;
+        }
         if norm > 0.0 {
             let ni = inv / norm;
             let qz = |d: usize| ((wv[d] * ni).round().clamp(lo, hi) as i32) as u8;
@@ -98,6 +131,7 @@ pub fn build_lmhead_coarse_rows(
         scales: scbuf,
         kdim,
         bits,
+        rot128,
     })
 }
 
@@ -139,13 +173,45 @@ pub fn coarse_score(
         .zeros(&[vocab], DType::F32)
         .map_err(|e| format!("lmhead coarse alloc: {e:?}"))?;
     if c.bits == 2 {
-        gpu.gemv_q2sym_f32(&c.q4, &c.scales, fnorm, &coarse, vocab, kdim)
-            .map_err(|e| format!("lmhead coarse gemv q2: {e:?}"))?;
+        let xr = rotated_rows(gpu, c, fnorm, 1)?;
+        let r = gpu
+            .gemv_q2l_f32(
+                &c.q4,
+                &c.scales,
+                xr.as_ref().unwrap_or(fnorm),
+                &coarse,
+                vocab,
+                kdim,
+            )
+            .map_err(|e| format!("lmhead coarse gemv q2: {e:?}"));
+        if let Some(t) = xr {
+            let _ = gpu.free_tensor(t);
+        }
+        r?;
     } else {
         gpu.gemv_q4sym_f32(&c.q4, &c.scales, fnorm, &coarse, vocab, kdim)
             .map_err(|e| format!("lmhead coarse gemv q4: {e:?}"))?;
     }
     Ok(coarse)
+}
+
+/// `n` rows of `x` in the tier's basis: a rotated copy (caller frees) when the
+/// tier is stored rotated, else `None` (score `x` itself).
+fn rotated_rows(
+    gpu: &mut Gpu,
+    c: &LmheadCoarse,
+    x: &GpuTensor,
+    n: usize,
+) -> Result<Option<GpuTensor>, String> {
+    if !c.rot128 {
+        return Ok(None);
+    }
+    let t = gpu
+        .alloc_tensor(&[n * c.kdim], DType::F32)
+        .map_err(|e| format!("lmhead coarse x_rot alloc: {e:?}"))?;
+    gpu.rotate_x_mq_128_batched(x, &t, c.kdim, n)
+        .map_err(|e| format!("lmhead coarse rotate: {e:?}"))?;
+    Ok(Some(t))
 }
 
 /// Buffer slack added on top of the histogram's candidate count. It absorbs the
@@ -331,4 +397,75 @@ pub fn lmhead_twostage_serve_q8(
         .map_err(|e| format!("lmhead fine gather: {e:?}"));
     let _ = gpu.free_tensor(idxbuf);
     r.map(|()| count.saturating_sub(TOPK_SLACK))
+}
+
+/// [`lmhead_twostage_serve_q8`] for `n` rows: `x` is `[n][hidden]`,
+/// `logits_out` `[n][vocab]`. One coarse read for all rows (2-bit tier), then
+/// each row's own shortlist rescored exactly from the Q8_0 head. Argmax
+/// consumers only: every row's tail outside its shortlist is `-inf`.
+#[allow(clippy::too_many_arguments)]
+pub fn lmhead_twostage_serve_q8_rows(
+    gpu: &mut Gpu,
+    lmhead_q8: &GpuTensor,
+    coarse: &LmheadCoarse,
+    x: &GpuTensor,
+    logits_out: &GpuTensor,
+    vocab: usize,
+    hidden: usize,
+    topk: usize,
+    n: usize,
+) -> Result<(), String> {
+    if coarse.bits != 2 || n == 1 {
+        for r in 0..n {
+            lmhead_twostage_serve_q8(
+                gpu,
+                lmhead_q8,
+                coarse,
+                &x.sub_offset(r * hidden, hidden),
+                &logits_out.sub_offset(r * vocab, vocab),
+                vocab,
+                hidden,
+                topk,
+            )?;
+        }
+        return Ok(());
+    }
+    let kk = topk.min(vocab).max(1);
+    // The rows' logits buffer doubles as the coarse scores: each row's top-K is
+    // taken from its scores before that row is masked and rescored.
+    let xr = rotated_rows(gpu, coarse, x, n)?;
+    let r = gpu
+        .gemv_q2l_f32_rows(
+            &coarse.q4,
+            &coarse.scales,
+            xr.as_ref().unwrap_or(x),
+            logits_out,
+            vocab,
+            coarse.kdim,
+            n,
+        )
+        .map_err(|e| format!("lmhead coarse rows: {e:?}"));
+    if let Some(t) = xr {
+        let _ = gpu.free_tensor(t);
+    }
+    r?;
+    for r in 0..n {
+        let lr = logits_out.sub_offset(r * vocab, vocab);
+        let (idxbuf, count) = gpu_topk(gpu, &lr, vocab, kk)?;
+        gpu.fill_f32(&lr, f32::NEG_INFINITY)
+            .map_err(|e| format!("lmhead mask: {e:?}"))?;
+        let res = gpu
+            .gemv_q8_0_gather_f32(
+                lmhead_q8,
+                &idxbuf,
+                &x.sub_offset(r * hidden, hidden),
+                &lr,
+                count,
+                hidden,
+            )
+            .map_err(|e| format!("lmhead fine gather: {e:?}"));
+        let _ = gpu.free_tensor(idxbuf);
+        res?;
+    }
+    Ok(())
 }

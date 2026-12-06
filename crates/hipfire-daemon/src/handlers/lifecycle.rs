@@ -271,6 +271,14 @@ pub(crate) fn load(
         .and_then(|p| p.get("mtp_k"))
         .and_then(|v| v.as_u64())
         .unwrap_or(2) as usize;
+    // Per-model `lmhead_twostage`; absent (a request without params) falls back
+    // to the config file inside the runtime.
+    hipfire_runtime::llama::set_lmhead_twostage_setting(
+        msg.get("params")
+            .and_then(|p| p.get("lmhead_twostage"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+    );
 
     // Opt-in n-gram spec decode. Per-load param wins, else the config default
     // (off). An empty `ngram_spec_store_root` keeps it RAM-only: nothing is written

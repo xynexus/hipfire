@@ -1614,10 +1614,10 @@ pub fn prefill_chunk_into(
                 b.logits = Some(gpu.zeros(&[b.rows * cfg.vocab], DType::F32)?);
             }
             let lg = b.logits.as_ref().expect("just allocated");
-            weight_gemm(gpu, &w.lm_head, &b.collapsed, lg, n)?;
+            crate::trunk_gpu::lm_head_rows(gpu, w, &b.collapsed, lg, n)?;
             gpu.memcpy_dtod_auto(&s.logits.buf, &row(lg, last, cfg.vocab).buf, cfg.vocab * 4)
         } else {
-            weight_gemv(gpu, &w.lm_head, &s.collapsed, &s.logits)
+            crate::trunk_gpu::lm_head_rows(gpu, w, &s.collapsed, &s.logits, 1)
         }
     })();
     gpu.free_tensor(visible)?;

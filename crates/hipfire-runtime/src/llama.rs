@@ -83,16 +83,29 @@ thread_local! {
 /// vectors do not look like decode states, and on real ones the same K is
 /// lossless. Corrected here rather than kept as a free-looking margin, because
 /// 8192 costs 22 MB/token for nothing.
-/// Resolved `lmhead_twostage` config value, or `None` when unset/empty.
-/// Load-time mutability, so one resolve per process is the contract.
-fn lmhead_twostage_config() -> Option<&'static String> {
+/// `lmhead_twostage` as the daemon's load request resolved it for the model
+/// being loaded (`ModelLoadParams`, so `model_overrides` reach it).
+static LMHEAD_TWOSTAGE_LOADED: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+
+/// Publish the loading model's resolved `lmhead_twostage` (empty = off).
+/// `None` (a load request without params) falls back to the config file.
+pub fn set_lmhead_twostage_setting(v: Option<String>) {
+    *LMHEAD_TWOSTAGE_LOADED.write().unwrap() = v;
+}
+
+/// Resolved `lmhead_twostage` value, or `None` when unset/empty: the loaded
+/// model's value when the load request carried one, else the config file's
+/// global value (resolved once per process).
+fn lmhead_twostage_config() -> Option<String> {
     static RESOLVED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    RESOLVED
-        .get_or_init(|| {
-            let v = hipfire_config::load_config_bundle().config.lmhead_twostage;
-            (!v.trim().is_empty()).then_some(v)
-        })
-        .as_ref()
+    let v = match LMHEAD_TWOSTAGE_LOADED.read().unwrap().clone() {
+        Some(v) => v,
+        None => RESOLVED
+            .get_or_init(|| Some(hipfire_config::load_config_bundle().config.lmhead_twostage))
+            .clone()
+            .unwrap_or_default(),
+    };
+    (!v.trim().is_empty()).then_some(v)
 }
 
 /// Sampling-derived constraints on the two-stage lm_head, published once per
@@ -185,7 +198,7 @@ fn lmhead_twostage_cfg(compact: bool) -> Option<(usize, usize, usize)> {
     // config field. Same precedence as everywhere else in the project.
     let v = hipfire_env::LMHEAD_TWOSTAGE
         .get()
-        .or_else(|| lmhead_twostage_config().cloned())?;
+        .or_else(lmhead_twostage_config)?;
     let q2_k = if compact { 512usize } else { 128usize };
     let (bits, base_k, rest) = if let Some(r) = v.strip_prefix("q2") {
         (2usize, q2_k, r)
@@ -254,6 +267,14 @@ fn lmhead_twostage_cfg(compact: bool) -> Option<(usize, usize, usize)> {
     // comfortably under the 128/512 defaults — this only bites a hand-set
     // `lmhead_twostage=q4:8`, which is exactly the case that used to be silent.
     decided.map(|k_eff| (bits, k_eff, k))
+}
+
+/// Shortlist width for an architecture's own two-stage lm_head (one that keeps
+/// its coarse tier itself), or `None` when the `lmhead_twostage` setting is off
+/// or this request's sampler needs more of the distribution than a shortlist.
+/// Same decision, and the same warnings, as the generic path.
+pub fn lmhead_twostage_shortlist() -> Option<usize> {
+    lmhead_twostage_cfg(false).map(|(_, k, _)| k)
 }
 
 /// The sampling policy decision, split out of `lmhead_twostage_cfg` so it is

@@ -65,4 +65,35 @@ fn main() {
         "q2sym xs5  {xs:8.1} us ({:5.0} GB/s)  max|diff| {md:.2e} (max |y| {mx:.1})",
         gb(m * k / 4, xs)
     );
+    // Lloyd-grid rows kernel (verify of a speculative chain) against the
+    // Lloyd one-row kernel once per row.
+    for n in 2..=8usize {
+        let xn: Vec<f32> = (0..n * k)
+            .map(|_| (rnd() % 2001) as f32 / 1000.0 - 1.0)
+            .collect();
+        let xr = gpu.upload_f32(&xn, &[n * k]).unwrap();
+        let yr = gpu.alloc_tensor(&[n * m], DType::F32).unwrap();
+        let mut md = 0f32;
+        for r in 0..n {
+            gpu.gemv_q2l_f32(&w2, &sc, &xr.sub_offset(r * k, k), &y, m, k)
+                .unwrap();
+            let a = gpu.download_f32(&y).unwrap();
+            gpu.gemv_q2l_f32_rows(&w2, &sc, &xr, &yr, m, k, n).unwrap();
+            let b = gpu.download_f32(&yr).unwrap();
+            md = a
+                .iter()
+                .zip(&b[r * m..(r + 1) * m])
+                .map(|(p, q)| (p - q).abs())
+                .fold(md, f32::max);
+        }
+        let us = time(&mut gpu, &|g| {
+            g.gemv_q2l_f32_rows(&w2, &sc, &xr, &yr, m, k, n).unwrap()
+        });
+        println!(
+            "q2sym rows={n} {us:8.1} us ({:5.0} GB/s)  max|diff| vs one-row {md:.2e}",
+            gb(m * k / 4 * n.div_ceil(4), us)
+        );
+        gpu.free_tensor(xr).unwrap();
+        gpu.free_tensor(yr).unwrap();
+    }
 }

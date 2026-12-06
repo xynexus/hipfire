@@ -55,6 +55,56 @@ proposes, and the coarse tier only has to keep the argmax inside the top-64
 the exact Q8 pass rescores. An earlier served A/B had called the 2-bit tier
 flat; repeated, interleaved runs reproduce the gain exactly.
 
+## Two-stage trunk lm_head for verify rows
+
+The verify scores every row through the 675 MB Q8_0 `lm_head` (3.2-4.7 ms at
+2-8 rows). The draft head already keeps a 2-bit tier of the same head, so the
+verify can do the same: score all rows against the tier in one pass, take each
+row's shortlist, and rescore those rows exactly from the Q8_0 blocks
+(`lmhead_twostage_serve_q8_rows`). The rescore uses `gemv_q8_0`'s
+arithmetic, so a row whose argmax is in its shortlist gets the full head's
+logit bit-for-bit.
+
+The 2-bit scorer reads x from LDS for up to 4 rows per pass
+(`gemv_q2l_f32_rows5_<n>`). Its first version spilled 400-980 bytes per lane
+(the compiler hoisted every x slice's LDS reads out of the unrolled slice loop)
+and ran 2-8 rows at 1.4-16 ms. With the slice loop rolled it takes 0.78 / 1.07 /
+2.1 ms at 2 / 4 / 8 rows, against 3.25 / 3.87 / 4.67 ms for the Q8_0 head.
+
+Recall was the hard part. With the original tier (codes {-2,-1,0,1}, a fixed
+1.5 sigma step), greedy output diverged from the full head on a raw-text
+prompt even at a 4096-row shortlist. The cause is the final hidden state: one
+dim sits at 35x the row RMS and others at 13x, and the true argmax (a frequent
+token) scored far below its real logit. Two changes fixed it:
+
+- a symmetric 4-level Lloyd grid (levels +-0.5, +-1.5 steps, step ~= sigma) in
+  place of the asymmetric one, which zeroed most components and clipped
+  positives at +1;
+- rows stored in the signed FWHT-128 basis of `rotate_x_mq_128`, with x rotated
+  before scoring.
+
+Over 2,236 verify rows on four prompts (code, proof, prose, raw text), the
+true argmax then ranks at most 6th in the coarse order everywhere but one
+position (rank 330). That position is the frequent token at the start of the
+raw-text reply, which ranked below 4096 on the old tier. Flash-Next uses a
+4096-row shortlist (`lmhead_twostage = "q2:4096"` per model), about 0.05 ms of
+rescore per row. Greedy output was token-identical to the full head on all
+four prompts (512 tokens each at K >= 1024).
+
+Zaya keeps its own 2-bit tier (with a low-rank correction) on the original
+codes, so the grid is a property of the kernel entry point (`gemv_q2sym_*` vs
+`gemv_q2l_*`), not a global change.
+
+Measured: verify -1.9 / -2.4 / -2.1 ms at 2 / 4 / 7 rows; `spec_decode_mtp`
+40.1 -> 42.0 tok/s, acceptance unchanged.
+
+Served, the per-model override on vs off, interleaved
+(off / on / off / on, warm passes; code / proof / prose tok/s): 55.2 / 54.4 /
+40.3 -> 56.3 / 55.5 / 41.8. The verify count is identical across arms (1544)
+and the served replies are byte-identical. A 64-row shortlist served 56.5 /
+55.8 / 42.0, but it is not exact (see above); the wider shortlist costs
+~0.2 ms per verify.
+
 ## Negative results
 
 - **Device-only top-K** (threshold scanned on the GPU, preallocated buffers,

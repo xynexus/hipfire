@@ -138,6 +138,11 @@ fn main() {
     );
 
     let first_diff = plain.iter().zip(&spec).position(|(a, b)| a != b);
+    // TOKENS_OUT_SPEC=<file>: the speculative run's ids.
+    if let Ok(f) = std::env::var("TOKENS_OUT_SPEC") {
+        let ids: Vec<String> = spec.iter().map(|t| t.to_string()).collect();
+        std::fs::write(&f, ids.join(" ")).expect("TOKENS_OUT_SPEC");
+    }
     println!("prompt {} tokens, {n} generated", prompt.len());
     println!(
         "  plain  {:.2} tok/s ({:.3} s/tok)",

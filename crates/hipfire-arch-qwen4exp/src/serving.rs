@@ -251,10 +251,9 @@ struct MtpState {
     ckpt: crate::prefill_gpu::Row0Checkpoint,
     /// The head's output stream, copied as the next chained step's input.
     chain: GpuTensor,
-    /// Coarse Q4 tier of the trunk's Q8_0 lm_head for the draft's argmax
-    /// (`lmhead_twostage`): the draft scores a shortlist exactly instead of
-    /// reading all 0.68 GB per step. None = full GEMV.
-    coarse: Option<hipfire_rdna::lmhead_twostage::LmheadCoarse>,
+    /// The draft scores a shortlist of the trunk's `lm_coarse` exactly instead
+    /// of reading the whole 0.68 GB Q8_0 head per step.
+    coarse: bool,
     pending: Option<Pending>,
     /// Test hook: drafts by absolute position instead of the head's.
     script: Option<Vec<u32>>,
@@ -273,16 +272,12 @@ impl MtpState {
             vb,
             ckpt,
             chain,
-            coarse,
+            coarse: _,
             pending: _,
             script: _,
             stats: _,
         } = self;
         let _ = gpu.free_tensor(chain);
-        if let Some(c) = coarse {
-            let _ = gpu.free_tensor(c.q4);
-            let _ = gpu.free_tensor(c.scales);
-        }
         head.free(gpu);
         scratch.free(gpu);
         cache.free(gpu);
@@ -823,10 +818,11 @@ impl Qwen4ExpBackend {
                     hipfire_rdna::DType::F32,
                 )
                 .map_err(e)?,
-            coarse: if mtp_coarse_topk() > 0 {
-                build_q8_coarse(gpu, &self.weights.lm_head)
-            } else {
-                None
+            coarse: mtp_coarse_topk() > 0 && {
+                if self.weights.lm_coarse.is_none() {
+                    self.weights.lm_coarse = build_q8_coarse(gpu, &self.weights.lm_head);
+                }
+                self.weights.lm_coarse.is_some()
             },
             pending: None,
             script: None,
@@ -1043,7 +1039,7 @@ impl Qwen4ExpBackend {
                     );
                     gpu.free_tensor(g_emb).map_err(ge)?;
                     r.map_err(ge)?;
-                    match m.coarse.as_ref() {
+                    match self.weights.lm_coarse.as_ref().filter(|_| m.coarse) {
                         Some(c) => {
                             hipfire_rdna::lmhead_twostage::lmhead_twostage_serve_q8(
                                 gpu,

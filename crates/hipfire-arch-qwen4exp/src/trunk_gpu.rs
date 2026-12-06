@@ -45,6 +45,9 @@ pub struct TrunkWeights {
     pub layers: Vec<LayerWeights>,
     pub mixer: HcWeights,
     pub lm_head: WeightTensor,
+    /// Coarse 2-bit tier of a Q8_0 `lm_head` (built when the MTP head attaches):
+    /// the draft's shortlist and, under `lmhead_twostage`, the trunk's own.
+    pub lm_coarse: Option<hipfire_rdna::lmhead_twostage::LmheadCoarse>,
 }
 
 /// Per-sequence state: one recurrent state per Gated DeltaNet layer, one KV cache
@@ -675,6 +678,7 @@ impl TrunkWeights {
             layers,
             mixer: hcw(gpu, &format!("{p}.hyper_connection_mixer"), false)?,
             lm_head: load_linear(gpu, w, "lm_head.weight", cfg.vocab, hidden)?,
+            lm_coarse: None,
         })
     }
 }
@@ -1153,8 +1157,37 @@ pub fn decode_step_into(
 
     // The mixer's own norm is the LAST normalisation — there is no `model.norm`.
     hc_read(gpu, cfg, &w.mixer, &mut s.hc, &s.wide, &s.collapsed)?;
-    hipfire_runtime::weights::weight_gemv(gpu, &w.lm_head, &s.collapsed, &s.logits)?;
+    lm_head_rows(gpu, w, &s.collapsed, &s.logits, 1)?;
     crate::moe_gpu::moe_flush_trace(gpu, cfg, &mut s.moe)
+}
+
+/// The trunk's `lm_head` over `n` rows of `x` into `y` (`[n][vocab]`). With a
+/// coarse tier and a sampler a shortlist can serve (`lmhead_twostage` set:
+/// greedy, or top-k within the shortlist), the rows read the 2-bit tier once and
+/// rescore their own shortlists exactly, the tail `-inf`; otherwise the full
+/// GEMV/GEMM.
+pub fn lm_head_rows(
+    gpu: &mut Gpu,
+    w: &TrunkWeights,
+    x: &GpuTensor,
+    y: &GpuTensor,
+    n: usize,
+) -> HipResult<()> {
+    let h = &w.lm_head;
+    if let (Some(c), Some(k)) = (
+        w.lm_coarse.as_ref(),
+        hipfire_runtime::llama::lmhead_twostage_shortlist(),
+    ) {
+        return hipfire_rdna::lmhead_twostage::lmhead_twostage_serve_q8_rows(
+            gpu, &h.buf, c, x, y, h.m, h.k, k, n,
+        )
+        .map_err(|e| HipError::new(0, &e));
+    }
+    if n == 1 {
+        hipfire_runtime::weights::weight_gemv(gpu, h, x, y)
+    } else {
+        hipfire_runtime::weights::weight_gemm(gpu, h, x, y, n)
+    }
 }
 
 /// [`decode_step_into`] followed by a download of the logits.
@@ -1227,12 +1260,17 @@ impl TrunkWeights {
             layers,
             mixer,
             lm_head,
+            lm_coarse,
         } = self;
         for l in layers {
             l.free(gpu);
         }
         mixer.free(gpu);
         let _ = gpu.free_tensor(lm_head.buf);
+        if let Some(c) = lm_coarse {
+            let _ = gpu.free_tensor(c.q4);
+            let _ = gpu.free_tensor(c.scales);
+        }
     }
 }
 

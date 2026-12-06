@@ -5381,6 +5381,65 @@ impl Gpu {
 
     /// Per-row symmetric Q2 GEMV (aggressive coarse lm_head scorer): `w2` [M, K/4]
     /// bytes + `scale` [M], `x` [K] f32 → `y` [M] f32. Grid capped + row-strided.
+    /// [`Self::gemv_q2l_f32`] for `n` rows of `x` (`[n][k]`) into `y`
+    /// (`[n][m]`): K = 2560 reads the 2-bit rows once per 4 x rows (x staged in
+    /// LDS); other K run the one-row kernel per row.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_q2l_f32_rows(
+        &mut self,
+        w2: &GpuTensor,
+        scale: &GpuTensor,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> HipResult<()> {
+        let mut r0 = 0;
+        while r0 < n {
+            let nr = (n - r0).min(4);
+            let xr = x.sub_offset(r0 * k, nr * k);
+            let yr = y.sub_offset(r0 * m, nr * m);
+            if nr == 1 || k != 2560 {
+                for r in 0..nr {
+                    self.gemv_q2l_f32(
+                        w2,
+                        scale,
+                        &xr.sub_offset(r * k, k),
+                        &yr.sub_offset(r * m, m),
+                        m,
+                        k,
+                    )?;
+                }
+            } else {
+                let func = [
+                    "gemv_q2l_f32_rows5_2",
+                    "gemv_q2l_f32_rows5_3",
+                    "gemv_q2l_f32_rows5_4",
+                ][nr - 2];
+                self.bind_thread()?;
+                self.ensure_kernel("gemv_q2sym_f32", kernels::GEMV_Q2SYM_F32_SRC, func)?;
+                // Persistent 1024-thread blocks: the staged x (up to 51 KB of
+                // LDS) serves 32 waves, where 256-thread blocks left one
+                // 8-wave block per CU and the scorer latency-bound.
+                let grid = std::env::var("HIPFIRE_Q2SYM_ROWS_GRID")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(40u32);
+                self.launch_kernargs(
+                    func,
+                    [grid, 1, 1],
+                    [1024, 1, 1],
+                    0,
+                    &kernargs![ptr w2.buf.as_ptr(), ptr scale.buf.as_ptr(), ptr xr.buf.as_ptr(),
+                               ptr yr.buf.as_ptr(), i32 m as i32],
+                )?;
+            }
+            r0 += nr;
+        }
+        Ok(())
+    }
+
     pub fn gemv_q2sym_f32(
         &mut self,
         w2: &GpuTensor,
@@ -5390,12 +5449,36 @@ impl Gpu {
         m: usize,
         k: usize,
     ) -> HipResult<()> {
+        self.gemv_q2_launch(false, w2, scale, x, y, m, k)
+    }
+
+    /// [`Self::gemv_q2sym_f32`] over the Lloyd grid (code n -> 2n-3, the
+    /// symmetric 4-level Gaussian quantizer) the shared two-stage lm_head
+    /// tier is built with.
+    pub fn gemv_q2l_f32(
+        &mut self,
+        w2: &GpuTensor,
+        scale: &GpuTensor,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+    ) -> HipResult<()> {
+        self.gemv_q2_launch(true, w2, scale, x, y, m, k)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemv_q2_launch(
+        &mut self,
+        lloyd: bool,
+        w2: &GpuTensor,
+        scale: &GpuTensor,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+    ) -> HipResult<()> {
         self.bind_thread()?;
-        self.ensure_kernel(
-            "gemv_q2sym_f32",
-            kernels::GEMV_Q2SYM_F32_SRC,
-            "gemv_q2sym_f32",
-        )?;
         let (w2p, sp, xp, yp) = (
             w2.buf.as_ptr(),
             scale.buf.as_ptr(),
@@ -5406,13 +5489,14 @@ impl Gpu {
         // K = 2560: the x-stationary kernel (x slice in registers, 4 rows in
         // flight per wave); HIPFIRE_Q2SYM_XS=0 keeps the one-wave-per-row one.
         if k == 2560 && std::env::var("HIPFIRE_Q2SYM_XS").map_or(true, |v| v != "0") {
-            self.ensure_kernel(
-                "gemv_q2sym_f32_xs5",
-                kernels::GEMV_Q2SYM_F32_SRC,
-                "gemv_q2sym_f32_xs5",
-            )?;
+            let func = if lloyd {
+                "gemv_q2l_f32_xs5"
+            } else {
+                "gemv_q2sym_f32_xs5"
+            };
+            self.ensure_kernel("gemv_q2sym_f32", kernels::GEMV_Q2SYM_F32_SRC, func)?;
             return self.launch_kernargs(
-                "gemv_q2sym_f32_xs5",
+                func,
                 [(m.div_ceil(32) as u32).clamp(1, 1024), 1, 1],
                 [256, 1, 1],
                 0,
@@ -5420,10 +5504,15 @@ impl Gpu {
             );
         }
         // One block per row (see gemv_q4sym_f32) — grid=M for full MLP, not capped.
-        let grid = (m as u32).max(1);
+        let func = if lloyd {
+            "gemv_q2l_f32"
+        } else {
+            "gemv_q2sym_f32"
+        };
+        self.ensure_kernel("gemv_q2sym_f32", kernels::GEMV_Q2SYM_F32_SRC, func)?;
         self.launch_kernargs(
-            "gemv_q2sym_f32",
-            [grid, 1, 1],
+            func,
+            [(m as u32).max(1), 1, 1],
             [32, 1, 1],
             0,
             &kernargs![ptr w2p, ptr sp, ptr xp, ptr yp, i32 mv, i32 kv],
