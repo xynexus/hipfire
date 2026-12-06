@@ -39,12 +39,17 @@ __global__ void moe_softmax_topk_renorm(
     int k_top,                              // clamped to [1, MAX_K]
     // >= 0: each idx row is [lead_id | k_top ids] (stride k_top + 1), so a
     // slot launch can run that row's shared expert as slot 0. Weights keep k_top.
-    int lead_id
+    int lead_id,
+    // Row stride of logits_in (>= n_exp). With sg_out, row r's logits_in[n_exp]
+    // (the shared expert's gate logit riding the router GEMV) goes to sg_out[r].
+    int stride,
+    float* __restrict__ sg_out
 ) {
     const int K_TOP = (k_top < 1) ? 1 : ((k_top > MAX_K) ? MAX_K : k_top);
     // Row-batched: workgroup x handles row x (one launch per token row in
     // batched prefill); a [1] grid is the single-row call it always was.
-    logits_in += (long long)blockIdx.x * n_exp;
+    logits_in += (long long)blockIdx.x * stride;
+    if (sg_out != nullptr && threadIdx.x == 0) sg_out[blockIdx.x] = logits_in[n_exp];
     if (lead_id >= 0) {
         topk_idx += (long long)blockIdx.x * (k_top + 1);
         if (threadIdx.x == 0) topk_idx[0] = lead_id;

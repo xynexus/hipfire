@@ -386,6 +386,10 @@ pub struct MoeWeights {
     /// hidden]` (both nibble blocks, then both scale blocks): one rotation and
     /// one GEMV for the pair. Set by [`MoeWeights::fuse_shared`].
     pub shared_gu: Option<GpuTensor>,
+    /// BF16 `router` with `shared_expert_gate` as row `n_experts`: decode's
+    /// router GEMV also yields the shared gate logit (one launch, not two).
+    /// Set by [`MoeWeights::fuse_shared`].
+    pub router_sg: Option<WeightTensor>,
 }
 
 pub struct MoeScratch {
@@ -568,7 +572,8 @@ impl MoeScratch {
         let topk_all = gpu.upload_f32(&init, &[2 * k + 1])?;
         let topk_both = topk_all.sub_offset(1, 2 * k);
         Ok(Self {
-            logits: z(gpu, m.num_experts)?,
+            // + 1: the shared expert's gate logit under `router_sg`.
+            logits: z(gpu, m.num_experts + 1)?,
             // No I32 dtype in this tree: integer buffers ride f32 storage and are
             // read back through `to_bits`, the same convention the QSA slot list uses.
             topk_idx: topk_both.sub_offset(0, k),
@@ -663,7 +668,9 @@ pub fn moe_forward(
 ) -> HipResult<()> {
     let m = &cfg.moe;
 
-    weight_gemv(gpu, &w.router, x, &s.logits)?;
+    // `router_sg`: the shared gate logit lands at logits[num_experts].
+    let sg_fused = w.router_sg.is_some();
+    weight_gemv(gpu, w.router_sg.as_ref().unwrap_or(&w.router), x, &s.logits)?;
     gpu.moe_softmax_topk_renorm(
         &s.logits,
         &s.topk_idx,
@@ -680,12 +687,17 @@ pub fn moe_forward(
         .and_then(|l| s.tables.get(l))
         .is_some_and(|t| t.gu.is_some() && t.shared && t.evictions == evictions);
     let bufs = [&s.x_rot, &s.sg, &s.sinter];
-    if fold {
-        weight_gemv(gpu, &w.shared_expert_gate, x, &s.sgate)?;
-    } else {
-        shared_expert_rows(gpu, cfg, w, x, 1, bufs, &s.sout, &s.sgate)?;
+    let gate = (!sg_fused).then_some(&s.sgate);
+    if !fold {
+        shared_expert_rows(gpu, cfg, w, x, 1, bufs, &s.sout, gate)?;
+    } else if let Some(g) = gate {
+        weight_gemv(gpu, &w.shared_expert_gate, x, g)?;
     }
-    let (sh, sg) = (s.sout.sub_offset(0, cfg.hidden), s.sgate.sub_offset(0, 1));
+    let sg = match sg_fused {
+        true => s.logits.sub_offset(m.num_experts, 1),
+        false => s.sgate.sub_offset(0, 1),
+    };
+    let sh = s.sout.sub_offset(0, cfg.hidden);
     let shared = (&sh, &sg);
     if moe_forward_table(gpu, cfg, w, s, x, out, layer, shared, fold)? {
         // One "admission" per layer, matching qwen35's cadence, so the shared
@@ -708,12 +720,13 @@ pub fn moe_forward(
     }
     if let Some(t) = ROUTING_TRACE.lock().unwrap().as_mut() {
         t.ids.extend(idx.iter().map(|&e| e as u16));
-        t.logits.extend(gpu.download_f32(&s.logits)?);
+        t.logits
+            .extend(gpu.download_f32(&s.logits.sub_offset(0, m.num_experts))?);
     }
     if fold {
         // The table fell through after all: the shared expert still owes.
         let bufs = [&s.x_rot, &s.sg, &s.sinter];
-        shared_expert_rows(gpu, cfg, w, x, 1, bufs, &s.sout, &s.sgate)?;
+        shared_expert_rows(gpu, cfg, w, x, 1, bufs, &s.sout, None)?;
     }
     if !moe_forward_slots(gpu, cfg, w, s, x, out, &idx, shared)? {
         moe_forward_per_expert(gpu, cfg, w, s, x, out, &idx, layer)?;
@@ -724,7 +737,8 @@ pub fn moe_forward(
 }
 
 /// The shared expert for `n` rows (1 = decode, else verify rows): `sh [n,
-/// hidden] = shared_down(silu(gate x) * up x)` and `g [n]` its raw gate logit.
+/// hidden] = shared_down(silu(gate x) * up x)` and `g [n]` its raw gate logit
+/// (`None`: the caller has it already, from `router_sg`).
 /// The caller adds `sh * sigmoid(g)` ([`Gpu::moe_combine_slots`]'s `shared`, or
 /// [`shared_expert_finish`]). With [`MoeWeights::shared_gu`] gate and up are one
 /// rotation and one GEMV (per row `[gate | up]` in `gu`); else two GEMVs (`gu`
@@ -739,7 +753,7 @@ pub(crate) fn shared_expert_rows(
     n: usize,
     [xr, gu, inter]: [&GpuTensor; 3],
     sh: &GpuTensor,
-    g: &GpuTensor,
+    g: Option<&GpuTensor>,
 ) -> HipResult<()> {
     let (hidden, smi) = (cfg.hidden, cfg.moe.shared_intermediate);
     let x = x.sub_offset(0, n * hidden);
@@ -775,10 +789,13 @@ pub(crate) fn shared_expert_rows(
     }
     if n == 1 {
         weight_gemv(gpu, &w.shared_down, &inter, sh)?;
-        weight_gemv(gpu, &w.shared_expert_gate, &x, g)
     } else {
         weight_gemm(gpu, &w.shared_down, &inter, sh, n)?;
-        weight_gemm(gpu, &w.shared_expert_gate, &x, g, n)
+    }
+    let Some(g) = g else { return Ok(()) };
+    match n {
+        1 => weight_gemv(gpu, &w.shared_expert_gate, &x, g),
+        _ => weight_gemm(gpu, &w.shared_expert_gate, &x, g, n),
     }
 }
 
@@ -1156,6 +1173,28 @@ impl MoeWeights {
     /// up are both Opus-4 G256 without AWQ, same shape.
     /// `HIPFIRE_QWEN4EXP_SHARED_GU=0` is the debug A/B.
     pub fn fuse_shared(mut self, gpu: &mut Gpu) -> HipResult<Self> {
+        let (r, sg) = (&self.router, &self.shared_expert_gate);
+        if std::env::var("HIPFIRE_QWEN4EXP_ROUTER_SG").as_deref() != Ok("0")
+            && r.gpu_dtype == DType::BF16
+            && sg.gpu_dtype == DType::BF16
+            && (sg.m, sg.k) == (1, r.k)
+            && r.awq_scale.is_none()
+            && r.paro.is_none()
+        {
+            let (rb, gb) = (r.m * r.k * 2, r.k * 2);
+            let cat = gpu.alloc_tensor(&[(r.m + 1) * r.k], DType::BF16)?;
+            gpu.memcpy_dtod_at_auto(&cat.buf, 0, &r.buf.buf, 0, rb)?;
+            gpu.memcpy_dtod_at_auto(&cat.buf, rb, &sg.buf.buf, 0, gb)?;
+            self.router_sg = Some(WeightTensor {
+                buf: cat,
+                gpu_dtype: DType::BF16,
+                m: r.m + 1,
+                k: r.k,
+                row_stride: 0,
+                paro: None,
+                awq_scale: None,
+            });
+        }
         let (g, u) = (&self.shared_gate, &self.shared_up);
         let ok = std::env::var("HIPFIRE_QWEN4EXP_SHARED_GU").as_deref() != Ok("0")
             && [g, u]
@@ -1188,11 +1227,15 @@ impl MoeWeights {
             shared_down,
             shared_expert_gate,
             shared_gu,
+            router_sg,
         } = self;
         gate_up.free(gpu);
         down.free(gpu);
         if let Some(t) = shared_gu {
             let _ = gpu.free_tensor(t);
+        }
+        if let Some(t) = router_sg {
+            let _ = gpu.free_tensor(t.buf);
         }
         for t in [
             router,

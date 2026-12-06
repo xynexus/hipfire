@@ -176,7 +176,8 @@ impl Gpu {
             [1, 1, 1],
             [256, 1, 1],
             0,
-            &kernargs![ptr lp, ptr ip, ptr wp, i32 n, i32 nr, i32 kt, i32 -1],
+            &kernargs![ptr lp, ptr ip, ptr wp, i32 n, i32 nr, i32 kt, i32 -1, i32 n,
+                       ptr std::ptr::null_mut::<std::ffi::c_void>()],
         );
         if let Some(t) = timer {
             t.finish(&self.hip);
@@ -186,6 +187,8 @@ impl Gpu {
     /// [`Self::moe_softmax_topk_renorm`] for `rows` rows in one launch (one
     /// workgroup per row; any `k_top` up to the kernel's MAX_K). `lead_id`
     /// writes each idx row as `[lead_id | k_top ids]` (stride `k_top + 1`).
+    /// `sg_out`: `logits` rows are `n_exp + 1` wide, the last the shared
+    /// expert's gate logit, which is copied to `sg_out[row]`.
     #[allow(clippy::too_many_arguments)]
     pub fn moe_softmax_topk_renorm_rows(
         &mut self,
@@ -197,6 +200,7 @@ impl Gpu {
         k_top: usize,
         rows: usize,
         lead_id: Option<usize>,
+        sg_out: Option<&GpuTensor>,
     ) -> HipResult<()> {
         self.bind_thread()?;
         self.ensure_kernel(
@@ -211,7 +215,9 @@ impl Gpu {
             0,
             &kernargs![ptr logits.buf.as_ptr(), ptr topk_idx.buf.as_ptr(), ptr topk_w.buf.as_ptr(),
                        i32 n_exp as i32, i32 norm_topk as i32, i32 k_top as i32,
-                       i32 lead_id.map_or(-1, |v| v as i32)],
+                       i32 lead_id.map_or(-1, |v| v as i32),
+                       i32 (n_exp + sg_out.is_some() as usize) as i32,
+                       ptr sg_out.map_or(std::ptr::null_mut(), |t| t.buf.as_ptr())],
         )
     }
     /// MoE top-K + renorm given pre-softmaxed probs. Companion to the

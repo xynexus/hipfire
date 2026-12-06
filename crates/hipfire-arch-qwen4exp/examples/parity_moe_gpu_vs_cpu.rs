@@ -148,6 +148,7 @@ fn main() {
             )
             .unwrap(),
             shared_gu: None,
+            router_sg: None,
         };
         let mut s = MoeScratch::new(&mut gpu, &cfg).unwrap();
 
