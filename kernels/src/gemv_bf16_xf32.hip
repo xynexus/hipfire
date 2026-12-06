@@ -56,3 +56,45 @@ extern "C" __global__ void gemv_bf16_xf32(
     }
     if (tid == 0) y[row] = sum;
 }
+
+// gemv_bf16_xf32 for K = 256 NS with every load of a lane (NS weight uint4,
+// 2 NS x float4) issued before the arithmetic, one wave a row, 8 rows a
+// 256-thread block. Same per-lane step order and expression as the loop
+// kernel, so y is bit-identical.
+template <int NS>
+__device__ __forceinline__ void gemv_bf16_xf32_h_body(
+    const unsigned short* __restrict__ W, const float* __restrict__ x,
+    float* __restrict__ y, int M, int K
+) {
+    const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int tid = threadIdx.x & 31;
+    const unsigned short* w_row = W + (size_t)min(row, M - 1) * K;
+    uint4 w8[NS];
+    float4 xa[NS], xb[NS];
+#pragma unroll
+    for (int s = 0; s < NS; ++s) {
+        const int i = tid * 8 + s * 256;
+        w8[s] = *(const uint4*)(w_row + i);
+        xa[s] = *(const float4*)(x + i);
+        xb[s] = *(const float4*)(x + i + 4);
+    }
+    float sum = 0.0f;
+#pragma unroll
+    for (int s = 0; s < NS; ++s) {
+        sum += __uint_as_float(w8[s].x << 16) * xa[s].x + __uint_as_float(w8[s].x & 0xffff0000u) * xa[s].y
+             + __uint_as_float(w8[s].y << 16) * xa[s].z + __uint_as_float(w8[s].y & 0xffff0000u) * xa[s].w
+             + __uint_as_float(w8[s].z << 16) * xb[s].x + __uint_as_float(w8[s].z & 0xffff0000u) * xb[s].y
+             + __uint_as_float(w8[s].w << 16) * xb[s].z + __uint_as_float(w8[s].w & 0xffff0000u) * xb[s].w;
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) sum += __shfl_down(sum, offset);
+    if (tid == 0 && row < M) y[row] = sum;
+}
+#define BF16_XF32_H(NS)                                                               \
+__launch_bounds__(256) extern "C" __global__ void gemv_bf16_xf32_h##NS(              \
+    const unsigned short* __restrict__ W, const float* __restrict__ x,                \
+    float* __restrict__ y, int M, int K) {                                            \
+    gemv_bf16_xf32_h_body<NS>(W, x, y, M, K);                                         \
+}
+BF16_XF32_H(8)
+BF16_XF32_H(10)
+BF16_XF32_H(16)

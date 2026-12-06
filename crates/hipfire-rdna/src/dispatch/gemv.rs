@@ -5413,6 +5413,28 @@ impl Gpu {
         // bf16-sourced calibs came out with mlp.down_proj missing entirely.
         // `gemv_f16_xf32` has always tapped here; bf16 just never did.
         self.maybe_capture_activation(w, x, 1, k);
+        // K = 2048 / 2560 / 4096: every load of a lane hoisted, 8 rows a block
+        // (bit-identical; HIPFIRE_BF16_XF32_H=0 keeps the loop kernel).
+        static H: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let h = *H.get_or_init(|| std::env::var("HIPFIRE_BF16_XF32_H").map_or(true, |v| v != "0"));
+        let func = match k {
+            2048 => "gemv_bf16_xf32_h8",
+            2560 => "gemv_bf16_xf32_h10",
+            4096 => "gemv_bf16_xf32_h16",
+            _ => "",
+        };
+        if h && !func.is_empty() {
+            self.bind_thread()?;
+            self.ensure_kernel(func, kernels::GEMV_BF16_XF32_SRC, func)?;
+            return self.launch_kernargs(
+                func,
+                [m.div_ceil(8) as u32, 1, 1],
+                [256, 1, 1],
+                0,
+                &kernargs![ptr w.buf.as_ptr(), ptr x.buf.as_ptr(), ptr y.buf.as_ptr(),
+                           i32 m as i32, i32 k as i32],
+            );
+        }
         self.launch_gemv_generic("gemv_bf16_xf32", kernels::GEMV_BF16_XF32_SRC, w, x, y, m, k)
     }
 
