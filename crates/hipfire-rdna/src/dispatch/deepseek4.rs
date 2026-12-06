@@ -4370,6 +4370,83 @@ impl Gpu {
         )
     }
 
+    /// A residual read's front half for a few rows, one block per (stream, row)
+    /// (`hc_read_split_rows`): applies the previous write when `prev` = (block
+    /// out, gated inject) is given, then the per-stream norm -> `normed`, its
+    /// FWHT-256 -> `xrot`, and per-stream inject partial dots -> `inj_part`
+    /// ([rows, hc, 4]; `inject_w` is the [width][4] transposed f16 projection).
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_read_split_rows(
+        &mut self,
+        streams: &GpuTensor,
+        prev: Option<(&GpuTensor, &GpuTensor)>,
+        weight: &GpuTensor,
+        inject_w: Option<&GpuTensor>,
+        normed: &GpuTensor,
+        xrot: &GpuTensor,
+        inj_part: &GpuTensor,
+        group: usize,
+        hc: usize,
+        eps: f32,
+        rows: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        self.ensure_mq_signs()?;
+        self.ensure_kernel(
+            "hc_grouped_rmsnorm",
+            kernels::HC_GROUPED_RMSNORM_SRC,
+            "hc_read_split_rows",
+        )?;
+        assert!(hc <= 4 && group % 256 == 0 && group <= 4096);
+        let s1 = self.mq_signs1.as_ref().unwrap().buf.as_ptr();
+        let s2 = self.mq_signs2.as_ref().unwrap().buf.as_ptr();
+        let null = std::ptr::null_mut();
+        let (bo, ip) = prev.map_or((null, null), |(b, i)| (b.buf.as_ptr(), i.buf.as_ptr()));
+        let iw = inject_w.map_or(null, |t| t.buf.as_ptr());
+        self.launch_kernargs(
+            "hc_read_split_rows",
+            [hc as u32, rows as u32, 1],
+            [256, 1, 1],
+            (group * 4) as u32,
+            &kernargs![ptr streams.buf.as_ptr(), ptr bo, ptr ip, ptr weight.buf.as_ptr(),
+                       ptr s1, ptr s2, ptr iw, ptr normed.buf.as_ptr(), ptr xrot.buf.as_ptr(),
+                       ptr inj_part.buf.as_ptr(), i32 group as i32, i32 hc as i32, f32 eps],
+        )
+    }
+
+    /// [`Self::hc_input_map_perchannel_rows`] that also finishes the write gates
+    /// from [`Self::hc_read_split_rows`]'s `inj_part` (null: no inject).
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_input_map_inj_rows(
+        &mut self,
+        mix: &GpuTensor,
+        normed: &GpuTensor,
+        x_out: &GpuTensor,
+        inj_part: Option<&GpuTensor>,
+        inject: &GpuTensor,
+        hidden: usize,
+        hc: usize,
+        inv: f32,
+        rows: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        self.ensure_kernel(
+            "hc_input_map_perchannel",
+            kernels::HC_INPUT_MAP_PERCHANNEL_SRC,
+            "hc_input_map_inj",
+        )?;
+        let ip = inj_part.map_or(std::ptr::null_mut(), |t| t.buf.as_ptr());
+        self.launch_kernargs(
+            "hc_input_map_inj",
+            [hidden.div_ceil(256) as u32, rows as u32, 1],
+            [256, 1, 1],
+            0,
+            &kernargs![ptr mix.buf.as_ptr(), ptr normed.buf.as_ptr(), ptr x_out.buf.as_ptr(),
+                       ptr ip, ptr inject.buf.as_ptr(), i32 hidden as i32, i32 hc as i32,
+                       f32 inv],
+        )
+    }
+
     /// [`Self::moe_shared_gate`] over `rows` rows (`g` holds one gate per row).
     pub fn moe_shared_gate_rows(
         &mut self,

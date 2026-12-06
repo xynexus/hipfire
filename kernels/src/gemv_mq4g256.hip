@@ -137,3 +137,70 @@ __global__ void mq_rotate_x(
     x_out_b[base + 6] = v6 * s * signs2[d0 + 6];
     x_out_b[base + 7] = v7 * s * signs2[d0 + 7];
 }
+
+// mq_rotate_x fused with quantize_act_oq8 (group 256 = this block's group):
+// writes the rotated f32 row AND its int8 + per-group scale, the quantizer's
+// expressions on the same stored values, so both outputs are bit-identical to
+// the two-launch sequence. Grid/block as mq_rotate_x.
+extern "C" __launch_bounds__(32, 16)
+__global__ void mq_rotate_x_q8(
+    const float* __restrict__ x_in,
+    float* __restrict__ x_out,
+    const float* __restrict__ signs1,
+    const float* __restrict__ signs2,
+    signed char* __restrict__ xq,
+    float* __restrict__ xs,
+    int K
+) {
+    const int group = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int groups_total = K / 256;
+    if (group >= groups_total) return;
+    const long long batch_off = (long long)blockIdx.y * K;
+    const int d0 = tid * 8;
+    const long long base = batch_off + group * 256 + d0;
+    float v[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) v[i] = x_in[base + i] * signs1[d0 + i];
+    float t;
+    #pragma unroll
+    for (int h = 1; h < 8; h <<= 1) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if ((i & h) == 0) { t = v[i]; v[i] = v[i] + v[i + h]; v[i + h] = t - v[i + h]; }
+        }
+    }
+    #define QBFLY(x, pat, str) do { \
+        float _p = __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(x), (pat))); \
+        if (tid & (str)) { (x) = _p - (x); } else { (x) = (x) + _p; } \
+    } while (0)
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) QBFLY(v[i], 0x041F, 1);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) QBFLY(v[i], 0x081F, 2);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) QBFLY(v[i], 0x101F, 4);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) QBFLY(v[i], 0x201F, 8);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) QBFLY(v[i], 0x401F, 16);
+    #undef QBFLY
+    const float s = 0.0625f;
+    float amax = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        v[i] = v[i] * s * signs2[d0 + i];
+        x_out[base + i] = v[i];
+        amax = fmaxf(amax, fabsf(v[i]));
+    }
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor(amax, off));
+    const float scale = (amax > 0.0f) ? (amax / 127.0f) : 1.0f;
+    const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    if (tid == 0) xs[(long long)blockIdx.y * groups_total + group] = scale;
+    int q[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) q[i] = max(-127, min(127, (int)lroundf(v[i] * inv)));
+    *(uint2*)(xq + base) = make_uint2(
+        (q[0] & 0xff) | ((q[1] & 0xff) << 8) | ((q[2] & 0xff) << 16) | ((unsigned)(q[3] & 0xff) << 24),
+        (q[4] & 0xff) | ((q[5] & 0xff) << 8) | ((q[6] & 0xff) << 16) | ((unsigned)(q[7] & 0xff) << 24));
+}

@@ -1693,8 +1693,12 @@ fn weight_gemm_small(
             let xq = gpu.alloc_tensor(&[n * w.k], DType::Raw)?;
             let xs = gpu.alloc_tensor(&[n * ng], DType::F32)?;
             let r = (|| {
-                rotate_x_mq_batched_for(gpu, w, x, &x_rot, w.k, n)?;
-                gpu.quantize_act_oq8(&x_rot, &xq, &xs, n, w.k, GROUP)?;
+                if w.awq_scale.is_none() {
+                    gpu.rotate_x_mq_q8_batched(x, &x_rot, &xq, &xs, w.k, n)?;
+                } else {
+                    rotate_x_mq_batched_for(gpu, w, x, &x_rot, w.k, n)?;
+                    gpu.quantize_act_oq8(&x_rot, &xq, &xs, n, w.k, GROUP)?;
+                }
                 let ws = w.buf.sub_offset(w.m * w.k, w.m * ng * 4);
                 gpu.gemv_oq8_rows_a8(&w.buf, &ws, &xq, &xs, y, w.m, w.k, n)
             })();
@@ -1784,9 +1788,9 @@ pub fn weight_gemm_rows_shared_x(
         None
     };
     let r = (|| {
-        gpu.rotate_x_mq_batched(x, &x_rot, k, n)?;
-        if let Some((xq, xs)) = &q {
-            gpu.quantize_act_oq8(&x_rot, xq, xs, n, k, GROUP)?;
+        match &q {
+            Some((xq, xs)) => gpu.rotate_x_mq_q8_batched(x, &x_rot, xq, xs, k, n)?,
+            None => gpu.rotate_x_mq_batched(x, &x_rot, k, n)?,
         }
         for (w, y) in outs {
             match (w.gpu_dtype, &q) {

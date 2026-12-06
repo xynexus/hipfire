@@ -755,10 +755,8 @@ fn moe_forward_table(
         mi,
         hidden,
     )?;
-    let inter = s.slot_inter.sub_offset(0, k * mi);
-    gpu.zaya_silu_mul_gate_up_f32(&inter, &gu_out, mi, k * mi)?;
     let rot = s.slot_rot.sub_offset(0, k * mi);
-    gpu.rotate_x_mq_128(&inter, &rot, k * mi)?;
+    gpu.swiglu_rotate_x_mq_128(&gu_out, &rot, mi, k)?;
     let eo = s.slot_out.sub_offset(0, k * hidden);
     gpu.gemv_oq_compact_grouped_slots(
         hipfire_rdna::SlotWeights::Table {
@@ -987,12 +985,10 @@ fn moe_forward_slots(
         mi,
         hidden,
     )?;
-    let inter = s.slot_inter.sub_offset(0, n * mi);
-    gpu.zaya_silu_mul_gate_up_f32(&inter, &gu_out, mi, n * mi)?;
     // FWHT-128 signs index within each 128-group and mi % 128 == 0, so one
     // rotation over all slots equals one per slot.
     let rot = s.slot_rot.sub_offset(0, n * mi);
-    gpu.rotate_x_mq_128(&inter, &rot, n * mi)?;
+    gpu.swiglu_rotate_x_mq_128(&gu_out, &rot, mi, n)?;
     let eo = s.slot_out.sub_offset(0, n * hidden);
     gpu.gemv_oq_compact_grouped_slots(
         hipfire_rdna::SlotWeights::List(&dns),
@@ -1162,7 +1158,7 @@ impl MoeScratch {
 /// per projection, where [`moe_forward`] ran each row's MoE on its own.
 /// `idx` / `wts` are the rows' top-k ids (i32) and weights, `[n * k]`; `x` the
 /// `[n, hidden]` input rows. Scratch: `xr` >= `n * hidden`, `gu` >= `n * k * 2mi`,
-/// `inter` / `rot` >= `n * k * mi`, `eo` >= `n * k * hidden`. Overwrites `out`
+/// `rot` >= `n * k * mi`, `eo` >= `n * k * hidden`. Overwrites `out`
 /// rows with the routed sum, plus the gated shared expert when `shared` is
 /// `(sh [n, hidden], g [n])` (see [`shared_expert_rows`]).
 #[allow(clippy::too_many_arguments)]
@@ -1176,7 +1172,7 @@ pub(crate) fn moe_routed_rows_table(
     n: usize,
     idx: &GpuTensor,
     wts: &GpuTensor,
-    [xr, gu, inter, rot, eo]: [&GpuTensor; 5],
+    [xr, gu, rot, eo]: [&GpuTensor; 4],
     shared: Option<(&GpuTensor, &GpuTensor)>,
 ) -> HipResult<()> {
     let m = &cfg.moe;
@@ -1210,10 +1206,8 @@ pub(crate) fn moe_routed_rows_table(
         mi,
         hidden,
     )?;
-    let inter = inter.sub_offset(0, slots * mi);
-    gpu.zaya_silu_mul_gate_up_f32(&inter, &gu, mi, slots * mi)?;
     let rot = rot.sub_offset(0, slots * mi);
-    gpu.rotate_x_mq_128(&inter, &rot, slots * mi)?;
+    gpu.swiglu_rotate_x_mq_128(&gu, &rot, mi, slots)?;
     let eo = eo.sub_offset(0, slots * hidden);
     let dn = hipfire_rdna::SlotWeights::Table {
         table: dn_t,

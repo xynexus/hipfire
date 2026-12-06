@@ -42,6 +42,64 @@ impl Gpu {
         result
     }
     /// Batched `rotate_x_mq`. Grid.y is the batch dim.
+    /// FWHT-128 of the SwiGLU of an interleaved `[rows, 2*inter]` gate_up
+    /// result (`zaya_silu_mul_gate_up_f32` then `rotate_x_mq_128`, one launch):
+    /// `out` is `[rows, inter]`, `inter % 128 == 0`.
+    pub fn swiglu_rotate_x_mq_128(
+        &mut self,
+        gate_up: &GpuTensor,
+        out: &GpuTensor,
+        inter: usize,
+        rows: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        self.ensure_mq_signs_128()?;
+        self.ensure_kernel(
+            "gemv_mq4g128",
+            kernels::GEMV_MQ4G128_SRC,
+            "mq_rotate_x_128_swiglu",
+        )?;
+        assert!(inter % 128 == 0, "swiglu_rotate_x_mq_128: inter {inter}");
+        let s1 = self.mq_signs1_128.as_ref().unwrap().buf.as_ptr();
+        let s2 = self.mq_signs2_128.as_ref().unwrap().buf.as_ptr();
+        let total = inter * rows;
+        self.launch_kernargs(
+            "mq_rotate_x_128_swiglu",
+            [(total / 128) as u32, 1, 1],
+            [32, 1, 1],
+            0,
+            &kernargs![ptr gate_up.buf.as_ptr(), ptr out.buf.as_ptr(), ptr s1, ptr s2,
+                       i32 inter as i32, i32 total as i32],
+        )
+    }
+
+    /// [`Self::rotate_x_mq_batched`] that also writes the rotated rows'
+    /// `quantize_act_oq8` (group 256) int8 values and scales, in one launch.
+    pub fn rotate_x_mq_q8_batched(
+        &mut self,
+        x: &GpuTensor,
+        x_rot: &GpuTensor,
+        xq: &GpuTensor,
+        xs: &GpuTensor,
+        k: usize,
+        batch_size: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        self.ensure_mq_signs()?;
+        self.ensure_kernel("gemv_mq4g256", kernels::GEMV_MQ4G256_SRC, "mq_rotate_x_q8")?;
+        let s1 = self.mq_signs1.as_ref().unwrap().buf.as_ptr();
+        let s2 = self.mq_signs2.as_ref().unwrap().buf.as_ptr();
+        assert!(k % 256 == 0, "rotate_x_mq_q8_batched: k {k}");
+        self.launch_kernargs(
+            "mq_rotate_x_q8",
+            [(k / 256) as u32, batch_size as u32, 1],
+            [32, 1, 1],
+            0,
+            &kernargs![ptr x.buf.as_ptr(), ptr x_rot.buf.as_ptr(), ptr s1, ptr s2,
+                       ptr xq.buf.as_ptr(), ptr xs.buf.as_ptr(), i32 k as i32],
+        )
+    }
+
     pub fn rotate_x_mq_batched(
         &mut self,
         x: &GpuTensor,

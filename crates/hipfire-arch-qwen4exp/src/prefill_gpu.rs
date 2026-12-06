@@ -82,6 +82,8 @@ pub struct BatchScratch {
     hc_inject: GpuTensor,
     /// `[rows, hc]` per-stream RMS scales of the fused read.
     hc_scale: GpuTensor,
+    /// `[rows, hc, 4]` per-stream inject dots of the split read.
+    hc_inj_part: GpuTensor,
     // PLE
     ple_key: GpuTensor,
     ple_value: GpuTensor,
@@ -157,6 +159,7 @@ impl BatchScratch {
             hc_mix: z(gpu, width)?,
             hc_inject: z(gpu, hc)?,
             hc_scale: z(gpu, hc)?,
+            hc_inj_part: z(gpu, hc * 4)?,
             ple_key: z(gpu, width)?,
             ple_value: z(gpu, cfg.hidden)?,
             ple_out: z(gpu, width)?,
@@ -241,6 +244,7 @@ impl BatchScratch {
             hc_mix,
             hc_inject,
             hc_scale,
+            hc_inj_part,
             ple_key,
             ple_value,
             ple_out,
@@ -293,6 +297,7 @@ impl BatchScratch {
             m_sinter, m_sgate, m_sh, m_x16, m_inv, m_tiles_gu, m_tiles_dn,
         ]
         .into_iter()
+        .chain([hc_inj_part])
         .chain(logits)
         {
             let _ = gpu.free_tensor(t);
@@ -321,7 +326,30 @@ fn hc_read_fused_ok(gpu: &mut Gpu, w: &HcWeights, n: usize, hidden: usize, hc: u
         && gpu.opus_dense_bf16_route(n, width)
 }
 
-/// Batched [`crate::hc_gpu::hc_read`] over `n` rows of `streams`.
+/// Whether [`hc_read_rows`] can take the split read (`hc_read_split_rows`):
+/// few rows, an unscaled Oq4 mix_down (fed pre-rotated) and an F16
+/// (transposed) or absent inject projection. `HIPFIRE_QWEN4EXP_HC_SPLIT=0` is
+/// the debug A/B.
+fn hc_read_split_ok(w: &HcWeights, n: usize, hidden: usize, hc: usize) -> bool {
+    let width = hc * hidden;
+    let md = &w.mix_down;
+    n <= Gpu::GEMV_ROWS_MAX
+        && std::env::var("HIPFIRE_QWEN4EXP_HC_SPLIT").as_deref() != Ok("0")
+        && hidden % 256 == 0
+        && hidden <= 4096
+        && hc <= 4
+        && md.gpu_dtype == DType::Oq4G256
+        && md.awq_scale.is_none()
+        && md.k == width
+        && w.block_inject.as_ref().map_or(true, |bi| {
+            w.block_inject_t.is_some() && (bi.m, bi.k) == (hc, width)
+        })
+}
+
+/// Batched [`crate::hc_gpu::hc_read`] over `n` rows of `streams`. `owed`: the
+/// previous block's write (`b.block_out` gated by `b.hc_inject`) has not been
+/// applied to `streams` yet; the split read fuses it, other paths apply it first.
+#[allow(clippy::too_many_arguments)]
 fn hc_read_rows(
     gpu: &mut Gpu,
     cfg: &Qwen4ExpConfig,
@@ -330,11 +358,65 @@ fn hc_read_rows(
     streams: &GpuTensor,
     mixed_out: &GpuTensor,
     n: usize,
+    owed: bool,
 ) -> HipResult<()> {
     let hc = cfg.gated_residual.count;
     let hidden = cfg.hidden;
     let width = hc * hidden;
     let inv = 1.0 / hc as f32;
+
+    if hc_read_split_ok(w, n, hidden, hc) {
+        // Write + norm + rotation + inject dots in one (stream, row)-split
+        // pass; the rotated rows borrow `hc_mix` (consumed by mix_down before
+        // mix_gate_rows writes it).
+        let (normed, xrot) = (rows(&b.hc_normed, n, width), rows(&b.hc_mix, n, width));
+        let inj = w
+            .block_inject
+            .is_some()
+            .then(|| rows(&b.hc_inj_part, n, hc * 4));
+        gpu.hc_read_split_rows(
+            &rows(streams, n, width),
+            owed.then_some((&b.block_out, &b.hc_inject)),
+            &w.hc_norm,
+            w.block_inject_t.as_ref().filter(|_| inj.is_some()),
+            &normed,
+            &xrot,
+            &b.hc_inj_part,
+            hidden,
+            hc,
+            cfg.rms_norm_eps,
+            n,
+        )?;
+        let md = &w.mix_down;
+        let ws = md
+            .buf
+            .sub_offset(md.m * (md.k / 2), md.m * (md.k / 256) * 4);
+        gpu.gemv_rows(
+            "gemv_oq4_rows",
+            &md.buf,
+            Some(&ws),
+            &xrot,
+            &b.hc_lowrank,
+            md.m,
+            md.k,
+            n,
+        )?;
+        w.mix_gate_rows(gpu, &b.hc_lowrank, &b.hc_mix, n, inv)?;
+        return gpu.hc_input_map_inj_rows(
+            &b.hc_mix,
+            &normed,
+            &rows(mixed_out, n, hidden),
+            inj.as_ref(),
+            &b.hc_inject,
+            hidden,
+            hc,
+            inv,
+            n,
+        );
+    }
+    if owed {
+        hc_write_rows(gpu, cfg, b, streams, &b.block_out, n)?;
+    }
 
     if hc_read_fused_ok(gpu, w, n, hidden, hc) {
         // Norm, inject dots and the rotated bf16 mix_down operand in one pass;
@@ -1075,7 +1157,7 @@ fn moe_small_rows(
         n,
         &b.m_idx,
         &b.m_w,
-        [&b.m_x, &b.m_gu, &b.m_inter, &b.m_x16, &b.m_eo],
+        [&b.m_x, &b.m_gu, &b.m_x16, &b.m_eo],
         Some((&sh, &sg)),
     )?;
     page_timing::admission(n * k);
@@ -1467,8 +1549,15 @@ pub fn prefill_chunk_into(
 
     let wide = rows(&b.wide, n, width);
     let result = (|| -> HipResult<()> {
+        // Each block's residual write is left to the next read (hc_read_rows
+        // applies it); PLE reads the streams, so it flushes first.
+        let mut owed = false;
         for l in 0..cfg.layers {
             let lw = &w.layers[l];
+            if owed && lw.ple.is_some() {
+                hc_write_rows(gpu, cfg, b, &b.wide, &b.block_out, n)?;
+                owed = false;
+            }
 
             if let (Some(pw), Some(ps), Some(ng), Some(src)) = (
                 lw.ple.as_ref(),
@@ -1544,7 +1633,16 @@ pub fn prefill_chunk_into(
                 r?;
             }
 
-            hc_read_rows(gpu, cfg, &lw.attn_hc, b, &b.wide, &b.mixed, n)?;
+            hc_read_rows(
+                gpu,
+                cfg,
+                &lw.attn_hc,
+                b,
+                &b.wide,
+                &b.mixed,
+                n,
+                std::mem::take(&mut owed),
+            )?;
             match &lw.mixer {
                 TokenMixer::Gdn(gw) => {
                     let gs = st.gdn[l].as_ref().expect("gdn state on a linear layer");
@@ -1587,9 +1685,7 @@ pub fn prefill_chunk_into(
                     )?;
                 }
             }
-            hc_write_rows(gpu, cfg, b, &b.wide, &b.block_out, n)?;
-
-            hc_read_rows(gpu, cfg, &lw.mlp_hc, b, &b.wide, &b.mixed, n)?;
+            hc_read_rows(gpu, cfg, &lw.mlp_hc, b, &b.wide, &b.mixed, n, true)?;
             if n <= MOE_SMALL_ROWS
                 && moe_small_rows_enabled()
                 && moe_small_rows(
@@ -1622,10 +1718,10 @@ pub fn prefill_chunk_into(
             } else {
                 moe_rows(gpu, cfg, &lw.moe, b, &b.mixed, &b.block_out, n, Some(l))?;
             }
-            hc_write_rows(gpu, cfg, b, &b.wide, &b.block_out, n)?;
+            owed = true;
         }
 
-        hc_read_rows(gpu, cfg, &w.mixer, b, &b.wide, &b.collapsed, n)?;
+        hc_read_rows(gpu, cfg, &w.mixer, b, &b.wide, &b.collapsed, n, owed)?;
         let last = n - 1;
         gpu.memcpy_dtod_auto(&s.wide.buf, &row(&b.wide, last, width).buf, width * 4)?;
         gpu.memcpy_dtod_auto(
@@ -1847,7 +1943,7 @@ pub fn mtp_cache_rows(
     })();
     gpu.free_tensor(e)?;
     r?;
-    hc_read_rows(gpu, cfg, &head.attn_hc, hb, &hb.wide, &hb.mixed, n)?;
+    hc_read_rows(gpu, cfg, &head.attn_hc, hb, &hb.wide, &hb.mixed, n, false)?;
     let vis: Vec<f32> = (0..pos0 + n).map(bits).collect();
     let visible = gpu.upload_f32(&vis, &[vis.len()])?;
     let r = qsa_project_write(gpu, cfg, &head.qsa, hb, cache, &hb.mixed, pos0, n, &visible);

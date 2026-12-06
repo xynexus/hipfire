@@ -236,3 +236,129 @@ extern "C" __global__ void hc_norm_read_rows(
     }
     #undef HNR_BFLY
 }
+
+// One residual READ's front half for a few rows (a verify, a draft, decode),
+// split over (stream, row) blocks. hc_norm_read_rows gives a whole row to one
+// block, which is latency-bound below ~16 rows (a 10240-wide row and 40 FWHT
+// groups on one CU); the unfused read is seven launches. Per (stream g, row r):
+//   * optionally the PREVIOUS block's residual write first:
+//     streams += inj_prev[r][g] * block_out[r] (hc_residual_inject's fmaf);
+//   * the stream's RMS norm (hc_grouped_rmsnorm's order: bit-identical) ->
+//     `normed` (f32, input_map reads it);
+//   * its FWHT-256 groups (mq_rotate_x's butterflies and signs, bit for bit)
+//     -> `xrot` (f32, the mix_down GEMV's pre-rotated input);
+//   * `inj_part[r][g][j] = normed_g . inject_w[g-th slice, j]` (f32), which
+//     hc_input_map_inj sums over streams and gates.
+// Grid: (hc, rows). Dynamic LDS: group floats. group <= HNR_MAXJ * BLOCK.
+__launch_bounds__(BLOCK)
+extern "C" __global__ void hc_read_split_rows(
+    float*          __restrict__ streams,    // [rows, hc * group]
+    const float*    __restrict__ block_out,  // [rows, group] or null
+    const float*    __restrict__ inj_prev,   // [rows, hc] gated, with block_out
+    const float*    __restrict__ weight,     // [hc * group]
+    const float*    __restrict__ signs1,     // [256]
+    const float*    __restrict__ signs2,     // [256]
+    const _Float16* __restrict__ inject_w,   // [hc * group, 4] or null
+    float*          __restrict__ normed,     // [rows, hc * group]
+    float*          __restrict__ xrot,       // [rows, hc * group]
+    float*          __restrict__ inj_part,   // [rows, hc, 4]
+    int   group,
+    int   hc,
+    float eps
+) {
+    extern __shared__ float nl[];
+    __shared__ float red[4][BLOCK];
+    const int tid = threadIdx.x;
+    const int g = blockIdx.x;
+    const long long r = blockIdx.y;
+    const int width = group * hc;
+    const long long base = r * width + (long long)g * group;
+    const int nj = group / BLOCK;
+    float xv[HNR_MAXJ];
+    float acc = 0.0f;
+    const float gate = block_out ? inj_prev[r * hc + g] : 0.0f;
+    #pragma unroll
+    for (int jj = 0; jj < HNR_MAXJ; ++jj) {
+        if (jj < nj) {
+            const int i = tid + BLOCK * jj;
+            float v = streams[base + i];
+            if (block_out) {
+                v = fmaf(gate, block_out[r * group + i], v);
+                streams[base + i] = v;
+            }
+            xv[jj] = v;
+            acc = fmaf(v, v, acc);
+        }
+    }
+    red[0][tid] = acc;
+    __syncthreads();
+    for (int s = BLOCK / 2; s > 0; s >>= 1) {
+        if (tid < s) red[0][tid] += red[0][tid + s];
+        __syncthreads();
+    }
+    const float scale = rsqrtf(red[0][0] / (float)group + eps);
+    float a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    #pragma unroll
+    for (int jj = 0; jj < HNR_MAXJ; ++jj) {
+        if (jj < nj) {
+            const int i = tid + BLOCK * jj;
+            const float v = xv[jj] * scale * (1.0f + weight[g * group + i]);
+            normed[base + i] = v;
+            nl[i] = v;
+            if (inject_w != nullptr) {
+                const uint2 w4 = *(const uint2*)(inject_w + 4LL * (g * group + i));
+                a[0] = fmaf(v, (float)__builtin_bit_cast(_Float16, (uint16_t)(w4.x & 0xffffu)), a[0]);
+                a[1] = fmaf(v, (float)__builtin_bit_cast(_Float16, (uint16_t)(w4.x >> 16)), a[1]);
+                a[2] = fmaf(v, (float)__builtin_bit_cast(_Float16, (uint16_t)(w4.y & 0xffffu)), a[2]);
+                a[3] = fmaf(v, (float)__builtin_bit_cast(_Float16, (uint16_t)(w4.y >> 16)), a[3]);
+            }
+        }
+    }
+    __syncthreads();  // red[0][0] read by every thread; nl complete
+    if (inject_w != nullptr) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) red[j][tid] = a[j];
+        __syncthreads();
+        for (int s = BLOCK / 2; s > 0; s >>= 1) {
+            if (tid < s) {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) red[j][tid] += red[j][tid + s];
+            }
+            __syncthreads();
+        }
+        if (tid < 4) inj_part[(r * hc + g) * 4 + tid] = red[tid][0];
+    }
+    const int lane = tid & 31;
+    const int d0 = lane * 8;
+    #define HRS_BFLY(v, pat, str) do { \
+        float _p = __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), (pat))); \
+        if (lane & (str)) { (v) = _p - (v); } else { (v) = (v) + _p; } \
+    } while (0)
+    for (int blk = tid >> 5; blk < nj; blk += BLOCK / 32) {
+        float v[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) v[i] = nl[blk * 256 + d0 + i] * signs1[d0 + i];
+        float t;
+        #pragma unroll
+        for (int h = 1; h < 8; h <<= 1) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                if ((i & h) == 0) { t = v[i]; v[i] = v[i] + v[i + h]; v[i + h] = t - v[i + h]; }
+            }
+        }
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) HRS_BFLY(v[i], 0x041F, 1);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) HRS_BFLY(v[i], 0x081F, 2);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) HRS_BFLY(v[i], 0x101F, 4);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) HRS_BFLY(v[i], 0x201F, 8);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) HRS_BFLY(v[i], 0x401F, 16);
+        float* o = xrot + base + blk * 256 + d0;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) o[i] = v[i] * 0.0625f * signs2[d0 + i];
+    }
+    #undef HRS_BFLY
+}

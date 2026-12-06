@@ -114,3 +114,39 @@ extern "C" __global__ void hc_input_map_norm_sig_h(
     }
     x_out[d] = acc / (float)hc_mult;
 }
+
+// hc_input_map_perchannel after hc_read_split_rows: the same per-channel mean,
+// and block x == 0 also finishes the write gates from the per-stream partial
+// inject dots: inject[r][j] = 2 * sigmoid(sum_g inj_part[r][g][j] * inv)
+// (hc_inject_gate's expression). `inj_part` null = no inject projection.
+// Grid: (ceil(hidden / BLOCK_HIDDEN), rows).
+__launch_bounds__(BLOCK_HIDDEN)
+extern "C" __global__ void hc_input_map_inj(
+    const float* __restrict__ mix,       // [rows, hc_mult, hidden] post-sigmoid
+    const float* __restrict__ streams,   // [rows, hc_mult, hidden] post-norm
+    float*       __restrict__ x_out,     // [rows, hidden]
+    const float* __restrict__ inj_part,  // [rows, hc_mult, 4] or null
+    float*       __restrict__ inject,    // [rows, hc_mult]
+    int hidden,
+    int hc_mult,
+    float inv_scale
+) {
+    const long long r = blockIdx.y;
+    if (inj_part != nullptr && blockIdx.x == 0 && (int)threadIdx.x < hc_mult) {
+        const int j = threadIdx.x;
+        float t = 0.0f;
+        for (int g = 0; g < hc_mult; ++g) t += inj_part[(r * hc_mult + g) * 4 + j];
+        inject[r * hc_mult + j] = 2.0f / (1.0f + __expf(-t * inv_scale));
+    }
+    const int d = blockIdx.x * BLOCK_HIDDEN + threadIdx.x;
+    if (d >= hidden) return;
+    mix += r * hc_mult * hidden;
+    streams += r * hc_mult * hidden;
+    x_out += r * hidden;
+    float acc = 0.0f;
+    for (int s = 0; s < hc_mult; ++s) {
+        const long long i = (long long)s * hidden + d;
+        acc = fmaf(mix[i], streams[i], acc);
+    }
+    x_out[d] = acc / (float)hc_mult;
+}
