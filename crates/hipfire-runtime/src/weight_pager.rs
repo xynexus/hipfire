@@ -663,6 +663,11 @@ pub fn per_expert_native_form(
     m: usize,
     k: usize,
 ) -> Option<(Vec<u8>, DType)> {
+    // BF16 (a KLD teacher) is its own device form; any lossless BF16 codec is
+    // already decoded by the reader.
+    if qt == QuantType::BF16.code() && source.len() == m * k * 2 {
+        return Some((source.to_vec(), DType::BF16));
+    }
     // Compact stays compact; Opus W8 forms take the combined layout.
     if let Some(out) = crate::oq8_arch::oq8_arch_load_allow_compact(qt, source, m, k) {
         return Some(out);
@@ -703,6 +708,7 @@ fn per_expert_native_len(qt: QuantType, m: usize, k: usize) -> Option<usize> {
         QuantType::Oq8G256 | QuantType::OqPlusG256 | QuantType::Oq3G256 => Some(combined(256)),
         QuantType::Oq8G128 => Some(combined(128)),
         QuantType::Oq4G256 => Some(crate::oq4_arch::oq4_arch_split_len(m, k)),
+        QuantType::BF16 => Some(m * k * 2),
         _ => None,
     }
 }

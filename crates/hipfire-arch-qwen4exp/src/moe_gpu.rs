@@ -212,6 +212,9 @@ impl ExpertStack {
         let mut buf = buf;
         if dtype == DType::F32 {
             buf.shape = vec![rows, cols];
+        } else if dtype == DType::BF16 {
+            buf.shape = vec![rows, cols];
+            buf.dtype = DType::BF16;
         }
         Ok(WeightTensor {
             buf,
@@ -301,6 +304,10 @@ impl ExpertStack {
             let mut buf = views.buf.sub_offset(rel, len);
             if p.dtypes[e] == DType::F32 {
                 buf.shape = vec![p.rows, p.cols];
+            } else if p.dtypes[e] == DType::BF16 {
+                // The pager's bytes are Raw; the BF16 GEMMs check the view's dtype.
+                buf.shape = vec![p.rows, p.cols];
+                buf.dtype = DType::BF16;
             }
             WeightTensor {
                 buf,
