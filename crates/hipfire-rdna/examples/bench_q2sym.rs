@@ -2,14 +2,16 @@
 // hipfire — see LICENSE and NOTICE in the project root.
 //! Coarse lm_head scorers on the MTP draft shape [248320 x 2560]: the 2-bit
 //! scorer (x-stationary vs one wave per row, HIPFIRE_Q2SYM_XS) against the
-//! 4-bit one, for time and 2-bit parity.
+//! 4-bit one, for time and 2-bit parity. BENCH_K=2048 for Qwen4-35B-A3B's
+//! hidden (the 2-bit sym kernels then both take the one-wave path).
 //!
 //!   cargo run --release -p hipfire-rdna --example bench_q2sym
 use hipfire_rdna::{DType, Gpu};
 use std::time::Instant;
 
 fn main() {
-    let (m, k) = (248320usize, 2560usize);
+    let m = 248320usize;
+    let k: usize = std::env::var("BENCH_K").map_or(2560, |v| v.parse().unwrap());
     let mut gpu = Gpu::init().unwrap();
     let mut st = 0x9E3779B97F4A7C15u64;
     let mut rnd = move || {
@@ -59,6 +61,13 @@ fn main() {
         .fold(0f32, f32::max);
     let mx = a.iter().map(|p| p.abs()).fold(0f32, f32::max);
     let gb = |bytes: usize, us: f64| bytes as f64 / us / 1e3;
+    for xs in ["0", "1"] {
+        std::env::set_var("HIPFIRE_Q2SYM_XS", xs);
+        let us = time(&mut gpu, &|g| {
+            g.gemv_q2l_f32(&w2, &sc, &x, &y, m, k).unwrap()
+        });
+        println!("q2l   XS={xs} {us:8.1} us ({:5.0} GB/s)", gb(m * k / 4, us));
+    }
     println!("q4sym      {q4:8.1} us ({:5.0} GB/s)", gb(m * k / 2, q4));
     println!("q2sym      {q2:8.1} us ({:5.0} GB/s)", gb(m * k / 4, q2));
     println!(

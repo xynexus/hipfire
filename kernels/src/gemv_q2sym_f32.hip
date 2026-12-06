@@ -117,6 +117,14 @@ extern "C" __global__ __launch_bounds__(256) void gemv_q2l_f32_xs5(
     (void)K;
     gemv_q2sym_xs_body<5, true>(w2, scale, x, y, M);
 }
+// K = 2048 (Qwen4-35B-A3B).
+extern "C" __global__ __launch_bounds__(256) void gemv_q2l_f32_xs4(
+    const unsigned char* __restrict__ w2, const float* __restrict__ scale,
+    const float* __restrict__ x, float* __restrict__ y, int M, int K
+) {
+    (void)K;
+    gemv_q2sym_xs_body<4, true>(w2, scale, x, y, M);
+}
 
 // R rows of x (K = 2560) against the same 2-bit rows: x staged once in LDS (4
 // floats of padding per 16 so a lane's 16-float slice reads conflict-free),
@@ -192,15 +200,18 @@ __device__ __forceinline__ void gemv_q2sym_rows_body(
     }
 }
 
-#define Q2SYM_ROWS(R)                                                                 \
-extern "C" __global__ __launch_bounds__(1024) void gemv_q2l_f32_rows5_##R(          \
+#define Q2SYM_ROWS(XW, R)                                                             \
+extern "C" __global__ __launch_bounds__(1024) void gemv_q2l_f32_rows##XW##_##R(     \
     const unsigned char* __restrict__ w2, const float* __restrict__ scale,            \
     const float* __restrict__ x, float* __restrict__ y, int M) {                      \
-    gemv_q2sym_rows_body<5, R>(w2, scale, x, y, M);                                   \
+    gemv_q2sym_rows_body<XW, R>(w2, scale, x, y, M);                                  \
 }
-Q2SYM_ROWS(2)
-Q2SYM_ROWS(3)
-Q2SYM_ROWS(4)
+Q2SYM_ROWS(5, 2)
+Q2SYM_ROWS(5, 3)
+Q2SYM_ROWS(5, 4)
+Q2SYM_ROWS(4, 2)
+Q2SYM_ROWS(4, 3)
+Q2SYM_ROWS(4, 4)
 
 // 1-bit (sign) coarse lm_head tier, K = 512 XW: y[m] = scale[m] * sum_k s[m,k] x[k]
 // with s = +1 where the code bit is set, -1 where clear (x already in the tier's

@@ -5472,7 +5472,7 @@ impl Gpu {
             let nr = (n - r0).min(4);
             let xr = x.sub_offset(r0 * k, nr * k);
             let yr = y.sub_offset(r0 * m, nr * m);
-            if nr == 1 || k != 2560 {
+            if nr == 1 || (k != 2560 && k != 2048) {
                 for r in 0..nr {
                     self.gemv_q2l_f32(
                         w2,
@@ -5485,10 +5485,17 @@ impl Gpu {
                 }
             } else {
                 let func = [
-                    "gemv_q2l_f32_rows5_2",
-                    "gemv_q2l_f32_rows5_3",
-                    "gemv_q2l_f32_rows5_4",
-                ][nr - 2];
+                    [
+                        "gemv_q2l_f32_rows5_2",
+                        "gemv_q2l_f32_rows5_3",
+                        "gemv_q2l_f32_rows5_4",
+                    ],
+                    [
+                        "gemv_q2l_f32_rows4_2",
+                        "gemv_q2l_f32_rows4_3",
+                        "gemv_q2l_f32_rows4_4",
+                    ],
+                ][(k == 2048) as usize][nr - 2];
                 self.bind_thread()?;
                 self.ensure_kernel("gemv_q2sym_f32", kernels::GEMV_Q2SYM_F32_SRC, func)?;
                 // Persistent 1024-thread blocks: the staged x (up to 51 KB of
@@ -5592,13 +5599,14 @@ impl Gpu {
             y.buf.as_ptr(),
         );
         let (mv, kv) = (m as i32, k as i32);
-        // K = 2560: the x-stationary kernel (x slice in registers, 4 rows in
+        // K = 2560 (and Lloyd at 2048): the x-stationary kernel (x slice in registers, 4 rows in
         // flight per wave); HIPFIRE_Q2SYM_XS=0 keeps the one-wave-per-row one.
-        if k == 2560 && std::env::var("HIPFIRE_Q2SYM_XS").map_or(true, |v| v != "0") {
-            let func = if lloyd {
-                "gemv_q2l_f32_xs5"
-            } else {
-                "gemv_q2sym_f32_xs5"
+        let xs = std::env::var("HIPFIRE_Q2SYM_XS").map_or(true, |v| v != "0");
+        if xs && (k == 2560 || (k == 2048 && lloyd)) {
+            let func = match (k, lloyd) {
+                (2048, _) => "gemv_q2l_f32_xs4",
+                (_, true) => "gemv_q2l_f32_xs5",
+                _ => "gemv_q2sym_f32_xs5",
             };
             self.ensure_kernel("gemv_q2sym_f32", kernels::GEMV_Q2SYM_F32_SRC, func)?;
             return self.launch_kernargs(
