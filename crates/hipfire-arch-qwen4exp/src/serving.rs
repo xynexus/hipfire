@@ -1076,6 +1076,23 @@ impl Qwen4ExpBackend {
                         gpu.argmax_f32_grid(&m.logits, &m.pick, vocab)
                     }
                     .map_err(ge)?;
+                    // The verify gathers each row's n-gram embedding rows from the
+                    // streamed table with blocking reads, the GPU idle meanwhile.
+                    // Start the reads for the row this step fed in, while the GPU
+                    // runs the step (the last draft's row is read cold).
+                    let before = if j == 0 {
+                        Vec::new()
+                    } else {
+                        [&[token][..], &drafts[..j - 1]].concat()
+                    };
+                    ngram_prefetch(
+                        &self.ngram,
+                        &self.cfg,
+                        self.eos,
+                        &self.history,
+                        &before,
+                        prev,
+                    );
                     let pk = gpu.download_f32(&m.pick).map_err(ge)?;
                     prev = pk[0].to_bits();
                     // Calibrated: a draft below `tau` is accepted under ~half the
@@ -1942,6 +1959,42 @@ fn mtp_dump_rows(
         .open(path)
         .and_then(|mut f| f.write_all(&buf))
         .map_err(|e| format!("mtp dump {path}: {e}"))
+}
+
+/// Start reading (WILLNEED) the streamed n-gram rows of the position whose
+/// token is `tok`, preceded by `history` then `after`: the rows the trunk's PLE
+/// layer will gather for it. A no-op for a resident or absent table.
+/// `HIPFIRE_QWEN4EXP_NGRAM_PREFETCH=0` is the debug A/B.
+fn ngram_prefetch(
+    src: &NgramSource,
+    cfg: &Qwen4ExpConfig,
+    eos: u32,
+    history: &[u32],
+    after: &[u32],
+    tok: u32,
+) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        std::env::var("HIPFIRE_QWEN4EXP_NGRAM_PREFETCH").map_or(true, |v| v != "0")
+    });
+    let (NgramSource::Streamed { hfq, hasher, layer }, Some(ng), true) =
+        (src, cfg.ngram.as_ref(), on)
+    else {
+        return;
+    };
+    let ctx_len = ng.ngram_size - 1;
+    let tail: Vec<u32> = history
+        .iter()
+        .chain(after)
+        .rev()
+        .take(ctx_len)
+        .copied()
+        .collect();
+    let mut preds = vec![Some(eos); ctx_len - tail.len()];
+    preds.extend(tail.iter().rev().map(|&v| Some(v)));
+    if let Ok(rows) = HfqShardRows::new(hfq, hasher, *layer) {
+        rows.prefetch(&hasher.rows(tok, &preds), ng.head_dim());
+    }
 }
 
 /// `HIPFIRE_QWEN4EXP_MTP_BATCH_HITS=0` writes each HIT's head-cache row at
