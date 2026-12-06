@@ -231,7 +231,16 @@ pub fn sample(
     // (matches the first-sample case in the daemon, which used to
     // skip the htod when `bytes0` was empty).
     let buf_cap_tokens = repeat_buf.buf.size() / 4;
-    let window = cfg.repeat_window.min(buf_cap_tokens);
+    // No penalty at all means the window is never read: skip its upload, a
+    // blocking H2D that cost up to ~0.9 ms of idle GPU per token while the host
+    // woke from it (Flash-Next MTP verify rows, gfx1151).
+    let unpenalised =
+        cfg.repeat_penalty == 1.0 && cfg.presence_penalty == 0.0 && cfg.frequency_penalty == 0.0;
+    let window = if unpenalised {
+        0
+    } else {
+        cfg.repeat_window.min(buf_cap_tokens)
+    };
     let scope_start = history.len().saturating_sub(window);
     let scope = &history[scope_start..];
     if !scope.is_empty() {
