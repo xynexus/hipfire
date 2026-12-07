@@ -1013,11 +1013,21 @@ impl Qwen4ExpBackend {
         let mut drafts: Vec<u32> = Vec::with_capacity(k);
         let mut probs: Vec<f32> = Vec::new();
         let tau = mtp_tau();
-        match m.script.as_ref() {
-            Some(s) => {
-                for j in 0..k {
-                    drafts.push(s.get(pos + 1 + j).copied().unwrap_or(0));
-                }
+        // Fixed drafts skip the head: a test script, or a prompt-lookup match.
+        // A prompt-lookup continuation, taken past the head's first draft when
+        // the two agree on it.
+        let pld = match m.script {
+            Some(_) => None,
+            None => pld_drafts(&self.history, token, k),
+        };
+        let fixed: Option<Vec<u32>> = m.script.as_ref().map(|s| {
+            (0..k)
+                .map(|j| s.get(pos + 1 + j).copied().unwrap_or(0))
+                .collect()
+        });
+        match fixed {
+            Some(f) => {
+                drafts = f;
                 // The scripted path skips the head, so keep its cache complete here.
                 let e = self.embed[token as usize * hidden..(token as usize + 1) * hidden].to_vec();
                 let wide = self.scratch.wide().sub_offset(0, width);
@@ -1128,6 +1138,10 @@ impl Qwen4ExpBackend {
                     drafts.push(prev);
                     if gate {
                         probs.push(pk[1]);
+                    }
+                    if let Some(p) = pld.as_ref().filter(|p| j == 0 && p[0] == prev) {
+                        drafts.extend_from_slice(&p[1..]);
+                        break;
                     }
                     if gate && pk[1] < tau {
                         break;
@@ -2026,6 +2040,39 @@ fn ngram_prefetch(
 fn mtp_batch_hits() -> bool {
     static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *B.get_or_init(|| std::env::var("HIPFIRE_QWEN4EXP_MTP_BATCH_HITS").map_or(true, |v| v != "0"))
+}
+
+/// Prompt lookup (Saxena 2023): when the last 4 or 3 tokens (`history` +
+/// `token`) occurred earlier, the tokens that followed that last occurrence
+/// (at least 2, at most `k`). The chain uses it only past a first draft the
+/// head agrees with: alone it lost on fresh text (served code/proof/prose
+/// 98.8/92.8/86.3 -> 93.4/91.4/83.7), where 3-4-token matches are common and
+/// their continuations wrong.
+/// `HIPFIRE_QWEN4EXP_PLD=0` turns it off.
+fn pld_drafts(history: &[u32], token: u32, k: usize) -> Option<Vec<u32>> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("HIPFIRE_QWEN4EXP_PLD").as_deref() != Ok("0")) {
+        return None;
+    }
+    let mut ctx = history.to_vec();
+    ctx.push(token);
+    for n in [4usize, 3] {
+        if ctx.len() <= n {
+            continue;
+        }
+        let (hay, suf) = ctx.split_at(ctx.len() - n);
+        let Some(start) = (0..hay.len().saturating_sub(n - 1))
+            .rev()
+            .find(|&i| &hay[i..i + n] == suf)
+        else {
+            continue;
+        };
+        let cont = &ctx[start + n..(start + n + k).min(hay.len())];
+        if cont.len() >= 2 {
+            return Some(cont.to_vec());
+        }
+    }
+    None
 }
 
 fn mtp_tau() -> f32 {
