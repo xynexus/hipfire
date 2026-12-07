@@ -297,3 +297,37 @@ rows touch (1.72x at 2 rows, 3.6x at 5). The serial step itself is the larger
 share of every round: ~4.5 GB of weights per token against halogen's ~3.7 GB,
 the difference being mostly the 8-bit trunk projections and the 8-bit lm_head
 that halogen runs at 4-bit trellis.
+
+## Shared expert folded into the routed launch (2026-12-07, artifact only)
+
+The routed MoE table runs the shared expert as slot 0 of the routed launches
+only when it is the routed experts' format twin (`ensure_moe_table`).
+Flash-Next's was not: OQ4-G256 gate/up and Q8_0 down against compact-G128
+routed experts (gate_up 3 outliers per 128, down 1), so every layer ran the
+shared gate_up, SwiGLU and down as separate launches. Requantized the 144
+shared tensors from the BF16 source in one pass:
+
+    HIPFIRE_OUTLIERS_BY_LAYER="shared_expert.down_proj:2" \
+    hipfire-quantize --input <oq4.5> --tensor-source <source .hfa> \
+      --format oq4.5g128 --copy-untargeted \
+      --tensor-format 'model.language_model.layers.*.mlp.shared_expert.{gate,up,down}_proj.weight=oq4.5g128'
+
+(one `--tensor-format` per projection). The `--tensor-format` token does not
+carry its outlier count (run-wide, from `--format`); the per-name override
+does (`n` per 256, so `2` = 1 per 128, matching the routed down's stride).
+A surgical pass spills the whole output before writing it, so it needs ~2x the
+model on the output filesystem.
+
+| wt2 vs BF16 teacher, 24 x 2048 | before | shared folded |
+|---|---|---|
+| mean KLD | 0.08642 | 0.08786 |
+| p99 | 0.2179 | 0.2130 |
+| PPL | 3.791 | 3.767 |
+| top-1 | 0.8962 | 0.8945 |
+| served code / proof / prose tok/s | 69.0 / 71.1 / 49.8 | 71.3 / 71.3 / 52.4 |
+
+`HIPFIRE_QWEN4EXP_SHARED_SLOT=0` on the new artifact: 51.4 / 51.4 / 31.8 (a
+compact shared expert outside the table takes the generic compact GEMV), so
+the gain is the fold. The +0.0014 KLD keeps the artifact under the 0.0881 of
+the `--oq4` build that tied halogen 0.21.0 on the head-to-head (2026-12-01
+doc), so it shipped.
