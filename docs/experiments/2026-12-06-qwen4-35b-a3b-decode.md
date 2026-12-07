@@ -177,3 +177,13 @@ low-probability first draft is break-even and tau 0.85 stands. ~1400 launches a
 verify (~3 ms of CP gaps). `hc_mixup_inj_bm4` (13.4 us x 79 a verify) is
 latency-bound by its prologue: hoisting the weight loads above it (17.8 us) or
 unrolling the K loop (19.3 us) made it slower.
+
+**Negative: parallel PLE n-gram row reads.** Under rocprofv3 a 4.2K continuation
+showed ~27 host stalls of ~10 ms (after `hc_mixup_inj_bm4`, before a copy) in
+128 verifies, which looked like serial cold reads of the streamed n-gram table
+(device latency 71 us; 64 cold 256-B rows: 10 ms serial, 5.5 ms with
+POSIX_FADV_WILLNEED, which blocks ~86 us a row in the advise call on this btrfs,
+~1.1 ms on a warm 16-thread pool). Gathering and prefetching rows on the rayon
+pool instead was ~3% SLOWER served (continuation 80.2 -> 78.0, code edit 101 ->
+99), and the old build showed no cold-page-cache penalty after drop_caches. The
+stalls are a profiler-run artefact or another cause; not the served bottleneck.
