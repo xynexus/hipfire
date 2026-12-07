@@ -14,7 +14,7 @@
 //   K: positions in a COMPLETED 128-token block come from that block's KVarN
 //      record (`kvarn_quantize_tile` layout: tile = block*n_kv + head,
 //      channel-major [head_dim x group]); positions in the OPEN block come from
-//      the f32 recent window (`[group, n_kv*head_dim]`, slot = pos % group).
+//      the f32 recent window (`[2*group, n_kv*head_dim]`, slot = pos % 2*group).
 //      deq = (q*scale_abs[ch] + zp_abs[ch]) * s_col[tok]  (== kvarn_dequant_tile)
 //   V: Q8_0 by position (`kv_cache_write_q8_0` layout:
 //      [pos][n_kv*head_dim/32 blocks x (f16 scale, 32 x i8)]).
@@ -27,7 +27,7 @@
 
 extern "C" __global__ void qsa_gather_kvarn(
     const uint8_t* __restrict__ recs,    // [n_blocks, n_kv, record_bytes]
-    const float*   __restrict__ window,  // [group, n_kv*head_dim]
+    const float*   __restrict__ window,  // [2*group, n_kv*head_dim] ring
     const uint8_t* __restrict__ vq8,     // [max_seq, n_kv*head_dim/32, 34]
     const int*     __restrict__ slot_idx,// [n_slots]
     float*         __restrict__ out_k,   // [n_kv, n_slots, head_dim]
@@ -64,7 +64,8 @@ extern "C" __global__ void qsa_gather_kvarn(
                 (q * __half2float(scale_abs[ch]) + __half2float(zp_abs[ch])) * sc;
         }
     } else {
-        const float* w = window + (long long)tok * kv_dim + kv * head_dim;
+        // Two-block ring: block b's rows live in half b % 2.
+        const float* w = window + (long long)(tok + (blk & 1) * group) * kv_dim + kv * head_dim;
         for (int ch = threadIdx.x; ch < head_dim; ch += blockDim.x) out_k[dst + ch] = w[ch];
     }
 

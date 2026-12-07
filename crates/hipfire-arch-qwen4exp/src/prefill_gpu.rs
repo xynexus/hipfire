@@ -906,12 +906,13 @@ fn qsa_rows(
             };
             let ctx = rows(&b.q_qg, n, qw);
             let sel = mask.as_ref().map(|m| (m, words, ratio));
-            if sel.is_none() && cfg.head_dim == 256 && n <= Gpu::GEMV_ROWS_MAX && qsa_rows_splitk()
-            {
+            if cfg.head_dim == 256 && n <= Gpu::GEMV_ROWS_MAX && qsa_rows_splitk() {
                 // A verify's few rows: the decode split-K kernel over the shared
                 // gather, every row in one launch. The 64-row WMMA tile runs one
                 // workgroup per head walking the whole prefix (~110 us a layer at
-                // 2 rows against ~15 here).
+                // 2 rows against ~15 here). Past the indexer budget too, with
+                // each row's block mask (bench_attn_splitk_rows, 2 rows: l 2000
+                // 684 -> 71 us, l 8000 2860 -> 325; within 8e-5 of the WMMA).
                 let part = gpu.alloc_tensor(&[n * cfg.n_heads * 32 * 258], DType::F32)?;
                 let r = gpu.attention_slots_splitk_rows(
                     &q,

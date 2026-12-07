@@ -51,6 +51,11 @@ pub struct QsaCache {
 /// Tokens per KVarN K block (one `kvarn_quantize_tile` tile per KV head).
 const KVARN_GROUP: usize = 128;
 
+/// Block `blk`'s half of the two-block KVarN window ring.
+fn window_half(window: &GpuTensor, blk: usize, kv_dim: usize) -> GpuTensor {
+    window.sub_offset((blk % 2) * KVARN_GROUP * kv_dim, KVARN_GROUP * kv_dim)
+}
+
 /// How a sparse-attention layer stores its K and V.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QsaKvMode {
@@ -110,7 +115,13 @@ enum QsaKv {
     Kvarn {
         /// `[n_blocks, n_kv, record_bytes]` — completed 128-token K blocks.
         recs: GpuTensor,
-        /// `[KVARN_GROUP, n_kv * head_dim]` f32 — the open block (slot = pos % 128).
+        /// `[2 * KVARN_GROUP, n_kv * head_dim]` f32 — the open block, a ring of
+        /// two blocks (slot = pos % 256; block b in half b % 2). One block was
+        /// not enough under speculation: a verify whose draft rows cross into
+        /// the next block wrote them over the open block's first slots, and a
+        /// rollback to before the boundary left those (already confirmed) rows
+        /// holding the rejected drafts' K — read by every later attention and
+        /// quantised into the block's record when it closed.
         window: GpuTensor,
         /// `[max_seq, kv_dim/32, 34]` — Q8_0 V by position.
         v_q8: GpuTensor,
@@ -163,7 +174,7 @@ impl QsaCache {
                 let n_blocks = max_seq.div_ceil(KVARN_GROUP);
                 QsaKv::Kvarn {
                     recs: gpu.zeros(&[n_blocks * nkv * record_bytes], DType::Raw)?,
-                    window: gpu.zeros(&[KVARN_GROUP * nkv * hd], DType::F32)?,
+                    window: gpu.zeros(&[2 * KVARN_GROUP * nkv * hd], DType::F32)?,
                     v_q8: gpu.zeros(&[max_seq * (nkv * hd / 32) * 34], DType::Raw)?,
                     tiles: gpu.zeros(&[nkv * hd * KVARN_GROUP], DType::F32)?,
                     bits,
@@ -247,7 +258,7 @@ impl QsaCache {
                 record_bytes,
                 rotated,
             } => {
-                let slot = window.sub_offset((pos % KVARN_GROUP) * kv_dim, kv_dim);
+                let slot = window.sub_offset((pos % (2 * KVARN_GROUP)) * kv_dim, kv_dim);
                 if *rotated {
                     gpu.rotate_x_mq(k_row, &slot, kv_dim)?;
                 } else {
@@ -256,7 +267,8 @@ impl QsaCache {
                 gpu.kv_cache_write_q8_0(v_q8, v_row, &pos_dev.buf, nkv, hd)?;
                 if pos % KVARN_GROUP == KVARN_GROUP - 1 {
                     let blk = pos / KVARN_GROUP;
-                    gpu.kvarn_gather_k_tiles(window, tiles, 1, nkv, hd, KVARN_GROUP)?;
+                    let half = window_half(window, blk, kv_dim);
+                    gpu.kvarn_gather_k_tiles(&half, tiles, 1, nkv, hd, KVARN_GROUP)?;
                     let rec = recs.sub_offset(blk * nkv * record_bytes, nkv * record_bytes);
                     gpu.kvarn_quantize_tile(
                         tiles,
@@ -314,7 +326,8 @@ impl QsaCache {
             let slot = pos % KVARN_GROUP;
             let take = (KVARN_GROUP - slot).min(n - t);
             let src = k_rows.sub_offset(t * kv_dim, take * kv_dim);
-            let dst = window.sub_offset(slot * kv_dim, take * kv_dim);
+            let ring = (pos % (2 * KVARN_GROUP)) * kv_dim;
+            let dst = window.sub_offset(ring, take * kv_dim);
             if *rotated {
                 gpu.rotate_x_mq_batched(&src, &dst, kv_dim, take)?;
             } else {
@@ -322,7 +335,8 @@ impl QsaCache {
             }
             if slot + take == KVARN_GROUP {
                 let blk = pos / KVARN_GROUP;
-                gpu.kvarn_gather_k_tiles(window, tiles, 1, nkv, hd, KVARN_GROUP)?;
+                let half = window_half(window, blk, kv_dim);
+                gpu.kvarn_gather_k_tiles(&half, tiles, 1, nkv, hd, KVARN_GROUP)?;
                 let rec = recs.sub_offset(blk * nkv * record_bytes, nkv * record_bytes);
                 gpu.kvarn_quantize_tile(tiles, &rec, nkv, hd, KVARN_GROUP, *record_bytes, *bits)?;
             }
