@@ -852,34 +852,52 @@ fn qsa_rows(
     let dense = if batched { n } else { 0 };
     if batched {
         let mask = if nb_total > ix.block_topk() {
-            gpu.qsa_pool_norm_blocks(
-                &cache.ix_keys,
-                visible,
-                &w.ix_k_norm,
-                &s.block_keys,
-                &s.starts,
-                nb_total as i32,
-                ratio as i32,
-                ix.head_dim as i32,
-                cfg.rms_norm_eps,
-            )?;
-            gpu.rope_partial_interleaved_f32_batched(
-                &s.block_keys,
-                &s.block_keys,
-                &s.starts,
-                1,
-                0,
-                ix.head_dim,
-                ix.head_dim,
-                ix.head_dim,
-                cfg.rope_theta,
-                nb_total,
-                0,
-            )?;
+            // A pooled, rotated block key depends only on its positions' keys,
+            // so blocks wholly below pos0 (committed) are kept across calls;
+            // only the rest are pooled. A rollback or a reused prefix lowers
+            // pos0, which drops the stale ones.
+            let hd = ix.head_dim;
+            let cached = qsa_pool_cached();
+            let done = if cached {
+                cache.pooled_n.min(pos0 / ratio)
+            } else {
+                0
+            };
+            let fresh = nb_total - done;
+            let keys = if cached { &cache.pooled } else { &s.block_keys };
+            if fresh > 0 {
+                let out = keys.sub_offset(done * hd, fresh * hd);
+                gpu.qsa_pool_norm_blocks(
+                    &cache.ix_keys,
+                    &visible.sub_offset(done * ratio, l - done * ratio),
+                    &w.ix_k_norm,
+                    &out,
+                    &s.starts,
+                    fresh as i32,
+                    ratio as i32,
+                    hd as i32,
+                    cfg.rms_norm_eps,
+                )?;
+                gpu.rope_partial_interleaved_f32_batched(
+                    &out,
+                    &out,
+                    &s.starts,
+                    1,
+                    0,
+                    hd,
+                    hd,
+                    hd,
+                    cfg.rope_theta,
+                    fresh,
+                    0,
+                )?;
+            }
+            // Blocks at/after pos0 / ratio hold this call's (draft) rows.
+            cache.pooled_n = pos0 / ratio;
             let m = gpu.alloc_tensor(&[n * words], DType::F32)?;
             gpu.qsa_select_rows_mask(
                 &rows(&b.q_ix_q, n, ix_qw),
-                &s.block_keys,
+                keys,
                 &m,
                 n,
                 pos0,
@@ -1015,6 +1033,12 @@ fn qsa_rows(
 }
 
 /// `HIPFIRE_QWEN4EXP_QSA_ROWS_SPLITK=0` sends verify rows through the WMMA tile.
+/// `HIPFIRE_QWEN4EXP_QSA_POOL_CACHED=0` re-pools every block key each call.
+fn qsa_pool_cached() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("HIPFIRE_QWEN4EXP_QSA_POOL_CACHED").as_deref() != Ok("0"))
+}
+
 /// `HIPFIRE_QWEN4EXP_QSA_GATHER_MASKED=0` gathers a masked verify's whole prefix.
 fn qsa_gather_masked() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

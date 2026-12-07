@@ -44,6 +44,11 @@ pub struct QsaCache {
     /// attended, so the narrowing was measured, not assumed — see the
     /// continuous-batching plan's P0a log.
     pub ix_keys: GpuTensor,
+    /// `[max_seq / compress_ratio, ix_head_dim]` pooled, normed, rotated block
+    /// keys as the batched rows path scores them; the first `pooled_n` were
+    /// built (only those wholly below a later call's `pos0` are reused).
+    pub(crate) pooled: GpuTensor,
+    pub(crate) pooled_n: usize,
     pub len: usize,
     max_seq: usize,
 }
@@ -188,6 +193,11 @@ impl QsaCache {
         Ok(Self {
             kv,
             ix_keys: gpu.zeros(&[max_seq * ix.head_dim], DType::F16)?,
+            pooled: gpu.zeros(
+                &[(max_seq / ix.compress_ratio).max(1) * ix.head_dim],
+                DType::F32,
+            )?,
+            pooled_n: 0,
             len: 0,
             max_seq,
         })
@@ -838,6 +848,8 @@ impl QsaCache {
                 ))
             }
         }
+        cp(gpu, &self.pooled, &src.pooled)?;
+        self.pooled_n = src.pooled_n;
         self.len = src.len;
         Ok(())
     }
@@ -845,6 +857,7 @@ impl QsaCache {
     /// Device bytes this cache holds across positions (K/V + indexer keys).
     pub fn resident_bytes(&self) -> usize {
         self.ix_keys.buf.size()
+            + self.pooled.buf.size()
             + match &self.kv {
                 QsaKv::F32 { k, v } => k.buf.size() + v.buf.size(),
                 QsaKv::Kvarn {
@@ -858,16 +871,20 @@ impl QsaCache {
     /// stale bytes past the cursor are never visible.
     pub fn reset(&mut self) {
         self.len = 0;
+        self.pooled_n = 0;
     }
 
     pub fn free(self, gpu: &mut Gpu) {
         let Self {
             kv,
             ix_keys,
+            pooled,
+            pooled_n: _,
             len: _,
             max_seq: _,
         } = self;
         let _ = gpu.free_tensor(ix_keys);
+        let _ = gpu.free_tensor(pooled);
         match kv {
             QsaKv::F32 { k, v } => {
                 let _ = gpu.free_tensor(k);
