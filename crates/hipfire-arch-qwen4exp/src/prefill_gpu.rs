@@ -1517,7 +1517,7 @@ fn moe_grouped_enabled() -> bool {
 /// Numerics differ from that loop in one place: down_proj's activation is f16
 /// here (the loop quantized it to int8 per group), so this is the more precise
 /// of the two. Returns false, having launched nothing, for shapes it does not
-/// cover (Oq4G256 gate_up + compact G128 down, no AWQ), off RDNA3, under
+/// cover (Oq4G256 / compact G128 on either side, no AWQ), off RDNA3, under
 /// calibration capture, or when the experts do not all fit resident at once.
 #[allow(clippy::too_many_arguments)]
 fn moe_rows_grouped(
@@ -1555,42 +1555,46 @@ fn moe_rows_grouped(
     if !w.gate_up.all_resident(&experts)? {
         return Ok(false);
     }
-    use crate::moe_gpu::{g128_stride, gu_fmt, GuFmt};
-    let bs = g128_stride(&pairs[0].1);
+    use crate::moe_gpu::{gu_fmt, slot_fmt, GuFmt};
     let gf = gu_fmt(&pairs[0].0, mi, hidden);
-    // The tile kernels take Oq4G256 / compact G128 gate_up only.
-    let fits = bs.is_some()
-        && matches!(gf, Some(GuFmt::Oq4 | GuFmt::Compact128(_)))
-        && pairs.iter().all(|(gu, dn)| {
-            gu_fmt(gu, mi, hidden) == gf
-                && dn.gpu_dtype == DType::OqCompactG128
-                && dn.awq_scale.is_none()
-                && (dn.m, dn.k) == (hidden, mi)
-                && g128_stride(dn) == bs
-        });
+    let df = slot_fmt(&pairs[0].1, hidden, mi);
+    // The tile kernels take Oq4G256 / compact G128, either side.
+    let tile = |f: Option<GuFmt>| matches!(f, Some(GuFmt::Oq4 | GuFmt::Compact128(_)));
+    let fits = tile(gf)
+        && tile(df)
+        && pairs
+            .iter()
+            .all(|(gu, dn)| gu_fmt(gu, mi, hidden) == gf && slot_fmt(dn, hidden, mi) == df);
     if !fits {
         return Ok(false);
     }
-    let gf = gf.unwrap();
+    let (gf, df) = (gf.unwrap(), df.unwrap());
+    let tw = |f: GuFmt| match f {
+        GuFmt::Oq4 => hipfire_rdna::MoeTileWeights::Oq4G256,
+        GuFmt::Compact128(block_stride) => {
+            hipfire_rdna::MoeTileWeights::OqCompactG128 { block_stride }
+        }
+        GuFmt::Oq8(_) => unreachable!("rejected by `fits`"),
+    };
     // Tile tables and the (token, slot) -> sorted-row map.
     let total = n * k;
     let mut t_gu: Vec<u64> = Vec::new();
     let mut t_dn: Vec<u64> = Vec::new();
     // One entry per up to 64 rows of an expert (the kernels dequantize each
     // weight tile once for all of them); gate_up's 16 is the debug fallback.
-    let gu_rows = match gf {
+    let tile_rows = |f: GuFmt| match f {
         GuFmt::Oq4 => hipfire_rdna::moe_tile_rows_gu(),
         // The compact LDS tile kernel takes entries of up to 64 rows.
-        GuFmt::Compact128(_) => 64,
-        GuFmt::Oq8(_) => unreachable!("rejected by `fits`"),
+        _ => 64,
     };
+    let (gu_rows, dn_rows) = (tile_rows(gf), tile_rows(df));
     for (&(_, start, cnt), (gu, dn)) in spans.iter().zip(&pairs) {
         for r in (0..cnt).step_by(gu_rows) {
             let meta = (start + r) as u64 | (((cnt - r).min(gu_rows) as u64) << 32);
             t_gu.extend([gu.buf.buf.as_ptr() as u64, meta]);
         }
-        for r in (0..cnt).step_by(64) {
-            let meta = (start + r) as u64 | (((cnt - r).min(64) as u64) << 32);
+        for r in (0..cnt).step_by(dn_rows) {
+            let meta = (start + r) as u64 | (((cnt - r).min(dn_rows) as u64) << 32);
             t_dn.extend([dn.buf.buf.as_ptr() as u64, meta]);
         }
     }
@@ -1634,13 +1638,7 @@ fn moe_rows_grouped(
     gpu.zaya_gather_rows_f32(&x16, &xh, &b.m_rows.buf, hidden / 2, total * hidden / 2)?;
     let gu_out = rows(&b.m_gu, total, 2 * mi);
     gpu.gemm_moe_tiles_f16_wmma(
-        match gf {
-            GuFmt::Oq4 => hipfire_rdna::MoeTileWeights::Oq4G256,
-            GuFmt::Compact128(block_stride) => {
-                hipfire_rdna::MoeTileWeights::OqCompactG128 { block_stride }
-            }
-            GuFmt::Oq8(_) => unreachable!("rejected by `fits`"),
-        },
+        tw(gf),
         &b.m_tiles_gu,
         n_tiles,
         &x16,
@@ -1651,21 +1649,14 @@ fn moe_rows_grouped(
     let inter = rows(&b.m_inter, total, mi);
     gpu.zaya_silu_mul_gate_up_f32(&inter, &gu_out, mi, total * mi)?;
     let ir = rows(&b.m_x, total, mi);
-    gpu.rotate_x_mq_128(&inter, &ir, total * mi)?;
+    match df {
+        GuFmt::Oq4 => gpu.rotate_x_mq_batched(&inter, &ir, mi, total)?,
+        _ => gpu.rotate_x_mq_128(&inter, &ir, total * mi)?,
+    }
     let i16 = b.m_x16.sub_offset(0, total * mi / 2);
     gpu.convert_f32_to_f16_into(&ir, &i16, total * mi)?;
     let eo = rows(&b.m_eo, total, hidden);
-    gpu.gemm_moe_tiles_f16_wmma(
-        hipfire_rdna::MoeTileWeights::OqCompactG128 {
-            block_stride: bs.unwrap(),
-        },
-        &b.m_tiles_dn,
-        n_tiles_dn,
-        &i16,
-        &eo,
-        hidden,
-        mi,
-    )?;
+    gpu.gemm_moe_tiles_f16_wmma(tw(df), &b.m_tiles_dn, n_tiles_dn, &i16, &eo, hidden, mi)?;
     gpu.moe_combine_sorted(out, &eo, &b.m_inv, &rows(&b.m_w, n, k), hidden, k, n)?;
     Ok(true)
 }
