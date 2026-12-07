@@ -7329,11 +7329,17 @@ impl Gpu {
         self.bind_thread()?;
         assert!((1..=Self::GEMV_ROWS_MAX).contains(&nr) && k % 256 == 0);
         self.ensure_kernel("gemv_bf16_rows", kernels::GEMV_ROWS_SRC, "gemv_bf16_rows")?;
-        let split: usize = match k / 256 {
+        let mut split: usize = match k / 256 {
             16.. => 4,
             8..=15 => 2,
             _ => 1,
         };
+        // A short M leaves too few workgroups to cover the GPU at split 2:
+        // Qwen4's router (257 x 2048) took 12.0 us a 2-row call at split 2
+        // (65 WGs), 8.6 at 4; Flash-Next's (513 x 2560, 129 WGs) is best at 2.
+        if split == 2 && m.div_ceil(4) < 128 {
+            split = 4;
+        }
         self.launch_kernargs(
             "gemv_bf16_rows",
             [m.div_ceil(8 / split) as u32, 1, 1],
