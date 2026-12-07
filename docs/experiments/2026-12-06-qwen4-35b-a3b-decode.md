@@ -155,3 +155,25 @@ gate_up at ~427 us a call. Scripted verify, 2 / 4 / 8 rows: 20.2 / 33.3 / 44.6
 -> 20.2 / 25.9 / 38.3 ms with it off at K 2048. Served 100.0/92.8/86.3, ~4.2K
 context 89.7 tok/s. The draft cutoff tau re-swept after it (0.7: 98.8/94.8/84.3;
 0.55: 95.9/93.4/83.6) — 0.85 stays.
+
+**MTP head attention at OQ8 (2026-12-07, artifact only).** The MTP sidecar
+carried its attention q/k/v/o projections in BF16 (q_proj 33.5 MB, o_proj
+16.8 MB: ~55 MB read per draft step, the trunk's equivalents are OQ8/trellis).
+Requantized in place:
+
+    hipfire-quantize --input <Qwen4-35B-A3B--mtp.oq8.hfq> --output <new> --format oq8 \
+      --copy-untargeted --tensor-format 'mtp.layers.0.self_attn.{q,k,v,o}_proj.weight=oq8'
+
+(one `--tensor-format` per tensor; the input must end in `.hfq`). Served, same
+outputs: code/proof/prose 103.6/93.1/86.3 -> 106.2/95.2/87.9; ~4.2K-token
+continuation 80.0 -> 81.7; 1.9K-token code edit 95.3 -> 97.3. q/o at OQ4 was
+within noise of OQ8 (106.7/94.8/87.3, 82.3, 98.7) and flipped a near-tie, so OQ8
+ships. `fc_embedding` stays BF16 under the embedding-precision policy.
+Flash-Next's MTP attention was already quantized.
+
+Other measurements this session (4.2K fresh-text continuation, rocprofv3): 1.78
+tokens a round; a width-2 round 21.3 ms, +4.5 ms per extra row, so dropping a
+low-probability first draft is break-even and tau 0.85 stands. ~1400 launches a
+verify (~3 ms of CP gaps). `hc_mixup_inj_bm4` (13.4 us x 79 a verify) is
+latency-bound by its prologue: hoisting the weight loads above it (17.8 us) or
+unrolling the K loop (19.3 us) made it slower.
