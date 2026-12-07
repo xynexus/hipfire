@@ -895,7 +895,22 @@ fn qsa_rows(
             None
         };
         let r = (|| -> HipResult<()> {
-            cache.gather(gpu, cfg, &visible.sub_offset(0, l), l, &s.gath_k, &s.gath_v)?;
+            let splitk = cfg.head_dim == 256 && n <= Gpu::GEMV_ROWS_MAX && qsa_rows_splitk();
+            let vis = visible.sub_offset(0, l);
+            match mask.as_ref().filter(|_| splitk && qsa_gather_masked()) {
+                // Only the blocks some row selects, and every row's open tail:
+                // the split-K rows kernel reads nothing else.
+                Some(m) => cache.gather_masked(
+                    gpu,
+                    cfg,
+                    &vis,
+                    l,
+                    &s.gath_k,
+                    &s.gath_v,
+                    (m, words, n, ratio, (pos0 + 1) / ratio),
+                )?,
+                None => cache.gather(gpu, cfg, &vis, l, &s.gath_k, &s.gath_v)?,
+            }
             let qn = rows(&b.q_qn, n, qw);
             let q = if cache.k_rotated() {
                 let qr = rows(&b.q_query, n, qw);
@@ -906,7 +921,7 @@ fn qsa_rows(
             };
             let ctx = rows(&b.q_qg, n, qw);
             let sel = mask.as_ref().map(|m| (m, words, ratio));
-            if cfg.head_dim == 256 && n <= Gpu::GEMV_ROWS_MAX && qsa_rows_splitk() {
+            if splitk {
                 // A verify's few rows: the decode split-K kernel over the shared
                 // gather, every row in one launch. The 64-row WMMA tile runs one
                 // workgroup per head walking the whole prefix (~110 us a layer at
@@ -1000,6 +1015,12 @@ fn qsa_rows(
 }
 
 /// `HIPFIRE_QWEN4EXP_QSA_ROWS_SPLITK=0` sends verify rows through the WMMA tile.
+/// `HIPFIRE_QWEN4EXP_QSA_GATHER_MASKED=0` gathers a masked verify's whole prefix.
+fn qsa_gather_masked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("HIPFIRE_QWEN4EXP_QSA_GATHER_MASKED").as_deref() != Ok("0"))
+}
+
 fn qsa_rows_splitk() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("HIPFIRE_QWEN4EXP_QSA_ROWS_SPLITK").as_deref() != Ok("0"))

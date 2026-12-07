@@ -33,11 +33,24 @@ extern "C" __global__ void qsa_gather_kvarn(
     float*         __restrict__ out_k,   // [n_kv, n_slots, head_dim]
     float*         __restrict__ out_v,   // [n_kv, n_slots, head_dim]
     int n_kv, int n_slots, int head_dim, int group,
-    int record_bytes, int bits, int n_full_blocks
+    int record_bytes, int bits, int n_full_blocks,
+    // Optional: a verify's per-row block masks (`[rows][words]`). Slot s is
+    // skipped when its block s / ratio lies before `open_blk` (the first row's
+    // open tail) and no row selects it — attention_slots_split_rows never
+    // reads those slots.
+    const unsigned int* __restrict__ sel, int words, int rows, int ratio, int open_blk
 ) {
     const int s = blockIdx.x;
     const int kv = blockIdx.y;
     if (s >= n_slots || kv >= n_kv) return;
+    if (sel) {
+        const int sb = s / ratio;
+        if (sb < open_blk) {
+            unsigned int any = 0u;
+            for (int t = 0; t < rows; ++t) any |= sel[t * words + (sb >> 5)];
+            if (!((any >> (sb & 31)) & 1u)) return;
+        }
+    }
     const int pos = slot_idx[s];
     const int blk = pos / group;
     const int tok = pos - blk * group;

@@ -345,6 +345,49 @@ impl QsaCache {
         Ok(())
     }
 
+    /// [`Self::gather`] leaving out the slots no row of a verify's block masks
+    /// admits (`sel = (mask, words, rows, ratio, open_blk)`); f32 caches gather
+    /// everything.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gather_masked(
+        &self,
+        gpu: &mut Gpu,
+        cfg: &Qwen4ExpConfig,
+        slots: &GpuTensor,
+        n_sel: usize,
+        out_k: &GpuTensor,
+        out_v: &GpuTensor,
+        sel: (&GpuTensor, usize, usize, usize, usize),
+    ) -> HipResult<()> {
+        let QsaKv::Kvarn {
+            recs,
+            window,
+            v_q8,
+            bits,
+            record_bytes,
+            ..
+        } = &self.kv
+        else {
+            return self.gather(gpu, cfg, slots, n_sel, out_k, out_v);
+        };
+        gpu.qsa_gather_kvarn_masked(
+            recs,
+            window,
+            v_q8,
+            slots,
+            out_k,
+            out_v,
+            cfg.n_kv_heads,
+            n_sel,
+            cfg.head_dim,
+            KVARN_GROUP,
+            *record_bytes,
+            *bits,
+            self.len / KVARN_GROUP,
+            Some(sel),
+        )
+    }
+
     /// Gather the `n_sel` positions in `slots` into `out_k`/`out_v`
     /// (`[n_kv, n_sel, head_dim]` f32), dequantising in KVarN mode.
     pub fn gather(

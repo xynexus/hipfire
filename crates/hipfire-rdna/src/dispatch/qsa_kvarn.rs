@@ -30,6 +30,46 @@ impl Gpu {
         bits: usize,
         n_full_blocks: usize,
     ) -> HipResult<()> {
+        self.qsa_gather_kvarn_masked(
+            recs,
+            window,
+            vq8,
+            slots,
+            out_k,
+            out_v,
+            n_kv,
+            n_slots,
+            head_dim,
+            group,
+            record_bytes,
+            bits,
+            n_full_blocks,
+            None,
+        )
+    }
+
+    /// [`Self::qsa_gather_kvarn`] that skips the slots a verify's block masks
+    /// leave out: `sel = (mask [rows][words], words, rows, ratio, open_blk)`,
+    /// see `qsa_gather_kvarn.hip`. Skipped slots of `out_k`/`out_v` keep
+    /// whatever they held.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_gather_kvarn_masked(
+        &mut self,
+        recs: &GpuTensor,
+        window: &GpuTensor,
+        vq8: &GpuTensor,
+        slots: &GpuTensor,
+        out_k: &GpuTensor,
+        out_v: &GpuTensor,
+        n_kv: usize,
+        n_slots: usize,
+        head_dim: usize,
+        group: usize,
+        record_bytes: usize,
+        bits: usize,
+        n_full_blocks: usize,
+        sel: Option<(&GpuTensor, usize, usize, usize, usize)>,
+    ) -> HipResult<()> {
         self.bind_thread()?;
         assert!(
             matches!(bits, 2 | 4 | 8),
@@ -74,6 +114,18 @@ impl Gpu {
             &mut b as *mut _ as *mut c_void,
             &mut nf as *mut _ as *mut c_void,
         ];
+        let selp = sel.map_or(std::ptr::null_mut(), |(m, ..)| m.buf.as_ptr());
+        let (mut sw, mut sr, mut sra, mut so) = sel
+            .map_or((0i32, 0i32, 1i32, 0i32), |(_, w, r, ra, o)| {
+                (w as i32, r as i32, ra as i32, o as i32)
+            });
+        params.extend([
+            &selp as *const _ as *mut c_void,
+            &mut sw as *mut _ as *mut c_void,
+            &mut sr as *mut _ as *mut c_void,
+            &mut sra as *mut _ as *mut c_void,
+            &mut so as *mut _ as *mut c_void,
+        ]);
         unsafe {
             self.hip.launch_kernel(
                 func,
