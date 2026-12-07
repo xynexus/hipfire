@@ -4630,15 +4630,47 @@ impl Gpu {
             kernels::QSA_SELECT_ROWS_SRC,
             "qsa_select_rows_mask",
         )?;
-        self.launch_kernargs(
+        // A verify's few rows: score on every CU first (`qsa_score_rows`), the
+        // select kernel then only top-k's. HIPFIRE_QSA_SCORE_ROWS=0 is the A/B.
+        let nb = n_blocks_max.max(1);
+        let pre = if rows <= 8
+            && head_dim <= 256
+            && std::env::var("HIPFIRE_QSA_SCORE_ROWS").as_deref() != Ok("0")
+        {
+            self.ensure_kernel(
+                "qsa_select_rows",
+                kernels::QSA_SELECT_ROWS_SRC,
+                "qsa_score_rows",
+            )?;
+            let sc = self.alloc_tensor(&[rows * nb], DType::F32)?;
+            self.launch_kernargs(
+                "qsa_score_rows",
+                [nb.div_ceil(8) as u32, rows as u32, 1],
+                [256, 1, 1],
+                0,
+                &kernargs![ptr ix_q.buf.as_ptr(), ptr block_keys.buf.as_ptr(), ptr sc.buf.as_ptr(),
+                           i32 pos0 as i32, i32 ratio as i32, i32 n_heads as i32,
+                           i32 head_dim as i32, i32 nb as i32],
+            )?;
+            Some(sc)
+        } else {
+            None
+        };
+        let r = self.launch_kernargs(
             "qsa_select_rows_mask",
             [rows as u32, 1, 1],
             [256, 1, 1],
-            (n_blocks_max.max(1) * 4) as u32,
+            (nb * 4) as u32,
             &kernargs![ptr ix_q.buf.as_ptr(), ptr block_keys.buf.as_ptr(), ptr mask.buf.as_ptr(),
                        i32 pos0 as i32, i32 ratio as i32, i32 k_max as i32, i32 n_heads as i32,
-                       i32 head_dim as i32, i32 words as i32],
-        )
+                       i32 head_dim as i32, i32 words as i32,
+                       ptr pre.as_ref().map_or(std::ptr::null_mut(), |t| t.buf.as_ptr()),
+                       i32 nb as i32],
+        );
+        if let Some(t) = pre {
+            self.free_tensor(t)?;
+        }
+        r
     }
 
     /// [`Self::rms_norm_heads_shared_w`] over `rows` strided rows.
