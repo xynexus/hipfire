@@ -97,3 +97,61 @@ Oq8 trunk rows 7.4 ms (~175-196 GB/s), routed gate_up slots 6.4, down slots
 gaps ~4.5 ms. Plain decode: 23 ms/token against a ~10.4 ms byte floor; Oq8
 trunk is the largest item (7.0 ms), then the q8_0 lm_head (2.4 ms without the
 two-stage head) and launch gaps (~4.7 ms over ~2000 launches).
+
+## 2026-12-07 (later): trellis trunk artefact, prefill MoE, long-context verify
+
+All on gfx1151 (Strix Halo, 128 GB UMA), served through the daemon, greedy,
+thinking off, tok/s = completion tokens / client wall (TTFT included).
+
+**New deployed artefact.** The Flash-Next 2026-12-05 recipe applied to Qwen4:
+trellis/greedy-OBS `qtip4-real` on GDN `in_proj_qkv`, `in_proj_z` and attention
+`q_proj` (Hessians from a 65536-token trunk calibration), compact G128
+`oq4.5g128` gate_up on routed AND shared experts (the shared expert must match
+the routed format to fold into the expert table), everything else copied from
+the previous oq4. wt2 KLD (24 x 2048, BF16 teacher): 0.1015 / p99 0.1505 /
+top-1 0.864, against the previous artefact's 0.1074 / 0.1705 / 0.860.
+
+| change | commit | effect |
+|---|---|---|
+| compact G128 slot GEMV with both group steps' loads hoisted (K 2048) | 532344aca | gate_up 1024x2048 cache-cold 59.5/61.4 -> 53.9/57.0 us |
+| compact shared expert in the expert table | 532344aca | -0.93 ms/token of separate shared launches |
+| trellis decode GEMV v4 at K 2048 | cc5523c6e | 12288x2048 99 -> 66 us; plain decode 54.8 -> 57.7 tok/s |
+| grouped prefill MoE for Oq4G256 down | 9b6c79022 | 2048-token prefill 1177 -> 1390 tok/s, short TTFT ~140 -> ~110 ms |
+| verify split-K attention under the QSA block mask | 7a9f1a0ea | ~4.2K-token prompts: decode 64 -> 85.8, 52 -> 71 tok/s |
+
+Served short prompts (code/proof/prose): 88.3/87.4/77.3 (previous artefact,
+same code) -> 97.0/91.8/84.4.
+
+Before 9b6c79022 the compact build LOST served (85.9/85.9/76.9): Qwen4's down is
+Oq4G256, the grouped prefill path took compact down only, and the per-expert
+loop it fell to ran an int8-activation GEMM per compact expert. Prefill counts
+in a client's wall time, so a decode win can be a served loss.
+
+**Long context.** At ~4.2K tokens of context the verify sent its rows to the
+64-row WMMA attention tile (~909 us per layer, 25% of decode wall) because the
+split-K rows kernel was gated on "no block mask". The mask path was already
+implemented and within 8e-5 of the WMMA.
+
+**KVarN window bug (same commit).** The open-block K ring held one block, so a
+verify crossing a 128-token boundary followed by a rollback left rejected
+drafts' K in confirmed slots. Now a two-block ring.
+
+**Not a bug, recorded so nobody chases it again:** two identical requests in
+one daemon session can differ under MTP. The expert tables are built one layer
+per decode token, so the first request's early verifies run the per-row MoE
+path and later requests the table path; the rounding differs, and a near-tie
+(on a README-summary prompt: "##" vs "[" at token 1, a different first token
+again under fp32 KV) flips. Plain decode is unaffected. Verified by zeroing,
+per request, the trunk and head QSA caches, the verify checkpoint, the verify
+batch scratch and the QSA scratch: none changed the outcome;
+`HIPFIRE_QWEN4EXP_MOE_SMALL_ROWS=0` made both requests agree.
+
+The `perplexity` battery's separate binary exits 101 on qwen4exp, so there is
+no long-context perplexity number yet.
+
+**Grouped compact-slot WMMA off at K 2048.** `gemm_oqc128_slots_wmma` (tuned on
+Flash-Next's 1280x2560 / 2560x640, 10 experts) ran Qwen4's 4-8-row verify
+gate_up at ~427 us a call. Scripted verify, 2 / 4 / 8 rows: 20.2 / 33.3 / 44.6
+-> 20.2 / 25.9 / 38.3 ms with it off at K 2048. Served 100.0/92.8/86.3, ~4.2K
+context 89.7 tok/s. The draft cutoff tau re-swept after it (0.7: 98.8/94.8/84.3;
+0.55: 95.9/93.4/83.6) — 0.85 stays.

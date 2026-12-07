@@ -6669,7 +6669,10 @@ impl Gpu {
         // gate_up 1280x2560 513 -> 392 us and down 2560x640 263 -> 177 us at 8.
         // Waves per block by shape: fewer, smaller blocks balance better at
         // low distinct-expert counts.
-        if rows < if k >= 2048 { 4 } else { 3 } {
+        // Qwen4-35B-A3B's gate_up (1024x2048, 8 experts + shared a row): the
+        // scalar v2h2 slots win at every width (scripted verify, 4 / 8 rows:
+        // 33.3 / 44.6 -> 25.8 / 38.3 ms with this kernel off).
+        if k == 2048 || rows < if k >= 2048 { 4 } else { 3 } {
             return Ok(false);
         }
         let maxm = rows.min(8);
