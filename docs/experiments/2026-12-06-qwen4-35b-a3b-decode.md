@@ -187,3 +187,13 @@ POSIX_FADV_WILLNEED, which blocks ~86 us a row in the advise call on this btrfs,
 pool instead was ~3% SLOWER served (continuation 80.2 -> 78.0, code edit 101 ->
 99), and the old build showed no cold-page-cache penalty after drop_caches. The
 stalls are a profiler-run artefact or another cause; not the served bottleneck.
+
+**Negative: output projections at 4-bit trellis (2026-12-07).** The 30 GDN
+`out_proj` and 10 attention `o_proj` are the last 8-bit trunk weights (~338 MB
+of each token's reads). Greedy-OBS `qtip4-real` on all 40 (trunk8 Hessians,
+`--ldlq`), everything else as deployed: 166 MB smaller, wt2 KLD 0.1001 -> 0.1084
+(p99 0.1499 -> 0.1586, top-1 0.8640 -> 0.8589, PPL 6.455 -> 6.493), i.e. back to
+the pre-trellis-trunk quality. Served code/proof/prose 116.4/95.5/87.0 ->
+94.5/97.7/89.9: +2-4% where the text matches in kind, while the code reply took
+a different trajectory and lost acceptance. Not worth +0.008 KLD; the output
+projections stay 8-bit. Flash-Next showed the same sensitivity (2026-12-05).
