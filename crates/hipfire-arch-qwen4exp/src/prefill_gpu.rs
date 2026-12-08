@@ -984,10 +984,11 @@ fn qsa_rows(
                 let kv = cfg.n_kv_heads * l * cfg.head_dim;
                 let (k16, v16) = (
                     s.gath_k16.sub_offset(0, kv / 2),
-                    s.gath_v16.sub_offset(0, kv / 2),
+                    s.gath_v16
+                        .sub_offset(0, cfg.n_kv_heads * l.div_ceil(16) * 16 * cfg.head_dim / 2),
                 );
                 gpu.convert_f32_to_f16_into(&s.gath_k, &k16, kv)?;
-                gpu.convert_f32_to_f16_into(&s.gath_v, &v16, kv)?;
+                gpu.qsa_v_tiles_f16(&s.gath_v, &v16, cfg.n_kv_heads, l)?;
                 gpu.attention_qsa_prefill_wmma(
                     &q,
                     &k16,

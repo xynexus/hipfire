@@ -551,7 +551,8 @@ impl QsaScratch {
             gath_k: z(gpu, nkv * max_seq * hd)?,
             gath_v: z(gpu, nkv * max_seq * hd)?,
             gath_k16: z(gpu, nkv * max_seq * hd / 2)?,
-            gath_v16: z(gpu, nkv * max_seq * hd / 2)?,
+            // 16-key tiles (`qsa_v_tiles_f16`).
+            gath_v16: z(gpu, nkv * max_seq.div_ceil(16) * 16 * hd / 2)?,
             ctx: z(gpu, nh * hd)?,
             gated: z(gpu, nh * hd)?,
             q_rot: z(gpu, nh * hd)?,

@@ -19,6 +19,46 @@ fn main() {
         (st % 2001) as f32 / 1000.0 - 1.0
     };
     let (nh, nkv, hd) = (24usize, 4usize, 256usize);
+    // PREFILL=<rows>[,<heads>,<kv heads>]: the 64-row WMMA tile kernel alone on
+    // a whole causal prompt (Qwen4-35B-A3B: 32 heads over 2 KV heads).
+    if let Ok(p) = std::env::var("PREFILL") {
+        let a: Vec<usize> = p.split(',').map(|v| v.parse().unwrap()).collect();
+        let (n, nh, nkv) = (a[0], *a.get(1).unwrap_or(&32), *a.get(2).unwrap_or(&2));
+        let kv: Vec<f32> = (0..nkv * n * hd).map(|_| rnd()).collect();
+        let vv: Vec<f32> = (0..nkv * n * hd).map(|_| rnd()).collect();
+        let qv: Vec<f32> = (0..n * nh * hd).map(|_| 2.0 * rnd()).collect();
+        let k = gpu.upload_f32(&kv, &[kv.len()]).unwrap();
+        let v = gpu.upload_f32(&vv, &[vv.len()]).unwrap();
+        let q = gpu.upload_f32(&qv, &[qv.len()]).unwrap();
+        let k16 = gpu.alloc_tensor(&[nkv * n * hd / 2], DType::F32).unwrap();
+        let v16 = gpu
+            .alloc_tensor(&[nkv * n.div_ceil(16) * 16 * hd / 2], DType::F32)
+            .unwrap();
+        let o = gpu.alloc_tensor(&[n * nh * hd], DType::F32).unwrap();
+        gpu.convert_f32_to_f16_into(&k, &k16, nkv * n * hd).unwrap();
+        gpu.qsa_v_tiles_f16(&v, &v16, nkv, n).unwrap();
+        let run = |g: &mut Gpu| {
+            g.attention_qsa_prefill_wmma(&q, &k16, &v16, &o, n, n, nh, nkv, 0, None)
+                .unwrap()
+        };
+        run(&mut gpu);
+        let out = gpu.download_f32(&o).unwrap();
+        let t0 = Instant::now();
+        for _ in 0..20 {
+            run(&mut gpu);
+        }
+        gpu.device_synchronize().unwrap();
+        let ms = t0.elapsed().as_secs_f64() * 1e3 / 20.0;
+        let fl = 2.0 * (nh * n * n * hd) as f64; // QK + PV over n^2 / 2 pairs
+        let hash = out.iter().fold(0u64, |h, x| {
+            (h ^ x.to_bits() as u64).wrapping_mul(0x100000001b3)
+        });
+        println!(
+            "prefill n={n} heads {nh}/{nkv}: {ms:.3} ms  {:.1} TFLOPS  hash {hash:016x}",
+            fl / ms / 1e9
+        );
+        return;
+    }
     for &(l, n) in &[
         (400usize, 2usize),
         (400, 5),
@@ -92,11 +132,13 @@ fn main() {
         let us = t0.elapsed().as_secs_f64() * 1e6 / 200.0;
         // The WMMA tile path it replaces: f16 K/V conversion + 64-row tile kernel.
         let k16 = gpu.alloc_tensor(&[nkv * l * hd / 2], DType::F32).unwrap();
-        let v16 = gpu.alloc_tensor(&[nkv * l * hd / 2], DType::F32).unwrap();
+        let v16 = gpu
+            .alloc_tensor(&[nkv * l.div_ceil(16) * 16 * hd / 2], DType::F32)
+            .unwrap();
         let o_w = gpu.alloc_tensor(&[n * nh * hd], DType::F32).unwrap();
         let wmma = |g: &mut Gpu| {
             g.convert_f32_to_f16_into(&k, &k16, nkv * l * hd).unwrap();
-            g.convert_f32_to_f16_into(&v, &v16, nkv * l * hd).unwrap();
+            g.qsa_v_tiles_f16(&v, &v16, nkv, l).unwrap();
             g.attention_qsa_prefill_wmma(&q, &k16, &v16, &o_w, n, l, nh, nkv, l - n, None)
                 .unwrap();
         };
@@ -147,9 +189,11 @@ fn main() {
         )
         .unwrap();
         let k16 = gpu.alloc_tensor(&[nkv * l * hd / 2], DType::F32).unwrap();
-        let v16 = gpu.alloc_tensor(&[nkv * l * hd / 2], DType::F32).unwrap();
+        let v16 = gpu
+            .alloc_tensor(&[nkv * l.div_ceil(16) * 16 * hd / 2], DType::F32)
+            .unwrap();
         gpu.convert_f32_to_f16_into(&k, &k16, nkv * l * hd).unwrap();
-        gpu.convert_f32_to_f16_into(&v, &v16, nkv * l * hd).unwrap();
+        gpu.qsa_v_tiles_f16(&v, &v16, nkv, l).unwrap();
         gpu.attention_qsa_prefill_wmma(&q, &k16, &v16, &o_ref, n, l, nh, nkv, l - n, sel)
             .unwrap();
         let a = gpu.download_f32(&o_ref).unwrap();

@@ -4937,9 +4937,37 @@ impl Gpu {
         )
     }
     /// qwen4_exp QSA causal prefill attention (`attention_qsa_prefill_wmma.hip`):
-    /// `b` query rows at positions `q_off..`, over `l` keys of f16 head-major
-    /// K/V, with an optional per-row block-selection bitmask `(mask, words,
-    /// ratio)`. head_dim 256, gfx11.
+    /// `v` (f32 `[n_kv][l][256]`) as f16 in 16-key dim-major tiles, the V
+    /// operand of [`Self::attention_qsa_prefill_wmma`]: `v16` holds
+    /// `n_kv * ceil(l / 16) * 16 * 256` halves.
+    pub fn qsa_v_tiles_f16(
+        &mut self,
+        v: &GpuTensor,
+        v16: &GpuTensor,
+        n_kv_heads: usize,
+        l: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        self.ensure_kernel(
+            "attention_qsa_prefill_wmma",
+            kernels::ATTENTION_QSA_PREFILL_WMMA_SRC,
+            "qsa_v_tiles_f16",
+        )?;
+        let groups = n_kv_heads * l.div_ceil(16) * 256;
+        assert!(v16.byte_size() >= groups * 32 && v.byte_size() >= n_kv_heads * l * 256 * 4);
+        self.launch_kernargs(
+            "qsa_v_tiles_f16",
+            [groups.div_ceil(256) as u32, 1, 1],
+            [256, 1, 1],
+            0,
+            &kernargs![ptr v.buf.as_ptr(), ptr v16.buf.as_ptr(), i32 n_kv_heads as i32, i32 l as i32],
+        )
+    }
+
+    /// `b` query rows at positions `q_off..`, over `l` keys: `k16` f16
+    /// head-major, `v16` from [`Self::qsa_v_tiles_f16`], with an optional
+    /// per-row block-selection bitmask `(mask, words, ratio)`. head_dim 256,
+    /// gfx11.
     #[allow(clippy::too_many_arguments)]
     pub fn attention_qsa_prefill_wmma(
         &mut self,

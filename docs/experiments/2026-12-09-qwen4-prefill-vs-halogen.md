@@ -245,6 +245,65 @@ VALU (AMD matrix instruction calculator), so a 76-op dequant is 2.4 WMMAs.
 
 In the model: gate_up 5.33 -> 4.16 ms a layer, down 2.29 -> 1.99.
 
+## Sparse-attention kernel (fifth pass)
+
+`attention_qsa_prefill_wmma` was 10.1 ms on each of the 10 attention layers
+(halogen's `k_attn_qs_bt4x`: 3.8). At 2.7K tokens the indexer budget (2048
+keys) leaves the attention nearly dense, so this is a kernel problem, not a
+sparsity one: 16 heads x 2714 rows x ~1357 keys x 256 dims, QK and PV, is 60
+GFLOP -- the kernel ran at 6-7 TFLOPS.
+
+`bench_attn_splitk_rows` grew `PREFILL=<rows>[,<heads>,<kv heads>]` (the tile
+kernel alone on a whole causal prompt). Ablation at 2714 rows, 16/2 heads:
+
+| variant | ms |
+|---|---|
+| as it was | 8.84 |
+| K/V staged to LDS once instead of per tile | 4.61 |
+| softmax removed | 8.01 |
+| QK WMMAs removed | 8.07 |
+| PV WMMAs removed | 8.06 |
+
+Half the kernel was staging: every workgroup copied each 16-key K/V tile into
+LDS (V transposed with 4096 16-bit stores) between four barriers, to feed 4
+waves. All the WMMAs together were 1.5 ms.
+
+What changed (bit-identical output, same hash):
+
+- **K and V are operands read from memory.** K as stored (a lane is a key);
+  V from a new `qsa_v_tiles_f16`, which writes f16 V in 16-key dim-major tiles
+  once per layer (a lane is a dim, its tile's 16 keys one 32-byte load). No
+  staging, no LDS for K/V. 8.84 -> 5.80 ms.
+- **No barrier in the loop.** P goes through wave-private LDS; each wave walks
+  only its own 16 rows' prefix and skips a tile none of them admits (a ballot
+  over an 8-key admit mask per lane, which also replaces eight serialized mask
+  loads and their branches in the softmax).
+- **Loads issued ahead of the WMMAs.** The default AMDGPU scheduler
+  (max-occupancy) sinks each load to just before its WMMA and waits out its
+  latency there, 16 times a phase; source order does not survive it. An empty
+  `__asm__ volatile("")` between a group of loads and the WMMAs is a fence the
+  loads cannot cross, so a group is issued together while the previous group
+  computes. The PV WMMAs also had to be pinned behind the fence (they have no
+  memory dependence and otherwise each follow their own load): P is re-read
+  from LDS per group. Two operands a group: 3.66 ms, 235 VGPRs, no scratch.
+  Four: 4.12 ms (spills 68 bytes); one: 5.37; eight: 7.46 (296 bytes).
+
+Negative, measured: `-misched=gcn-max-ilp`, `gcn-max-memory-clause` and
+`gcn-iterative-ilp` hoist every load and spill 400 bytes of scratch;
+`amdgpu_waves_per_eu` / `amdgpu_num_vgpr` do not change the schedule; four
+partial QK accumulators instead of one chain (6.08 against 5.77).
+
+In the model: 10.07 -> ~3.9 ms an attention layer, prefill 1352 -> 1287 ms.
+KLD unchanged to the last digit.
+
+Two smaller negatives from the same pass:
+
+- hipBLASLt writing f32 itself (its bf16-in/f32-out kernels, to drop the
+  1.2 ms a layer of bf16 -> f32 widening): prefill 1345 -> 2580 ms.
+- The router GEMM carrying the shared-expert gate as a 257th row (one bf16
+  copy of x instead of two): 1355 against 1348 ms; the 128-row tile GEMM pays
+  a third block for the one row.
+
 ## Result so far
 
 | | 2.7K-token prefill, ms |
@@ -259,6 +318,7 @@ In the model: gate_up 5.33 -> 4.16 ms a layer, down 2.29 -> 1.99.
 | + norm-read rewrite | 1457, 1466 |
 | + shared expert on hipBLASLt | 1400, 1412 |
 | + routed GEMMs: 16 waves, 8 token tiles, scale out of the operand | 1349, 1355 |
+| + attention reads K/V as operands, no staging, loads fenced ahead | 1287, 1290 |
 
 Exact wt2 KLD 0.05846 through the rotate-and-narrow row (bit-identical
 steps); 0.0582-0.0590 after (see the noise note above; 0.05894 at the last
