@@ -167,7 +167,7 @@ impl Gpu {
     /// [`Self::rotate_x_mq_128_batched`] (`group` 128) writing 16-bit values to
     /// `out` (`batch_size * k` of them): f16 with `f16`, else bf16. Bit-identical
     /// to the rotation followed by `convert_f32_to_f16` / `convert_f32_to_bf16`,
-    /// in one launch. bf16 exists for group 256 only.
+    /// in one launch.
     pub fn rotate_x_mq_narrow(
         &mut self,
         x: &GpuTensor,
@@ -191,10 +191,14 @@ impl Gpu {
                     self.mq_signs2.as_ref().unwrap().buf.as_ptr(),
                 )
             }
-            (128, true) => {
+            (128, _) => {
                 self.ensure_mq_signs_128()?;
                 (
-                    "mq_rotate_x_128_f16",
+                    if f16 {
+                        "mq_rotate_x_128_f16"
+                    } else {
+                        "mq_rotate_x_128_bf16"
+                    },
                     self.mq_signs1_128.as_ref().unwrap().buf.as_ptr(),
                     self.mq_signs2_128.as_ref().unwrap().buf.as_ptr(),
                 )
@@ -202,7 +206,7 @@ impl Gpu {
             _ => {
                 return Err(hip_bridge::HipError::new(
                     0,
-                    &format!("rotate_x_mq_narrow: no kernel for group {group}, f16 {f16}"),
+                    &format!("rotate_x_mq_narrow: no kernel for group {group}"),
                 ))
             }
         };

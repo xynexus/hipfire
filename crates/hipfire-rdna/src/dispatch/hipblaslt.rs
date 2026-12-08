@@ -438,8 +438,10 @@ impl Gpu {
     /// Oq8 / trellis twins) for one or more weights reading the SAME unrotated
     /// f32 activation `x[n][k]`: rotated and narrowed to bf16 in one launch for
     /// all of them (per weight it was a rotation and a conversion each).
-    /// `ws`: `(weight, dtype, y, m)` with dtype Oq4G256, Oq8G256 or Qtip4G256.
-    /// Bit-identical to the per-weight calls. Callers gate on the routes.
+    /// `ws`: `(weight, dtype, y, m)` with dtype Oq4G256, Oq8G256 or Qtip4G256
+    /// (bit-identical to the per-weight calls), or ALL OqCompactG128 (the
+    /// FWHT-128 frame; those had no bf16 form, only W4A8). Callers gate on the
+    /// routes.
     pub fn gemm_opus_bf16_hipblaslt_shared_x(
         &mut self,
         x: &GpuTensor,
@@ -455,12 +457,20 @@ impl Gpu {
             &self.hip,
         )?;
         self.hblt_x_key = None;
-        self.rotate_x_mq_narrow(x, x16, k, n, 256, false)?;
+        let g128 = ws.iter().filter(|w| w.1 == DType::OqCompactG128).count();
+        if g128 != 0 && g128 != ws.len() {
+            return Err(hip_bridge::HipError::new(
+                0,
+                "gemm_opus_bf16_hipblaslt_shared_x: FWHT-128 and FWHT-256 weights share no rotation",
+            ));
+        }
+        self.rotate_x_mq_narrow(x, x16, k, n, if g128 != 0 { 128 } else { 256 }, false)?;
         for &(w, dtype, y, m) in ws {
             let fmt = match dtype {
                 DType::Oq4G256 => OpusBf16::Oq4,
                 DType::Oq8G256 => OpusBf16::Oq8,
                 DType::Qtip4G256 => OpusBf16::Qtip4,
+                DType::OqCompactG128 => OpusBf16::Compact128(w.byte_size() / (m * (k / 128))),
                 other => {
                     return Err(hip_bridge::HipError::new(
                         0,
@@ -550,6 +560,20 @@ impl Gpu {
                 0,
                 &kernargs![ptr w.buf.as_ptr(), ptr w16, u64 (m * k) as u64, i32 stride as i32,
                            i32 (stride == 258) as i32],
+            )?;
+        } else if let OpusBf16::Compact128(stride) = fmt {
+            self.ensure_kernel(
+                HBLT_MODULE,
+                kernels::OQ_COMPACT_DEQUANT_BF16_SRC,
+                "oqc128_dequant_bf16",
+            )?;
+            self.launch_kernargs(
+                "oqc128_dequant_bf16",
+                grid,
+                [256, 1, 1],
+                0,
+                &kernargs![ptr w.buf.as_ptr(), ptr w16, i32 m as i32, i32 k as i32,
+                           i32 stride as i32],
             )?;
         } else if fmt == OpusBf16::Qtip4 {
             self.ensure_kernel(
@@ -759,4 +783,6 @@ enum OpusBf16 {
     Oq8,
     /// DFlash drafter plain blocks with this byte stride (130 or 258).
     DflashPlain(usize),
+    /// `OqCompactG128` with this block stride (64 nibble bytes + side record).
+    Compact128(usize),
 }

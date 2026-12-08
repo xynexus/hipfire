@@ -62,6 +62,47 @@ __launch_bounds__(256) extern "C" __global__ void oq_compact_dequant_bf16(
     *(uint4*)(out + blk * 256 + lane * 8) = o;
 }
 
+// Compact Opus G128 ([M][K/2] nibbles, then [M][K/128] side records of
+// block_stride - 64 bytes: f16 scale + n_ov x (u8 idx, i8 val); a weight is
+// scale * (its overlay value if it has one, a later entry superseding an
+// earlier, else its nibble)) to dense bf16 [M][K]. One thread per 8 weights.
+extern "C" __global__ void oqc128_dequant_bf16(
+    const uint8_t* __restrict__ W,
+    unsigned short* __restrict__ out,
+    int M, int K, int block_stride
+) {
+    const long long i8 = (long long)blockIdx.x * 256 + threadIdx.x;
+    if (i8 >= (long long)M * K / 8) return;
+    const long long blk = i8 >> 4;         // row * (K / 128) + group
+    const int pos = (int)(i8 & 15) * 8;    // first of the 8 within the group
+    const int ss = block_stride - 64;
+    const int n_ov = (ss - 2) >> 1;
+    const uint8_t* sb = W + (long long)M * (K / 2) + blk * ss;
+    uint32_t w;
+    __builtin_memcpy(&w, W + i8 * 4, 4);
+    float v[8];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        v[2 * j]     = (float)((int)(w << (28 - 8 * j)) >> 28);
+        v[2 * j + 1] = (float)((int)(w << (24 - 8 * j)) >> 28);
+    }
+    for (int e = 0; e < n_ov; ++e) {
+        const int rel = (int)sb[2 + 2 * e] - pos;
+        const float ov = (float)(int8_t)sb[3 + 2 * e];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) v[i] = (i == rel) ? ov : v[i];
+    }
+    uint16_t sbits;
+    __builtin_memcpy(&sbits, sb, 2);
+    const float sw = (float)__builtin_bit_cast(_Float16, sbits);
+    uint4 o;
+    o.x = oqd_bf16(v[0] * sw) | (oqd_bf16(v[1] * sw) << 16);
+    o.y = oqd_bf16(v[2] * sw) | (oqd_bf16(v[3] * sw) << 16);
+    o.z = oqd_bf16(v[4] * sw) | (oqd_bf16(v[5] * sw) << 16);
+    o.w = oqd_bf16(v[6] * sw) | (oqd_bf16(v[7] * sw) << 16);
+    *(uint4*)(out + i8 * 8) = o;
+}
+
 // y[i] (+)= bf16 x[i] -> f32. The GEMM writes bf16 (the only output type
 // hipBLASLt has tuned gfx1151 kernels for); callers want f32.
 extern "C" __global__ void bf16_to_f32_store(

@@ -498,11 +498,18 @@ fn hc_read_rows(
             n,
         );
     }
-    if owed {
+    // The fused read applies an owed write as it loads the streams (it reads
+    // the old gates from `hc_inject` before writing its own projections there).
+    let fused = hc_read_fused_ok(gpu, w, n, hidden, hc);
+    let owed_fused = owed
+        && fused
+        && w.block_inject.is_some()
+        && std::env::var("HIPFIRE_QWEN4EXP_HC_OWED_FUSED").as_deref() != Ok("0");
+    if owed && !owed_fused {
         hc_write_rows(gpu, cfg, b, streams, &b.block_out, n)?;
     }
 
-    if hc_read_fused_ok(gpu, w, n, hidden, hc) {
+    if fused {
         // Norm, inject dots and the rotated bf16 mix_down operand in one pass;
         // the f32 normed row is never written (input_map rebuilds it) and the
         // sigmoid runs on read. The bf16 operand borrows `hc_normed`.
@@ -514,6 +521,7 @@ fn hc_read_rows(
             &rows(&b.hc_scale, n, hc),
             &x16,
             &rows(&b.hc_inject, n, hc),
+            owed_fused.then_some(&b.block_out),
             hidden,
             hc,
             cfg.rms_norm_eps,
@@ -1412,8 +1420,15 @@ fn moe_rows(
 
     // ── shared expert first: its output SEEDS `out`, so the routed scatter can
     // accumulate without a separate zero-fill.
-    weight_gemm(gpu, &w.shared_gate, x, &b.m_sg, n)?;
-    weight_gemm(gpu, &w.shared_up, x, &b.m_su, n)?;
+    // One rotated copy of x for both; compact G128 pairs take hipBLASLt.
+    weight_gemm_rows_shared_x(
+        gpu,
+        x,
+        &[(&w.shared_gate, &b.m_sg), (&w.shared_up, &b.m_su)],
+        &[],
+        n,
+        None,
+    )?;
     gpu.silu_mul_f32(
         &rows(&b.m_sg, n, smi),
         &rows(&b.m_su, n, smi),

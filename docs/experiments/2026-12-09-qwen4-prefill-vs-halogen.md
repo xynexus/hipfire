@@ -132,6 +132,42 @@ hipBLASLt 3.4 against 2.7; widening every hipBLASLt result to f32 1.1; conv,
 norm, recurrence, gate 2.9 against 1.1; shared expert and router 3.8 against
 1.2; and ~1 ms of host time between the router and the routed GEMMs.
 
+## Hyper-connection read and shared expert (third pass)
+
+- **`hc_norm_read_rows` rewritten around the FWHT's layout.** It held strided
+  elements per thread (the per-token kernel's summation order, for a
+  bit-identical RMS scale): a 9-barrier LDS tree per sum and a trip through
+  LDS per stream to reach the rotation's layout, 27 barriers a row. A thread
+  now holds 8 contiguous elements of each 256-block: 16-byte loads, the
+  rotation in registers, sums reduced across the 8 waves and then down wave 0
+  by swizzle (2 barriers each), 4 KB of LDS instead of 12. 1.23 -> 0.63 ms
+  for 2.7K rows of 4 x 2048 (211 GB/s of stream read + bf16 write). The scale
+  differs from the old kernel's in the last bits; `bench_hc_norm_read` checks
+  it against the unfused kernels and host arithmetic (480 of 22M bf16 values
+  one unit apart).
+- **The owed residual write rides the read.** The previous block's
+  `streams += gate * block_out` was its own pass over the f32 streams right
+  before the read loaded them again; the read applies it as it loads (exact:
+  the same `fmaf`). With the store the read is 1.27 ms, against 0.63 + 0.85.
+- **Shared expert gate + up through hipBLASLt.** Compact G128 weights had no
+  bf16 form, so at any width they ran W4A8: per weight an FWHT-128, an int8
+  quantize and a ~9 TOPS GEMM (1.9 ms a layer for the pair). One rotated bf16
+  copy of x for both, a G128 dequant to bf16, two hipBLASLt GEMMs: 0.4 ms.
+  A16 where it was A8 (`bench_moe_tiles BF16=1`: 0.3% rms from the f16 tile
+  kernel, which is bf16 rounding).
+
+Negative: the routed GEMM with a single LDS buffer and a second barrier (18 KB
+instead of 37 KB, so three workgroups a CU instead of one) measures the same
+as the double-buffered form, at both shapes. It is not occupancy-bound.
+
+**Exact KLD has a noise floor of about +-0.0004 here.** These two changes are
+not bit-identical, so the score moved: 0.05899. Re-scored under other
+rounding orders (`_tt` routed kernels; shared route on / off): 0.05877,
+0.05881, 0.05822, against 0.05846 before. A last-bit change in one norm scale
+moves the mean by as much as the A8 -> A16 switch does; the five runs span
+0.0582-0.0590 with no ordering by precision. Differences inside that band
+cannot rank two builds of this model.
+
 ## Result so far
 
 | | 2.7K-token prefill, ms |
@@ -142,5 +178,9 @@ norm, recurrence, gate 2.9 against 1.1; shared expert and router 3.8 against
 | + gate_up with gather and SwiGLU | 1635, 1659 |
 | + threaded n-gram rows | 1599, 1616 |
 | + rotate-and-narrow, shared rotated activation | 1522, 1526 |
+| + owed write in the read | 1501, 1513 |
+| + norm-read rewrite | 1457, 1466 |
+| + shared expert on hipBLASLt | 1400, 1412 |
 
-Exact wt2 KLD 0.05846 before and after every step.
+Exact wt2 KLD 0.05846 through the rotate-and-narrow row (bit-identical
+steps); 0.0582-0.0590 after (see the noise note above).

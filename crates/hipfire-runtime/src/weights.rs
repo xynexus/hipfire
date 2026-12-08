@@ -1781,7 +1781,7 @@ pub fn weight_gemm_rows_shared_x(
         });
     if !shared {
         // Prefill widths: one rotated bf16 x for all of them.
-        if opus_bf16_shared_x(gpu, x, outs, n, oq4_act_bits)? {
+        if opus_bf16_shared_x(gpu, x, outs, n, oq4_act_bits, true)? {
             return Ok(());
         }
         for (w, y) in outs {
@@ -1875,18 +1875,29 @@ pub fn weight_gemm_rows_shared_x(
 /// route on ONE rotated bf16 copy of `x`, when every one of them would take
 /// that route on its own; `Ok(false)` otherwise, nothing launched.
 /// `HIPFIRE_GEMM_SHARED_X=0` is the debug A/B.
+///
+/// `compact128`: also take a set that is ALL `OqCompactG128` (FWHT-128), from
+/// the compact route's row floor. Those have no bf16 form of their own -- per
+/// weight they run W4A8 (a rotation, an int8 quantize and a ~9 TOPS GEMM each;
+/// Qwen4-35B-A3B's shared gate + up, 2.7K rows: 1.9 ms against 0.4) -- so this
+/// is A16 where that was A8, not bit-identical.
 fn opus_bf16_shared_x(
     gpu: &mut Gpu,
     x: &GpuTensor,
     outs: &[(&WeightTensor, &GpuTensor)],
     n: usize,
     oq4_act_bits: Option<u8>,
+    compact128: bool,
 ) -> HipResult<bool> {
     let Some(k) = outs.first().map(|(w, _)| w.k) else {
         return Ok(false);
     };
     // The Oq4 arm takes the route at A16 only, and the env overrides the caller.
     let a16 = oq4_act_bits == Some(16) && std::env::var("HIPFIRE_OQ4_PREFILL_ACT_BITS").is_err();
+    let all_c128 = compact128
+        && outs
+            .iter()
+            .all(|(w, _)| w.gpu_dtype == DType::OqCompactG128 && w.k % 128 == 0);
     let fits = n > Gpu::GEMV_ROWS_MAX
         && gpu.active_capture.is_none()
         && outs.iter().all(|(w, _)| {
@@ -1895,12 +1906,16 @@ fn opus_bf16_shared_x(
                 && match w.gpu_dtype {
                     DType::Oq8G256 | DType::Qtip4G256 => true,
                     DType::Oq4G256 => a16,
+                    DType::OqCompactG128 => all_c128,
                     _ => false,
                 }
         })
         && std::env::var("HIPFIRE_GEMM_SHARED_X").as_deref() != Ok("0")
-        && gpu.opus_dense_bf16_route(n, k)
-        && gpu.qtip_bf16_route(n, k);
+        && if all_c128 {
+            gpu.oq_compact_bf16_route(n, k)
+        } else {
+            gpu.opus_dense_bf16_route(n, k) && gpu.qtip_bf16_route(n, k)
+        };
     if !fits {
         return Ok(false);
     }
@@ -1938,7 +1953,7 @@ pub fn weight_gemm_oq4_act(
         }
     }
     // Rotation and bf16 narrowing in one launch when the route below applies.
-    if opus_bf16_shared_x(gpu, x, &[(w, y)], batch_size, oq4_act_bits)? {
+    if opus_bf16_shared_x(gpu, x, &[(w, y)], batch_size, oq4_act_bits, false)? {
         return Ok(());
     }
     match w.gpu_dtype {

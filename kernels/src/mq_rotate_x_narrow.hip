@@ -82,3 +82,4 @@ __global__ void NAME( \
 MQ_ROTATE_NARROW(mq_rotate_x_bf16, 8, 0)
 MQ_ROTATE_NARROW(mq_rotate_x_f16, 8, 1)
 MQ_ROTATE_NARROW(mq_rotate_x_128_f16, 4, 1)
+MQ_ROTATE_NARROW(mq_rotate_x_128_bf16, 4, 0)

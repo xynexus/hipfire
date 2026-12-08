@@ -71,68 +71,122 @@ extern "C" __global__ void hc_grouped_rmsnorm(
 
 // One residual READ's front half, fused, for a batch of rows (prefill). Per row
 // (grid.x = row, BLOCK threads):
-//   * per-stream RMS scale -> `scale_out[row][g]` (the reduction order of
-//     hc_grouped_rmsnorm, so the scale is bit-identical);
-//   * the normed row, held in registers only -- hc_input_map_norm_sig recomputes it
-//     from the raw streams with the same expression;
+//   * `block_out` non-null: the previous block's residual write is still owed
+//     and is applied on the way in -- `x += gate * block_out`
+//     (hc_residual_inject's fmaf), stored back -- with the gates read from
+//     `inject_out` before this read's own projections replace them;
+//   * per-stream RMS scale -> `scale_out[row][g]`;
+//   * the normed row, held in registers only -- hc_input_map_norm_sig recomputes
+//     it from the raw streams and `scale_out` with the same expression;
 //   * `inject_out[row][j] = normed . inject_w[:, j]` (f16 weights transposed to
 //     [width][4], f32 dot), when `inject_w` is non-null;
 //   * the FWHT-256 rotation of the normed row (mq_rotate_x's butterflies and
-//     signs, bit for bit) rounded to bf16 (RNE, as convert_f32_to_bf16) for the
-//     mix_down GEMM.
+//     signs) rounded to bf16 (RNE, as convert_f32_to_bf16) for the mix_down GEMM.
 // The unfused read wrote the f32 normed row, rotated it, converted it to bf16,
 // converted it again to f16 for the inject GEMM, and re-read it in input_map.
-// Dynamic LDS: (group + HNR_MAXG * BLOCK) floats. hc <= HNR_MAXG and
-// group <= HNR_MAXJ * BLOCK (a multiple of BLOCK); the caller checks.
+//
+// A thread holds 8 CONTIGUOUS elements of each 256-block it owns (wave = block,
+// lane = position): the layout the FWHT wants, so the rotation runs in
+// registers, the loads are 16 bytes wide, and LDS carries only the two sums.
+// Sums are per thread, then across the 8 waves, then down wave 0 by swizzle --
+// two barriers each. (The first form held strided elements, in
+// hc_grouped_rmsnorm's summation order for a bit-identical scale: a 9-barrier
+// LDS tree per sum and a trip through LDS per stream to reach the FWHT layout,
+// 27 barriers a row, 1.9 ms for 2.7K rows of 4 x 2048 against a ~1 ms
+// bandwidth floor. The scale now differs from that kernel's in the last bits.)
+// LDS: HNR_MAXG * BLOCK floats. hc <= HNR_MAXG, group a multiple of 256 up to
+// 256 * 8 * HNR_MAXI; the caller checks.
 #define HNR_MAXG 4
-#define HNR_MAXJ 16
+#define HNR_MAXI 2
+#define HNR_MAXJ 16  // the few-row reads below: strided elements a thread
+// Sum over the wave's 32 lanes, left in lane 0 (every lane active).
+__device__ __forceinline__ float hnr_wave_sum(float v) {
+    v += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x401F));
+    v += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x201F));
+    v += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x101F));
+    v += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x081F));
+    v += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x041F));
+    return v;
+}
+// Wave 0, after every thread stored its partial at red[tid]: the total.
+__device__ __forceinline__ float hnr_block_sum(const float* red, int tid) {
+    const float* r = red + tid;
+    return hnr_wave_sum(((r[0] + r[128]) + (r[64] + r[192])) + ((r[32] + r[160]) + (r[96] + r[224])));
+}
 __launch_bounds__(BLOCK)
 extern "C" __global__ void hc_norm_read_rows(
-    const float*    __restrict__ x,          // [rows, hc * group]
+    float*          __restrict__ x,          // [rows, hc * group]; updated when owed
     const float*    __restrict__ weight,     // [hc * group]
     const float*    __restrict__ signs1,     // [256]
     const float*    __restrict__ signs2,     // [256]
     const _Float16* __restrict__ inject_w,   // [hc * group, 4] or null
     float*          __restrict__ scale_out,  // [rows, hc]
     unsigned short* __restrict__ xrot16,     // [rows, hc * group] bf16
-    float*          __restrict__ inject_out, // [rows, hc]
+    float*          __restrict__ inject_out, // [rows, hc]; in: the owed write's gates
+    const float*    __restrict__ block_out,  // [rows, group] or null
     int   group,
     int   hc,
     float eps
 ) {
-    extern __shared__ float sm[];
+    extern __shared__ float red[];  // [HNR_MAXG][BLOCK]
     const int width = group * hc;
-    float* nl = sm;           // [group]: one stream for the FWHT
-    float* red = sm + group;  // [HNR_MAXG][BLOCK]
     const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int d0 = lane * 8;
     const long long row = blockIdx.x;
-    const float* __restrict__ xr = x + row * width;
-    const int nj = group / BLOCK;
+    float* __restrict__ xr = x + row * width;
+    const int nb = group / 256;
+    const bool owed = block_out != nullptr;
 
-    // The row stays in registers between the sum and the scale; each stream's
-    // sum runs in hc_grouped_rmsnorm's order (fmaf over i = tid + BLOCK*j, then
-    // the same pairwise tree), all streams through one tree pass.
-    float xv[HNR_MAXG][HNR_MAXJ];
+    // Element 0 of this thread's 8 in stream g, pass `it`; valid while blk < nb.
+    #define HNR_BLK(it) ((tid >> 5) + (BLOCK / 32) * (it))
+    #define HNR_EACH(g, it) \
+        _Pragma("unroll") for (int g = 0; g < HNR_MAXG; ++g) \
+        _Pragma("unroll") for (int it = 0; it < HNR_MAXI; ++it) \
+            if (g < hc && HNR_BLK(it) < nb)
+
+    float xv[HNR_MAXG][HNR_MAXI][8];
     #pragma unroll
     for (int g = 0; g < HNR_MAXG; ++g) {
         float acc = 0.0f;
+        const float gate = (owed && g < hc) ? inject_out[row * hc + g] : 0.0f;
         #pragma unroll
-        for (int jj = 0; jj < HNR_MAXJ; ++jj) {
-            if (g < hc && jj < nj) {
-                const float v = xr[g * group + tid + BLOCK * jj];
-                xv[g][jj] = v;
-                acc = fmaf(v, v, acc);
+        for (int it = 0; it < HNR_MAXI; ++it) {
+            if (g < hc && HNR_BLK(it) < nb) {
+                const int e = HNR_BLK(it) * 256 + d0;
+                float4 lo = *(const float4*)(xr + g * group + e);
+                float4 hi = *(const float4*)(xr + g * group + e + 4);
+                if (owed) {
+                    const float4 blo = *(const float4*)(block_out + row * group + e);
+                    const float4 bhi = *(const float4*)(block_out + row * group + e + 4);
+                    lo = make_float4(fmaf(gate, blo.x, lo.x), fmaf(gate, blo.y, lo.y),
+                                     fmaf(gate, blo.z, lo.z), fmaf(gate, blo.w, lo.w));
+                    hi = make_float4(fmaf(gate, bhi.x, hi.x), fmaf(gate, bhi.y, hi.y),
+                                     fmaf(gate, bhi.z, hi.z), fmaf(gate, bhi.w, hi.w));
+                    *(float4*)(xr + g * group + e) = lo;
+                    *(float4*)(xr + g * group + e + 4) = hi;
+                }
+                const float v[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    xv[g][it][i] = v[i];
+                    acc = fmaf(v[i], v[i], acc);
+                }
             }
         }
         if (g < hc) red[g * BLOCK + tid] = acc;
     }
     __syncthreads();
-    for (int s = BLOCK / 2; s > 0; s >>= 1) {
-        if (tid < s) {
-            for (int g = 0; g < hc; ++g) red[g * BLOCK + tid] += red[g * BLOCK + tid + s];
+    if (tid < 32) {
+        #pragma unroll
+        for (int g = 0; g < HNR_MAXG; ++g) {
+            if (g < hc) {
+                const float t = hnr_block_sum(red + g * BLOCK, tid);
+                if (tid == 0) red[g * BLOCK] = t;
+            }
         }
-        __syncthreads();
     }
+    __syncthreads();
     // Normalise in registers (the unfused kernel's expression).
     #pragma unroll
     for (int g = 0; g < HNR_MAXG; ++g) {
@@ -140,10 +194,12 @@ extern "C" __global__ void hc_norm_read_rows(
             const float scale = rsqrtf(red[g * BLOCK] / (float)group + eps);
             if (tid == 0) scale_out[row * hc + g] = scale;
             #pragma unroll
-            for (int jj = 0; jj < HNR_MAXJ; ++jj) {
-                if (jj < nj) {
-                    const int i = g * group + tid + BLOCK * jj;
-                    xv[g][jj] = xv[g][jj] * scale * (1.0f + weight[i]);
+            for (int it = 0; it < HNR_MAXI; ++it) {
+                if (HNR_BLK(it) < nb) {
+                    const float* wp = weight + g * group + HNR_BLK(it) * 256 + d0;
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i)
+                        xv[g][it][i] = xv[g][it][i] * scale * (1.0f + wp[i]);
                 }
             }
         }
@@ -153,18 +209,16 @@ extern "C" __global__ void hc_norm_read_rows(
         // inject_w is [width][4] f16 (transposed, zero-padded): one 8-byte load
         // per element gives all four dots' weights.
         float a[HNR_MAXG] = {0.0f, 0.0f, 0.0f, 0.0f};
-        #pragma unroll
-        for (int g = 0; g < HNR_MAXG; ++g) {
+        HNR_EACH(g, it) {
+            const _Float16* wp = inject_w + 4LL * (g * group + HNR_BLK(it) * 256 + d0);
             #pragma unroll
-            for (int jj = 0; jj < HNR_MAXJ; ++jj) {
-                if (g < hc && jj < nj) {
-                    const uint2 w4 = *(const uint2*)(inject_w + 4LL * (g * group + tid + BLOCK * jj));
-                    const float v = xv[g][jj];
-                    a[0] = fmaf(v, (float)__builtin_bit_cast(_Float16, (uint16_t)(w4.x & 0xffffu)), a[0]);
-                    a[1] = fmaf(v, (float)__builtin_bit_cast(_Float16, (uint16_t)(w4.x >> 16)), a[1]);
-                    a[2] = fmaf(v, (float)__builtin_bit_cast(_Float16, (uint16_t)(w4.y & 0xffffu)), a[2]);
-                    a[3] = fmaf(v, (float)__builtin_bit_cast(_Float16, (uint16_t)(w4.y >> 16)), a[3]);
-                }
+            for (int i = 0; i < 8; ++i) {
+                const uint2 w4 = *(const uint2*)(wp + 4 * i);
+                const float v = xv[g][it][i];
+                a[0] = fmaf(v, (float)__builtin_bit_cast(_Float16, (uint16_t)(w4.x & 0xffffu)), a[0]);
+                a[1] = fmaf(v, (float)__builtin_bit_cast(_Float16, (uint16_t)(w4.x >> 16)), a[1]);
+                a[2] = fmaf(v, (float)__builtin_bit_cast(_Float16, (uint16_t)(w4.y & 0xffffu)), a[2]);
+                a[3] = fmaf(v, (float)__builtin_bit_cast(_Float16, (uint16_t)(w4.y >> 16)), a[3]);
             }
         }
         __syncthreads();  // the scale reads of red[] are done
@@ -172,69 +226,61 @@ extern "C" __global__ void hc_norm_read_rows(
         for (int jdx = 0; jdx < HNR_MAXG; ++jdx)
             if (jdx < hc) red[jdx * BLOCK + tid] = a[jdx];
         __syncthreads();
-        for (int s = BLOCK / 2; s > 0; s >>= 1) {
-            if (tid < s) {
-                for (int jdx = 0; jdx < hc; ++jdx) red[jdx * BLOCK + tid] += red[jdx * BLOCK + tid + s];
+        if (tid < 32) {
+            #pragma unroll
+            for (int jdx = 0; jdx < HNR_MAXG; ++jdx) {
+                if (jdx < hc) {
+                    const float t = hnr_block_sum(red + jdx * BLOCK, tid);
+                    if (tid == 0) inject_out[row * hc + jdx] = t;
+                }
             }
-            __syncthreads();
         }
-        if (tid < hc) inject_out[row * hc + tid] = red[tid * BLOCK];
     }
 
-    // FWHT one stream at a time through a group-sized LDS buffer (the whole
-    // row in LDS held occupancy to one block per CU).
-    const int lane = tid & 31;
-    const int d0 = lane * 8;
+    // FWHT-256 of each block, in registers.
     #define HNR_BFLY(v, pat, str) do { \
         float _p = __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), (pat))); \
         if (lane & (str)) { (v) = _p - (v); } else { (v) = (v) + _p; } \
     } while (0)
-    #pragma unroll
-    for (int g = 0; g < HNR_MAXG; ++g) {
-        if (g >= hc) break;
-        __syncthreads();
+    HNR_EACH(g, it) {
+        float v[8];
         #pragma unroll
-        for (int jj = 0; jj < HNR_MAXJ; ++jj)
-            if (jj < nj) nl[tid + BLOCK * jj] = xv[g][jj];
-        __syncthreads();
-        for (int blk = tid >> 5; blk < nj; blk += BLOCK / 32) {
-            float v[8];
+        for (int i = 0; i < 8; ++i) v[i] = xv[g][it][i] * signs1[d0 + i];
+        float t;
+        #pragma unroll
+        for (int h = 1; h < 8; h <<= 1) {
             #pragma unroll
-            for (int i = 0; i < 8; ++i) v[i] = nl[blk * 256 + d0 + i] * signs1[d0 + i];
-            float t;
-            #pragma unroll
-            for (int h = 1; h < 8; h <<= 1) {
-                #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    if ((i & h) == 0) { t = v[i]; v[i] = v[i] + v[i + h]; v[i + h] = t - v[i + h]; }
-                }
+            for (int i = 0; i < 8; ++i) {
+                if ((i & h) == 0) { t = v[i]; v[i] = v[i] + v[i + h]; v[i + h] = t - v[i + h]; }
             }
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) HNR_BFLY(v[i], 0x041F, 1);
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) HNR_BFLY(v[i], 0x081F, 2);
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) HNR_BFLY(v[i], 0x101F, 4);
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) HNR_BFLY(v[i], 0x201F, 8);
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) HNR_BFLY(v[i], 0x401F, 16);
-            uint32_t packed[4];
-            #pragma unroll
-            for (int i = 0; i < 8; i += 2) {
-                uint32_t b[2];
-                #pragma unroll
-                for (int e = 0; e < 2; ++e) {
-                    const uint32_t bits = __float_as_uint(v[i + e] * 0.0625f * signs2[d0 + i + e]);
-                    b[e] = (bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16;
-                }
-                packed[i >> 1] = b[0] | (b[1] << 16);
-            }
-            *(uint4*)(xrot16 + row * width + g * group + blk * 256 + d0) =
-                make_uint4(packed[0], packed[1], packed[2], packed[3]);
         }
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) HNR_BFLY(v[i], 0x041F, 1);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) HNR_BFLY(v[i], 0x081F, 2);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) HNR_BFLY(v[i], 0x101F, 4);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) HNR_BFLY(v[i], 0x201F, 8);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) HNR_BFLY(v[i], 0x401F, 16);
+        uint32_t packed[4];
+        #pragma unroll
+        for (int i = 0; i < 8; i += 2) {
+            uint32_t b[2];
+            #pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                const uint32_t bits = __float_as_uint(v[i + e] * 0.0625f * signs2[d0 + i + e]);
+                b[e] = (bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16;
+            }
+            packed[i >> 1] = b[0] | (b[1] << 16);
+        }
+        *(uint4*)(xrot16 + row * width + g * group + HNR_BLK(it) * 256 + d0) =
+            make_uint4(packed[0], packed[1], packed[2], packed[3]);
     }
     #undef HNR_BFLY
+    #undef HNR_EACH
+    #undef HNR_BLK
 }
 
 // One residual READ's front half for a few rows (a verify, a draft, decode),

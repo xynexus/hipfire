@@ -11,7 +11,8 @@
 //!
 //! `SHAPE=<experts>,<m>,<k>` sets another model's shape. `CHECK=1` reruns the
 //! call through the `_tt` kernels and asserts the two agree; `FUSED=1` (gate_up
-//! shapes) checks and times the kernel that gathers and applies SwiGLU itself.
+//! shapes) checks and times the kernel that gathers and applies SwiGLU itself;
+//! `BF16=1` (compact shapes) checks the bf16 hipBLASLt route's G128 dequant.
 //!
 //! Prints time, TFLOPS, weight GB/s and an FNV hash of Y; run once per kernel
 //! (`HIPFIRE_MOE_TILES_GU_ROWS=16` selects the 16-row kernel) and compare the
@@ -202,6 +203,50 @@ fn main() {
         }
         println!("fused gather+GEMM+SwiGLU {ms:.3} ms; max |fused - split| {md:.3e} of {mx:.3e}");
         assert!(md <= 2e-4 * mx, "fused gate_up disagrees");
+    }
+    // BF16=1 (compact shapes): expert 0 through the bf16 hipBLASLt route (its
+    // own dequant and rotation) against the tile kernel on 64 rows. Both are
+    // A16; they differ by bf16 rounding of weights and activations.
+    if let (Ok(_), Some(bs)) = (std::env::var("BF16"), compact) {
+        assert!(gpu.oq_compact_bf16_route(4096, k), "no hipBLASLt route");
+        let rows = 64usize;
+        let xu = gpu.upload_f32(&xf[..rows * k], &[rows * k]).unwrap();
+        let xr = gpu.zeros(&[rows * k / 2], DType::F32).unwrap();
+        gpu.rotate_x_mq_narrow(&xu, xr.buf.as_ptr(), k, rows, 128, true)
+            .unwrap();
+        let one: Vec<u8> = [experts[0].buf.as_ptr() as u64, (rows as u64) << 32]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let t1 = gpu.upload_raw(&one, &[one.len()]).unwrap();
+        let want = gpu.zeros(&[rows * m], DType::F32).unwrap();
+        let wt = MoeTileWeights::OqCompactG128 { block_stride: bs };
+        gpu.gemm_moe_tiles_f16_wmma(wt, &t1, 1, &xr, &want, m, k)
+            .unwrap();
+        let got = gpu.zeros(&[rows * m], DType::F32).unwrap();
+        gpu.gemm_opus_bf16_hipblaslt_shared_x(
+            &xu,
+            &[(&experts[0], DType::OqCompactG128, &got, m)],
+            k,
+            rows,
+        )
+        .unwrap();
+        let (a, b) = (
+            gpu.download_f32(&got).unwrap(),
+            gpu.download_f32(&want).unwrap(),
+        );
+        let (mut md, mut mx, mut se, mut sb) = (0f32, 0f32, 0f64, 0f64);
+        for (x, y) in a.iter().zip(&b) {
+            md = md.max((x - y).abs());
+            mx = mx.max(y.abs());
+            se += ((x - y) as f64).powi(2);
+            sb += (*y as f64).powi(2);
+        }
+        println!(
+            "bf16 route vs tile kernel: max |d| {md:.3e} of {mx:.3e}, rms rel {:.3e}",
+            (se / sb).sqrt()
+        );
+        assert!(md <= 2e-2 * mx, "compact G128 bf16 route disagrees");
     }
     let active = cnt.iter().filter(|&&c| c > 0).count();
     let per_expert = match compact {

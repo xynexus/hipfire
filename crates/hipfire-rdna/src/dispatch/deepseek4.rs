@@ -4243,6 +4243,9 @@ impl Gpu {
     /// row as bf16 `xrot16 [rows, hc*group]` for an Oq4 mix_down GEMM. `inject_w`
     /// is F16 transposed to `[hc*group][4]`, zero-padded past hc. The normed
     /// row itself is not written: [`Self::hc_input_map_norm_sig_rows`] rebuilds it.
+    /// `owed_block_out` (`[rows, group]`): the previous block's residual write,
+    /// applied to `x` in place on the way in with the gates `inject` holds on
+    /// entry (`hc_residual_inject_rows` fused; `inject` is then overwritten).
     #[allow(clippy::too_many_arguments)]
     pub fn hc_norm_read_rows(
         &mut self,
@@ -4252,6 +4255,7 @@ impl Gpu {
         scale: &GpuTensor,
         xrot16: &GpuTensor,
         inject: &GpuTensor,
+        owed_block_out: Option<&GpuTensor>,
         group: usize,
         hc: usize,
         eps: f32,
@@ -4264,12 +4268,13 @@ impl Gpu {
             kernels::HC_GROUPED_RMSNORM_SRC,
             "hc_norm_read_rows",
         )?;
+        let bo = owed_block_out.map_or(std::ptr::null_mut(), |t| t.buf.as_ptr());
         let s1 = self.mq_signs1.as_ref().unwrap().buf.as_ptr();
         let s2 = self.mq_signs2.as_ref().unwrap().buf.as_ptr();
         let iw = inject_w.map_or(std::ptr::null_mut(), |t| t.buf.as_ptr());
         // hc <= 4 and group a multiple of 256 up to 4096: the kernel's limits.
         assert!(hc <= 4 && group % 256 == 0 && group <= 4096);
-        let lds = ((group + 4 * 256) * 4) as u32;
+        let lds = (4 * 256 * 4) as u32;
         self.launch_kernargs(
             "hc_norm_read_rows",
             [rows as u32, 1, 1],
@@ -4277,7 +4282,7 @@ impl Gpu {
             lds,
             &kernargs![ptr x.buf.as_ptr(), ptr weight.buf.as_ptr(), ptr s1, ptr s2, ptr iw,
                        ptr scale.buf.as_ptr(), ptr xrot16.buf.as_ptr(), ptr inject.buf.as_ptr(),
-                       i32 group as i32, i32 hc as i32, f32 eps],
+                       ptr bo, i32 group as i32, i32 hc as i32, f32 eps],
         )
     }
 
