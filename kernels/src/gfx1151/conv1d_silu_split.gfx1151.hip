@@ -19,7 +19,15 @@
 #define HIPFIRE_GFX1151 0
 #endif
 
-extern "C" __global__ void conv1d_silu_split_f32_gfx1151(
+// BF: `input` is bf16 (a hipBLASLt GEMM's output, unwidened): the same values
+// in half the bytes, and each row is read four times here.
+template <int BF>
+__device__ __forceinline__ float css_in(const float* __restrict__ input, long long i) {
+    return BF ? __uint_as_float((unsigned int)((const unsigned short*)input)[i] << 16) : input[i];
+}
+
+template <int BF>
+__device__ __forceinline__ void css_body(
     float* __restrict__ q_out,
     float* __restrict__ k_out,
     float* __restrict__ v_out,
@@ -36,11 +44,11 @@ extern "C" __global__ void conv1d_silu_split_f32_gfx1151(
     const int n_channels = 2 * k_dim + v_dim;
     if (c >= n_channels || t >= n_tokens) return;
 
-    const int base = t * n_channels + c;
-    const float x = input[base];
-    const float p1 = (t >= 1) ? input[(t - 1) * n_channels + c] : state[c * 3];
-    const float p2 = (t >= 2) ? input[(t - 2) * n_channels + c] : state[c * 3 + (1 - t)];
-    const float p3 = (t >= 3) ? input[(t - 3) * n_channels + c] : state[c * 3 + (2 - t)];
+    const long long base = (long long)t * n_channels + c;
+    const float x = css_in<BF>(input, base);
+    const float p1 = (t >= 1) ? css_in<BF>(input, base - n_channels) : state[c * 3];
+    const float p2 = (t >= 2) ? css_in<BF>(input, base - 2LL * n_channels) : state[c * 3 + (1 - t)];
+    const float p3 = (t >= 3) ? css_in<BF>(input, base - 3LL * n_channels) : state[c * 3 + (2 - t)];
 
     const float y = weight[c * 4 + 3] * x + weight[c * 4 + 2] * p1
                   + weight[c * 4 + 1] * p2 + weight[c * 4] * p3;
@@ -60,7 +68,19 @@ extern "C" __global__ void conv1d_silu_split_f32_gfx1151(
 #endif
 }
 
-extern "C" __global__ void conv1d_silu_split_update_state_gfx1151(
+#define CSS_KERNEL(NAME, BF) \
+extern "C" __global__ void NAME( \
+    float* __restrict__ q_out, float* __restrict__ k_out, float* __restrict__ v_out, \
+    const float* __restrict__ input, const float* __restrict__ weight, \
+    const float* __restrict__ state, int k_dim, int v_dim, int n_tokens \
+) { \
+    css_body<BF>(q_out, k_out, v_out, input, weight, state, k_dim, v_dim, n_tokens); \
+}
+CSS_KERNEL(conv1d_silu_split_f32_gfx1151, 0)
+CSS_KERNEL(conv1d_silu_split_bf16in_gfx1151, 1)
+
+template <int BF>
+__device__ __forceinline__ void css_state_body(
     const float* __restrict__ input,
     float* __restrict__ state,
     int n_channels,
@@ -77,16 +97,16 @@ extern "C" __global__ void conv1d_silu_split_update_state_gfx1151(
     float new2 = state[c * 3 + 2];
 
     if (n_tokens >= 1) {
-        new0 = input[(n_tokens - 1) * n_channels + c];
+        new0 = css_in<BF>(input, (long long)(n_tokens - 1) * n_channels + c);
         new1 = old0;
         new2 = old1;
     }
     if (n_tokens >= 2) {
-        new1 = input[(n_tokens - 2) * n_channels + c];
+        new1 = css_in<BF>(input, (long long)(n_tokens - 2) * n_channels + c);
         new2 = old0;
     }
     if (n_tokens >= 3) {
-        new2 = input[(n_tokens - 3) * n_channels + c];
+        new2 = css_in<BF>(input, (long long)(n_tokens - 3) * n_channels + c);
     }
 
     state[c * 3] = new0;
@@ -97,4 +117,15 @@ extern "C" __global__ void conv1d_silu_split_update_state_gfx1151(
         state[0] += input[0] + (float)n_channels;
     }
 #endif
+}
+
+extern "C" __global__ void conv1d_silu_split_update_state_gfx1151(
+    const float* __restrict__ input, float* __restrict__ state, int n_channels, int n_tokens
+) {
+    css_state_body<0>(input, state, n_channels, n_tokens);
+}
+extern "C" __global__ void conv1d_silu_split_update_state_bf16in_gfx1151(
+    const float* __restrict__ input, float* __restrict__ state, int n_channels, int n_tokens
+) {
+    css_state_body<1>(input, state, n_channels, n_tokens);
 }

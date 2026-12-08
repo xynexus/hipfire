@@ -25,7 +25,9 @@
 //
 // Grid: [n_heads, batch, 1], matching the sibling.
 
-extern "C" __global__ void gated_norm_sigmoid_f32(
+// ZB: `z` is bf16 (the in_proj_z GEMM's output, unwidened).
+template <int ZB>
+__device__ __forceinline__ void gns_body(
     const float* __restrict__ x,
     const float* __restrict__ z,
     const float* __restrict__ weight,
@@ -39,6 +41,7 @@ extern "C" __global__ void gated_norm_sigmoid_f32(
     const long long batch_off = (long long)blockIdx.y * n_heads * head_dim;
     const float* xh = x + batch_off + h * head_dim;
     const float* zh = z + batch_off + h * head_dim;
+    const unsigned short* zb = (const unsigned short*)z + batch_off + h * head_dim;
     float* oh = out + batch_off + h * head_dim;
 
     float sq_sum = 0.0f;
@@ -50,9 +53,22 @@ extern "C" __global__ void gated_norm_sigmoid_f32(
 
     for (int i = tid; i < head_dim; i += 32) {
         float normed = xh[i] * inv_rms * weight[i];
-        float z_val = zh[i];
+        float z_val = ZB ? __uint_as_float((unsigned int)zb[i] << 16) : zh[i];
         // The only line that differs from `gated_norm_f32`.
         float gate = 1.0f / (1.0f + __expf(-z_val));
         oh[i] = normed * gate;
     }
+}
+
+extern "C" __global__ void gated_norm_sigmoid_f32(
+    const float* __restrict__ x, const float* __restrict__ z, const float* __restrict__ weight,
+    float* __restrict__ out, int n_heads, int head_dim, float eps
+) {
+    gns_body<0>(x, z, weight, out, n_heads, head_dim, eps);
+}
+extern "C" __global__ void gated_norm_sigmoid_zbf16(
+    const float* __restrict__ x, const float* __restrict__ z, const float* __restrict__ weight,
+    float* __restrict__ out, int n_heads, int head_dim, float eps
+) {
+    gns_body<1>(x, z, weight, out, n_heads, head_dim, eps);
 }

@@ -377,6 +377,12 @@ impl Gpu {
                 q_out, k_out, v_out, input, weight, state, k_dim, v_dim, n_tokens,
             );
         }
+        if input.dtype == crate::DType::BF16 {
+            return Err(hip_bridge::HipError::new(
+                0,
+                "conv1d_silu_split: bf16 input needs the gfx1151 prefill kernel",
+            ));
+        }
         self.ensure_kernel(
             "conv1d_silu_split",
             kernels::CONV1D_SILU_SPLIT_SRC,

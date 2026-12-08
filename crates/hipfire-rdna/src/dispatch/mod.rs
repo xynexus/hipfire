@@ -4581,15 +4581,27 @@ impl Gpu {
         n_tokens: usize,
     ) -> HipResult<()> {
         self.bind_thread()?;
+        // A bf16-typed `input` is read as it is.
+        let (conv, update) = if input.dtype == DType::BF16 {
+            (
+                "conv1d_silu_split_bf16in_gfx1151",
+                "conv1d_silu_split_update_state_bf16in_gfx1151",
+            )
+        } else {
+            (
+                "conv1d_silu_split_f32_gfx1151",
+                "conv1d_silu_split_update_state_gfx1151",
+            )
+        };
         self.ensure_kernel(
             "conv1d_silu_split_gfx1151",
             kernels::CONV1D_SILU_SPLIT_GFX1151_SRC,
-            "conv1d_silu_split_f32_gfx1151",
+            conv,
         )?;
         self.ensure_kernel(
             "conv1d_silu_split_state_gfx1151",
             kernels::CONV1D_SILU_SPLIT_GFX1151_SRC,
-            "conv1d_silu_split_update_state_gfx1151",
+            update,
         )?;
 
         let qp = q_out.buf.as_ptr();
@@ -4612,7 +4624,7 @@ impl Gpu {
             bytes,
         );
         let result = self.launch_kernargs(
-            "conv1d_silu_split_f32_gfx1151",
+            conv,
             [grid, n_tokens as u32, 1],
             [block, 1, 1],
             0,
@@ -4632,7 +4644,7 @@ impl Gpu {
             update_bytes,
         );
         let update_result = self.launch_kernargs(
-            "conv1d_silu_split_update_state_gfx1151",
+            update,
             [grid, 1, 1],
             [block, 1, 1],
             0,

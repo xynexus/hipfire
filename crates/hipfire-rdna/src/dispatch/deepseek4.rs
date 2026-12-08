@@ -1120,12 +1120,18 @@ impl Gpu {
         eps: f32,
     ) -> HipResult<()> {
         self.bind_thread()?;
+        // A bf16-typed `z` is read as it is.
+        let name = if z.dtype == DType::BF16 {
+            "gated_norm_sigmoid_zbf16"
+        } else {
+            "gated_norm_sigmoid_f32"
+        };
         self.ensure_kernel(
             "gated_norm_sigmoid_f32",
             kernels::GATED_NORM_SIGMOID_SRC,
-            "gated_norm_sigmoid_f32",
+            name,
         )?;
-        let func = &self.functions["gated_norm_sigmoid_f32"];
+        let func = &self.functions[name];
         let xp = x.buf.as_ptr();
         let zp = z.buf.as_ptr();
         let wp = weight.buf.as_ptr();

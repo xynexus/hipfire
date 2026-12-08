@@ -685,6 +685,7 @@ fn gdn_rows_prep_unfused(
     w: &GdnWeights,
     b: &BatchScratch,
     st: &GdnState,
+    qkv: &GpuTensor,
     n: usize,
     snap: Option<(&GpuTensor, &GpuTensor, Option<&GpuTensor>)>,
 ) -> HipResult<()> {
@@ -698,7 +699,7 @@ fn gdn_rows_prep_unfused(
         &b.g_q_raw,
         &b.g_k_raw,
         &b.g_v,
-        &b.g_qkv,
+        qkv,
         &w.conv_weight,
         &st.conv,
         d.key_heads * hd,
@@ -736,32 +737,69 @@ fn gdn_rows(
     let hd = d.key_head_dim;
     let vh = d.value_heads;
 
-    // One rotation of x for all four; a and b land straight in alpha/beta,
-    // which the gate kernel rewrites in place.
-    weight_gemm_rows_shared_x(
-        gpu,
-        x,
-        &[
-            (&w.in_proj_qkv, &b.g_qkv),
-            (&w.in_proj_z, &b.g_z),
-            (&w.in_proj_a, &b.g_alpha),
-            (&w.in_proj_b, &b.g_beta),
-        ],
-        &[
-            w.in_proj_qkvz.as_ref().map(|c| (0, c)),
-            w.in_proj_ab.as_ref().map(|c| (2, c)),
-        ]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>(),
-        n,
-        Some(16),
-    )?;
     let ratio = d.value_per_key();
     // Where the chunked WMMA recurrence below cannot run, the gates, conv,
     // norms and interleave are one launch (bit-identical).
     let wmma_ok = snap.is_none() && n >= 64 && hd == 128 && d.value_head_dim == 128;
     let prep = !wmma_ok && crate::gdn::gdn_prep_ok(cfg);
+    // qkv and z as the bf16 hipBLASLt writes, where their readers take it (the
+    // gfx1151 conv and the sigmoid gate norm): the f32 copies were a widening
+    // pass each, of values that are bf16 anyway. Bit-identical.
+    // `HIPFIRE_QWEN4EXP_GDN_BF16=0` = the f32 copies.
+    let bf16 = |t: &GpuTensor, len: usize| {
+        let mut v = t.sub_offset(0, len.div_ceil(2));
+        (v.dtype, v.shape) = (DType::BF16, vec![len]);
+        v
+    };
+    let (qkv16, z16) = (
+        bf16(&b.g_qkv, n * w.in_proj_qkv.m),
+        bf16(&b.g_z, n * w.in_proj_z.m),
+    );
+    let narrow = wmma_ok
+        && !prep
+        && d.output_gate_sigmoid
+        && gpu.arch_caps.is_gfx1151()
+        && std::env::var("HIPFIRE_QWEN4EXP_GDN_BF16").as_deref() != Ok("0")
+        && hipfire_runtime::weights::weight_gemm_rows_bf16_route(
+            gpu,
+            x,
+            &[
+                (&w.in_proj_qkv, &qkv16),
+                (&w.in_proj_z, &z16),
+                (&w.in_proj_a, &b.g_alpha),
+                (&w.in_proj_b, &b.g_beta),
+            ],
+            n,
+            Some(16),
+        )?;
+    let (qkv, z) = if narrow {
+        (&qkv16, &z16)
+    } else {
+        (&b.g_qkv, &b.g_z)
+    };
+    if !narrow {
+        // One rotation of x for all four; a and b land straight in alpha/beta,
+        // which the gate kernel rewrites in place.
+        weight_gemm_rows_shared_x(
+            gpu,
+            x,
+            &[
+                (&w.in_proj_qkv, &b.g_qkv),
+                (&w.in_proj_z, &b.g_z),
+                (&w.in_proj_a, &b.g_alpha),
+                (&w.in_proj_b, &b.g_beta),
+            ],
+            &[
+                w.in_proj_qkvz.as_ref().map(|c| (0, c)),
+                w.in_proj_ab.as_ref().map(|c| (2, c)),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>(),
+            n,
+            Some(16),
+        )?;
+    }
     if prep {
         gpu.gdn_decode_prep_f32(
             &b.g_q,
@@ -783,7 +821,7 @@ fn gdn_rows(
             snap.map(|(_, conv, _)| conv),
         )?;
     } else {
-        gdn_rows_prep_unfused(gpu, cfg, w, b, st, n, snap)?;
+        gdn_rows_prep_unfused(gpu, cfg, w, b, st, qkv, n, snap)?;
     }
 
     // The chunked WMMA recurrence (the qwen35 prefill kernel, same 48/16-head
@@ -856,7 +894,7 @@ fn gdn_rows(
     if d.output_gate_sigmoid {
         gpu.gated_norm_sigmoid_f32(
             &b.g_attn,
-            &b.g_z,
+            z,
             &w.norm_weight,
             &b.g_gated,
             vh as i32,

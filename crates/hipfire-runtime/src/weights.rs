@@ -1927,6 +1927,20 @@ fn opus_bf16_shared_x(
     Ok(true)
 }
 
+/// The prefill-width arm of [`weight_gemm_rows_shared_x`] alone: `false`,
+/// nothing launched, when the hipBLASLt bf16 route does not take these weights
+/// at this width. A `y` typed `DType::BF16` then receives the bf16 product
+/// unwidened (its reader must take bf16); f32 outputs are widened as usual.
+pub fn weight_gemm_rows_bf16_route(
+    gpu: &mut Gpu,
+    x: &GpuTensor,
+    outs: &[(&WeightTensor, &GpuTensor)],
+    n: usize,
+    oq4_act_bits: Option<u8>,
+) -> HipResult<bool> {
+    opus_bf16_shared_x(gpu, x, outs, n, oq4_act_bits, true)
+}
+
 pub fn weight_gemm_oq4_act(
     gpu: &mut Gpu,
     w: &WeightTensor,

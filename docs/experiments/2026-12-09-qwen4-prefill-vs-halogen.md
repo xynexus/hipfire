@@ -414,6 +414,17 @@ and halogen's) would be 8x coarser; not tried. `HIPFIRE_QWEN4EXP_HC_F16=0` = f32
 streams. Flash-Next takes the same path; its stream range was not probed (the
 saturating store bounds the damage, the switch undoes it).
 
+### DeltaNet reads the GEMM's bf16
+
+`in_proj_qkv` (9216 wide) and `in_proj_z` come out of hipBLASLt as bf16 and
+were widened to f32 (0.59 + 0.30 ms a DeltaNet layer) for two readers that
+load them once or four times each. A `y` typed `DType::BF16` now receives the
+product as it is, and the gfx1151 conv (`conv1d_silu_split_bf16in_gfx1151`,
+its state update) and the sigmoid gate norm (`gated_norm_sigmoid_zbf16`) read
+bf16. Same values, so the output is bit-identical (greedy text checked with
+the tuner pinned off). Prefill 1135 -> 1105 ms tuner off, 1103 -> 1076 on.
+`HIPFIRE_QWEN4EXP_GDN_BF16=0` = the f32 copies.
+
 ## Result so far
 
 | | 2.7K-token prefill, ms |
@@ -435,6 +446,7 @@ saturating store bounds the damage, the switch undoes it).
 | + router and shared gate as one f16 hipBLASLt GEMM | 1178, 1179 |
 | + hipBLASLt candidates timed once per small shape | 1153, 1152 |
 | + f16 residual streams in the fused read | 1103, 1106 |
+| + DeltaNet conv and gate norm read the GEMM's bf16 | 1074, 1078 |
 
 Exact wt2 KLD 0.05846 through the rotate-and-narrow row (bit-identical
 steps); 0.0582-0.0590 after (see the noise note above; 0.05894 at the last

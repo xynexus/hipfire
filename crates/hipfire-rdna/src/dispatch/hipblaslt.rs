@@ -517,7 +517,8 @@ impl Gpu {
     /// `ws`: `(weight, dtype, y, m)` with dtype Oq4G256, Oq8G256 or Qtip4G256
     /// (bit-identical to the per-weight calls), or ALL OqCompactG128 (the
     /// FWHT-128 frame; those had no bf16 form, only W4A8). Callers gate on the
-    /// routes.
+    /// routes. A `y` typed `DType::BF16` receives the bf16 product itself (no
+    /// widening pass), for a reader that takes bf16.
     pub fn gemm_opus_bf16_hipblaslt_shared_x(
         &mut self,
         x: &GpuTensor,
@@ -610,12 +611,19 @@ impl Gpu {
             Bf16Act::Ready(x16) => x16.buf.as_ptr(),
             Bf16Act::Raw(p) => p,
         };
-        let y16 = Self::grow_scratch(
-            &mut self.hblt_y_bf16,
-            &mut self.hblt_y_bytes,
-            n * m * 2,
-            &self.hip,
-        )?;
+        // A bf16-typed `y` takes the product as hipBLASLt writes it; f32 gets
+        // the widening pass.
+        let narrow = y.dtype == DType::BF16;
+        let y16 = if narrow {
+            y.buf.as_ptr()
+        } else {
+            Self::grow_scratch(
+                &mut self.hblt_y_bf16,
+                &mut self.hblt_y_bytes,
+                n * m * 2,
+                &self.hip,
+            )?
+        };
         let w16 = Self::grow_scratch(
             &mut self.hblt_w_bf16,
             &mut self.hblt_w_bytes,
@@ -693,6 +701,9 @@ impl Gpu {
             )?;
         }
         self.hblt_matmul(m, n, k, w16, x16, y16, HipDataType::Bf16)?;
+        if narrow {
+            return Ok(());
+        }
         self.hblt_store_f32(y16, y, n * m, false)
     }
 
