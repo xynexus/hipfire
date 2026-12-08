@@ -317,6 +317,104 @@ impl Gpu {
         self.gemm_opus_bf16_hipblaslt(w, OpusBf16::Oq4, x_rot, y, m, k, n)
     }
 
+    /// `y[N,M] = x[N,K] . W[M,K]^T` for an F16 `w` through hipBLASLt f16 (f32
+    /// accumulate; `y` passes through f16, so the caller's outputs must fit
+    /// it -- this is an opt-in, not the F16 GEMM's default). `x`, `y` f32.
+    /// From a quarter of the route's row floor: the fallback is the one-tile
+    /// WMMA GEMM (640x2048, N 2714: 1.83 ms at 3.9 TFLOPS). Returns `false`,
+    /// doing nothing, when the route or an f16 kernel is unavailable.
+    /// `HIPFIRE_F16_GEMM_HIPBLASLT=0` is the debug A/B.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_f16_f32out_hipblaslt(
+        &mut self,
+        w: &GpuTensor,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> HipResult<bool> {
+        if n < route_min_rows() / 4
+            || k % 32 != 0
+            || !self.arch_caps.has_wmma_w32()
+            || !route_enabled()
+            || std::env::var("HIPFIRE_F16_GEMM_HIPBLASLT").ok().as_deref() == Some("0")
+            || !self.hipblaslt_ready()
+            || !self.hipblaslt.as_ref().is_some_and(|lt| {
+                lt.has_algo(true, false, m, n, k, HipDataType::F16, HipDataType::F16)
+            })
+        {
+            return Ok(false);
+        }
+        self.bind_thread()?;
+        let x16 = Self::grow_scratch(
+            &mut self.hblt_x_bf16,
+            &mut self.hblt_x_bytes,
+            n * k * 2,
+            &self.hip,
+        )?;
+        // The scratch now holds f16, not the bf16 activation the key names.
+        self.hblt_x_key = None;
+        self.ensure_kernel(
+            "convert_f32_to_f16",
+            kernels::GEMM_HFQ4G256_RESIDUAL_FP16_SRC,
+            "convert_f32_to_f16",
+        )?;
+        self.launch_kernargs(
+            "convert_f32_to_f16",
+            [(n * k).div_ceil(256) as u32, 1, 1],
+            [256, 1, 1],
+            0,
+            &kernargs![ptr x.buf.as_ptr(), ptr x16, i32 (n * k) as i32],
+        )?;
+        let y16 = Self::grow_scratch(
+            &mut self.hblt_y_bf16,
+            &mut self.hblt_y_bytes,
+            n * m * 2,
+            &self.hip,
+        )?;
+        let stream = self
+            .active_stream
+            .as_ref()
+            .map_or(std::ptr::null_mut(), |s| s.raw_ptr());
+        unsafe {
+            self.hipblaslt
+                .as_ref()
+                .expect("checked above")
+                .matmul(
+                    true,
+                    false,
+                    m,
+                    n,
+                    k,
+                    w.buf.as_ptr(),
+                    k,
+                    x16,
+                    k,
+                    HipDataType::F16,
+                    y16,
+                    m,
+                    HipDataType::F16,
+                    false,
+                    stream,
+                )
+                .map_err(|e| hip_bridge::HipError::new(e.status, &e.to_string()))?;
+        }
+        self.ensure_kernel(
+            HBLT_MODULE,
+            kernels::OQ_COMPACT_DEQUANT_BF16_SRC,
+            "f16_to_f32_store",
+        )?;
+        self.launch_kernargs(
+            "f16_to_f32_store",
+            [(n * m).div_ceil(256) as u32, 1, 1],
+            [256, 1, 1],
+            0,
+            &kernargs![ptr y16, ptr y.buf.as_ptr(), u64 (n * m) as u64],
+        )?;
+        Ok(true)
+    }
+
     /// `y16[N,M] = x[N,K] . W[M,K]^T` for a Q8_0 `w` through hipBLASLt f16 (f32
     /// accumulate), written as f16 -- at a short K hipBLASLt's f32-output kernels
     /// are ~5x slower (10240x320, N 2760: 3.3 vs 0.64 ms). `x` is f32. Returns

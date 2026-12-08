@@ -304,6 +304,33 @@ Two smaller negatives from the same pass:
   copy of x instead of two): 1355 against 1348 ms; the 128-row tile GEMM pays
   a third block for the one row.
 
+## Outside the per-layer kernels (sixth pass)
+
+Timing the host side of one 2.7K-token prefill (1275 ms): the layer loop is
+1207 ms; seeding the streams 22.6; the PLE layer's n-gram gather 19 (the device
+idle for ~12 of it); the first decode step ~20.
+
+- **Seeding.** The host built `n x streams x hidden` floats (89 MB), uploaded
+  them and copied them into place. Now one row a token goes up (22 MB) and a
+  gather kernel repeats it per stream: 22.6 -> 3.5 ms.
+- **n-gram rows.** Gathered one layer early, after that layer's mixer is
+  queued, so the device is busy during most of the read. ~8 ms. A side thread
+  would hide all of it, but the artifact reader is not `Sync` and the expert
+  pager reads through it.
+- **Indexer projection** (F16, 640 x 2048): the one-tile-per-wave WMMA GEMM ran
+  it at 3.9 TFLOPS (1.83 ms an attention layer; one WMMA per loop iteration,
+  each waiting on its own loads). An opt-in f16 hipBLASLt route
+  (`gemm_f16_f32out_hipblaslt`: f16 in, f32 accumulate, f16 out, widened)
+  takes it at prefill widths; the projection is RMS-normed and cached as f16
+  anyway. Prefill 1290 -> 1268 ms. Two long retrieval prompts decode
+  coherently either way (the texts diverge after ~20 tokens, as any numeric
+  change does); wt2 KLD is blind to it (2048-token contexts select no blocks).
+
+Our own bf16 dense GEMMs at these widths, for reference (`bench_prefill_bf16_gemm`
+with `SHAPES=`, N 2714, includes the f32 -> bf16 staging): 256 x 2048 0.47-0.72
+ms (4-6 TFLOPS) whichever variant; 640 x 2048 0.85 (n-heavy) to 1.76. hipBLASLt
+runs the big shapes at 25-32.
+
 ## Result so far
 
 | | 2.7K-token prefill, ms |
@@ -319,6 +346,7 @@ Two smaller negatives from the same pass:
 | + shared expert on hipBLASLt | 1400, 1412 |
 | + routed GEMMs: 16 waves, 8 token tiles, scale out of the operand | 1349, 1355 |
 | + attention reads K/V as operands, no staging, loads fenced ahead | 1287, 1290 |
+| + indexer projection on hipBLASLt f16; streams seeded on the device; n-gram rows gathered a layer early | 1241, 1241 |
 
 Exact wt2 KLD 0.05846 through the rotate-and-narrow row (bit-identical
 steps); 0.0582-0.0590 after (see the noise note above; 0.05894 at the last

@@ -1180,7 +1180,15 @@ fn qsa_project_write(
         let p = &w.ix_qk_proj;
         gpu.gemv_f16_xf32_wide_rows(&p.buf, x, &b.q_ix_qk, p.m, p.k, n)?;
     } else {
-        weight_gemm(gpu, &w.ix_qk_proj, x, &b.q_ix_qk, n)?;
+        // F16 at prefill widths: hipBLASLt (the result is RMS-normed next, so
+        // its pass through f16 is safe).
+        let p = &w.ix_qk_proj;
+        if !(p.gpu_dtype == DType::F16
+            && gpu.active_capture.is_none()
+            && gpu.gemm_f16_f32out_hipblaslt(&p.buf, x, &b.q_ix_qk, p.m, p.k, n)?)
+        {
+            weight_gemm(gpu, p, x, &b.q_ix_qk, n)?;
+        }
     }
     if qsa_batched_write_enabled() {
         cache.write_rows(
@@ -1739,6 +1747,33 @@ fn moe_rows_grouped(
 /// `s.logits`, `s.wide`, `s.collapsed`. With `all_logits`, every row's logits
 /// also land in [`BatchScratch::all_logits`].
 #[allow(clippy::too_many_arguments)]
+/// The chunk's PLE n-gram embedding rows (`n * heads * head_dim` f32).
+fn ple_ngram_emb(
+    ng: &crate::config::NgramConfig,
+    vocab: u64,
+    eos: u32,
+    history: &[u32],
+    pos0: usize,
+    n: usize,
+    src: &dyn NgramRows,
+) -> Result<Vec<f32>, String> {
+    let hasher = NgramHasher::from_config(ng, vocab, eos);
+    let ctx_len = ng.ngram_size - 1;
+    let mut hist: Vec<u32> = vec![eos; ctx_len];
+    hist.extend_from_slice(history);
+    // The hasher reads only the last ngram_size - 1 predecessors.
+    let all_rows: Vec<Vec<u64>> = (0..n)
+        .map(|t| {
+            let i = ctx_len + pos0 + t;
+            let preds: Vec<Option<u32>> = hist[i - ctx_len..i].iter().map(|&v| Some(v)).collect();
+            hasher.rows(hist[i], &preds)
+        })
+        .collect();
+    // One gather for the chunk: the paged table reads a batch this size on
+    // several threads.
+    src.gather(&all_rows.concat(), ng.head_dim())
+}
+
 pub fn prefill_chunk_into(
     gpu: &mut Gpu,
     cfg: &Qwen4ExpConfig,
@@ -1777,22 +1812,33 @@ pub fn prefill_chunk_into(
     let width = hc * hidden;
 
     // Seed every stream with a COPY of the embedding, as decode does.
-    let mut seeded: Vec<f32> = Vec::with_capacity(n * width);
+    // One row a token goes up; the device repeats it per stream.
+    let mut seeded: Vec<f32> = Vec::with_capacity(n * hidden);
     for &tok in &history[pos0..] {
-        let e = &embed_table[tok as usize * hidden..(tok as usize + 1) * hidden];
-        for _ in 0..hc {
-            seeded.extend_from_slice(e);
-        }
+        seeded.extend_from_slice(&embed_table[tok as usize * hidden..(tok as usize + 1) * hidden]);
     }
-    let up = gpu.upload_f32(&seeded, &[n * width])?;
-    gpu.memcpy_dtod_auto(&b.wide.buf, &up.buf, n * width * 4)?;
+    let up = gpu.upload_f32(&seeded, &[n * hidden])?;
+    let idx: Vec<u8> = (0..n * hc)
+        .flat_map(|i| ((i / hc) as i32).to_le_bytes())
+        .collect();
+    let map = gpu.upload_raw(&idx, &[idx.len()])?;
+    let r = gpu.zaya_gather_rows_f32(&rows(&b.wide, n, width), &up, &map.buf, hidden, n * width);
+    gpu.free_tensor(map)?;
     gpu.free_tensor(up)?;
+    r?;
 
     // One causal position list for the chunk; row t sees its prefix.
     let vis: Vec<f32> = (0..pos0 + n).map(bits).collect();
     let visible = gpu.upload_f32(&vis, &[vis.len()])?;
 
     let wide = rows(&b.wide, n, width);
+    // The PLE layer's n-gram rows come out of a paged ~100 GB table (19 ms of
+    // host time for a 2.7K-token chunk): gathered in the layer before it, once
+    // that layer's mixer is queued, so the device has work meanwhile. (Not on a
+    // side thread: the artifact reader is not `Sync`, and the expert pager
+    // reads through it.)
+    let ple_at = (0..cfg.layers).find(|&l| w.layers[l].ple.is_some());
+    let mut ple_emb: Option<Vec<f32>> = None;
     let result = (|| -> HipResult<()> {
         // Each block's residual write is left to the next read (hc_read_rows
         // applies it); PLE reads the streams, so it flushes first.
@@ -1810,25 +1856,11 @@ pub fn prefill_chunk_into(
                 cfg.ngram.as_ref(),
                 ngram_rows,
             ) {
-                let hasher = NgramHasher::from_config(ng, cfg.vocab as u64, eos);
-                let hd = ng.head_dim();
-                let ctx_len = ng.ngram_size - 1;
-                let mut hist: Vec<u32> = vec![eos; ctx_len];
-                hist.extend_from_slice(history);
-                // The hasher reads only the last ngram_size - 1 predecessors.
-                let all_rows: Vec<Vec<u64>> = (0..n)
-                    .map(|t| {
-                        let i = ctx_len + pos0 + t;
-                        let preds: Vec<Option<u32>> =
-                            hist[i - ctx_len..i].iter().map(|&v| Some(v)).collect();
-                        hasher.rows(hist[i], &preds)
-                    })
-                    .collect();
-                // One gather for the chunk: the paged table reads a batch
-                // this size on several threads.
-                let emb = src
-                    .gather(&all_rows.concat(), hd)
-                    .map_err(|e| HipError::new(0, &e))?;
+                let emb = match ple_emb.take() {
+                    Some(e) => e,
+                    None => ple_ngram_emb(ng, cfg.vocab as u64, eos, history, pos0, n, src)
+                        .map_err(|e| HipError::new(0, &e))?,
+                };
                 let g_emb = gpu.upload_f32(&emb, &[emb.len()])?;
                 let r = (|| -> HipResult<()> {
                     weight_gemm(gpu, &pw.key_proj, &g_emb, &b.ple_key, n)?;
@@ -1934,6 +1966,14 @@ pub fn prefill_chunk_into(
                 }
             }
             hc_read_rows(gpu, cfg, &lw.mlp_hc, b, &b.wide, &b.mixed, n, true)?;
+            if let (Some(ng), Some(src)) = (cfg.ngram.as_ref(), ngram_rows) {
+                if ple_at == Some(l + 1) && n > MOE_SMALL_ROWS {
+                    ple_emb = Some(
+                        ple_ngram_emb(ng, cfg.vocab as u64, eos, history, pos0, n, src)
+                            .map_err(|e| HipError::new(0, &e))?,
+                    );
+                }
+            }
             if n <= MOE_SMALL_ROWS
                 && moe_small_rows_enabled()
                 && moe_small_rows(

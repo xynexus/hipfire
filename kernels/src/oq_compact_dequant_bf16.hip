@@ -117,6 +117,15 @@ extern "C" __global__ void bf16_to_f32_store(
     y[i] = accumulate ? y[i] + v : v;
 }
 
+// y[i] = f16 x[i] -> f32 (the f16 route's output).
+extern "C" __global__ void f16_to_f32_store(
+    const _Float16* __restrict__ x, float* __restrict__ y, long long n
+) {
+    long long i = (long long)blockIdx.x * 256 + threadIdx.x;
+    if (i >= n) return;
+    y[i] = (float)x[i];
+}
+
 // bf16 SwiGLU + FWHT for the w_down input on the bf16 route:
 // out = rotate(silu(gate) * up [/ awq]) with bf16 in and out. Same math and
 // order as fused_silu_mul_mq_rotate(_awq) + convert_f32_to_bf16, so the route
