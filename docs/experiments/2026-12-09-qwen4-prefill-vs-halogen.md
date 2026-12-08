@@ -168,6 +168,83 @@ moves the mean by as much as the A8 -> A16 switch does; the five runs span
 0.0582-0.0590 with no ordering by precision. Differences inside that band
 cannot rank two builds of this model.
 
+## Routed GEMMs: what bounds them (fourth pass)
+
+The routed gate_up and down kernels were the largest item (5.3 + 2.3 ms a
+layer against halogen's 2.6 + 1.7). Earlier passes treated them as
+instruction-bound in the wave. Ablating the kernel says otherwise.
+
+Synthetic routing (`bench_moe_tiles`, 256 experts [1024 x 2048] with 3
+overlay entries, 21.7K rows, 8 waves a workgroup, 4 token tiles an entry):
+
+| gate_up variant | ms |
+|---|---|
+| as is | 6.6 |
+| WMMAs removed | 6.7 |
+| weight loads removed | 4.1 |
+| activation staging removed | 5.4 |
+| neither load | 3.95 |
+| neither load, no WMMAs | 2.6 |
+
+The WMMAs are not the limit while the loads are there. Each workgroup reads
+its entry's weight rows and stages its entry's activations, so an expert's
+weights were re-read once per 64 rows and the activations M / 256 times.
+
+What changed:
+
+- **16 waves a workgroup** (512 weight rows): activations staged half as
+  often. 6.6 -> 6.0 ms. 32 waves is slower (8.0).
+- **8 token tiles an entry** (128 rows; one LDS buffer and a second barrier a
+  group): an expert's weights are read once per 128 rows. 6.0 -> 5.5 ms. The
+  loop has to take both weight tiles' operands first and then one token tile
+  at a time: holding four token tiles with 16 accumulator tiles needs more
+  than 256 VGPRs (spills: 6.9 ms), and re-reading the token tiles per weight
+  tile costs more than it saves (6.0; LDS reads are the next limit at 16
+  waves).
+- **The per-group scale left the weight operand.** The operand is `BIAS +
+  value` as f16 bits (integer ops only); the accumulator is kept in units of
+  the current group's scale (one fma per accumulator register per group) and
+  each staged row carries `-BIAS * sum(x)` for its 128 columns. No subtract
+  and multiply per weight, and the scale is applied in f32 instead of being
+  rounded into an f16 weight. No time on its own (the kernel was not
+  instruction-bound), 0.02% from the old kernel.
+- **`-real-true16` for this module.** Without it the compiler rebuilt the
+  16-half weight operand from 16-bit subregisters before every WMMA (16
+  `v_mov_b16` + 8 shifts, four times per dequant). Down 2.49 -> 2.2 ms. The
+  per-function `target("no-real-true16")` attribute removes the moves too but
+  measures 12% slower than the module flag.
+
+The bench now takes a real routing (`COUNTS=<file>`) and a token-sized
+activation set (`TOKENS=<n>`), because the synthetic one misled: Qwen4's
+layer-20 routing of 2714 tokens uses 155 of 256 experts, and 15 of them hold
+77% of the rows (the largest 2352 -- 87% of the tokens). On that routing:
+
+| fused gate_up variant | ms |
+|---|---|
+| as is (o3 weights) | 5.0-5.1 |
+| Oq4 weights (no overlay, half the dequant) | 4.7 |
+| dequant removed | 5.2 |
+| WMMAs removed | 4.4 |
+| weight loads removed | 3.6 |
+| activation staging removed | 5.1 |
+| neither load, no WMMAs | 2.2 |
+
+So on real routing the dequant is not what binds (a pre-dequantized "baked"
+form of the hot experts would buy ~6%, not the 2x the synthetic bench
+suggested), the staging is free (the token rows are an 11 MB set in cache),
+and the weight loads cost 1.4 ms at only ~70 GB/s: 32 row streams a wave, 16
+bytes a lane a step, each lane's line 1 KB from its neighbour's.
+
+Negative, measured: prefetch distance (again); the WMMA reads the weight
+operand's upper 16 lanes (loading something else there corrupts the result,
+so the duplicate loads cannot go); 4 token tiles with the restructured loop
+(7.4 ms: one LDS wait per token tile).
+
+`v_wmma_f32_16x16x16_f16` is 32 execution cycles and does not co-execute with
+VALU (AMD matrix instruction calculator), so a 76-op dequant is 2.4 WMMAs.
+
+In the model: gate_up 5.33 -> 4.16 ms a layer, down 2.29 -> 1.99.
+
 ## Result so far
 
 | | 2.7K-token prefill, ms |
@@ -181,6 +258,8 @@ cannot rank two builds of this model.
 | + owed write in the read | 1501, 1513 |
 | + norm-read rewrite | 1457, 1466 |
 | + shared expert on hipBLASLt | 1400, 1412 |
+| + routed GEMMs: 16 waves, 8 token tiles, scale out of the operand | 1349, 1355 |
 
 Exact wt2 KLD 0.05846 through the rotate-and-narrow row (bit-identical
-steps); 0.0582-0.0590 after (see the noise note above).
+steps); 0.0582-0.0590 after (see the noise note above; 0.05894 at the last
+row).

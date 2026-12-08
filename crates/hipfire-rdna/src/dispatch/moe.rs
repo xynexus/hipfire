@@ -778,17 +778,14 @@ impl Gpu {
         k: usize,
     ) -> HipResult<bool> {
         self.bind_thread()?;
-        let func = match weights {
-            MoeTileWeights::Oq4G256 if k % 256 == 0 => "gemm_oq4_moe_tiles_f16_wmma_qgu",
-            MoeTileWeights::OqCompactG128 { block_stride: 68 } if k % 128 == 0 => {
-                "gemm_oqc128_moe_tiles_f16_wmma_qgu_o1"
-            }
-            MoeTileWeights::OqCompactG128 { block_stride: 72 } if k % 128 == 0 => {
-                "gemm_oqc128_moe_tiles_f16_wmma_qgu_o3"
-            }
+        // Only where the `_q` kernel would run: the tables are built for it.
+        let func = match moe_tiles_q_func(weights, m, k) {
+            Some("gemm_oq4_moe_tiles_f16_wmma_q") => "gemm_oq4_moe_tiles_f16_wmma_qgu",
+            Some("gemm_oqc128_moe_tiles_f16_wmma_q_o1") => "gemm_oqc128_moe_tiles_f16_wmma_qgu_o1",
+            Some("gemm_oqc128_moe_tiles_f16_wmma_q_o3") => "gemm_oqc128_moe_tiles_f16_wmma_qgu_o3",
             _ => return Ok(false),
         };
-        if !moe_tiles_q(m) || std::env::var("HIPFIRE_MOE_TILES_GU_FUSED").as_deref() == Ok("0") {
+        if std::env::var("HIPFIRE_MOE_TILES_GU_FUSED").as_deref() == Ok("0") {
             return Ok(false);
         }
         self.ensure_kernel(
@@ -798,8 +795,12 @@ impl Gpu {
         )?;
         self.launch_kernargs(
             func,
-            [(m / 2).div_ceil(128) as u32, n_tiles as u32, 1],
-            [256, 1, 1],
+            [
+                (m / 2).div_ceil(moe_tiles_q_rows() / 2) as u32,
+                n_tiles as u32,
+                1,
+            ],
+            [moe_tiles_q_rows() as u32, 1, 1],
             0,
             &kernargs![ptr tiles.buf.as_ptr(), ptr x16.buf.as_ptr(), ptr rows.buf.as_ptr(),
                        ptr y.buf.as_ptr(), i32 m as i32, i32 k as i32],
@@ -819,17 +820,31 @@ impl Gpu {
         k: usize,
     ) -> HipResult<()> {
         self.bind_thread()?;
+        // 2 weight tiles a wave, 512 weight rows a workgroup, entries of up to
+        // 128 rows (`moe_tile_rows`).
+        if let Some(func) = moe_tiles_q_func(weights, m, k) {
+            self.ensure_kernel(
+                "gemm_moe_tiles_f16_wmma",
+                kernels::GEMM_MOE_TILES_F16_WMMA_SRC,
+                func,
+            )?;
+            return self.launch_kernargs(
+                func,
+                [m.div_ceil(moe_tiles_q_rows()) as u32, n_tiles as u32, 1],
+                [moe_tiles_q_rows() as u32, 1, 1],
+                0,
+                // The compact entry points take (and ignore) a block stride.
+                &kernargs![ptr tiles.buf.as_ptr(), ptr x16.buf.as_ptr(), ptr y.buf.as_ptr(),
+                           i32 m as i32, i32 k as i32, i32 0],
+            );
+        }
         if weights == MoeTileWeights::Oq4G256
             && k % 256 == 0
             && std::env::var("HIPFIRE_MOE_TILES_LDS").as_deref() != Ok("0")
         {
             // 128 weight rows per workgroup sharing the token tile via LDS. The
-            // `_tt` twin takes entries of up to 64 rows (see `MOE_TILE_ROWS_GU`),
-            // and `_q` runs 2 weight tiles a wave (256 rows a workgroup).
-            let q = moe_tiles_q(m);
-            let func = if q && moe_tile_rows_gu() > 16 {
-                "gemm_oq4_moe_tiles_f16_wmma_q"
-            } else if moe_tile_rows_gu() > 16 {
+            // `_tt` twin takes entries of up to 64 rows (see `MOE_TILE_ROWS_GU`).
+            let func = if moe_tile_rows_gu() > 16 {
                 "gemm_oq4_moe_tiles_f16_wmma_lds_tt"
             } else {
                 "gemm_oq4_moe_tiles_f16_wmma_lds"
@@ -841,15 +856,7 @@ impl Gpu {
             )?;
             return self.launch_kernargs(
                 func,
-                [
-                    m.div_ceil(if func.ends_with("_q") {
-                        moe_tiles_q_rows()
-                    } else {
-                        128
-                    }) as u32,
-                    n_tiles as u32,
-                    1,
-                ],
+                [m.div_ceil(128) as u32, n_tiles as u32, 1],
                 [256, 1, 1],
                 0,
                 &kernargs![ptr tiles.buf.as_ptr(), ptr x16.buf.as_ptr(), ptr y.buf.as_ptr(),
@@ -861,10 +868,7 @@ impl Gpu {
                 // 1 or 3 overlay entries (stride 68 / 72): the `_tt` body, side
                 // record read once per K group. HIPFIRE_MOE_TILES_TT=0 = A/B.
                 let tt = std::env::var("HIPFIRE_MOE_TILES_TT").as_deref() != Ok("0");
-                let q = tt && moe_tiles_q(m);
                 let func = match block_stride {
-                    68 if q => "gemm_oqc128_moe_tiles_f16_wmma_q_o1",
-                    72 if q => "gemm_oqc128_moe_tiles_f16_wmma_q_o3",
                     68 if tt => "gemm_oqc128_moe_tiles_f16_wmma_lds_tt_o1",
                     72 if tt => "gemm_oqc128_moe_tiles_f16_wmma_lds_tt_o3",
                     _ => "gemm_oqc128_moe_tiles_f16_wmma_lds",
@@ -876,15 +880,7 @@ impl Gpu {
                 )?;
                 return self.launch_kernargs(
                     func,
-                    [
-                        m.div_ceil(if func.contains("_q_") {
-                            moe_tiles_q_rows()
-                        } else {
-                            128
-                        }) as u32,
-                        n_tiles as u32,
-                        1,
-                    ],
+                    [m.div_ceil(128) as u32, n_tiles as u32, 1],
                     [256, 1, 1],
                     0,
                     &kernargs![ptr tiles.buf.as_ptr(), ptr x16.buf.as_ptr(), ptr y.buf.as_ptr(),
@@ -947,7 +943,42 @@ fn moe_tiles_q(m: usize) -> bool {
     m % 32 == 0 && std::env::var("HIPFIRE_MOE_TILES_Q").as_deref() != Ok("0")
 }
 
-/// Weight rows a `_q` workgroup covers: 8 waves x 2 tiles of 16.
+/// Weight rows a `_q` workgroup covers, and its thread count: 16 waves x 2
+/// tiles of 16 (`GMT_QW` in the kernel).
 fn moe_tiles_q_rows() -> usize {
-    256
+    512
+}
+
+/// The `_q` kernel [`Gpu::gemm_moe_tiles_f16_wmma`] runs for these weights, if
+/// it runs one.
+fn moe_tiles_q_func(weights: MoeTileWeights, m: usize, k: usize) -> Option<&'static str> {
+    if !moe_tiles_q(m) || std::env::var("HIPFIRE_MOE_TILES_LDS").as_deref() == Ok("0") {
+        return None;
+    }
+    match weights {
+        MoeTileWeights::Oq4G256 if k % 256 == 0 && moe_tile_rows_gu() > 16 => {
+            Some("gemm_oq4_moe_tiles_f16_wmma_q")
+        }
+        MoeTileWeights::OqCompactG128 { block_stride }
+            if k % 128 == 0 && std::env::var("HIPFIRE_MOE_TILES_TT").as_deref() != Ok("0") =>
+        {
+            match block_stride {
+                68 => Some("gemm_oqc128_moe_tiles_f16_wmma_q_o1"),
+                72 => Some("gemm_oqc128_moe_tiles_f16_wmma_q_o3"),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Token rows a tile-table entry may cover for these weights: 128 where the
+/// `_q` kernels run (`GMT_QT` token tiles of 16), else what the kernels behind
+/// them take. The caller builds its tables with this.
+pub fn moe_tile_rows(weights: MoeTileWeights, m: usize, k: usize) -> usize {
+    match (moe_tiles_q_func(weights, m, k), weights) {
+        (Some(_), _) => 128,
+        (None, MoeTileWeights::Oq4G256) => moe_tile_rows_gu(),
+        (None, _) => 64,
+    }
 }

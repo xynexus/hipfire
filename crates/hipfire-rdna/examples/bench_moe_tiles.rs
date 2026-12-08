@@ -17,7 +17,7 @@
 //! Prints time, TFLOPS, weight GB/s and an FNV hash of Y; run once per kernel
 //! (`HIPFIRE_MOE_TILES_GU_ROWS=16` selects the 16-row kernel) and compare the
 //! hashes for bit-identity.
-use hipfire_rdna::{moe_tile_rows_gu, DType, Gpu, MoeTileWeights};
+use hipfire_rdna::{moe_tile_rows, DType, Gpu, MoeTileWeights};
 use std::time::Instant;
 
 fn lcg(s: &mut u32) -> u32 {
@@ -89,31 +89,46 @@ fn main() {
     for c in cnt.iter_mut().take(short) {
         *c += 1;
     }
-    let step = if compact.is_some() {
-        64
-    } else {
-        moe_tile_rows_gu()
-    };
-    let mut t: Vec<u64> = Vec::new();
-    let mut start = 0usize;
-    for (e, &c) in cnt.iter().enumerate() {
-        for r in (0..c).step_by(step) {
-            // ONE_EXPERT=1: every entry reads expert 0 (cache-resident weights).
-            let e = if std::env::var("ONE_EXPERT").is_ok() {
-                0
-            } else {
-                e
-            };
-            t.extend([
-                experts[e].buf.as_ptr() as u64,
-                (start + r) as u64 | (((c - r).min(step) as u64) << 32),
-            ]);
-        }
-        start += c;
+    // COUNTS=<file>: per-expert row counts, one a line (a real routing; the
+    // rest of the experts get none). Must sum to `total`.
+    if let Ok(f) = std::env::var("COUNTS") {
+        let c: Vec<usize> = std::fs::read_to_string(f)
+            .unwrap()
+            .lines()
+            .filter_map(|l| l.trim().parse().ok())
+            .collect();
+        assert_eq!(c.iter().sum::<usize>(), total, "COUNTS must sum to rows");
+        cnt.iter_mut().for_each(|x| *x = 0);
+        cnt[..c.len()].copy_from_slice(&c);
     }
-    let n_tiles = t.len() / 2;
-    let tb: Vec<u8> = t.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let tiles = gpu.upload_raw(&tb, &[tb.len()]).unwrap();
+    let wt = match compact {
+        None => MoeTileWeights::Oq4G256,
+        Some(bs) => MoeTileWeights::OqCompactG128 { block_stride: bs },
+    };
+    // The table for the kernel that will run (entries of `moe_tile_rows`).
+    let build = |gpu: &mut Gpu| {
+        let step = moe_tile_rows(wt, m, k);
+        let mut t: Vec<u64> = Vec::new();
+        let mut start = 0usize;
+        for (e, &c) in cnt.iter().enumerate() {
+            for r in (0..c).step_by(step) {
+                // ONE_EXPERT=1: every entry reads expert 0 (cache-resident weights).
+                let e = if std::env::var("ONE_EXPERT").is_ok() {
+                    0
+                } else {
+                    e
+                };
+                t.extend([
+                    experts[e].buf.as_ptr() as u64,
+                    (start + r) as u64 | (((c - r).min(step) as u64) << 32),
+                ]);
+            }
+            start += c;
+        }
+        let tb: Vec<u8> = t.iter().flat_map(|v| v.to_le_bytes()).collect();
+        (gpu.upload_raw(&tb, &[tb.len()]).unwrap(), t.len() / 2, step)
+    };
+    let (tiles, n_tiles, step) = build(&mut gpu);
     let xf: Vec<f32> = (0..total * k)
         .map(|_| (lcg(&mut s) % 2001) as f32 / 1000.0 - 1.0)
         .collect();
@@ -123,10 +138,6 @@ fn main() {
     let y = gpu.zeros(&[total * m], DType::F32).unwrap();
 
     let run = |gpu: &mut Gpu| {
-        let wt = match compact {
-            None => MoeTileWeights::Oq4G256,
-            Some(bs) => MoeTileWeights::OqCompactG128 { block_stride: bs },
-        };
         gpu.gemm_moe_tiles_f16_wmma(wt, &tiles, n_tiles, &x16, &y, m, k)
             .unwrap();
     };
@@ -144,11 +155,15 @@ fn main() {
     let h = yv.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, v| {
         (h ^ v.to_bits() as u64).wrapping_mul(0x100_0000_01b3)
     });
-    // CHECK=1: the same call through the `_tt` kernels; the two differ in f32
-    // summation order only.
+    // CHECK=1: the same call through the `_tt` kernels. Those multiply by
+    // f16-rounded scaled weights; `_q` applies the scale in f32, so the two
+    // differ by that rounding (~2^-12 a weight).
     if std::env::var("CHECK").is_ok() {
         std::env::set_var("HIPFIRE_MOE_TILES_Q", "0");
-        run(&mut gpu);
+        let (tt_tiles, tt_n, _) = build(&mut gpu);
+        gpu.gemm_moe_tiles_f16_wmma(wt, &tt_tiles, tt_n, &x16, &y, m, k)
+            .unwrap();
+        std::env::remove_var("HIPFIRE_MOE_TILES_Q");
         let r = gpu.download_f32(&y).unwrap();
         let (mut md, mut mx) = (0f32, 0f32);
         for (a, b) in yv.iter().zip(&r) {
@@ -156,17 +171,19 @@ fn main() {
             mx = mx.max(b.abs());
         }
         println!("max |q - tt| {md:.3e} of max |y| {mx:.3e}");
-        assert!(md <= 2e-4 * mx, "q kernel disagrees with tt");
+        assert!(md <= 2e-3 * mx, "q kernel disagrees with tt");
     }
     // FUSED=1: the gather + GEMM + SwiGLU kernel, rows reversed, against the
     // gather, the GEMM above and the SwiGLU kernel.
     if std::env::var("FUSED").is_ok() {
-        let wt = match compact {
-            None => MoeTileWeights::Oq4G256,
-            Some(bs) => MoeTileWeights::OqCompactG128 { block_stride: bs },
-        };
-        let ids: Vec<u8> = (0..total as i32)
-            .rev()
+        // TOKENS=<n>: the rows come from the first n of X (each token row is
+        // routed to several experts, as in the model); else reversed.
+        let tokens: Option<usize> = std::env::var("TOKENS").ok().and_then(|v| v.parse().ok());
+        let ids: Vec<u8> = (0..total)
+            .map(|i| match tokens {
+                Some(n) => (i * 7919 % n) as i32,
+                None => (total - 1 - i) as i32,
+            })
             .flat_map(|v| v.to_le_bytes())
             .collect();
         let map = gpu.upload_raw(&ids, &[ids.len()]).unwrap();

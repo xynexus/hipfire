@@ -1649,14 +1649,12 @@ fn moe_rows_grouped(
     let total = n * k;
     let mut t_gu: Vec<u64> = Vec::new();
     let mut t_dn: Vec<u64> = Vec::new();
-    // One entry per up to 64 rows of an expert (the kernels dequantize each
-    // weight tile once for all of them); gate_up's 16 is the debug fallback.
-    let tile_rows = |f: GuFmt| match f {
-        GuFmt::Oq4 => hipfire_rdna::moe_tile_rows_gu(),
-        // The compact LDS tile kernel takes entries of up to 64 rows.
-        _ => 64,
-    };
-    let (gu_rows, dn_rows) = (tile_rows(gf), tile_rows(df));
+    // One entry per run of an expert's rows, as long as the kernel that will
+    // run takes (it reads the weight tiles once for all of them).
+    let (gu_rows, dn_rows) = (
+        hipfire_rdna::moe_tile_rows(tw(gf), 2 * mi, hidden),
+        hipfire_rdna::moe_tile_rows(tw(df), hidden, mi),
+    );
     for (&(_, start, cnt), (gu, dn)) in spans.iter().zip(&pairs) {
         for r in (0..cnt).step_by(gu_rows) {
             let meta = (start + r) as u64 | (((cnt - r).min(gu_rows) as u64) << 32);

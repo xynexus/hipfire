@@ -30,7 +30,8 @@ pub use dispatch::{
     OwnedTensor, LLOYD_MQ4_GROUP_BYTES, MMQ_CURRENT_LAYER, OQ_OVERLAY_SLACK,
 };
 pub use dispatch::{
-    moe_tile_rows_gu, wide_prefill_route, MoeTileWeights, SlotWeights, WIDE_PREFILL_CHUNK,
+    moe_tile_rows, moe_tile_rows_gu, wide_prefill_route, MoeTileWeights, SlotWeights,
+    WIDE_PREFILL_CHUNK,
 };
 pub use feature_flags::FeatureFlags;
 pub use gtt_share::{ImportedTensor, SharedGttBuffer};

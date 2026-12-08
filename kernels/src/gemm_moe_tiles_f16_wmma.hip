@@ -618,38 +618,62 @@ extern "C" __global__ void gemm_oqc128_moe_tiles_f16_wmma_lds_tt_o3(
     gmt_oqc128_tt_body<3>(tiles, X, Y, M, K);
 }
 
-// The `_tt` kernels with NW = 2 weight tiles (32 rows) per wave, 256 per
-// workgroup: a token tile is read from LDS once for both weight tiles (the
-// `_tt` shape read it once per WMMA), and the nibbles of the NEXT 32 columns
-// are loaded before the current 32 are multiplied. NW = 4 needs 256 VGPRs and
-// a scratch frame (2.4x slower). Ablation of the `_tt` down kernel at Qwen4-35B-A3B's shape (256
-// experts [2048 x 512], 21.7K rows, gfx1151): 3.71 ms; without the weight
-// loads 2.88; without the LDS reads 3.05; with neither 2.05, against a 1.45 ms
-// WMMA-only floor. One accumulator per output tile (16 WMMAs sit between two
-// uses of it), so sums differ from `_tt` in f32 rounding only.
-// NOUT = 0: Oq4G256 (f32 scale per 256 columns). NOUT = 1 or 3: compact Opus
-// G128 with that many overlay entries. Requires M % 32 == 0 and K % 128 == 0
-// (256 for Oq4G256). Grid: [ceil(M / 256), n_tiles]. Block: [256].
+// The `_tt` kernels with NW = 2 weight tiles (32 rows) per wave, GMT_QW = 16
+// waves per workgroup (512 weight rows) and GMT_QT = 8 token tiles per entry
+// (128 rows): a token tile is read from LDS once for both weight tiles, and
+// the nibbles of the NEXT 32 columns are loaded before the current 32 are
+// multiplied. NW = 4 needs 256 VGPRs and a scratch frame (2.4x slower).
+//
+// What bounds these kernels (Qwen4-35B-A3B gate_up, 256 experts [1024 x
+// 2048] with 3 overlay entries, 21.7K rows, gfx1151, 6.6 ms at 8 waves and 4
+// token tiles): not the WMMAs -- the same time with them removed. Without the
+// weight loads 4.1 ms, without the activation staging 5.4, with neither 3.95,
+// of which the WMMAs are 1.3. So:
+//   - bytes. A workgroup reads its entry's weight rows and stages its entry's
+//     activations: 4 token tiles re-read an expert's weights once per 64
+//     rows, and 256 weight rows re-read the activations M / 256 times. 8
+//     token tiles and 512 weight rows: 5.5 ms. 32 waves a workgroup is slower
+//     (8.0), and so is anything that reads a token tile from LDS twice (LDS
+//     reads are the next limit at 16 waves).
+//   - the weight operand. It is BIAS + value, unscaled (see `xsum`), built
+//     with integer ops only; the per-group scale multiplies the accumulator.
+//   - codegen: without `-real-true16` the compiler rebuilds the 16-half weight
+//     operand from 16-bit subregisters before EVERY WMMA (16 v_mov_b16 + 8
+//     shifts, x4 per dequant). The flag line below is for that; the
+//     per-function `target("no-real-true16")` attribute removes the moves
+//     too but measures 12% slower than the flag.
+// One accumulator per output tile. NOUT = 0: Oq4G256 (f32 scale per 256
+// columns). NOUT = 1 or 3: compact Opus G128 with that many overlay entries.
+// Requires M % 32 == 0 and K % 128 == 0 (256 for Oq4G256). Entries of up to
+// 16 * GMT_QT rows. Grid: [ceil(M / 512), n_tiles]. Block: [512].
+//
+// HIPFIRE_COMPILER_FLAGS: -Xclang -target-feature -Xclang -real-true16
 //
 // GU = 1 is the gate_up projection with its gather and SwiGLU: the wave's two
 // weight tiles are 16 rows of the gate half and the same 16 of the up half (M
 // = 2 * inter, gate half first), so Y is [R][inter] = silu(gate) * up and the
 // [R][2 * inter] product never reaches memory; and `rows` maps a sorted row to
 // its token row in X ([tokens][K], not gathered: the staging loads follow the
-// map, which is the whole gather). Grid: [ceil(inter / 128), n_tiles].
+// map, which is the whole gather). Grid: [ceil(inter / 256), n_tiles].
 typedef uint32_t __attribute__((ext_vector_type(8))) gmt_uint8v;
-// gmt_deq8 into 4 packed f16 pairs.
-__device__ __forceinline__ void gmt_deq8d(uint32_t w, gmt_half2 sw2, uint32_t* out) {
+// 8 nibbles as 4 packed f16 pairs holding 1032 + value (unscaled).
+__device__ __forceinline__ void gmt_deq8d(uint32_t w, uint32_t* out) {
     const uint32_t u = w ^ 0x88888888u;
     const uint32_t e = u & 0x0F0F0F0Fu;
     const uint32_t o = (u >> 4) & 0x0F0F0F0Fu;
-    const gmt_half2 bias = {(_Float16)1032.0f, (_Float16)1032.0f};
     #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const uint32_t sel = (uint32_t)j | 0x0C00u | ((uint32_t)(4 + j) << 16) | 0x0C000000u;
-        const uint32_t pr = __builtin_amdgcn_perm(o, e, sel) | 0x64006400u;
-        out[j] = __builtin_bit_cast(uint32_t, (__builtin_bit_cast(gmt_half2, pr) - bias) * sw2);
+        out[j] = __builtin_amdgcn_perm(o, e, sel) | 0x64006400u;
     }
+}
+// Sum of a staged dword's two f16.
+__device__ __forceinline__ float gmt_sum2(uint32_t d) {
+    return (float)__builtin_bit_cast(_Float16, (uint16_t)d)
+        + (float)__builtin_bit_cast(_Float16, (uint16_t)(d >> 16));
+}
+__device__ __forceinline__ float gmt_sum8(uint4 v) {
+    return (gmt_sum2(v.x) + gmt_sum2(v.y)) + (gmt_sum2(v.z) + gmt_sum2(v.w));
 }
 
 #ifndef GMT_NW
@@ -658,6 +682,27 @@ __device__ __forceinline__ void gmt_deq8d(uint32_t w, gmt_half2 sw2, uint32_t* o
 // Pairs of 16-column steps the nibble loads run ahead of their use (1, 2 and
 // 4 measure the same: the loads cost throughput, not latency).
 #define GMT_PD 1
+// Waves per workgroup.
+#ifndef GMT_QW
+#define GMT_QW 16
+#endif
+// Token tiles (of 16 rows) per entry. Past 4 the staged activations take one
+// LDS buffer and a second barrier a group (two would not fit).
+#ifndef GMT_QT
+#define GMT_QT 8
+#endif
+#define GMT_NB (GMT_QT > 4 ? 1 : 2)
+// Staging: lanes per token row, and the uint4 (8 columns) each one moves.
+#define GMT_TPR (2 * GMT_QW / GMT_QT)
+#define GMT_NP (8 * GMT_QT / GMT_QW)
+// Sum over each aligned run of GMT_TPR lanes.
+__device__ __forceinline__ float gmt_rown_sum(float v) {
+#define XM(M) if (GMT_TPR > (M)) { int s_ = __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x160 | (M), 0xf, 0xf, true); \
+                v += __builtin_bit_cast(float, s_); }
+    XM(1) XM(2) XM(4) XM(8)
+#undef XM
+    return v;
+}
 template <int NOUT, int NW, int GU>
 __device__ __forceinline__ void gmt_q_body(
     const unsigned long long* __restrict__ tiles,
@@ -666,15 +711,25 @@ __device__ __forceinline__ void gmt_q_body(
     float* __restrict__ Y,
     int M, int K
 ) {
-    __shared__ _Float16 xs[2][16 * GMT_TT * GMT_CS];
+    __shared__ _Float16 xs[GMT_NB][16 * GMT_QT * GMT_CS];
+    // The WMMA's weight operand is BIAS + value, unscaled (an exact f16, no
+    // arithmetic per weight): a group adds scale * (sum - BIAS * sum(x)), so
+    // each staged row carries -BIAS * (its 128-column sum) and the accumulator
+    // is kept in units of the current group's scale -- one fma per accumulator
+    // register per group where there were a subtract and a multiply per weight.
+    __shared__ float xsum[GMT_NB][16 * GMT_QT];
+    // A register of the accumulator is one weight row (2j + half), which
+    // another lane decodes: scales cross lanes through wave-private LDS.
+    __shared__ float rs[GMT_QW][NW][2][8];
+    constexpr float BIAS = NOUT == 0 ? 1032.0f : 1152.0f;
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
     const int lane = tid & 15;
     // Rows between a lane's weight tiles, and the output columns of Y.
     const int wrows = GU ? M / 2 : 16;
     const int out_m = GU ? M / 2 : M;
-    const int row_start = GU ? blockIdx.x * 128 + wave * 16
-                             : blockIdx.x * (128 * NW) + wave * (16 * NW);
+    const int row_start = GU ? blockIdx.x * (16 * GMT_QW) + wave * 16
+                             : blockIdx.x * (16 * GMT_QW * NW) + wave * (16 * NW);
     const bool live = row_start < out_m;
     // The expert's address as an offset from a kernel argument: a pointer cast
     // from the table's integer is FLAT to the compiler (it may be LDS or
@@ -699,14 +754,13 @@ __device__ __forceinline__ void gmt_q_body(
 
     // Staging is unconditional (rows past the entry repeat its last row): a
     // load under a divergent branch is spilled to scratch and waited on at once.
-    const int st_r = tid >> 2;
-    const int st_c = (tid & 3) * 32;
+    const int st_r = tid / GMT_TPR;
+    const int st_c = (tid % GMT_TPR) * (8 * GMT_NP);
     const int st_row = row0 + (st_r < nrows ? st_r : nrows - 1);
     const _Float16* x_src = X + (long long)(GU ? rows[st_row] : st_row) * K + st_c;
-    uint4 pre0 = *(const uint4*)(x_src);
-    uint4 pre1 = *(const uint4*)(x_src + 8);
-    uint4 pre2 = *(const uint4*)(x_src + 16);
-    uint4 pre3 = *(const uint4*)(x_src + 24);
+    uint4 pre[GMT_NP];
+    #pragma unroll
+    for (int i = 0; i < GMT_NP; ++i) pre[i] = *(const uint4*)(x_src + 8 * i);
     // Nibbles of the next GMT_PD pairs, and the side record of the next group.
     uint4 nx[GMT_PD][NW];
     uint32_t nsd[NW][SS / 4 + (SS % 4 != 0)];
@@ -720,40 +774,55 @@ __device__ __forceinline__ void gmt_q_body(
             nsd[w][i] = *(const uint32_t*)(s_row + w * s_tile + 4 * i);
     }
 
-    gmt_float8 acc[NW][GMT_TT];
+    gmt_float8 acc[NW][GMT_QT];
     #pragma unroll
     for (int w = 0; w < NW; ++w) {
         #pragma unroll
-        for (int t = 0; t < GMT_TT; ++t) acc[w][t] = (gmt_float8){0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        for (int t = 0; t < GMT_QT; ++t) acc[w][t] = (gmt_float8){0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     }
+    // This lane's weight rows' scales: of the previous group with a nonzero one.
+    float s_cur[NW];
+    #pragma unroll
+    for (int w = 0; w < NW; ++w) s_cur[w] = 1.0f;
+    const int rs_h = lane & 1, rs_j = lane >> 1;
+    const int half = (tid >> 4) & 1;
     for (int g = 0; g < ng; ++g) {
-        _Float16* buf = xs[g & 1];
-        *(uint4*)(buf + st_r * GMT_CS + st_c) = pre0;
-        *(uint4*)(buf + st_r * GMT_CS + st_c + 8) = pre1;
-        *(uint4*)(buf + st_r * GMT_CS + st_c + 16) = pre2;
-        *(uint4*)(buf + st_r * GMT_CS + st_c + 24) = pre3;
-        __syncthreads();
+        _Float16* buf = xs[g % GMT_NB];
+        if (GMT_NB == 1) __syncthreads();
         {
-            const _Float16* xn = x_src + (g + 1 < ng ? g + 1 : g) * 128;
-            pre0 = *(const uint4*)(xn);
-            pre1 = *(const uint4*)(xn + 8);
-            pre2 = *(const uint4*)(xn + 16);
-            pre3 = *(const uint4*)(xn + 24);
+            // The row's GMT_TPR staging lanes are adjacent.
+            float sx = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < GMT_NP; ++i) {
+                *(uint4*)(buf + st_r * GMT_CS + st_c + 8 * i) = pre[i];
+                sx += gmt_sum8(pre[i]);
+            }
+            sx = gmt_rown_sum(sx);
+            if (tid % GMT_TPR == 0) xsum[g % GMT_NB][st_r] = -BIAS * sx;
         }
+        __syncthreads();
+        #pragma unroll
+        for (int i = 0; i < GMT_NP; ++i)
+            pre[i] = *(const uint4*)(x_src + (g + 1 < ng ? g + 1 : g) * 128 + 8 * i);
         if (!live) continue;
-        gmt_half2 sw2[NW];
+        float ratio[NW][8];
         // Overlay entry e of a row: `ocode` = 4 * (16-column step) + (source
         // dword) * 2 + (odd nibble), the byte register it lands in; `odel`
         // turns that register's identity byte selector into "byte e of `ov`".
         uint32_t ocode[NW][NOUT + 1], odel[NW][NOUT + 1], ov[NW];
         #pragma unroll
         for (int w = 0; w < NW; ++w) {
-            if (NOUT == 0) {
-                const _Float16 sw = (_Float16)__builtin_bit_cast(float, nsd[w][0]);
-                sw2[w] = (gmt_half2){sw, sw};
-            } else {
-                const _Float16 sw = __builtin_bit_cast(_Float16, (uint16_t)(nsd[w][0] & 0xffffu));
-                sw2[w] = (gmt_half2){sw, sw};
+            {
+                // The f16 the scaled form multiplied by. A zero scale (an
+                // all-zero group, its values zero too) keeps the units.
+                const float swf = NOUT == 0
+                    ? (float)(_Float16)__builtin_bit_cast(float, nsd[w][0])
+                    : (float)__builtin_bit_cast(_Float16, (uint16_t)(nsd[w][0] & 0xffffu));
+                const float s_new = swf != 0.0f ? swf : s_cur[w];
+                rs[wave][w][rs_h][rs_j] = s_cur[w] / s_new;
+                s_cur[w] = s_new;
+            }
+            if (NOUT != 0) {
                 uint32_t idx[NOUT + 1];
                 ov[w] = 0;
                 #pragma unroll
@@ -779,6 +848,22 @@ __device__ __forceinline__ void gmt_q_body(
             for (int i = 0; i < SS / 4 + (SS % 4 != 0); ++i)
                 nsd[w][i] = *(const uint32_t*)(s_row + w * s_tile + (long long)gn * SS + 4 * i);
         }
+        #pragma unroll
+        for (int w = 0; w < NW; ++w) {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) ratio[w][j] = rs[wave][w][half][j];
+        }
+        #pragma unroll
+        for (int t = 0; t < GMT_QT; ++t) {
+            if (t < ntt) {
+                const float bx = xsum[g % GMT_NB][t * 16 + lane];
+                #pragma unroll
+                for (int w = 0; w < NW; ++w) {
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) acc[w][t][j] = fmaf(acc[w][t][j], ratio[w][j], bx);
+                }
+            }
+        }
         #pragma unroll 1
         for (int p = 0; p < 4; ++p) {
             const int q = g * 4 + p;
@@ -793,24 +878,20 @@ __device__ __forceinline__ void gmt_q_body(
             }
             #pragma unroll
             for (int h = 0; h < 2; ++h) {
-                gmt_half16 x[GMT_TT];
-                #pragma unroll
-                for (int t = 0; t < GMT_TT; ++t) {
-                    if (t < ntt)
-                        x[t] = *(const gmt_half16*)(buf + (t * 16 + lane) * GMT_CS + (p * 2 + h) * 16);
-                }
+                // Both weight tiles' operands first, then one token tile at a
+                // time for both: holding four token tiles with eight
+                // accumulator tiles per weight tile spills.
+                gmt_half16 a[NW];
                 #pragma unroll
                 for (int w = 0; w < NW; ++w) {
                     uint32_t d[8];
                     if (NOUT == 0) {
-                        gmt_deq8d(h ? cur[w].z : cur[w].x, sw2[w], d);
-                        gmt_deq8d(h ? cur[w].w : cur[w].y, sw2[w], d + 4);
+                        gmt_deq8d(h ? cur[w].z : cur[w].x, d);
+                        gmt_deq8d(h ? cur[w].w : cur[w].y, d + 4);
                     } else {
                         // Nibbles as bytes offset by 128 (an overlay value is an
                         // i8), entries patched in with one byte permute per
-                        // register, then 1024 + byte as f16 bits: exact, and
-                        // (h - 1152) * sw rounds as sw * (_Float16)value does.
-                        const gmt_half2 bias = {(_Float16)1152.0f, (_Float16)1152.0f};
+                        // register, then 1024 + byte as f16 bits: 1152 + value.
                         #pragma unroll
                         for (int sd = 0; sd < 2; ++sd) {
                             const uint32_t src = h ? (sd ? cur[w].w : cur[w].z) : (sd ? cur[w].y : cur[w].x);
@@ -828,37 +909,50 @@ __device__ __forceinline__ void gmt_q_body(
                             #pragma unroll
                             for (int j2 = 0; j2 < 4; ++j2) {
                                 const uint32_t sj = (uint32_t)j2 | 0x0C00u | ((uint32_t)(4 + j2) << 16) | 0x0C000000u;
-                                const uint32_t pr = __builtin_amdgcn_perm(eo[1], eo[0], sj) | 0x64006400u;
-                                d[sd * 4 + j2] = __builtin_bit_cast(
-                                    uint32_t, (__builtin_bit_cast(gmt_half2, pr) - bias) * sw2[w]);
+                                d[sd * 4 + j2] = __builtin_amdgcn_perm(eo[1], eo[0], sj) | 0x64006400u;
                             }
                         }
                     }
-                    const gmt_half16 a = __builtin_bit_cast(
+                    a[w] = __builtin_bit_cast(
                         gmt_half16, (gmt_uint8v){d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]});
-                    #pragma unroll
-                    for (int t = 0; t < GMT_TT; ++t) {
-                        if (t < ntt)
-                            acc[w][t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, x[t], acc[w][t]);
+                }
+                #pragma unroll
+                for (int t = 0; t < GMT_QT; ++t) {
+                    if (t < ntt) {
+                        const gmt_half16 x =
+                            *(const gmt_half16*)(buf + (t * 16 + lane) * GMT_CS + (p * 2 + h) * 16);
+                        #pragma unroll
+                        for (int w = 0; w < NW; ++w)
+                            acc[w][t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a[w], x, acc[w][t]);
                     }
                 }
             }
         }
     }
     if (live) {
+        // Back to weight units: each register's own row's last scale.
+        float sc[NW][8];
+        #pragma unroll
+        for (int w = 0; w < NW; ++w) rs[wave][w][rs_h][rs_j] = s_cur[w];
+        #pragma unroll
+        for (int w = 0; w < NW; ++w) {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) sc[w][j] = rs[wave][w][half][j];
+        }
         #pragma unroll
         for (int w = 0; w < (GU ? 1 : NW); ++w) {
             #pragma unroll
-            for (int t = 0; t < GMT_TT; ++t) {
+            for (int t = 0; t < GMT_QT; ++t) {
                 const int r = t * 16 + lane;
                 if (t < ntt && r < nrows) {
                     #pragma unroll
                     for (int j = 0; j < 8; ++j) {
                         const int out_row = row_start + w * 16 + 2 * j + (tid >> 4 & 1);
                         // expf, as zaya_silu_mul_gate_up_f32 does.
-                        const float g = acc[0][t][j];
+                        const float g = acc[0][t][j] * sc[0][j];
                         Y[(long long)(row0 + r) * out_m + out_row] =
-                            GU ? (g / (1.0f + expf(-g))) * acc[NW - 1][t][j] : acc[w][t][j];
+                            GU ? (g / (1.0f + expf(-g))) * (acc[NW - 1][t][j] * sc[NW - 1][j])
+                               : acc[w][t][j] * sc[w][j];
                     }
                 }
             }
@@ -866,7 +960,7 @@ __device__ __forceinline__ void gmt_q_body(
     }
 }
 
-__launch_bounds__(256)
+__launch_bounds__(32 * GMT_QW)
 extern "C" __global__ void gemm_oq4_moe_tiles_f16_wmma_q(
     const unsigned long long* __restrict__ tiles, const _Float16* __restrict__ X,
     float* __restrict__ Y, int M, int K
@@ -874,7 +968,7 @@ extern "C" __global__ void gemm_oq4_moe_tiles_f16_wmma_q(
     gmt_q_body<0, GMT_NW, 0>(tiles, X, nullptr, Y, M, K);
 }
 
-__launch_bounds__(256)
+__launch_bounds__(32 * GMT_QW)
 extern "C" __global__ void gemm_oqc128_moe_tiles_f16_wmma_q_o1(
     const unsigned long long* __restrict__ tiles, const _Float16* __restrict__ X,
     float* __restrict__ Y, int M, int K, int /*block_stride*/
@@ -882,7 +976,7 @@ extern "C" __global__ void gemm_oqc128_moe_tiles_f16_wmma_q_o1(
     gmt_q_body<1, GMT_NW, 0>(tiles, X, nullptr, Y, M, K);
 }
 
-__launch_bounds__(256)
+__launch_bounds__(32 * GMT_QW)
 extern "C" __global__ void gemm_oqc128_moe_tiles_f16_wmma_q_o3(
     const unsigned long long* __restrict__ tiles, const _Float16* __restrict__ X,
     float* __restrict__ Y, int M, int K, int /*block_stride*/
@@ -891,7 +985,7 @@ extern "C" __global__ void gemm_oqc128_moe_tiles_f16_wmma_q_o3(
 }
 
 #define GMT_QGU(NAME, NOUT) \
-__launch_bounds__(256) \
+__launch_bounds__(32 * GMT_QW) \
 extern "C" __global__ void NAME( \
     const unsigned long long* __restrict__ tiles, const _Float16* __restrict__ X, \
     const int* __restrict__ rows, float* __restrict__ Y, int M, int K \
