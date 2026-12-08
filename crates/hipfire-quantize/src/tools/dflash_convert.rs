@@ -906,6 +906,7 @@ pub fn main() {
     let mut input_dir: Option<String> = None;
     let mut output_path: Option<String> = None;
     let mut format_token: Option<String> = None;
+    let mut target_layers: Option<u64> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -916,6 +917,14 @@ pub fn main() {
             }
             "--output" | "-o" => {
                 output_path = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--target-layers" => {
+                target_layers = args.get(i + 1).and_then(|v| v.parse().ok());
+                if target_layers.is_none() {
+                    eprintln!("--target-layers requires the target model's layer count");
+                    std::process::exit(1);
+                }
                 i += 2;
             }
             "--format" => {
@@ -933,7 +942,11 @@ pub fn main() {
             "-h" | "--help" => {
                 eprintln!(
                     "Usage: dflash_convert --input <dir_or_hf_id> --output <file.hfq> \
-                     [--format <bf16|f16|f32|mq3|mq4|mq6|oq4+|oq8+|oq4.25+>]"
+                     [--format <bf16|f16|f32|mq3|mq4|mq6|oq4+|oq8+|oq4.25+>] [--target-layers <N>]"
+                );
+                eprintln!(
+                    "  --target-layers  the TARGET model's layer count, for a drafter \
+                     whose config.json leaves num_target_layers null"
                 );
                 eprintln!(
                     "  oq4.25+  non-rotated mixed int4+int8 (3 int8 \
@@ -1017,10 +1030,20 @@ pub fn main() {
             .get("target_layer_ids")
             .expect("dflash_config missing target_layer_ids"),
     );
+    // Newer exports leave this null (the drafter no longer pins its target's
+    // depth); the runtime still checks it against the target it is loaded
+    // beside, so the operator states it.
     let num_target_layers = config
         .get("num_target_layers")
         .and_then(|v| v.as_u64())
-        .expect("config.json missing num_target_layers");
+        .or(target_layers)
+        .unwrap_or_else(|| {
+            eprintln!(
+                "config.json has no num_target_layers; pass --target-layers <N> \
+                 (the target model's layer count)"
+            );
+            std::process::exit(1);
+        });
 
     let num_hidden_layers = config
         .get("num_hidden_layers")
@@ -1090,6 +1113,10 @@ pub fn main() {
             "conv_kernel_size": dflash_cfg.get("conv_kernel_size").and_then(|v| v.as_u64()),
             "conv_group_size": dflash_cfg.get("conv_group_size").and_then(|v| v.as_u64()),
             "num_target_layers": num_target_layers,
+            // Causal drafters (Qwen4's DFlash2) let a block row see only the
+            // block rows up to its own; absent means the bidirectional block.
+            "is_causal": config.get("is_causal").and_then(|v| v.as_bool()).unwrap_or(false),
+            "sliding_window": config.get("sliding_window").and_then(|v| v.as_u64()),
             "num_hidden_layers": num_hidden_layers,
             "hidden_size": hidden_size,
             "num_attention_heads": num_attention_heads,

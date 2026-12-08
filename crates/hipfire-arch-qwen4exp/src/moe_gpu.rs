@@ -638,6 +638,19 @@ pub static ROUTING_TRACE: std::sync::Mutex<Option<RoutingTrace>> = std::sync::Mu
 /// `[n, moe_intermediate]`); the name is the quantizer's per-expert split name,
 /// which is the key `imatrix_weights_for` looks up first. A no-op unless a
 /// collector is armed, so serving pays one `Option` check per expert.
+/// `HIPFIRE_CALIB_SET=moe_experts:<lo>-<hi>`: capture ONLY the routed experts of
+/// layers `lo..hi`, each with its own full Hessian. A per-expert `[K, K]`
+/// accumulator is 17 MB at K = 2048, so a whole model does not fit at once
+/// (Qwen4: 10,240 experts, 172 GB); a calibration run takes a layer range.
+pub fn expert_hessian_layers() -> Option<(usize, usize)> {
+    static R: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+    *R.get_or_init(|| {
+        let v = std::env::var("HIPFIRE_CALIB_SET").ok()?;
+        let (lo, hi) = v.strip_prefix("moe_experts:")?.split_once('-')?;
+        Some((lo.parse().ok()?, hi.parse().ok()?))
+    })
+}
+
 pub(crate) fn capture_routed_input(
     gpu: &mut Gpu,
     layer: Option<usize>,
@@ -650,6 +663,9 @@ pub(crate) fn capture_routed_input(
     let (Some(l), Some(cap)) = (layer, gpu.active_capture.clone()) else {
         return;
     };
+    if expert_hessian_layers().is_some_and(|(lo, hi)| l < lo || l >= hi) {
+        return;
+    }
     let name = format!("model.language_model.layers.{l}.mlp.experts.{expert}.{leaf}.weight");
     cap.capture(gpu, &name, input, n, k);
 }

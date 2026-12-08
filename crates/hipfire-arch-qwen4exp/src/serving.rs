@@ -141,6 +141,9 @@ pub struct Qwen4ExpBackend {
     max_seq: usize,
     /// MTP speculative decode, when a head is attached (`attach_mtp`).
     mtp: Option<Box<MtpState>>,
+    /// A DFlash block drafter, when one is attached (`attach_dflash`). It
+    /// drafts the chain the MTP verify checks, in place of the head's chain.
+    draft: Option<Box<crate::dflash::DraftState>>,
     /// How every sparse-attention layer (and the MTP head's) stores K/V.
     kv_mode: QsaKvMode,
     /// Every resident session. `state` / `history` / the scratch logits above are
@@ -629,6 +632,7 @@ impl Qwen4ExpBackend {
             chunk_rows: prefill_chunk().min(max_seq),
             max_seq,
             mtp: None,
+            draft: None,
             kv_mode,
             sessions: Sessions {
                 active: Some((DEFAULT_SESSION.to_string(), None, 0)),
@@ -735,6 +739,7 @@ impl Qwen4ExpBackend {
             chunk_rows,
             max_seq: _,
             mtp,
+            draft: _,
             kv_mode: _,
             sessions: _,
         } = self;
@@ -1020,11 +1025,27 @@ impl Qwen4ExpBackend {
             Some(_) => None,
             None => pld_drafts(&self.history, token, k),
         };
-        let fixed: Option<Vec<u32>> = m.script.as_ref().map(|s| {
+        let mut fixed: Option<Vec<u32>> = m.script.as_ref().map(|s| {
             (0..k)
                 .map(|j| s.get(pos + 1 + j).copied().unwrap_or(0))
                 .collect()
         });
+        if let (None, Some(d), Some(t)) = (&fixed, self.draft.as_mut(), self.scratch.taps.as_ref())
+        {
+            fixed = d
+                .draft(
+                    gpu,
+                    &self.cfg,
+                    &self.weights,
+                    &self.embed,
+                    t,
+                    token,
+                    pos,
+                    k,
+                    self.eos,
+                )?
+                .filter(|v| !v.is_empty());
+        }
         match fixed {
             Some(f) => {
                 drafts = f;
@@ -1216,6 +1237,39 @@ impl Qwen4ExpBackend {
             m.owed = None;
             m.cache.reset();
         }
+        // Every caller starts or swaps a sequence: the drafter's per-position
+        // features no longer describe the slot.
+        if let Some(t) = self.scratch.taps.as_mut() {
+            t.invalidate();
+        }
+    }
+
+    /// `(draft calls, microseconds in them)` of an attached DFlash drafter.
+    pub fn dflash_stats(&self) -> Option<(u64, u64)> {
+        self.draft.as_ref().map(|d| (d.calls, d.micros))
+    }
+
+    /// Attach a DFlash drafter (a `<Model>--dflash.<quant>.hfq`). It replaces
+    /// the MTP head's draft chain; the verify is unchanged.
+    pub fn attach_dflash(
+        &mut self,
+        gpu: &mut Gpu,
+        sidecar: &std::path::Path,
+    ) -> Result<(), String> {
+        // ponytail: the verify scratch and row-0 checkpoint live in MtpState,
+        // so a drafter needs the head attached. Hoist them out if a drafter
+        // ever ships for a model with no head.
+        if self.mtp.is_none() {
+            return Err(
+                "qwen4_exp: a DFlash drafter needs the MTP head attached (mtp_mode=on)".into(),
+            );
+        }
+        let (d, taps) = crate::dflash::DraftState::attach(gpu, sidecar, &self.cfg, self.max_seq)?;
+        if let Some(old) = self.draft.replace(Box::new(d)) {
+            old.free(gpu);
+        }
+        self.scratch.taps = Some(taps);
+        Ok(())
     }
 
     /// Override the prefill chunk size (capped at `PREFILL_CHUNK`). For tests: a
@@ -1456,6 +1510,9 @@ impl ServingBackend for Qwen4ExpBackend {
         if let Some(s) = m.mtp {
             s.free(gpu);
         }
+        if let Some(d) = m.draft {
+            d.free(gpu);
+        }
         // The expert stacks deliberately free nothing — the pager owns those
         // buffers, and it outlives any one of them.
         if let Some(pager) = m.pager {
@@ -1559,6 +1616,10 @@ impl ServingFactory for Qwen4ExpServingFactory {
         Qwen4Exp::name()
     }
 
+    fn takes_draft(&self) -> bool {
+        true
+    }
+
     fn load(
         &self,
         hfq: &mut HfqFile,
@@ -1572,13 +1633,12 @@ impl ServingFactory for Qwen4ExpServingFactory {
             "qwen4_exp: sparse-attention KV = {kv:?} (kv_cache={})",
             options.kv_mode
         );
-        // `auto` does NOT attach a found head here: speculation is exact but
-        // measured SLOWER on gfx1151 (2026-11-27, 180B oq4: 70.7% acceptance,
-        // 1.71 tokens/verify, yet 7.24 -> 5.95 tok/s) because a 2-row verify
-        // costs 2.08 decode steps. Only an explicit `on` opts in until the
-        // verify is cheaper than the 1.71x break-even.
+        // `auto` attaches a head when one sits next to the model. It used to
+        // refuse (2026-11-27: a 2-row verify cost 2.08 decode steps, so 1.71
+        // tokens a verify lost to plain decode); the verify has been several
+        // times cheaper since, and both served models of this family run it.
         match (options.mtp_mode, mtp_sidecar(hfq.path())) {
-            ("on", Some(side)) => {
+            ("on" | "auto", Some(side)) => {
                 backend.attach_mtp(gpu, &side, options.mtp_k)?;
                 eprintln!(
                     "qwen4_exp: MTP speculative decode ON ({}, {} drafts a verify)",
@@ -1592,12 +1652,11 @@ impl ServingFactory for Qwen4ExpServingFactory {
                     hfq.path().display()
                 ));
             }
-            ("auto", Some(side)) => eprintln!(
-                "qwen4_exp: MTP sidecar {} found but NOT enabled under mtp_mode=auto \
-                 (measured slower than plain decode on this family); set mtp_mode=on to use it",
-                side.display()
-            ),
             _ => {}
+        }
+        if let Some(side) = options.draft {
+            backend.attach_dflash(gpu, side)?;
+            eprintln!("qwen4_exp: DFlash drafter ON ({})", side.display());
         }
         let cfg = backend.config();
         let shape = ModelShapeProfile {

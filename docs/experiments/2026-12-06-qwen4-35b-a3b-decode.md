@@ -233,3 +233,138 @@ Hessians, deployed 0.1001):
 
 No gain: with a scale per row group already stored, the second rotation buys
 bits (no per-group scales, exactly 4.0), not quality.
+
+### Scalar 4-bit `gate_up` with output-side rotation (negative, 2026-12-08)
+
+halogen stores routed experts as plain scalar 4-bit behind a two-sided
+rotation. Simulated here on all 10,240 routed `gate_up_proj` tensors
+(`HIPFIRE_QTIP_SIM_SCALAR=1` makes the `qtip4-sim8` arm round-trip the scalar
+OQ4-G256 codec instead of the trellis; stored OQ8, everything else deployed):
+
+| `gate_up` encoding | wt2 KLD | p99 | top-1 |
+|---|---|---|---|
+| deployed (compact G128, 3 outliers / 128, 4.5 bpw) | 0.1001 | 0.1499 | 86.40% |
+| scalar OQ4-G256, input rotation only (4.06 bpw) | 0.1083 | 0.1633 | 85.90% |
+| + FWHT-256 across rows | 0.1087 | 0.1626 | 85.96% |
+| + row-normalized FWHT-256 across rows | 0.1087 | 0.1536 | 86.05% |
+
+The output rotation is worth nothing on scalar experts either (it only trims
+the p99 tail). The 0.008 gap to the deployed build is the outlier patch.
+
+### DFlash2 drafter on Qwen4 (2026-12-08)
+
+`RadixArk/Qwen4-35B-A3B-Dflash2` (395M parameters, 5 causal GQA layers at
+hidden 2048, block 8 = anchor + 7 masks, convolution kernel 2 over 16 groups,
+low-rank candidate selector) converted with `hipfire-quantize dflash-convert`
+(BF16, 790 MB) and wired into the qwen4_exp speculative step. What it took:
+
+- a causal mode for the draft attention kernel (a block row sees every context
+  key within the sliding window and block rows up to itself); parity against a
+  CPU reference in `parity_attention_bidirectional_window`, 1e-8;
+- feature taps: the hyper-connection read of the attention stage at layers
+  20/24/28/32/36 (the drafter's `target_layer_ids` 19..35, shifted by one as in
+  the reference server), written during prefill and decode straight into the
+  drafter's context buffer;
+- the drafter's block goes through the existing verify (the scripted-draft path
+  of the MTP step), so a miss falls back exactly as an MTP miss does.
+
+`spec_decode_mtp` with `DFLASH=<drafter.hfq>`, 512-token prompt, 256 greedy
+tokens, plain decode 58 tok/s:
+
+| prompt | drafter | tokens / verify | drafts accepted | tok/s |
+|---|---|---|---|---|
+| wikitext continuation | MTP head, gated chain up to 7 | 1.77 | 68.1% | 77.2 |
+| wikitext continuation | DFlash2, argmax | 1.87 | 46.7% | 35.3 |
+| code chat | MTP head, gated chain up to 7 | 3.51 | 93.8% | 118.5 |
+| code chat | DFlash2, argmax | 4.27 | 81.7% | 79.3 |
+| code chat | DFlash2 + candidate selector | 4.65 | 84.1% | 83.8 |
+
+The acceptance matches the drafter's published figure (4.66 pooled greedy), so
+the tap point, the causal mask and the selector chain are right. It is still
+30% slower than the MTP chain, for two reasons:
+
+1. A draft costs 14-15 ms (five layers over the whole context, a full-vocab
+   head on 7 rows, and for the selector a 7 MB logits download). The MTP head
+   is ~1.4 ms a token.
+2. Every verify is 8 rows. A verify costs about 12 ms plus 4.5 ms a row, and
+   the MTP chain stops when its confidence drops (2.7 drafts a verify here), so
+   its 3.5 tokens come from 3.7 rows where the drafter's 4.65 come from 8.
+
+Even a free draft with perfect truncation (rows = accepted + 1) lands at
+~36-38 ms for 4.65 tokens, 122-128 tok/s against 118: the row cost of the
+verify, not the drafter, bounds this model. The drafter stays opt-in: set
+`dflash_draft` to the sidecar path, and do not install it next to the model,
+where sibling discovery would switch it on.
+
+### Where the quality went: three small tensors (2026-12-08)
+
+halogen's Qwen4 checkpoint (`qwen4-35b-a3b-ht4`, server 0.22.1) on the same
+box, same prompts, and against the same BF16 teacher (top-20 at every 8th
+scored position, 3072 positions):
+
+| | coarse KLD | top-1 | code / proof / prose, 256 tokens wall | prefill |
+|---|---|---|---|---|
+| halogen | 0.0458 | 90.07% | 126-133 / 126-133 / 89-92 tok/s | 3640-3760 tok/s |
+| hipfire, deployed until today | 0.0837 | 87.04% | 101 / 93 / 87 | 1280-1295 |
+
+So hipfire was behind on quality by nearly 2x here, unlike on the 27B. A
+component ablation (re-encode one tensor class from source, everything else
+as deployed, exact wt2 KLD) found it in minutes:
+
+| change against deployed | wt2 KLD | top-1 |
+|---|---|---|
+| none | 0.1001 | 86.40% |
+| attention KV at f32 instead of KVarN-8 | 0.1003 | 86.49% |
+| hyper-connection `input_mix_weight_{up,down}` BF16 | 0.0676 | 88.75% |
+| same, OQ8 | 0.0677 | 88.87% |
+| same, OQ6 | 0.0706 | 88.48% |
+| same, OQ4.5 (compact, 7 outliers) | 0.1148 | 86.01% |
+| `input_mix_weight_up` alone, OQ8 | 0.0727 | 88.48% |
+| `input_mix_weight_down` alone, OQ8 | 0.0975 | 86.61% |
+| shared expert `down_proj` OQ8 | 0.0945 | 87.10% |
+| shared expert `gate_proj` + `up_proj` OQ8 | 0.0991 | 86.69% |
+
+and on top of BF16 mixes (0.0676): shared expert BF16 0.0595, `ple.key_proj` +
+`ple.value_proj` BF16 0.0639, every trunk linear BF16 0.0629, `lm_head` BF16
+0.0676 (free).
+
+One third of the model's error was the 40 MB of 4-bit `input_mix_weight_up`
+(the low-rank gate that scales all four residual streams, twice a layer). The
+plain `oq4` recipe had put every hyper-connection tensor at OQ4-G256; halogen
+keeps them at 6.5-6.8 bits, and the Flash-Next build here already had
+`mix_up` at 8 bits. Routed experts and the trunk are what is left.
+
+What each fix costs in decode (`spec_decode_mtp`, code chat, plain 58.5 tok/s
+deployed):
+
+| re-encoded | plain tok/s | why |
+|---|---|---|
+| `mix_up` -> `q8f16` | 58.2 | the block-major fused tail already reads Q8_0 (Flash-Next's path) |
+| `ple.key_proj` + `ple.value_proj` -> OQ8 | 58.9 | one GEMV a token |
+| shared `down_proj` -> OQ8 | 51.3 | no longer a routed expert's twin, so it leaves the routed launch |
+| mixes both OQ8 + shared OQ8 + ple OQ8 | 48.9 | the fused split read is OQ4-only for `mix_down` |
+
+**Deployed (2026-12-08):** `mix_up` at `q8f16` and the two PLE projections at
+OQ8, everything else as before (+105 MB): wt2 KLD 0.1001 -> 0.0698, p99 0.1499
+-> 0.1146, top-1 86.40% -> 88.73%, PPL 6.455 -> 6.447. Plain decode 57.9 tok/s
+(unchanged); MTP on the code prompt 118.5 -> 128.4 tok/s because the head's
+drafts agree with the better trunk more often (3.51 -> 3.94 tokens a verify).
+Served code / proof / prose 107.7 / 98.4 / 92.6 tok/s decode.
+
+    hipfire-quantize --input <oq4> --tensor-source <source .hfa> --format oq4 \
+      --copy-untargeted \
+      --tensor-format '*hyper_connection*input_mix_weight_up*=q8f16' \
+      --tensor-format '*ple.key_proj*=oq8' --tensor-format '*ple.value_proj*=oq8'
+
+The full fix (mixes, shared expert and PLE all at 8 bits) scores 0.0565 exact
+and 0.0481 coarse with top-1 90.76%, level with halogen, but needs an 8-bit
+`mix_down` in the fused split read and an 8-bit shared `down_proj` inside the
+routed launch before it is speed-neutral.
+
+**Per-expert GPTQ (2026-12-08).** Full [K, K] Hessians for every routed expert
+(`HIPFIRE_CALIB_SET=moe_experts:<lo>-<hi>`, 262144 tokens, five layers a pass,
+f32, 22.8 GB a pass), `gate_up` and `down` requantized to scalar OQ4-G256 with
+`--ldlq` at damping 1.0 x mean diagonal: 0.1024, against 0.1083 for the same
+format without feedback and 0.1001 for the deployed compact-G128 `gate_up`.
+Error feedback recovers 0.006 at 4.06 bits but does not beat the outlier patch
+at 4.5; untried: lower damping, and feedback under the compact format.

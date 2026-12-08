@@ -130,6 +130,11 @@ fn main() {
         .unwrap_or(1);
     m.attach_mtp(&mut gpu, Path::new(mtp), mk)
         .expect("attach mtp");
+    // DFLASH=<drafter.hfq>: a DFlash block drafter drafts the chain instead.
+    if let Ok(d) = std::env::var("DFLASH") {
+        m.attach_dflash(&mut gpu, Path::new(&d))
+            .expect("attach dflash");
+    }
     let _ = generate(&mut m, &mut gpu, prompt, 4);
     let before = m.mtp_stats().expect("attached");
     let c1 = colds(&m);
@@ -167,6 +172,12 @@ fn main() {
     );
     // Each run re-prefills the same prompt, so the cold loads include that
     // prefill's; the DIFFERENCE between the runs is the decode's.
+    if let Some((calls, us)) = m.dflash_stats().filter(|s| s.0 > 0) {
+        println!(
+            "  dflash drafts {calls}, {:.2} ms each",
+            us as f32 / 1e3 / calls as f32
+        );
+    }
     println!("  expert cold loads (prefill + decode): plain {c_plain}, +MTP {c_spec}");
     match first_diff {
         None => println!("  tokens: identical over {n}"),

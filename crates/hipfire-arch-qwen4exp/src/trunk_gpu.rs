@@ -69,6 +69,72 @@ pub struct TrunkScratch {
     ple_out: GpuTensor,
     pub(crate) collapsed: GpuTensor,
     pub(crate) logits: GpuTensor,
+    /// Where a DFlash drafter reads the trunk from, when one is attached.
+    pub(crate) taps: Option<HiddenTaps>,
+}
+
+/// Per-position copies of selected layers' attention-stage input: the target
+/// features a DFlash drafter is trained on. The reference (SGLang's Qwen4
+/// aux-hidden capture) records, for target layer id `L`, the 2048-wide mix that
+/// layer `L + 1`'s attention reads — which the forward already computes, so a
+/// tap is one copy and no extra residual flush.
+///
+/// `dst` aliases the drafter's `target_hidden`: row = absolute position, laid
+/// out `[layer slot][hidden]` within the row.
+pub struct HiddenTaps {
+    /// Layers whose attention input is tapped, in the drafter's slot order.
+    pub layers: Vec<usize>,
+    pub dst: GpuTensor,
+    /// Rows `dst` holds.
+    pub positions: usize,
+    /// Rows `0..valid` come from the trunk over the current history. A forward
+    /// that starts past it leaves a gap, and the drafter must not read across
+    /// one.
+    pub valid: usize,
+    /// Bumped by `invalidate`, so the drafter knows to drop its own cache.
+    pub epoch: u64,
+}
+
+impl HiddenTaps {
+    /// Forget every row (a new sequence, or a session swapped in without a
+    /// forward).
+    pub fn invalidate(&mut self) {
+        self.valid = 0;
+        self.epoch += 1;
+    }
+
+    /// `src` is layer `l`'s `[n, hidden]` attention input for positions
+    /// `pos0..pos0 + n`.
+    pub(crate) fn write(
+        &mut self,
+        gpu: &mut Gpu,
+        l: usize,
+        src: &GpuTensor,
+        pos0: usize,
+        n: usize,
+        hidden: usize,
+    ) -> HipResult<()> {
+        let Some(slot) = self.layers.iter().position(|&x| x == l) else {
+            return Ok(());
+        };
+        let stride = self.layers.len() * hidden;
+        let n = n.min(self.positions.saturating_sub(pos0));
+        gpu.strided_copy_2d(
+            src,
+            0,
+            hidden,
+            &self.dst,
+            pos0 * stride + slot * hidden,
+            stride,
+            n,
+            hidden,
+            false,
+        )?;
+        if slot + 1 == self.layers.len() && pos0 <= self.valid {
+            self.valid = pos0 + n;
+        }
+        Ok(())
+    }
 }
 
 /// Yields one tensor at a time as f32.
@@ -766,6 +832,7 @@ impl TrunkScratch {
             ple_out: gpu.zeros(&[width], DType::F32)?,
             collapsed: gpu.zeros(&[cfg.hidden], DType::F32)?,
             logits: gpu.zeros(&[cfg.vocab], DType::F32)?,
+            taps: None,
         })
     }
 }
@@ -835,6 +902,10 @@ impl TrunkWeights {
         // excluded below because the shipped recipe keeps them at 8 bits).
         // `trunk8`: every 8-bit trunk linear (GDN qkv/z/out_proj, QSA q/k/v/o),
         // for the 4-bit trellis trunk experiment.
+        if crate::moe_gpu::expert_hessian_layers().is_some() {
+            // Routed experts only; they are named at their call site.
+            return out;
+        }
         let set = std::env::var("HIPFIRE_CALIB_SET");
         let head = set.as_deref() == Ok("trunk8head");
         let trunk8 = set.as_deref() == Ok("trunk8") || head;
@@ -1147,6 +1218,9 @@ pub fn decode_step_into(
             &s.mixed,
             o,
         )?;
+        if let Some(t) = s.taps.as_mut() {
+            t.write(gpu, l, &s.mixed, pos, 1, hidden)?;
+        }
         match &lw.mixer {
             TokenMixer::Gdn(gw) => {
                 let gs = st.gdn[l].as_mut().expect("gdn state on a linear layer");
@@ -1417,6 +1491,8 @@ impl TrunkScratch {
             ple_out,
             collapsed,
             logits,
+            // A view into the drafter's scratch, which frees it.
+            taps: _,
         } = self;
         hc.free(gpu);
         gdn.free(gpu);

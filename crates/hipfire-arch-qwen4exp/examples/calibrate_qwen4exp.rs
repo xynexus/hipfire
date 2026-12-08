@@ -97,9 +97,14 @@ fn main() {
     for (ptr, name) in &map {
         gpu.capture_names.insert(*ptr, name.clone());
     }
-    let collector = Arc::new(CalibCollector::with_imatrix_only(vec![
-        "experts.".to_string()
-    ]));
+    // `moe_experts:<lo>-<hi>` is the one set that wants the routed experts'
+    // own Hessians; every other set keeps them imatrix-only.
+    let expert_h = hipfire_arch_qwen4exp::moe_gpu::expert_hessian_layers().is_some();
+    let collector = Arc::new(if expert_h {
+        CalibCollector::new()
+    } else {
+        CalibCollector::with_imatrix_only(vec!["experts.".to_string()])
+    });
     gpu.active_capture = Some(collector.clone());
 
     // Drive the forward over REAL corpus tokens, teacher-forced. Calibration
@@ -202,7 +207,10 @@ fn main() {
             ("producer", serde_json::json!("calibrate_qwen4exp")),
             ("arch_id", serde_json::json!(26)),
             ("tokens", serde_json::json!(n_use)),
-            ("imatrix_only", serde_json::json!(["experts."])),
+            (
+                "imatrix_only",
+                serde_json::json!(if expert_h { vec![] } else { vec!["experts."] }),
+            ),
         ],
         &[],
     )

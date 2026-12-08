@@ -178,6 +178,13 @@ pub struct DflashConfig {
     /// Zero on DFlash1.
     pub conv_kernel_size: usize,
     pub conv_group_size: usize,
+    /// Causal block: row `i` of the draft block attends the whole context and
+    /// block rows `0..=i` only (Qwen4's DFlash2). False is the bidirectional
+    /// block every earlier drafter uses.
+    pub is_causal: bool,
+    /// Context keys a block row may attend, counted back from the block; 0 is
+    /// unbounded.
+    pub sliding_window: usize,
 }
 
 impl DflashConfig {
@@ -336,6 +343,11 @@ impl DflashConfig {
             .filter_map(|v| v.as_u64().map(|x| x as usize))
             .collect();
         let num_target_layers = df.get("num_target_layers").and_then(|v| v.as_u64())? as usize;
+        let is_causal = df
+            .get("is_causal")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let sliding_window = u("sliding_window");
 
         Some(DflashConfig {
             n_layers,
@@ -356,6 +368,8 @@ impl DflashConfig {
             selector_top_k,
             conv_kernel_size,
             conv_group_size,
+            is_causal,
+            sliding_window,
         })
     }
 }
@@ -2797,7 +2811,23 @@ pub fn draft_forward_opts(
         // NOTE: adding a WMMA rung here changes spec-decode numerics → draft logits
         // → acceptance patterns. Any future WMMA draft rung requires a dedicated
         // feedback_attention_precision sweep with acceptance-rate tracking.
-        {
+        if cfg.is_causal {
+            // Causal drafter (Qwen4's DFlash2): block row i sees the context
+            // and block rows 0..=i. The scalar kernel carries the offset mask;
+            // the dispatched full-attention rungs are bidirectional only.
+            gpu.attention_dflash_causal_block_f32(
+                &scratch.q,
+                &scratch.k_cat,
+                &scratch.v_cat,
+                &scratch.attn_out,
+                b,
+                tot,
+                cfg.n_heads,
+                cfg.n_kv_heads,
+                hd,
+                cfg.sliding_window,
+            )?;
+        } else {
             use crate::dispatch::{attention_family, DispatchCtx, FullAttnParams, KernelKey};
             let ctx = DispatchCtx::new(gpu);
             let family = attention_family();
@@ -3064,6 +3094,8 @@ mod dtype_tests {
             selector_top_k: 0,
             conv_kernel_size: 0,
             conv_group_size: 0,
+            is_causal: false,
+            sliding_window: 0,
         };
         // Qwen3.5-9B target geometry is 16 Q heads x 256, but those fields are
         // not part of the hidden-state/vocabulary interface to this drafter.

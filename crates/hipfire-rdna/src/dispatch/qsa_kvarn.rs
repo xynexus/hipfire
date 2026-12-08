@@ -99,6 +99,12 @@ impl Gpu {
         let (mut nk, mut ns, mut hd, mut g) =
             (n_kv as i32, n_slots as i32, head_dim as i32, group as i32);
         let (mut rb, mut b, mut nf) = (record_bytes as i32, bits as i32, n_full_blocks as i32);
+        let selp = sel.map_or(std::ptr::null_mut(), |(m, ..)| m.buf.as_ptr());
+        let (mut sw, mut sr, mut sra, mut so) = sel
+            .map_or((0i32, 0i32, 1i32, 0i32), |(_, w, r, ra, o)| {
+                (w as i32, r as i32, ra as i32, o as i32)
+            });
+        // One literal: the arity lint counts the elements of this `vec!`.
         let mut params: Vec<*mut c_void> = vec![
             &rp as *const _ as *mut c_void,
             &wp as *const _ as *mut c_void,
@@ -113,19 +119,12 @@ impl Gpu {
             &mut rb as *mut _ as *mut c_void,
             &mut b as *mut _ as *mut c_void,
             &mut nf as *mut _ as *mut c_void,
-        ];
-        let selp = sel.map_or(std::ptr::null_mut(), |(m, ..)| m.buf.as_ptr());
-        let (mut sw, mut sr, mut sra, mut so) = sel
-            .map_or((0i32, 0i32, 1i32, 0i32), |(_, w, r, ra, o)| {
-                (w as i32, r as i32, ra as i32, o as i32)
-            });
-        params.extend([
             &selp as *const _ as *mut c_void,
             &mut sw as *mut _ as *mut c_void,
             &mut sr as *mut _ as *mut c_void,
             &mut sra as *mut _ as *mut c_void,
             &mut so as *mut _ as *mut c_void,
-        ]);
+        ];
         unsafe {
             self.hip.launch_kernel(
                 func,

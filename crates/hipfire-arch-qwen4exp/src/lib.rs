@@ -16,6 +16,7 @@ pub mod arch;
 pub mod attn;
 pub mod attn_gpu;
 pub mod config;
+pub mod dflash;
 pub mod gdn;
 pub mod gdn_cpu;
 pub mod hc;

@@ -496,3 +496,43 @@ back (early `out_proj` at 4-bit trellis, 0.022 KLD per GB) barely cover it.
 
     hipfire-quantize --input <oq4.5> --tensor-source <source .hfa> --format oq8 \
       --copy-untargeted --tensor-format '*hyper_connection.input_mix_weight_down.weight=oq8'
+
+### The PLE projections were the Flash-Next quality gap (2026-12-08)
+
+A component ablation on Qwen4-35B-A3B (see the Qwen4 decode note) showed that
+a few small tensors read on every token were carrying a large share of the
+error at 4 bits. The same check here, one class re-encoded from source and the
+rest as deployed, exact wt2 KLD:
+
+| change against deployed | wt2 KLD | p99 | top-1 |
+|---|---|---|---|
+| none | 0.0879 | 0.2130 | 89.45% |
+| `ple.key_proj` + `ple.value_proj` OQ8 (2 tensors, +16 MB) | 0.0683 | 0.1346 | 90.54% |
+| shared expert `gate_proj` + `up_proj` OQ8 | 0.0875 | 0.2216 | 89.52% |
+| hyper-connection `input_mix_weight_down` OQ8 (above) | 0.0832 | 0.1950 | 89.80% |
+
+The two PLE projections sit at the model's input (one GEMV each a token), so
+their rounding error rides through all 48 layers; at OQ4-G256 they cost 0.020
+of the 0.088. `input_mix_weight_up` was already 8-bit here only because its
+K = 320 is not a multiple of 256 and fell back to `q8f16`; on Qwen4 (K = 256)
+it was 4-bit and cost 0.027.
+
+Paired against halogen on the same 3070 positions (top-20, BF16 teacher):
+
+| | coarse KLD | top-1 |
+|---|---|---|
+| halogen ht4 | 0.0708 | 89.15% |
+| hipfire, PLE projections at OQ8 | 0.0641 | 90.03% |
+| difference | -0.0066 [-0.0139, +0.0007] | +0.88 pt [-0.42, +2.18] |
+
+Deployed 2026-12-08. Decode is not slower (the projections are 16 MB of a
+multi-GB token), and the MTP chain accepts more: served code / proof / prose
+71.3 / 71.3 / 52.4 -> 79.3 / 78.5 / 53.3 tok/s decode (73 / 73 / 51 by wall
+clock against halogen's 97 / 96 / 62).
+
+    hipfire-quantize --input <oq4.5> --tensor-source <source .hfa> --format oq4 \
+      --copy-untargeted \
+      --tensor-format '*ple.key_proj*=oq8' --tensor-format '*ple.value_proj*=oq8'
+
+Follow-up: the `oq4` recipe should put these (and `input_mix_weight_up`) in
+the protected 8-bit set by default; today it takes the overrides above.

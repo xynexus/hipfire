@@ -18,6 +18,7 @@ fn score(gpu: &mut Gpu, path: &str, tokens: &[u32]) -> Result<Vec<Vec<f32>>, Str
         physical_cap: None,
         mtp_mode: "off",
         mtp_k: 2,
+        draft: None,
     };
     let mut loaded = COHERE2_SERVING_FACTORY.load(&mut hfq, gpu, &options)?;
     let mut rows = Vec::new();

@@ -1864,6 +1864,9 @@ pub fn prefill_chunk_into(
                 n,
                 std::mem::take(&mut owed),
             )?;
+            if let Some(t) = s.taps.as_mut() {
+                t.write(gpu, l, &b.mixed, pos0, n, cfg.hidden)?;
+            }
             match &lw.mixer {
                 TokenMixer::Gdn(gw) => {
                     let gs = st.gdn[l].as_ref().expect("gdn state on a linear layer");

@@ -68,6 +68,7 @@ fn main() {
         physical_cap: None,
         mtp_mode: "off",
         mtp_k: 2,
+        draft: None,
     };
     let loaded = factory
         .load(&mut hfq, &mut gpu, &options)

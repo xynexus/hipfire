@@ -81,6 +81,13 @@ extern "C" __global__ void attention_dflash_f32(
         if (key_begin < 0) key_begin = 0;
         key_end = qi + bidirectional_window;
         if (key_end > L) key_end = L;
+    } else if (bidirectional_window < 0) {
+        // Causal draft block: the LAST B keys are the block's own rows, so
+        // query row qi sits at key index (L - B) + qi and sees every key up
+        // to itself. `-window - 1` bounds how far back it reads (0 = all).
+        key_end = (L - B) + qi + 1;
+        int back = -bidirectional_window - 1;
+        if (back > 0 && key_end - back > 0) key_begin = key_end - back;
     }
     int visible_keys = key_end - key_begin;
     int n_tiles = (visible_keys + tile_size - 1) / tile_size;

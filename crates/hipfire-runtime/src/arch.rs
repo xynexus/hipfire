@@ -564,6 +564,9 @@ pub struct ServingFactoryOptions<'a> {
     /// The resolved `mtp_k` setting: MTP draft tokens per verify, for a family
     /// whose head drafts a chain.
     pub mtp_k: usize,
+    /// The DFlash drafter the shared component resolver picked, for a family
+    /// whose factory says [`ServingFactory::takes_draft`].
+    pub draft: Option<&'a std::path::Path>,
 }
 
 /// Object-safe architecture construction seam. Implementations live beside
@@ -578,6 +581,11 @@ pub trait ServingFactory: Sync + 'static {
         gpu: &mut Gpu,
         options: &ServingFactoryOptions<'_>,
     ) -> Result<FactoryLoadedBackend, String>;
+    /// Whether `load` attaches `options.draft`. A factory that does not is
+    /// refused a draft by the loader instead of silently dropping it.
+    fn takes_draft(&self) -> bool {
+        false
+    }
 }
 
 #[doc(hidden)]

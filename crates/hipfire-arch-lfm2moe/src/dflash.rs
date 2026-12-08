@@ -816,6 +816,8 @@ mod tests {
             selector_top_k: 0,
             conv_kernel_size: 0,
             conv_group_size: 0,
+            is_causal: false,
+            sliding_window: 0,
         }
     }
 

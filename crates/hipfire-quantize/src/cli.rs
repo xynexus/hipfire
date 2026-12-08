@@ -5006,7 +5006,15 @@ fn quantize_hfq_source_tensor(
                 return Err("qtip4-real: Qtip4G256 is 1MAD; unset HIPFIRE_QTIP_CODEBOOK".into());
             }
             let mut packed = real.then(Vec::new);
-            if qtip_simquant_gpu(
+            if !real && hipfire_env::QTIP_SIM_SCALAR.flag() {
+                // Scalar OQ4-G256 round trip in place of the trellis (no Hessian).
+                wf = dequant_oq4g256(
+                    &quantize_oq4g256(&wf, &signs1, &signs2),
+                    wf.len(),
+                    &signs1,
+                    &signs2,
+                );
+            } else if qtip_simquant_gpu(
                 &mut wf,
                 k,
                 &signs1,
@@ -5358,7 +5366,11 @@ fn quantize_hfq_source_tensor(
                     std::borrow::Cow::Borrowed(&f32_data[..])
                 };
                 let diag_sum: f64 = (0..k).map(|i| h[i * k + i] as f64).sum();
-                let damp = 0.01 * (diag_sum / k as f64).max(1e-12);
+                let rel = hipfire_env::LDLQ_DAMP
+                    .get()
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .unwrap_or(0.01);
+                let damp = rel * (diag_sum / k as f64).max(1e-12);
                 let (padded_weights, padded_k) = pad_opus_columns(&wbuf, m_dim, k);
                 let padded_h = pad_opus_hessian(&h, k, padded_k);
                 let out = ldlq::oq4_ldlq_pack(
@@ -6711,7 +6723,9 @@ fn run_hfq_source_pipeline(
     // (stack name, (bytes, dtype, shape)) of the last 3D expert stack read for a
     // per-expert `--tensor-source` target.
     type StackedEntry = (String, (Vec<u8>, String, Vec<usize>));
-    let stacked_cache: std::cell::RefCell<Option<StackedEntry>> = std::cell::RefCell::new(None);
+    // Two slots: a layer's experts stream past as gate_up, down, gate_up, ...,
+    // so one slot re-read a 1 GB stack for every 4 MB expert.
+    let stacked_cache: std::cell::RefCell<Vec<StackedEntry>> = std::cell::RefCell::new(Vec::new());
     let source_archive = match tensor_source {
         Some(path) => {
             let archive = hipfire_quantize::hfa::HfaArchive::open(path)
@@ -7079,13 +7093,17 @@ fn run_hfq_source_pipeline(
             };
             let (src_bytes, src_dtype, src_shape) = if let Some((parent, x)) = stacked {
                 let mut cache = stacked_cache.borrow_mut();
-                if cache.as_ref().map(|c| &c.0) != Some(&parent) {
+                if !cache.iter().any(|c| c.0 == parent) {
                     let got = archive
                         .tensor_bytes(&index[&parent], &parent)
                         .map_err(|e| format!("read {parent} from --tensor-source: {e}"))?;
-                    *cache = Some((parent.clone(), got));
+                    if cache.len() == 2 {
+                        cache.remove(0);
+                    }
+                    cache.push((parent.clone(), got));
                 }
-                let (_, (all, dtype, shape)) = cache.as_ref().expect("just filled");
+                let (_, (all, dtype, shape)) =
+                    cache.iter().find(|c| c.0 == parent).expect("just filled");
                 if shape.len() != 3 || x >= shape[0] {
                     return Err(format!(
                         "--tensor-source {parent}: shape {shape:?}, expert {x}"

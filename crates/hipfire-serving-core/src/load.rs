@@ -1507,12 +1507,19 @@ pub fn load_model(
     // then resolve by data rather than growing the central arch-id ladder.
     let _ = hipfire_archs::registry();
     if let Some(factory) = hipfire_runtime::arch::serving_factory(hfq.arch_id)? {
-        if dflash_requested {
-            return Err(format!(
-                "DFlash is not supported by the registered {} backend; reload without a draft",
-                factory.family()
-            ));
-        }
+        let factory_draft: Option<PathBuf> = match &resolved_dflash {
+            Some(ResolvedComponentSource::Explicit(p)) if factory.takes_draft() => {
+                Some(PathBuf::from(p))
+            }
+            Some(ResolvedComponentSource::Sibling(p)) if factory.takes_draft() => Some(p.clone()),
+            Some(_) => {
+                return Err(format!(
+                    "DFlash is not supported by the registered {} backend; reload without a draft",
+                    factory.family()
+                ));
+            }
+            None => None,
+        };
         let registered_triattn = if cask_requested {
             Some(
                 resolved_triattn_centers
@@ -1541,6 +1548,7 @@ pub fn load_model(
                 physical_cap: cask_requested.then_some(physical_cap),
                 mtp_mode,
                 mtp_k,
+                draft: factory_draft.as_deref(),
             },
         )?;
         let physical_cap = registered_backend.physical_cap;

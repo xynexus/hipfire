@@ -4499,6 +4499,45 @@ impl Gpu {
         )
     }
 
+    /// Causal draft block over `[context | block]` keys: the last `b` of the
+    /// `l` keys are the block's own rows, and query row `i` attends keys
+    /// `..= (l - b) + i`, at most `window` of them (0 = all). The context part
+    /// is unmasked: every context key precedes every block row.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_dflash_causal_block_f32(
+        &mut self,
+        q: &GpuTensor,
+        k: &GpuTensor,
+        v: &GpuTensor,
+        out: &GpuTensor,
+        b: usize,
+        l: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        window: usize,
+    ) -> HipResult<()> {
+        if b > l {
+            return Err(hip_bridge::HipError::new(
+                0,
+                "causal draft block needs its own rows among the keys",
+            ));
+        }
+        // The kernel reads a negative window as this mode: -(window + 1).
+        self.attention_dflash_with_window_i32(
+            q,
+            k,
+            v,
+            out,
+            b,
+            l,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            -(window as i32) - 1,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn attention_dflash_with_window_f32(
         &mut self,
@@ -4512,6 +4551,34 @@ impl Gpu {
         n_kv_heads: usize,
         head_dim: usize,
         window: usize,
+    ) -> HipResult<()> {
+        self.attention_dflash_with_window_i32(
+            q,
+            k,
+            v,
+            out,
+            b,
+            l,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            window as i32,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attention_dflash_with_window_i32(
+        &mut self,
+        q: &GpuTensor,
+        k: &GpuTensor,
+        v: &GpuTensor,
+        out: &GpuTensor,
+        b: usize,
+        l: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        window: i32,
     ) -> HipResult<()> {
         self.bind_thread()?;
         self.ensure_kernel(
@@ -4547,7 +4614,7 @@ impl Gpu {
         let mut hd = head_dim as i32;
         let mut sc = scale;
         let mut ts = tile_size as i32;
-        let mut win = window as i32;
+        let mut win = window;
         let mut params: Vec<*mut c_void> = vec![
             &mut qp as *mut _ as *mut c_void,
             &mut kp as *mut _ as *mut c_void,

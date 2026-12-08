@@ -360,6 +360,12 @@ env_vars! {
          many, and KLD references are built at n_ctx=2048, so 2048 matches the \
          evaluation distribution. Unset keeps the single-sequence behaviour.";
 
+    LDLQ_DAMP = "HIPFIRE_LDLQ_DAMP", Developer,
+        "Damping for the OQ4 `--ldlq` pass as a fraction of the Hessian's mean \
+         diagonal (default 0.01). A routed expert's own Hessian sees only the \
+         tokens routed to it, so it wants far more than a dense tensor's: \
+         published per-expert GPTQ recipes use 1.0.";
+
     LDLQ_STRICT = "HIPFIRE_LDLQ_STRICT", Developer,
         "Set 1 to REFUSE to emit a `++` artifact whose LDLQ pass did not cover \
          every eligible tensor, instead of warning. A `++` name promises \
@@ -504,6 +510,12 @@ env_vars! {
         "Set 1 (simulation trellis only) to also rotate each column's rows with \
          an FWHT-256, spreading row outliers the way the input rotation spreads \
          column ones. Ignored for the served qtip4-real format.";
+
+    QTIP_SIM_SCALAR = "HIPFIRE_QTIP_SIM_SCALAR", Developer,
+        "Set 1 to make the `qtip4-sim8` / `qtip4-simg` simulation arms encode \
+         with the plain scalar OQ4-G256 codec instead of the trellis. With \
+         `HIPFIRE_QTIP_ROWROT` it simulates a two-sided-rotated scalar 4-bit \
+         weight; `=2` also documents ROWROT's row-normalized form.";
 
     QTIP_BBT_ALPHA = "HIPFIRE_QTIP_BBT_ALPHA", Developer,
         "BBT spectral influence exponent (SpectralLLM): per-channel scaling by \

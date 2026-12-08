@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Hardware parity for the symmetric bidirectional attention window used by
-//! long EmbeddingGemma encoder inputs.
+//! Hardware parity for the scalar attention kernel's key ranges: the symmetric
+//! bidirectional window used by long EmbeddingGemma encoder inputs, and the
+//! causal draft block (`[context | block]` keys) a causal DFlash drafter uses.
 
 use hipfire_rdna::{DType, Gpu};
 
@@ -20,20 +21,19 @@ fn reference(
     q: &[f32],
     k: &[f32],
     v: &[f32],
-    sequence: usize,
+    queries: usize,
     heads: usize,
     kv_heads: usize,
     head_dim: usize,
-    window: usize,
+    visible: impl Fn(usize) -> (usize, usize),
 ) -> Vec<f32> {
     let mut output = vec![0.0; q.len()];
     let repeat = heads / kv_heads;
     let q_stride = heads * head_dim;
     let kv_stride = kv_heads * head_dim;
     let scale = 1.0 / (head_dim as f32).sqrt();
-    for query in 0..sequence {
-        let first = query.saturating_sub(window - 1);
-        let last = sequence.min(query + window);
+    for query in 0..queries {
+        let (first, last) = visible(query);
         for head in 0..heads {
             let kv_head = head / repeat;
             let q_row = &q[query * q_stride + head * head_dim..][..head_dim];
@@ -69,7 +69,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let q = values(1, sequence * heads * head_dim);
     let k = values(2, sequence * kv_heads * head_dim);
     let v = values(3, sequence * kv_heads * head_dim);
-    let expected = reference(&q, &k, &v, sequence, heads, kv_heads, head_dim, window);
+    let expected = reference(&q, &k, &v, sequence, heads, kv_heads, head_dim, |query| {
+        (
+            query.saturating_sub(window - 1),
+            sequence.min(query + window),
+        )
+    });
 
     let mut gpu = Gpu::init()?;
     let q_gpu = gpu.upload_owned_f32(&q, &[q.len()])?;
@@ -96,6 +101,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("sequence={sequence} window={window} max_abs={max_abs:.9}");
     if max_abs >= 1.0e-5 {
         return Err(format!("bidirectional window parity failed: max_abs={max_abs}").into());
+    }
+
+    // Causal block: the last `block` keys are the queries' own rows. Row i sees
+    // keys ..= context + i, at most `back` of them (0 = all).
+    let block = 5;
+    let context = sequence - block;
+    let qb = &q[..block * heads * head_dim];
+    let qb_gpu = gpu.upload_owned_f32(qb, &[qb.len()])?;
+    let out_gpu = gpu.zeros_owned(&[qb.len()], DType::F32)?;
+    for back in [0, 6] {
+        let expected = reference(qb, &k, &v, block, heads, kv_heads, head_dim, |query| {
+            let last = context + query + 1;
+            (
+                if back == 0 {
+                    0
+                } else {
+                    last.saturating_sub(back)
+                },
+                last,
+            )
+        });
+        gpu.attention_dflash_causal_block_f32(
+            &qb_gpu, &k_gpu, &v_gpu, &out_gpu, block, sequence, heads, kv_heads, head_dim, back,
+        )?;
+        let actual = gpu.download_f32(&out_gpu)?;
+        let max_abs = expected
+            .iter()
+            .zip(&actual)
+            .map(|(left, right)| (left - right).abs())
+            .fold(0.0f32, f32::max);
+        println!("causal block={block} context={context} back={back} max_abs={max_abs:.9}");
+        if max_abs >= 1.0e-5 {
+            return Err(format!("causal block parity failed: max_abs={max_abs}").into());
+        }
     }
     Ok(())
 }
