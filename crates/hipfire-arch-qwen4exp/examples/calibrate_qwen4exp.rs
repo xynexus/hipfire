@@ -32,11 +32,15 @@
 //! effectively lambda*I -- the OBS solution is plain RTN with the AWQ scales
 //! rebased against a degenerate Hessian. Teacher-force real tokens instead.
 //!
-//!     calibrate_qwen4exp <model.hfq> <corpus.txt> <out.calib.hfq> [n_tokens]
+//!     calibrate_qwen4exp <model.hfq> <corpus.txt> <out.calib.hfq> [n_tokens] [seq_len]
+//!
+//! `seq_len` splits the stream into independent sequences (state reset between
+//! them). Without it the whole stream is ONE sequence, whose attention cost grows
+//! faster than its length: 65536 tokens took 7.5 min, 262144 took 96.
 
 use hipfire_arch_qwen4exp::serving::Qwen4ExpBackend;
 use hipfire_model::tokenizer::Tokenizer;
-use hipfire_runtime::arch::SimpleAr;
+use hipfire_runtime::arch::{ServingBackend, SimpleAr};
 use hipfire_runtime::calibration::CalibCollector;
 use hipfire_runtime::hfq::HfqFile;
 use std::path::Path;
@@ -54,6 +58,12 @@ fn main() {
     // The largest captured K here is 8192 (`HIPFIRE_CALIB_MAX_K`), so the default
     // clears it with room to spare.
     let n_tok: usize = args.next().and_then(|v| v.parse().ok()).unwrap_or(16384);
+    let seq: usize = args
+        .next()
+        .and_then(|v| v.parse().ok())
+        .filter(|&s| s >= 2)
+        .unwrap_or(n_tok)
+        .min(n_tok);
 
     let mut hfq = HfqFile::open(Path::new(&model)).expect("open model");
     let mut gpu = match hipfire_rdna::Gpu::init() {
@@ -64,7 +74,7 @@ fn main() {
         }
     };
     let t0 = Instant::now();
-    let max_seq = (n_tok + 8).next_power_of_two().max(256);
+    let max_seq = (seq + 8).next_power_of_two().max(256);
     let mut m = Qwen4ExpBackend::load(&mut gpu, &mut hfq, max_seq).expect("load");
     let cfg = m.config().clone();
     println!("loaded in {:.1}s", t0.elapsed().as_secs_f32());
@@ -158,7 +168,10 @@ fn main() {
     // The loop this replaced fed `decode_step(toks[i - 1], i)` — the PREVIOUS
     // token at each position, so `toks[0]` ran twice and every later activation
     // came from a stream shifted by one.
-    m.prefill(&mut gpu, toks).expect("prefill");
+    for part in toks.chunks(seq) {
+        m.reset_session(&mut gpu, "calib").expect("reset");
+        m.prefill(&mut gpu, part).expect("prefill");
+    }
     println!(
         "captured over {n_use} real tokens ({distinct} distinct) in {:.1}s",
         t1.elapsed().as_secs_f32()

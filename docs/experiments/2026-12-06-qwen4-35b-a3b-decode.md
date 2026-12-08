@@ -197,3 +197,20 @@ the pre-trellis-trunk quality. Served code/proof/prose 116.4/95.5/87.0 ->
 94.5/97.7/89.9: +2-4% where the text matches in kind, while the code reply took
 a different trajectory and lost acceptance. Not worth +0.008 KLD; the output
 projections stay 8-bit. Flash-Next showed the same sensitivity (2026-12-05).
+
+**Calibration size and the output projections (2026-12-08).** Same build as
+above (only the 40 output projections re-encoded), Hessians varied:
+
+| trunk8 Hessians | wt2 KLD | vs deployed 0.1001 |
+|---|---|---|
+| 65536 tokens, one sequence | 0.1084 | +0.0082 |
+| 262144 tokens, one sequence | 0.1056 | +0.0055 |
+| 262144 tokens, 64 sequences of 4096 | 0.1069 | +0.0068 |
+
+Four times the tokens recovers about a third of the cost; none makes it free.
+Re-encoding the already-trellis `in_proj_qkv`/`in_proj_z`/`q_proj` from the
+262144-token Hessians on top of the second row did not help (0.1063 vs 0.1056),
+so the calibration-size effect is specific to the output projections.
+
+`calibrate_qwen4exp` gained an optional `seq_len` argument (state reset between
+sequences): one 262144-token sequence takes 96 min, 64 x 4096 takes 19.
