@@ -808,6 +808,69 @@ impl Gpu {
         Ok(true)
     }
 
+    /// [`Self::gemm_moe_tiles_f16_wmma`] writing `y` as f16 (`[rows, m]`
+    /// halves), for [`Self::moe_combine_sorted`] with `eo_f16`: the store and
+    /// the combine's gather move half the bytes. Only the `_q` kernels do it;
+    /// `false`, nothing launched, otherwise. `HIPFIRE_MOE_EO_F16=0` = A/B.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_moe_tiles_f16_wmma_yh(
+        &mut self,
+        weights: MoeTileWeights,
+        tiles: &GpuTensor,
+        n_tiles: usize,
+        x16: &GpuTensor,
+        y16: &GpuTensor,
+        m: usize,
+        k: usize,
+    ) -> HipResult<bool> {
+        if moe_tiles_q_func(weights, m, k).is_none()
+            || std::env::var("HIPFIRE_MOE_EO_F16").as_deref() == Ok("0")
+        {
+            return Ok(false);
+        }
+        self.gemm_moe_tiles_q(weights, tiles, n_tiles, x16, y16, m, k, true)?;
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_moe_tiles_q(
+        &mut self,
+        weights: MoeTileWeights,
+        tiles: &GpuTensor,
+        n_tiles: usize,
+        x16: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        y_f16: bool,
+    ) -> HipResult<()> {
+        let func = match (
+            moe_tiles_q_func(weights, m, k).expect("caller checked"),
+            y_f16,
+        ) {
+            (f, false) => f,
+            ("gemm_oq4_moe_tiles_f16_wmma_q", true) => "gemm_oq4_moe_tiles_f16_wmma_q_h",
+            ("gemm_oqc128_moe_tiles_f16_wmma_q_o1", true) => {
+                "gemm_oqc128_moe_tiles_f16_wmma_q_o1_h"
+            }
+            (_, true) => "gemm_oqc128_moe_tiles_f16_wmma_q_o3_h",
+        };
+        self.bind_thread()?;
+        self.ensure_kernel(
+            "gemm_moe_tiles_f16_wmma",
+            kernels::GEMM_MOE_TILES_F16_WMMA_SRC,
+            func,
+        )?;
+        self.launch_kernargs(
+            func,
+            [m.div_ceil(moe_tiles_q_rows()) as u32, n_tiles as u32, 1],
+            [moe_tiles_q_rows() as u32, 1, 1],
+            0,
+            &kernargs![ptr tiles.buf.as_ptr(), ptr x16.buf.as_ptr(), ptr y.buf.as_ptr(),
+                       i32 m as i32, i32 k as i32, i32 0],
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn gemm_moe_tiles_f16_wmma(
         &mut self,
@@ -822,21 +885,8 @@ impl Gpu {
         self.bind_thread()?;
         // 2 weight tiles a wave, 512 weight rows a workgroup, entries of up to
         // 128 rows (`moe_tile_rows`).
-        if let Some(func) = moe_tiles_q_func(weights, m, k) {
-            self.ensure_kernel(
-                "gemm_moe_tiles_f16_wmma",
-                kernels::GEMM_MOE_TILES_F16_WMMA_SRC,
-                func,
-            )?;
-            return self.launch_kernargs(
-                func,
-                [m.div_ceil(moe_tiles_q_rows()) as u32, n_tiles as u32, 1],
-                [moe_tiles_q_rows() as u32, 1, 1],
-                0,
-                // The compact entry points take (and ignore) a block stride.
-                &kernargs![ptr tiles.buf.as_ptr(), ptr x16.buf.as_ptr(), ptr y.buf.as_ptr(),
-                           i32 m as i32, i32 k as i32, i32 0],
-            );
+        if moe_tiles_q_func(weights, m, k).is_some() {
+            return self.gemm_moe_tiles_q(weights, tiles, n_tiles, x16, y, m, k, false);
         }
         if weights == MoeTileWeights::Oq4G256
             && k % 256 == 0
@@ -919,6 +969,7 @@ impl Gpu {
         hidden: usize,
         k: usize,
         rows: usize,
+        eo_f16: bool,
     ) -> HipResult<()> {
         self.bind_thread()?;
         self.ensure_kernel(
@@ -932,7 +983,7 @@ impl Gpu {
             [256, 1, 1],
             0,
             &kernargs![ptr out.buf.as_ptr(), ptr eo.buf.as_ptr(), ptr inv.buf.as_ptr(),
-                       ptr w.buf.as_ptr(), i32 hidden as i32, i32 k as i32],
+                       ptr w.buf.as_ptr(), i32 hidden as i32, i32 k as i32, i32 eo_f16 as i32],
         )
     }
 }

@@ -1734,8 +1734,14 @@ fn moe_rows_grouped(
     let i16 = b.m_x16.sub_offset(0, total * mi / 2);
     gpu.rotate_x_mq_narrow(&inter, i16.buf.as_ptr(), mi, total, fwht(df), true)?;
     let eo = rows(&b.m_eo, total, hidden);
-    gpu.gemm_moe_tiles_f16_wmma(tw(df), &b.m_tiles_dn, n_tiles_dn, &i16, &eo, hidden, mi)?;
-    gpu.moe_combine_sorted(out, &eo, &b.m_inv, &rows(&b.m_w, n, k), hidden, k, n)?;
+    // f16 expert outputs where the kernel writes them: the combine sums them
+    // in f32.
+    let eo_h =
+        gpu.gemm_moe_tiles_f16_wmma_yh(tw(df), &b.m_tiles_dn, n_tiles_dn, &i16, &eo, hidden, mi)?;
+    if !eo_h {
+        gpu.gemm_moe_tiles_f16_wmma(tw(df), &b.m_tiles_dn, n_tiles_dn, &i16, &eo, hidden, mi)?;
+    }
+    gpu.moe_combine_sorted(out, &eo, &b.m_inv, &rows(&b.m_w, n, k), hidden, k, n, eo_h)?;
     Ok(true)
 }
 

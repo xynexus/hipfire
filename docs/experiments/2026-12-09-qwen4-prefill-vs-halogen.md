@@ -331,6 +331,18 @@ with `SHAPES=`, N 2714, includes the f32 -> bf16 staging): 256 x 2048 0.47-0.72
 ms (4-6 TFLOPS) whichever variant; 640 x 2048 0.85 (n-heavy) to 1.76. hipBLASLt
 runs the big shapes at 25-32.
 
+### Expert outputs as f16
+
+The routed down GEMM wrote `[routed rows, hidden]` f32 (178 MB a layer at 2.7K
+tokens) for the combine to gather back. The `_q` kernels now have `_h` twins
+that store f16; the combine widens and sums in f32. Down 1.99 -> ~1.7 ms and
+the combine reads half the bytes: prefill 1243 -> 1225 ms. Exact wt2 KLD
+0.05869 (band 0.0582-0.0590).
+
+The mode is a template parameter. As a runtime kernel argument it slowed the
+f32 store path by 25% (2.49 vs 1.95 ms in `bench_moe_tiles`): the branch sits
+inside the unrolled epilogue.
+
 ## Result so far
 
 | | 2.7K-token prefill, ms |
@@ -347,6 +359,7 @@ runs the big shapes at 25-32.
 | + routed GEMMs: 16 waves, 8 token tiles, scale out of the operand | 1349, 1355 |
 | + attention reads K/V as operands, no staging, loads fenced ahead | 1287, 1290 |
 | + indexer projection on hipBLASLt f16; streams seeded on the device; n-gram rows gathered a layer early | 1241, 1241 |
+| + routed expert outputs stored f16 | 1223, 1226 |
 
 Exact wt2 KLD 0.05846 through the rotate-and-narrow row (bit-identical
 steps); 0.0582-0.0590 after (see the noise note above; 0.05894 at the last

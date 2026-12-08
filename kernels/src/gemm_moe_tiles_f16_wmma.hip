@@ -703,7 +703,9 @@ __device__ __forceinline__ float gmt_rown_sum(float v) {
 #undef XM
     return v;
 }
-template <int NOUT, int NW, int GU>
+// YH: Y holds f16, not f32 (half the store, and half the combine's read). A
+// template parameter: as a runtime flag it cost the f32 kernel 25%.
+template <int NOUT, int NW, int GU, int YH>
 __device__ __forceinline__ void gmt_q_body(
     const unsigned long long* __restrict__ tiles,
     const _Float16* __restrict__ X,
@@ -950,9 +952,12 @@ __device__ __forceinline__ void gmt_q_body(
                         const int out_row = row_start + w * 16 + 2 * j + (tid >> 4 & 1);
                         // expf, as zaya_silu_mul_gate_up_f32 does.
                         const float g = acc[0][t][j] * sc[0][j];
-                        Y[(long long)(row0 + r) * out_m + out_row] =
+                        const float o =
                             GU ? (g / (1.0f + expf(-g))) * (acc[NW - 1][t][j] * sc[NW - 1][j])
                                : acc[w][t][j] * sc[w][j];
+                        const long long at = (long long)(row0 + r) * out_m + out_row;
+                        if (YH) ((_Float16*)Y)[at] = (_Float16)o;
+                        else Y[at] = o;
                     }
                 }
             }
@@ -960,29 +965,21 @@ __device__ __forceinline__ void gmt_q_body(
     }
 }
 
-__launch_bounds__(32 * GMT_QW)
-extern "C" __global__ void gemm_oq4_moe_tiles_f16_wmma_q(
-    const unsigned long long* __restrict__ tiles, const _Float16* __restrict__ X,
-    float* __restrict__ Y, int M, int K
-) {
-    gmt_q_body<0, GMT_NW, 0>(tiles, X, nullptr, Y, M, K);
+// The trailing int is unused (the compact entry points' block stride slot).
+#define GMT_Q(NAME, NOUT, YH) \
+__launch_bounds__(32 * GMT_QW) \
+extern "C" __global__ void NAME( \
+    const unsigned long long* __restrict__ tiles, const _Float16* __restrict__ X, \
+    float* __restrict__ Y, int M, int K, int \
+) { \
+    gmt_q_body<NOUT, GMT_NW, 0, YH>(tiles, X, nullptr, Y, M, K); \
 }
-
-__launch_bounds__(32 * GMT_QW)
-extern "C" __global__ void gemm_oqc128_moe_tiles_f16_wmma_q_o1(
-    const unsigned long long* __restrict__ tiles, const _Float16* __restrict__ X,
-    float* __restrict__ Y, int M, int K, int /*block_stride*/
-) {
-    gmt_q_body<1, GMT_NW, 0>(tiles, X, nullptr, Y, M, K);
-}
-
-__launch_bounds__(32 * GMT_QW)
-extern "C" __global__ void gemm_oqc128_moe_tiles_f16_wmma_q_o3(
-    const unsigned long long* __restrict__ tiles, const _Float16* __restrict__ X,
-    float* __restrict__ Y, int M, int K, int /*block_stride*/
-) {
-    gmt_q_body<3, GMT_NW, 0>(tiles, X, nullptr, Y, M, K);
-}
+GMT_Q(gemm_oq4_moe_tiles_f16_wmma_q, 0, 0)
+GMT_Q(gemm_oqc128_moe_tiles_f16_wmma_q_o1, 1, 0)
+GMT_Q(gemm_oqc128_moe_tiles_f16_wmma_q_o3, 3, 0)
+GMT_Q(gemm_oq4_moe_tiles_f16_wmma_q_h, 0, 1)
+GMT_Q(gemm_oqc128_moe_tiles_f16_wmma_q_o1_h, 1, 1)
+GMT_Q(gemm_oqc128_moe_tiles_f16_wmma_q_o3_h, 3, 1)
 
 #define GMT_QGU(NAME, NOUT) \
 __launch_bounds__(32 * GMT_QW) \
@@ -990,7 +987,7 @@ extern "C" __global__ void NAME( \
     const unsigned long long* __restrict__ tiles, const _Float16* __restrict__ X, \
     const int* __restrict__ rows, float* __restrict__ Y, int M, int K \
 ) { \
-    gmt_q_body<NOUT, 2, 1>(tiles, X, rows, Y, M, K); \
+    gmt_q_body<NOUT, 2, 1, 0>(tiles, X, rows, Y, M, K); \
 }
 GMT_QGU(gemm_oq4_moe_tiles_f16_wmma_qgu, 0)
 GMT_QGU(gemm_oqc128_moe_tiles_f16_wmma_qgu_o1, 1)
@@ -1005,7 +1002,8 @@ extern "C" __global__ void moe_combine_sorted(
     const float* __restrict__ eo,
     const int* __restrict__ inv,
     const float* __restrict__ w,
-    int hidden, int k
+    int hidden, int k,
+    int eo_h  // eo holds f16 (the `_q` kernels' yh)
 ) {
     const int d = blockIdx.x * 256 + threadIdx.x;
     if (d >= hidden) return;
@@ -1013,7 +1011,8 @@ extern "C" __global__ void moe_combine_sorted(
     float acc = out[t * hidden + d];
     for (int j = 0; j < k; ++j) {
         const long long r = inv[t * k + j];
-        acc = fmaf(w[t * k + j], eo[r * hidden + d], acc);
+        const float e = eo_h ? (float)((const _Float16*)eo)[r * hidden + d] : eo[r * hidden + d];
+        acc = fmaf(w[t * k + j], e, acc);
     }
     out[t * hidden + d] = acc;
 }
