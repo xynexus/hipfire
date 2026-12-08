@@ -1075,7 +1075,7 @@ impl Qwen4ExpBackend {
                 // it has been rewritten or redrafted.
                 let mut prev = token;
                 for j in 0..k {
-                    let src = if j == 0 {
+                    let src = if j == 0 || mtp_chain_trunk() {
                         self.scratch.wide()
                     } else {
                         gpu.memcpy_dtod_auto(&m.chain.buf, &m.scratch.wide().buf, width * 4)
@@ -1330,6 +1330,15 @@ impl Qwen4ExpBackend {
 
 impl SimpleAr for Qwen4ExpBackend {
     fn prefill(&mut self, gpu: &mut Gpu, tokens: &[u32]) -> Result<(), String> {
+        // `lm_head_rows` goes two-stage only with a coarse tier, and until now
+        // only `attach_mtp` built one: with drafting off `lmhead_twostage` was
+        // silently ignored (Qwen4 plain decode: 2.5 ms of a 17 ms token). Built
+        // on the first request whose sampler a shortlist can serve.
+        if self.weights.lm_coarse.is_none()
+            && hipfire_runtime::llama::lmhead_twostage_shortlist().is_some()
+        {
+            self.weights.lm_coarse = build_q8_coarse(gpu, &self.weights.lm_head, false);
+        }
         self.prefill_chunks(gpu, tokens, false, &mut |_, _, _, _| Ok(()))
     }
 
@@ -2132,6 +2141,16 @@ fn pld_drafts(history: &[u32], token: u32, k: usize) -> Option<Vec<u32>> {
         }
     }
     None
+}
+
+/// `HIPFIRE_QWEN4EXP_MTP_CHAIN=trunk`: chained draft steps re-read the trunk's
+/// stream at `pos - 1` (with the latest draft's embedding) instead of the
+/// head's own output stream. Offline, reply rows, agreement at depth 2 / 3 / 4:
+/// Qwen4-35B-A3B 0.52 / 0.29 / 0.21 on its own stream, 0.59 / 0.40 / 0.32 on the
+/// trunk's; Flash-Next's head is the other way round (served hmean 40.8 -> 34.2).
+fn mtp_chain_trunk() -> bool {
+    static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *T.get_or_init(|| std::env::var("HIPFIRE_QWEN4EXP_MTP_CHAIN").as_deref() == Ok("trunk"))
 }
 
 fn mtp_tau() -> f32 {

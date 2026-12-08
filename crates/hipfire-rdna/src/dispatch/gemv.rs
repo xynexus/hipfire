@@ -6194,7 +6194,8 @@ impl Gpu {
 
     /// [`Self::gemv_oq4_rows_w4`] over `hc_read_split_g`'s unscaled rotated
     /// streams (`K / group` of them): each stream's chunk dots are scaled by its
-    /// rms factor, rebuilt from the group partials in `part`.
+    /// rms factor, rebuilt from the group partials in `part`. `w8`: the weights
+    /// are Oq8G256 (`gemv_oq8_rows_w4s_*`), same frame and scale layout.
     #[allow(clippy::too_many_arguments)]
     pub fn gemv_oq4_rows_w4s(
         &mut self,
@@ -6208,6 +6209,7 @@ impl Gpu {
         part: &GpuTensor,
         group: usize,
         eps: f32,
+        w8: bool,
     ) -> HipResult<()> {
         self.bind_thread()?;
         assert!(
@@ -6233,7 +6235,11 @@ impl Gpu {
             "gemv_oq4_rows_w4s_2",
             "gemv_oq4_rows_w4s_3",
             "gemv_oq4_rows_w4s_4",
-        ][nr];
+            "gemv_oq8_rows_w4s_1",
+            "gemv_oq8_rows_w4s_2",
+            "gemv_oq8_rows_w4s_3",
+            "gemv_oq8_rows_w4s_4",
+        ][nr + 4 * w8 as usize];
         self.ensure_kernel(name, kernels::GEMV_ROWS_SRC, name)?;
         self.launch_kernargs(
             name,
@@ -6459,6 +6465,25 @@ impl Gpu {
         k: usize,
         group: usize,
     ) -> HipResult<()> {
+        self.gemv_oq4_grouped_slots_id8(weights, x, x_stride, y, m, k, group, None)
+    }
+
+    /// [`Self::gemv_oq4_grouped_slots`] where table entry `id8` is Oq8G256
+    /// rather than Oq4G256 (the shared expert's `down` at 8 bits inside the
+    /// routed launch). Only the x-stationary kernels take it: `k` of 512 or
+    /// 2048, a table, default `HIPFIRE_OQ4_SLOTS_R`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_oq4_grouped_slots_id8(
+        &mut self,
+        weights: SlotWeights<'_>,
+        x: &GpuTensor,
+        x_stride: usize,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        group: usize,
+        id8: Option<usize>,
+    ) -> HipResult<()> {
         // v2 (G256): R rows a wave, 16-byte loads. Cache-cold, 8 experts on
         // gfx1151: gate_up 1024x2048 r1 45 us (v1 94), down 2048x512 r4 28 us
         // (v1 38); a long row already fills the wave, a short one wants rows in
@@ -6482,7 +6507,8 @@ impl Gpu {
         if let (Some(rw), Some((stem, rpp))) = (xs_rw, xs_stem) {
             if group == 256 && matches!(rw, 1 | 2 | 4) {
                 let func = format!("{stem}_r{rw}");
-                let tail = kernargs![i32 m as i32, i32 k as i32];
+                let id8 = id8.map_or(-1, |e| e as i32);
+                let tail = kernargs![i32 m as i32, i32 k as i32, i32 id8];
                 return self.gemv_slots_launch_cfg(
                     &func,
                     weights,
@@ -6495,6 +6521,12 @@ impl Gpu {
                     0,
                 );
             }
+        }
+        if id8.is_some() {
+            return Err(hip_bridge::HipError::new(
+                0,
+                &format!("gemv_oq4_grouped_slots: no 8-bit entry kernel for k {k} group {group}"),
+            ));
         }
         let r = rsel
             .and_then(|v| v.parse::<usize>().ok())

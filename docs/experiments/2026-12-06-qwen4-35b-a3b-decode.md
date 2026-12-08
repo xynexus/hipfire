@@ -367,4 +367,214 @@ f32, 22.8 GB a pass), `gate_up` and `down` requantized to scalar OQ4-G256 with
 `--ldlq` at damping 1.0 x mean diagonal: 0.1024, against 0.1083 for the same
 format without feedback and 0.1001 for the deployed compact-G128 `gate_up`.
 Error feedback recovers 0.006 at 4.06 bits but does not beat the outlier patch
-at 4.5; untried: lower damping, and feedback under the compact format.
+at 4.5. Lower damping is worse, not better: the same requant at 0.1 x mean
+diagonal on the 8-bit mix_up / PLE file scores 0.0743 (p99 0.1295, top-1
+88.64%) against 0.0698 for that file with its compact `gate_up` left alone, so
+the gap to compact grew from 0.0023 to 0.0045. Each routed expert sees a few
+thousand of the 262144 tokens, and less damping fits that sample harder.
+Untried: feedback under the compact format.
+
+**Error feedback on the shared `down_proj` (2026-12-08).** Dense [K, K]
+Hessians for the 294 dense linears (`HIPFIRE_CALIB_MAX_K=4096`, 3.3 GB), shared
+`down_proj` requantized at OQ4 with `--ldlq` and `HIPFIRE_LDLQ_DAMP=0.01`:
+0.0698 -> 0.0686 (p99 0.1146 -> 0.0998). About a fifth of what 8 bits buys the
+same tensor (-0.0056), so feedback does not stand in for the wider format here.
+
+### Like for like without drafting, and a served-config trace (2026-12-08)
+
+halogen 0.22.1 with `HALOGEN_MTP=0`, same three prompts, 256 tokens: wall 3.66 /
+3.65 / 3.84 s, about 70 / 70 / 67 tok/s. hipfire with `mtp_mode: off`: 59.1 on
+all three. So roughly a third of the served gap is in the plain token and the
+rest in what drafting multiplies it by (halogen 1.9x, hipfire 1.8x on code).
+
+A kernel trace of the daemon in the served configuration (`kvarn8`,
+`lmhead_twostage: q2:4096`; rocprofv3 costs ~10%), drafting off, per token:
+1115 launches, 18.95 ms span, 15.59 ms busy, 2.3 ms in sub-5 us gaps between
+launches, 1.0 ms in eight host gaps.
+
+| per token | ms | launches | each |
+|---|---|---|---|
+| trunk trellis GEMV (`gemv_qtip4g256_v4`) | 2.57 | 40 | 64 us |
+| full Q8 `lm_head` (`gemv_q8_0`) | 2.54 | 1 | 2.5 ms |
+| routed `gate_up` (`gemv_oqc128_slots`) | 2.38 | 40 | 59 us |
+| 8-bit projections (`gemv_oq8_grouped_v2`) | 2.19 | 92 | 24 us |
+| mixer tail (`hc_mixup_inj_bm`) | 1.17 | 81 | 14 us |
+| routed `down` (`gemv_oq4_slots`) | 1.07 | 40 | 27 us |
+| mixer read (`gemv_oq4_rows_w4s`) | 0.65 | 81 | 8 us |
+| everything else | 3.0 | ~740 | |
+
+The second row is a bug: `lm_head_rows` takes the two-stage path only when the
+trunk holds a coarse tier, and only `attach_mtp` built one, so with drafting
+off `lmhead_twostage` was accepted and ignored. The backend now builds the tier
+on the first request whose sampler a shortlist can serve.
+
+Drafting on, same trace, per verify (109 verifies for 256 tokens, 2.35 tokens a
+verify): 1216 launches, 26.4 ms span, 22.2 ms busy, 2.8 ms in launch gaps, 1.1
+ms in host gaps. Routed `gate_up` 5.2 ms and `down` 2.2 ms scale with rows; the
+trunk trellis rows (2.9 ms), the 8-bit rows (1.9 ms), the mixer (1.6 ms), the
+two-stage head (1.0 ms) and the draft head's coarse pass (0.9 ms) are paid once
+a cycle.
+
+A short prompt (about 25 tokens) prefills in 157 ms traced, 140 ms served: 48 ms
+of it is the tiled `gate_up` GEMM at 1.2 ms a layer, because 25 rows x top-8
+already touch most of a layer's 256 experts. That is 5% of a 256-token request's
+wall time and is why the wall-clock rates sit under the decode rates.
+
+### Draft chain after the quality fix (2026-12-08)
+
+Chain cutoff re-swept on the served model (three bench prompts, a 16-thread
+quantize job running beside it, so compare rows, not absolutes):
+
+| `HIPFIRE_QWEN4EXP_MTP_TAU` | code | proof | prose |
+|---|---|---|---|
+| 0.85 (default) | 96.6 | 89.7 | 83.1 |
+| 0.70 | 93.5 | 90.5 | 80.4 |
+| 0.55 | 99.9 | 90.8 | 78.4 |
+| 0.40 | 95.6 | 83.4 | 79.9 |
+| 0.25 | 79.2 | 68.5 | 62.0 |
+
+Flat from 0.55 to 0.85, worse below. The default stays.
+
+`HIPFIRE_QWEN4EXP_MTP_LOG` with a fixed chain of 7 and prompt lookup off, same
+prompts (272 verifies), acceptance of draft d given every earlier draft held,
+by the head's own confidence:
+
+| depth | reached | accepted | p < 0.5 | 0.5-0.85 | 0.85-0.98 | >= 0.98 |
+|---|---|---|---|---|---|---|
+| 0 | 272 | 0.86 | 0.30 (30) | 0.60 (42) | 1.00 (51) | 0.99 (149) |
+| 1 | 233 | 0.56 | 0.35 (82) | 0.53 (75) | 0.70 (44) | 0.97 (32) |
+| 2 | 131 | 0.25 | 0.20 (71) | 0.30 (40) | 0.38 (13) | 0.29 (7) |
+| 3 | 33 | 0.30 | 0.05 (19) | 0.44 (9) | 1.00 (2) | 1.00 (3) |
+
+The stock head is a one-step predictor: its first draft is right 86% of the
+time and calibrated, its second 56%, its third 25%, and by the third its
+confidence no longer means much. A fixed chain yields 2.50 tokens a verify, the
+gated one 2.25 at a third of the rows, which is why the cutoff sweep is flat.
+Flash-Next's head held 0.87 / 0.80 / 0.75 offline at the same depths
+(`2026-12-04-flashnext-mtp-head-distill.md`) through the same chain code, which
+points at the Qwen4 head rather than the chain; the offline check that settled
+it for Flash-Next has not been run for Qwen4. halogen does not use the stock
+head: its checkpoint repository ships a separately trained draft head (56 MB
+for 0.22.0-0.22.3, 510 MB from 0.22.4). That is the likeliest source of its
+1.9x from drafting against 1.6x here; its verify has not been traced.
+
+Per cycle, traced, by verify width (draft steps included):
+
+| rows | cycles | span ms | routed gate_up | routed down | trellis | mixer | 8-bit | heads |
+|---|---|---|---|---|---|---|---|---|
+| 2 | 46 | 25.0 | 4.0 | 1.9 | 3.0 | 2.7 | 2.6 | 2.1 |
+| 3 | 29 | 30.8 | 5.6 | 2.5 | 3.3 | 3.0 | 3.0 | 3.2 |
+| 4 | 3 | 36.1 | 7.5 | 3.2 | 3.6 | 3.5 | 3.3 | 3.7 |
+| 8 (prompt lookup) | 14 | 47.7 | 13.1 | 5.3 | 4.9 | 5.6 | 2.7 | 2.2 |
+
+A row with its draft step costs 5.8 ms, a looked-up row 3.8 ms, against 16.5 ms
+for a plain token: 2.1 ms of each row is routed-expert bytes at the bandwidth
+peak, 1.1 ms is the draft step's own `lm_head` pass.
+
+### The stock head was never trained to chain (2026-12-08)
+
+`scripts/experiments/fn_mtp_distill/` run for Qwen4 (`head.py` takes the
+dimensions from `MTP_DIMS=2048,4,256,16,2,256,64,256,8,512,512`): 66 greedy
+replies from the served model, prefilled once with `HIPFIRE_QWEN4EXP_MTP_DUMP`
+(43.8K rows), BF16 head weights from the source archive. Agreement with the
+trunk's own next token on reply rows, true tokens fed at every depth:
+
+| chain input at depth >= 2 | d1 | d2 | d3 | d4 |
+|---|---|---|---|---|
+| the head's own output stream (served) | 0.858 | 0.519 | 0.289 | 0.206 |
+| the trunk's stream again (`CHAIN_STALE=1`) | 0.858 | 0.591 | 0.402 | 0.323 |
+| Flash-Next, own stream, for reference | 0.871 | 0.802 | 0.750 | |
+
+The torch port reproduces the served first-draft rate, so the collapse at depth
+is the head's, and a BF16 copy of the head collapses the same way (served,
+fixed chain of 7: d0-d3 0.92 / 0.60 / 0.51 / 0.40 at oq8, 0.92 / 0.60 / 0.45 /
+0.45 at BF16), so it is not the sidecar's quantization either.
+
+Re-reading the trunk's stream is better offline but not served
+(`HIPFIRE_QWEN4EXP_MTP_CHAIN=trunk`, gated chain, six chat prompts): 2.022
+tokens a verify against 2.017, at 2.31 rows against 2.17. Left as a debug A/B.
+
+A four-minute fine-tune fixes most of it. `train.py train --depth 3 --epochs 2`
+on 62 of those conversations (52 M trainable parameters, the routed experts
+frozen, KL to the trunk over three depths), four held out:
+
+| | d1 | d2 | d3 |
+|---|---|---|---|
+| stock | 0.862 | 0.498 | 0.239 |
+| after 2 epochs | 0.858 | 0.712 | 0.569 |
+
+Served through the shipped sidecar's route (`export.py`, `hipfire-quantize
+--include-prefix mtp. --format oq8`), six chat prompts of 256 tokens, daemon,
+a quantize job running beside it:
+
+| head | cutoff | tokens / verify | rows / verify | d0 | d1 | d2 | d3 | hmean tok/s |
+|---|---|---|---|---|---|---|---|---|
+| stock | 0.85 | 2.02 | 2.17 | 0.82 | 0.88 | 0.50 | | 77-78 |
+| stock | 0.60 | 2.11 | 2.47 | 0.80 | 0.71 | 0.41 | | 77.7 |
+| pilot | 0.85 | 2.04 | 2.23 | 0.76 | 0.95 | 0.95 | 0.93 | 76.0 |
+| pilot | 0.60 | 2.33 | 2.74 | 0.79 | 0.85 | 0.79 | 0.62 | 76.0 |
+| pilot | 0.40 | 2.45 | 3.73 | 0.76 | 0.69 | 0.64 | 0.55 | 68.3 |
+
+(d-columns: acceptance of that draft given the earlier ones held, among chains
+that reached it.) The pilot's later drafts land where the stock head's do not,
+and 15% more tokens come out of a verify at cutoff 0.6, but each extra row with
+its draft step costs about a quarter of a cycle, so this small pilot is speed
+neutral. What it shows is that depth is trainable on this head with almost no
+data; the full 700-prompt set is the follow-up, with the cutoff re-swept for
+the trained head.
+
+### 8-bit `mix_down` and shared `down_proj`, level with halogen (2026-12-08, deployed)
+
+The two tensors the ablation left open, re-encoded on the deployed file
+(`--copy-untargeted --tensor-format '*hyper_connection*input_mix_weight_down*=oq8'
+--tensor-format '*shared_expert.down_proj*=oq8'`, 61.16 GB against 61.05):
+
+| | exact wt2 KLD | p99 | top-1 | coarse KLD | coarse top-1 |
+|---|---|---|---|---|---|
+| before (8-bit mix_up, PLE) | 0.0698 | 0.1146 | 88.73% | | |
+| + 8-bit mix_down, shared down | 0.0585 | 0.0928 | 90.03% | 0.0494 | 90.56% |
+| halogen 0.22.1 | | | | 0.0458 | 90.07% |
+
+Paired on the 3072 shared positions, ours minus halogen: coarse KLD +0.0036
+[-0.0021, +0.0088], top-1 +0.49 pt [-0.42, +1.40]. Neither interval excludes
+zero, so this is the first Qwen4 file whose quality is not measurably behind.
+The two together buy more than their separate ablations summed (-0.0113 against
+-0.0056 and -0.0026).
+
+Three kernel changes keep it on the fast paths; each has a debug A/B and the
+first two a parity example (`parity_oq4_slots_id8`, `parity_oq8_rows_w4s`):
+
+- **8-bit shared entry in the routed fold.** The x-stationary slot kernels take
+  the table index of one Oq8G256 entry (`id8`) beside Oq4G256 routed entries,
+  so the shared expert stays in the routed launch. Needs the shared
+  intermediate width to tile 256 (512 here; Flash-Next's 640 does not).
+- **8-bit `mix_down` in the split read.** `gemv_oq8_rows_w4s_{1..4}`: the
+  pre-rotated multi-row read at two words per 32 weights.
+- **8-bit `mix_down` in the big-chunk fused read.** `gemm_oq4_bf16x_hipblaslt`
+  takes the weight width; prefill at 2.7K tokens 1204 -> 1408 tok/s. Through
+  this route the exact KLD is 0.0592 (0.0585 on the f32 route), the same bf16
+  activation cost the 4-bit read already paid.
+
+Plain greedy decode, six 256-token chat prompts through the daemon (harmonic
+mean tok/s): previous file 60.7; this file 57.2, 51.3 with the fold off
+(`HIPFIRE_QWEN4EXP_SHARED_SLOT=0`), 55.1 with the split read off
+(`HIPFIRE_QWEN4EXP_HC_SPLIT=0`). Traced, the token goes from 17.45 to 17.90 ms:
+the `mix_down` read 0.67 -> 1.03 ms (81 launches, 8.3 -> 12.7 us; 2 MB at
+~160 GB/s, so it is paying for bytes) and the fold 1.19 -> 1.28 ms.
+
+Served, idle machine, stock draft head, decode tok/s (wall in brackets):
+
+| | code | proof | prose |
+|---|---|---|---|
+| previous file | 107.7 (101) | 98.4 (93) | 92.6 (87) |
+| this file | 108.2 (101) | 93.1 (88) | 85.0 (80) |
+| this file, binary without the three kernels | 65.4 (63) | 61.8 (60) | 50.4 (49) |
+
+The replies differ between files, so per-prompt rows are not like for like;
+the six-prompt daemon A/B puts drafting at 82.0 against 87.6 (1.96 against 2.02
+tokens a verify). A 3-5% decode cost for quality parity, taken because the
+comparison this work is for is at equal quality.
+
+Not done: these two tensors and the earlier 8-bit `mix_up` / PLE projections
+are still explicit `--tensor-format` overrides, not the family's default policy
+in `hipfire-arch-qwen4exp-spec`. Flash-Next can take the `mix_down` half only.

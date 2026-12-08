@@ -13,8 +13,12 @@ import torch
 import torch.nn.functional as F
 from safetensors import safe_open
 
-H, HC, LR, NH, NKV, HD, RD = 2560, 4, 320, 24, 2, 256, 64
-NE, TOPK, MI, SMI = 512, 10, 640, 640
+import os
+
+# Flash-Next's dimensions; MTP_DIMS overrides them in this order, e.g. Qwen4-35B-A3B:
+#   MTP_DIMS=2048,4,256,16,2,256,64,256,8,512,512
+H, HC, LR, NH, NKV, HD, RD, NE, TOPK, MI, SMI = (
+    int(v) for v in os.environ.get("MTP_DIMS", "2560,4,320,24,2,256,64,512,10,640,640").split(","))
 EPS, THETA = 1e-6, 1e7
 
 
@@ -192,5 +196,8 @@ class Head(torch.nn.Module):
             x = HcRes.write(x, self.moe(mixed), inj)
             coll, _ = self.mixer.read(x)
             outs.append(coll)
-            streams = x
+            # CHAIN_STALE=1: later depths re-read the trunk's rows instead of the
+            # head's own output stream (the A/B that settles the chain's input).
+            if not os.environ.get("CHAIN_STALE"):
+                streams = x
         return outs

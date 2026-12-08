@@ -412,6 +412,7 @@ impl Gpu {
 
     /// [`Self::gemm_oq4_bf16_hipblaslt`] with the activation already rotated
     /// AND narrowed: `x16` is bf16 `[n, k]` (e.g. from `hc_norm_read_rows`).
+    /// `w8` reads `w` as Oq8G256 instead of Oq4G256.
     pub fn gemm_oq4_bf16x_hipblaslt(
         &mut self,
         w: &GpuTensor,
@@ -420,8 +421,17 @@ impl Gpu {
         m: usize,
         k: usize,
         n: usize,
+        w8: bool,
     ) -> HipResult<()> {
-        self.gemm_opus_bf16_hipblaslt_x(w, OpusBf16::Oq4, Bf16Act::Ready(x16), y, m, k, n)
+        self.gemm_opus_bf16_hipblaslt_x(
+            w,
+            if w8 { OpusBf16::Oq8 } else { OpusBf16::Oq4 },
+            Bf16Act::Ready(x16),
+            y,
+            m,
+            k,
+            n,
+        )
     }
 
     /// DFlash drafter plain Opus blocks (`block_stride` 130 = int4, 258 = int8)

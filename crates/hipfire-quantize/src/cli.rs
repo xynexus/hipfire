@@ -112,7 +112,9 @@ static IMATRIX: OnceLock<HashMap<String, Vec<f32>>> = OnceLock::new();
 // `--hessian` path (HFQM or HFHS-v1, carrying full [K,K], not just the diagonal
 // AWQ reads). None unless `--ldlq` + `--hessian` are both given.
 enum Oq4LdlqHessian {
-    Hfqm(hessian_io::HessianSidecar),
+    /// `--hessian` first, then every `--hessian-extra`: a per-expert capture is
+    /// one package per layer range, and a tensor is in exactly one of them.
+    Hfqm(Vec<hessian_io::HessianSidecar>),
     Hfhs(crate::hfhs_diag::HfhsFull),
 }
 
@@ -137,15 +139,16 @@ const POOLED_HESSIAN_DONORS: &[&str] = &[
 impl Oq4LdlqHessian {
     fn k_of(&self, name: &str) -> Option<usize> {
         match self {
-            Self::Hfqm(sc) => sc.get(name, 0).map(|h| h.k),
+            Self::Hfqm(v) => v.iter().find_map(|sc| sc.get(name, 0)).map(|h| h.k),
             Self::Hfhs(sc) => sc.k_of(name),
         }
     }
 
     fn get_full(&self, name: &str) -> Option<Vec<f32>> {
         match self {
-            Self::Hfqm(sc) => sc
-                .get(name, 0)
+            Self::Hfqm(v) => v
+                .iter()
+                .find_map(|sc| sc.get(name, 0))
                 .map(|h| h.iter_f64().map(|v| v as f32).collect()),
             Self::Hfhs(sc) => sc.get_full(name),
         }
@@ -8539,6 +8542,8 @@ OPTIONS:
     --ldlq                     full-Hessian (GPTQ/OBS) error-feedback for oq4++/oq8++
                                weights instead of RTN; requires --hessian. Composes
                                with --awq (smooths activations + rebases the Hessian)
+    --hessian-extra <PATH>     another HFQM package for --ldlq to look tensors up in;
+                               repeatable (per-expert captures come one layer range a file)
     --chat-template-file <P>   override the embedded chat template (Jinja file)
     --npu-embedding            emit the typed AIE2P embedding workload/storage contract;
                                requires SentenceTransformers sidecars and --format oq8+
@@ -9702,7 +9707,23 @@ pub fn main() {
                 let full = match hessian_io::HessianSidecar::open(&hpath) {
                     Ok(sc) => {
                         eprintln!("ldlq: HFQM full Hessian index opened ({hpath:?})");
-                        Oq4LdlqHessian::Hfqm(sc)
+                        let mut all = vec![sc];
+                        for (i, a) in args.iter().enumerate() {
+                            if a == "--hessian-extra" {
+                                let p = PathBuf::from(args.get(i + 1).map_or("", |s| s.as_str()));
+                                match hessian_io::HessianSidecar::open(&p) {
+                                    Ok(sc) => all.push(sc),
+                                    Err(e) => {
+                                        eprintln!("error: --hessian-extra {p:?}: {e}");
+                                        std::process::exit(1);
+                                    }
+                                }
+                            }
+                        }
+                        if all.len() > 1 {
+                            eprintln!("ldlq: {} Hessian packages", all.len());
+                        }
+                        Oq4LdlqHessian::Hfqm(all)
                     }
                     Err(_) => match hfhs_diag::HfhsFull::open(&hpath) {
                         Ok(sc) => {

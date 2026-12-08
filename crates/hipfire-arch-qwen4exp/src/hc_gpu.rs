@@ -319,9 +319,7 @@ pub fn hc_read_owed(
             1,
         )?;
         let md = &w.mix_down;
-        let ws = md
-            .buf
-            .sub_offset(md.m * (md.k / 2), md.m * (md.k / 256) * 4);
+        let (w8, ws) = crate::prefill_gpu::md_split(md);
         gpu.gemv_oq4_rows_w4s(
             &md.buf,
             &ws,
@@ -333,6 +331,7 @@ pub fn hc_read_owed(
             &s.inj_part,
             hidden,
             cfg.rms_norm_eps,
+            w8,
         )?;
         s.inject_raw_inv = None;
         let eps = cfg.rms_norm_eps;
@@ -383,10 +382,12 @@ pub fn hc_read_owed(
         1,
     )?;
     let md = &w.mix_down;
-    let ws = md
-        .buf
-        .sub_offset(md.m * (md.k / 2), md.m * (md.k / 256) * 4);
-    gpu.gemv_oq4_grouped(&md.buf, &ws, &s.mix, &s.lowrank, md.m, md.k, 256)?;
+    let (w8, ws) = crate::prefill_gpu::md_split(md);
+    if w8 {
+        gpu.gemv_oq8_grouped(&md.buf, &ws, &s.mix, &s.lowrank, md.m, md.k, 256)?;
+    } else {
+        gpu.gemv_oq4_grouped(&md.buf, &ws, &s.mix, &s.lowrank, md.m, md.k, 256)?;
+    }
     w.mix_gate_rows(gpu, &s.lowrank, &s.mix, 1, inv)?;
     s.inject_raw_inv = None;
     gpu.hc_input_map_inj_rows(

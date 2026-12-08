@@ -762,7 +762,9 @@ GR_Q8R4(8)
 // SC: x is hc_read_split_g's UNSCALED rotation of hc = K / group streams;
 // each 32-weight chunk's dot is scaled by its stream's rms factor
 // rsqrt(sum_g part[r, st, g, 0] / group + eps) (part [NR, hc, group / 256, 5]).
-template <int NR, bool SC>
+// BITS: 4 (Oq4G256, K / 2 bytes a row) or 8 (Oq8G256, K bytes a row; the same
+// frame and scale layout, two 16-byte loads a chunk).
+template <int NR, bool SC, int BITS>
 __device__ __forceinline__ void oq4_rows_w4_body(
     const uint8_t* __restrict__ W, const float* __restrict__ Ws,
     const float* __restrict__ X, float* __restrict__ Y,
@@ -810,15 +812,26 @@ __device__ __forceinline__ void oq4_rows_w4_body(
             for (int rr = 0; rr < R; ++rr) {
                 const int row = row0 + rr;
                 if (row >= M) break;
-                const uint4 w = ((g_u4*)(W + (long long)row * (K / 2)))[c];
                 const float sc = Ws[(long long)row * ng + (c >> 3)];
-                const uint32_t wd[4] = {w.x, w.y, w.z, w.w};
                 float q[32];
-                #pragma unroll
-                for (int t = 0; t < 4; ++t)
+                if (BITS == 8) {
+                    g_u4* wp = (g_u4*)(W + (long long)row * K) + 2 * c;
+                    const uint4 w0 = wp[0], w1 = wp[1];
+                    const uint32_t wd[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
                     #pragma unroll
-                    for (int n = 0; n < 8; ++n)
-                        q[8 * t + n] = (float)((int)(wd[t] << (28 - 4 * n)) >> 28) * sc;
+                    for (int t = 0; t < 8; ++t)
+                        #pragma unroll
+                        for (int n = 0; n < 4; ++n)
+                            q[4 * t + n] = (float)((int)(wd[t] << (24 - 8 * n)) >> 24) * sc;
+                } else {
+                    const uint4 w = ((g_u4*)(W + (long long)row * (K / 2)))[c];
+                    const uint32_t wd[4] = {w.x, w.y, w.z, w.w};
+                    #pragma unroll
+                    for (int t = 0; t < 4; ++t)
+                        #pragma unroll
+                        for (int n = 0; n < 8; ++n)
+                            q[8 * t + n] = (float)((int)(wd[t] << (28 - 4 * n)) >> 28) * sc;
+                }
                 #pragma unroll
                 for (int r = 0; r < NR; ++r) {
                     float s0 = 0.0f, s1 = 0.0f;
@@ -868,13 +881,19 @@ __device__ __forceinline__ void oq4_rows_w4_body(
     __launch_bounds__(256) extern "C" __global__ void gemv_oq4_rows_w4_##NR(          \
         const uint8_t* __restrict__ W, const float* __restrict__ Ws,                  \
         const float* __restrict__ X, float* __restrict__ Y, int M, int K, int S) {    \
-        oq4_rows_w4_body<NR, false>(W, Ws, X, Y, M, K, S, nullptr, 1, 0.0f);          \
+        oq4_rows_w4_body<NR, false, 4>(W, Ws, X, Y, M, K, S, nullptr, 1, 0.0f);       \
     }                                                                                 \
     __launch_bounds__(256) extern "C" __global__ void gemv_oq4_rows_w4s_##NR(         \
         const uint8_t* __restrict__ W, const float* __restrict__ Ws,                  \
         const float* __restrict__ X, float* __restrict__ Y, int M, int K, int S,      \
         const float* __restrict__ part, int group, float eps) {                       \
-        oq4_rows_w4_body<NR, true>(W, Ws, X, Y, M, K, S, part, group, eps);           \
+        oq4_rows_w4_body<NR, true, 4>(W, Ws, X, Y, M, K, S, part, group, eps);        \
+    }                                                                                 \
+    __launch_bounds__(256) extern "C" __global__ void gemv_oq8_rows_w4s_##NR(         \
+        const uint8_t* __restrict__ W, const float* __restrict__ Ws,                  \
+        const float* __restrict__ X, float* __restrict__ Y, int M, int K, int S,      \
+        const float* __restrict__ part, int group, float eps) {                       \
+        oq4_rows_w4_body<NR, true, 8>(W, Ws, X, Y, M, K, S, part, group, eps);        \
     }
 OQ4_ROWS_W4(1)
 OQ4_ROWS_W4(2)

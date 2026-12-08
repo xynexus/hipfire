@@ -484,11 +484,14 @@ fn down_slots(
     hidden: usize,
     slots: usize,
     rows: usize,
+    id8: Option<usize>,
 ) -> HipResult<()> {
     match fmt {
         GuFmt::Oq4 => {
+            // Oq8G256 shares Oq4G256's FWHT-256 frame, so one rotation serves
+            // the 8-bit entry too.
             gpu.swiglu_rotate_x_mq(gu, rot, mi, slots)?;
-            gpu.gemv_oq4_grouped_slots(weights, rot, mi, out, hidden, mi, 256)
+            gpu.gemv_oq4_grouped_slots_id8(weights, rot, mi, out, hidden, mi, 256, id8)
         }
         GuFmt::Compact128(bs) => {
             gpu.swiglu_rotate_x_mq_128(gu, rot, mi, slots)?;
@@ -557,6 +560,9 @@ pub struct ExpertTables {
     /// Entry `num_experts` of both tables is the shared expert (fused gate_up,
     /// down), same shapes and format as the routed ones.
     shared: bool,
+    /// The shared entry's `down` is Oq8G256 beside Oq4G256 routed ones (the
+    /// slot kernel's `id8`): 8 bits on the one expert every token reads.
+    shared8: bool,
     evictions: u64,
     /// Decode steps until the next build attempt after one failed.
     retry_in: u32,
@@ -894,7 +900,8 @@ fn moe_forward_table(
         n_slots: n,
         x_group: 1,
     };
-    down_slots(gpu, df, dn, &gu_out, &rot, &eo, mi, hidden, n, 1)?;
+    let id8 = (fold && t.shared8).then_some(m.num_experts);
+    down_slots(gpu, df, dn, &gu_out, &rot, &eo, mi, hidden, n, 1, id8)?;
     if fold {
         let (sh, eo) = (eo.sub_offset(0, hidden), eo.sub_offset(hidden, k * hidden));
         gpu.moe_combine_slots(out, &eo, &s.topk_w, hidden, k, Some((&sh, shared.1)))?;
@@ -982,11 +989,17 @@ pub(crate) fn ensure_moe_table(
         }
         // The shared expert as table entry `ne` when it is a routed expert's
         // twin (the routed formats both ways, the fused gate_up, smi == mi).
+        // An Oq8G256 shared `down` beside Oq4G256 routed ones still folds: the
+        // x-stationary slot kernels (mi of 512 or 2048) take one 8-bit entry.
+        let shared8 = dfmt == Some(GuFmt::Oq4)
+            && matches!(mi, 512 | 2048)
+            && slot_fmt(&w.shared_down, hidden, mi) == Some(GuFmt::Oq8(256))
+            && std::env::var("HIPFIRE_OQ4_SLOTS_R").is_err();
         let shared = match (&w.shared_gu, gfmt, dfmt) {
             (Some(cat), Some(gf), Some(df))
                 if m.shared_intermediate == mi
                     && slot_fmt(&w.shared_gate, mi, hidden) == Some(gf)
-                    && slot_fmt(&w.shared_down, hidden, mi) == Some(df)
+                    && (slot_fmt(&w.shared_down, hidden, mi) == Some(df) || shared8)
                     && matches!(gf, GuFmt::Oq4 | GuFmt::Compact128(_))
                     && std::env::var("HIPFIRE_QWEN4EXP_SHARED_SLOT").as_deref() != Ok("0") =>
             {
@@ -1009,6 +1022,7 @@ pub(crate) fn ensure_moe_table(
         t.dn_fmt = dfmt.unwrap();
         t.gu_fmt = gfmt.unwrap();
         t.shared = shared;
+        t.shared8 = shared && shared8;
         t.evictions = evictions;
     }
     Ok(true)
@@ -1126,7 +1140,19 @@ fn moe_forward_slots(
     let rot = s.slot_rot.sub_offset(0, n * mi);
     let eo = s.slot_out.sub_offset(0, n * hidden);
     let dn = hipfire_rdna::SlotWeights::List(&dns);
-    down_slots(gpu, df.unwrap(), dn, &gu_out, &rot, &eo, mi, hidden, n, 1)?;
+    down_slots(
+        gpu,
+        df.unwrap(),
+        dn,
+        &gu_out,
+        &rot,
+        &eo,
+        mi,
+        hidden,
+        n,
+        1,
+        None,
+    )?;
     gpu.moe_combine_slots(out, &eo, &s.topk_w, hidden, n, Some(shared))?;
     Ok(true)
 }
@@ -1382,7 +1408,8 @@ pub(crate) fn moe_routed_rows_table(
         n_slots: slots,
         x_group: 1,
     };
-    down_slots(gpu, df, dn, &gu, &rot, &eo, mi, hidden, slots, n)?;
+    let id8 = (fold && t.shared8).then_some(m.num_experts);
+    down_slots(gpu, df, dn, &gu, &rot, &eo, mi, hidden, slots, n, id8)?;
     // The shared expert ran on the side stream; the combine is its consumer.
     if join_aux {
         gpu.aux_join()?;

@@ -220,14 +220,27 @@ __device__ __forceinline__ void oq4s_xs_body(
         if (lr == 0 && row < M) Y[row] = acc;
     }
 }
+// Defined below; a slot kernel's 8-bit entry runs it.
+template <int R>
+__device__ __forceinline__ void oq8s_v2_body(
+    const uint8_t* W, const float* __restrict__ X, float* __restrict__ Y, int M, int K,
+    int gshift);
+// `id8 >= 0`: table entry `id8` is Oq8G256 instead (the shared expert's down,
+// folded into the routed launch at 8 bits); its slots run the Oq8 body over
+// the same grid, 32 / LPR * RW rows a wave. Needs K >= 512.
 #define OQ4S_XS(NAME, LPR, NC, RW)                                                \
     __launch_bounds__(256) extern "C" __global__ void NAME(                       \
         GMS_PTRS, const unsigned long long* __restrict__ table,                  \
         const int* __restrict__ ids, const float* __restrict__ X, int x_stride,   \
-        int x_group, float* __restrict__ Y, int M, int K) {                       \
+        int x_group, float* __restrict__ Y, int M, int K, int id8) {              \
         const int s = blockIdx.y;                                                 \
         const uint8_t* W = table ? (const uint8_t*)table[ids[s]] : gms_pick(s, GMS_ARGS); \
-        oq4s_xs_body<LPR, NC, RW>(W, X + (long long)(s / x_group) * x_stride, Y + (long long)s * M, M, K); \
+        const float* x = X + (long long)(s / x_group) * x_stride;                 \
+        if (table && ids[s] == id8) {                                             \
+            oq8s_v2_body<RW * (32 / LPR)>(W, x, Y + (long long)s * M, M, K, 4);   \
+            return;                                                               \
+        }                                                                         \
+        oq4s_xs_body<LPR, NC, RW>(W, x, Y + (long long)s * M, M, K);              \
     }
 OQ4S_XS(gemv_oq4_slots_xs_l32c2_r1, 32, 2, 1)
 OQ4S_XS(gemv_oq4_slots_xs_l32c2_r2, 32, 2, 2)

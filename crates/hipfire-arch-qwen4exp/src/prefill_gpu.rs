@@ -320,7 +320,7 @@ fn hc_read_fused_ok(gpu: &mut Gpu, w: &HcWeights, n: usize, hidden: usize, hc: u
         && hidden % 256 == 0
         && hidden <= 4096
         && hc <= 4
-        && md.gpu_dtype == DType::Oq4G256
+        && matches!(md.gpu_dtype, DType::Oq4G256 | DType::Oq8G256)
         && md.awq_scale.is_none()
         && md.k == width
         && n > Gpu::GEMV_ROWS_MAX
@@ -345,6 +345,14 @@ pub(crate) fn hc_read_split_g_ok(w: &HcWeights, n: usize) -> bool {
         && w.mix_down.k % 1024 == 0
 }
 
+/// The split reads' view of `mix_down`: whether its codes are 8-bit (Oq8G256;
+/// else Oq4G256, the same FWHT-256 frame) and the f32 scale tail.
+pub(crate) fn md_split(md: &hipfire_runtime::weights::WeightTensor) -> (bool, GpuTensor) {
+    let w8 = md.gpu_dtype == DType::Oq8G256;
+    let codes = md.m * md.k / if w8 { 1 } else { 2 };
+    (w8, md.buf.sub_offset(codes, md.m * (md.k / 256) * 4))
+}
+
 pub(crate) fn hc_read_split_ok(w: &HcWeights, n: usize, hidden: usize, hc: usize) -> bool {
     let width = hc * hidden;
     let md = &w.mix_down;
@@ -353,7 +361,7 @@ pub(crate) fn hc_read_split_ok(w: &HcWeights, n: usize, hidden: usize, hc: usize
         && hidden % 256 == 0
         && hidden <= 4096
         && hc <= 4
-        && md.gpu_dtype == DType::Oq4G256
+        && matches!(md.gpu_dtype, DType::Oq4G256 | DType::Oq8G256)
         && md.awq_scale.is_none()
         && md.k == width
         && w.block_inject.as_ref().map_or(true, |bi| {
@@ -396,9 +404,7 @@ fn hc_read_rows(
             n,
         )?;
         let md = &w.mix_down;
-        let ws = md
-            .buf
-            .sub_offset(md.m * (md.k / 2), md.m * (md.k / 256) * 4);
+        let (w8, ws) = md_split(md);
         gpu.gemv_oq4_rows_w4s(
             &md.buf,
             &ws,
@@ -410,6 +416,7 @@ fn hc_read_rows(
             &b.hc_inj_part,
             hidden,
             cfg.rms_norm_eps,
+            w8,
         )?;
         let x_out = rows(mixed_out, n, hidden);
         let inject = inj.then_some(&b.hc_inject);
@@ -467,11 +474,9 @@ fn hc_read_rows(
             n,
         )?;
         let md = &w.mix_down;
-        let ws = md
-            .buf
-            .sub_offset(md.m * (md.k / 2), md.m * (md.k / 256) * 4);
+        let (w8, ws) = md_split(md);
         gpu.gemv_rows(
-            "gemv_oq4_rows",
+            if w8 { "gemv_oq8_rows" } else { "gemv_oq4_rows" },
             &md.buf,
             Some(&ws),
             &xrot,
@@ -521,6 +526,7 @@ fn hc_read_rows(
             w.mix_down.m,
             w.mix_down.k,
             n,
+            w.mix_down.gpu_dtype == DType::Oq8G256,
         )?;
         // mix_up straight to an f16 pre-sigmoid mix when hipBLASLt has the
         // kernel (Q8_0, short K: ~3x the WMMA GEMM), else the f32 GEMM.
