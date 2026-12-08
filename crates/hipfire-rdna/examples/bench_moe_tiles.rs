@@ -9,6 +9,9 @@
 //! experts [2560 x 640] with that block stride (68 = one overlay entry);
 //! `GU=<block_stride>` the same format at the gate_up shape.
 //!
+//! `SHAPE=<experts>,<m>,<k>` sets another model's shape. `CHECK=1` reruns the
+//! call through the `_tt` kernels and asserts the two agree.
+//!
 //! Prints time, TFLOPS, weight GB/s and an FNV hash of Y; run once per kernel
 //! (`HIPFIRE_MOE_TILES_GU_ROWS=16` selects the 16-row kernel) and compare the
 //! hashes for bit-identity.
@@ -35,6 +38,15 @@ fn main() {
         (512usize, 2560usize, 640usize)
     } else {
         (512usize, 1280usize, 2560usize)
+    };
+    // SHAPE=<experts>,<m>,<k> overrides the Flash-Next shape (Qwen4-35B-A3B:
+    // gate_up `SHAPE=256,1024,2048 GU=72`, down `SHAPE=256,2048,512`).
+    let (n_exp, m, k) = match std::env::var("SHAPE") {
+        Ok(v) => {
+            let d: Vec<usize> = v.split(',').map(|x| x.parse().unwrap()).collect();
+            (d[0], d[1], d[2])
+        }
+        Err(_) => (n_exp, m, k),
     };
     let mut gpu = Gpu::init().unwrap();
     let mut s = 7u32;
@@ -84,6 +96,12 @@ fn main() {
     let mut start = 0usize;
     for (e, &c) in cnt.iter().enumerate() {
         for r in (0..c).step_by(step) {
+            // ONE_EXPERT=1: every entry reads expert 0 (cache-resident weights).
+            let e = if std::env::var("ONE_EXPERT").is_ok() {
+                0
+            } else {
+                e
+            };
             t.extend([
                 experts[e].buf.as_ptr() as u64,
                 (start + r) as u64 | (((c - r).min(step) as u64) << 32),
@@ -124,6 +142,20 @@ fn main() {
     let h = yv.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, v| {
         (h ^ v.to_bits() as u64).wrapping_mul(0x100_0000_01b3)
     });
+    // CHECK=1: the same call through the `_tt` kernels; the two differ in f32
+    // summation order only.
+    if std::env::var("CHECK").is_ok() {
+        std::env::set_var("HIPFIRE_MOE_TILES_Q", "0");
+        run(&mut gpu);
+        let r = gpu.download_f32(&y).unwrap();
+        let (mut md, mut mx) = (0f32, 0f32);
+        for (a, b) in yv.iter().zip(&r) {
+            md = md.max((a - b).abs());
+            mx = mx.max(b.abs());
+        }
+        println!("max |q - tt| {md:.3e} of max |y| {mx:.3e}");
+        assert!(md <= 2e-4 * mx, "q kernel disagrees with tt");
+    }
     let active = cnt.iter().filter(|&&c| c > 0).count();
     let per_expert = match compact {
         None => nib + m * (k / 256) * 4,

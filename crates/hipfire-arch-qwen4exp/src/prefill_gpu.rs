@@ -1182,6 +1182,8 @@ fn qsa_project_write(
             pos0,
             n,
             &pos_buf,
+            // Both dead by now: the pre-norm keys and queries.
+            (&b.q_k, &b.q_query),
         )?;
         // The indexer key is cached RAW, exactly as the decode step does.
         let ix_keys = b.q_ix_qk.sub_offset(ix_qw, n * ix_row - ix_qw);

@@ -295,10 +295,14 @@ impl QsaCache {
         }
     }
 
-    /// [`Self::write`] for rows `pos0 .. pos0 + n` in a handful of launches:
-    /// K rotated (or copied) into the window a 128-token segment at a time, V
-    /// in one batched Q8 write, each block quantized as it closes. Same kernels
-    /// and the same order of block closes as `n` single-row writes.
+    /// [`Self::write`] for rows `pos0 .. pos0 + n` in a handful of launches: V
+    /// in one batched Q8 write, K rotated once, and every block the rows
+    /// complete on their own quantized in ONE launch (a block is one workgroup
+    /// per KV head and ~0.5 ms of Sinkhorn passes: closed one at a time, a
+    /// 2.7K-token chunk spent 11 ms a layer on a GPU running two workgroups).
+    /// `scratch` is two f32 buffers of at least `n * kv_dim` (rotated rows,
+    /// tiles). The window ends up holding the last two blocks, as after `n`
+    /// single-row writes, and the records are the same.
     #[allow(clippy::too_many_arguments)]
     pub fn write_rows(
         &mut self,
@@ -309,6 +313,7 @@ impl QsaCache {
         pos0: usize,
         n: usize,
         pos_dev: &GpuTensor,
+        scratch: (&GpuTensor, &GpuTensor),
     ) -> HipResult<()> {
         let (nkv, hd) = (cfg.n_kv_heads, cfg.head_dim);
         let kv_dim = nkv * hd;
@@ -330,27 +335,62 @@ impl QsaCache {
             return Ok(());
         };
         gpu.kv_cache_write_q8_0_batched(v_q8, v_rows, pos_dev, nkv, hd, n)?;
-        let mut t = 0;
-        while t < n {
-            let pos = pos0 + t;
-            let slot = pos % KVARN_GROUP;
-            let take = (KVARN_GROUP - slot).min(n - t);
-            let src = k_rows.sub_offset(t * kv_dim, take * kv_dim);
-            let ring = (pos % (2 * KVARN_GROUP)) * kv_dim;
+        let (rot_buf, tile_buf) = scratch;
+        let k = if *rotated {
+            let dst = rot_buf.sub_offset(0, n * kv_dim);
+            gpu.rotate_x_mq_batched(k_rows, &dst, kv_dim, n)?;
+            dst
+        } else {
+            k_rows.sub_offset(0, n * kv_dim)
+        };
+        // Rows t .. t + take of this call into their slots of the window ring.
+        let to_window = |gpu: &mut Gpu, t: usize, take: usize| {
+            let ring = ((pos0 + t) % (2 * KVARN_GROUP)) * kv_dim;
             let dst = window.sub_offset(ring, take * kv_dim);
-            if *rotated {
-                gpu.rotate_x_mq_batched(&src, &dst, kv_dim, take)?;
-            } else {
-                gpu.memcpy_dtod_auto(&dst.buf, &src.buf, take * kv_dim * 4)?;
-            }
-            if slot + take == KVARN_GROUP {
-                let blk = pos / KVARN_GROUP;
+            let src = k.sub_offset(t * kv_dim, take * kv_dim);
+            gpu.memcpy_dtod_auto(&dst.buf, &src.buf, take * kv_dim * 4)
+        };
+        // Rows that finish a block an earlier call opened: closed from the window.
+        let slot = pos0 % KVARN_GROUP;
+        let head = if slot == 0 {
+            0
+        } else {
+            (KVARN_GROUP - slot).min(n)
+        };
+        if head > 0 {
+            to_window(gpu, 0, head)?;
+            if slot + head == KVARN_GROUP {
+                let blk = pos0 / KVARN_GROUP;
                 let half = window_half(window, blk, kv_dim);
                 gpu.kvarn_gather_k_tiles(&half, tiles, 1, nkv, hd, KVARN_GROUP)?;
                 let rec = recs.sub_offset(blk * nkv * record_bytes, nkv * record_bytes);
                 gpu.kvarn_quantize_tile(tiles, &rec, nkv, hd, KVARN_GROUP, *record_bytes, *bits)?;
             }
-            t += take;
+        }
+        // Whole blocks: straight from the rotated rows, all at once.
+        let nb = (n - head) / KVARN_GROUP;
+        if nb > 0 {
+            let blk0 = (pos0 + head) / KVARN_GROUP;
+            let src = k.sub_offset(head * kv_dim, nb * KVARN_GROUP * kv_dim);
+            gpu.kvarn_gather_k_tiles(&src, tile_buf, nb, nkv, hd, KVARN_GROUP)?;
+            let rec = recs.sub_offset(blk0 * nkv * record_bytes, nb * nkv * record_bytes);
+            gpu.kvarn_quantize_tile(
+                tile_buf,
+                &rec,
+                nb * nkv,
+                hd,
+                KVARN_GROUP,
+                *record_bytes,
+                *bits,
+            )?;
+            // The last whole block stays in the window: a rolled-back row at its
+            // end rebuilds the record from there.
+            to_window(gpu, head + (nb - 1) * KVARN_GROUP, KVARN_GROUP)?;
+        }
+        // The open block's rows.
+        let tail = head + nb * KVARN_GROUP;
+        if tail < n {
+            to_window(gpu, tail, n - tail)?;
         }
         Ok(())
     }
