@@ -113,8 +113,19 @@ __device__ __forceinline__ float hnr_block_sum(const float* red, int tid) {
     const float* r = red + tid;
     return hnr_wave_sum(((r[0] + r[128]) + (r[64] + r[192])) + ((r[32] + r[160]) + (r[96] + r[224])));
 }
-__launch_bounds__(BLOCK)
-extern "C" __global__ void hc_norm_read_rows(
+// SH: the streams are f16 (`x` points at halves). Half the bytes of the two
+// widest passes; the row norm and everything after read the rounded values the
+// store leaves, so hc_input_map_norm_sig_hh rebuilds the same normed row.
+// Stores saturate (streams peak near 1e2 on the models seen; f16 ends at 65504).
+__device__ __forceinline__ float hnr_widen(uint32_t bits) {
+    return (float)__builtin_bit_cast(_Float16, (uint16_t)bits);
+}
+__device__ __forceinline__ uint32_t hnr_narrow(float v) {
+    return __builtin_bit_cast(uint16_t, (_Float16)fminf(fmaxf(v, -65504.0f), 65504.0f));
+}
+template <int SH>
+__device__ __forceinline__ void hnr_rows_body(
+    float*          __restrict__ red,        // LDS [HNR_MAXG][BLOCK]
     float*          __restrict__ x,          // [rows, hc * group]; updated when owed
     const float*    __restrict__ weight,     // [hc * group]
     const float*    __restrict__ signs1,     // [256]
@@ -128,13 +139,13 @@ extern "C" __global__ void hc_norm_read_rows(
     int   hc,
     float eps
 ) {
-    extern __shared__ float red[];  // [HNR_MAXG][BLOCK]
     const int width = group * hc;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int d0 = lane * 8;
     const long long row = blockIdx.x;
-    float* __restrict__ xr = x + row * width;
+    float* __restrict__ xr = x + row * (SH ? width / 2 : width);
+    _Float16* __restrict__ xs = (_Float16*)x + row * width;
     const int nb = group / 256;
     const bool owed = block_out != nullptr;
 
@@ -154,8 +165,17 @@ extern "C" __global__ void hc_norm_read_rows(
         for (int it = 0; it < HNR_MAXI; ++it) {
             if (g < hc && HNR_BLK(it) < nb) {
                 const int e = HNR_BLK(it) * 256 + d0;
-                float4 lo = *(const float4*)(xr + g * group + e);
-                float4 hi = *(const float4*)(xr + g * group + e + 4);
+                float4 lo, hi;
+                if (SH) {
+                    const uint4 h = *(const uint4*)(xs + g * group + e);
+                    lo = make_float4(hnr_widen(h.x), hnr_widen(h.x >> 16),
+                                     hnr_widen(h.y), hnr_widen(h.y >> 16));
+                    hi = make_float4(hnr_widen(h.z), hnr_widen(h.z >> 16),
+                                     hnr_widen(h.w), hnr_widen(h.w >> 16));
+                } else {
+                    lo = *(const float4*)(xr + g * group + e);
+                    hi = *(const float4*)(xr + g * group + e + 4);
+                }
                 if (owed) {
                     const float4 blo = *(const float4*)(block_out + row * group + e);
                     const float4 bhi = *(const float4*)(block_out + row * group + e + 4);
@@ -163,8 +183,21 @@ extern "C" __global__ void hc_norm_read_rows(
                                      fmaf(gate, blo.z, lo.z), fmaf(gate, blo.w, lo.w));
                     hi = make_float4(fmaf(gate, bhi.x, hi.x), fmaf(gate, bhi.y, hi.y),
                                      fmaf(gate, bhi.z, hi.z), fmaf(gate, bhi.w, hi.w));
-                    *(float4*)(xr + g * group + e) = lo;
-                    *(float4*)(xr + g * group + e + 4) = hi;
+                    if (SH) {
+                        const uint4 h = make_uint4(
+                            hnr_narrow(lo.x) | (hnr_narrow(lo.y) << 16),
+                            hnr_narrow(lo.z) | (hnr_narrow(lo.w) << 16),
+                            hnr_narrow(hi.x) | (hnr_narrow(hi.y) << 16),
+                            hnr_narrow(hi.z) | (hnr_narrow(hi.w) << 16));
+                        *(uint4*)(xs + g * group + e) = h;
+                        lo = make_float4(hnr_widen(h.x), hnr_widen(h.x >> 16),
+                                         hnr_widen(h.y), hnr_widen(h.y >> 16));
+                        hi = make_float4(hnr_widen(h.z), hnr_widen(h.z >> 16),
+                                         hnr_widen(h.w), hnr_widen(h.w >> 16));
+                    } else {
+                        *(float4*)(xr + g * group + e) = lo;
+                        *(float4*)(xr + g * group + e + 4) = hi;
+                    }
                 }
                 const float v[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
                 #pragma unroll
@@ -281,6 +314,37 @@ extern "C" __global__ void hc_norm_read_rows(
     #undef HNR_BFLY
     #undef HNR_EACH
     #undef HNR_BLK
+}
+
+#define HNR_ROWS(NAME, SH) \
+__launch_bounds__(BLOCK) \
+extern "C" __global__ void NAME( \
+    float* __restrict__ x, const float* __restrict__ weight, \
+    const float* __restrict__ signs1, const float* __restrict__ signs2, \
+    const _Float16* __restrict__ inject_w, float* __restrict__ scale_out, \
+    unsigned short* __restrict__ xrot16, float* __restrict__ inject_out, \
+    const float* __restrict__ block_out, int group, int hc, float eps \
+) { \
+    extern __shared__ float red[]; \
+    hnr_rows_body<SH>(red, x, weight, signs1, signs2, inject_w, scale_out, xrot16, \
+                      inject_out, block_out, group, hc, eps); \
+}
+HNR_ROWS(hc_norm_read_rows, 0)
+HNR_ROWS(hc_norm_read_rows_sh, 1)
+
+// The streams between f32 and the f16 the `_sh` read keeps (saturating).
+// Grid ceil(n / 256), block 256.
+extern "C" __global__ void hc_streams_to_f16(
+    const float* __restrict__ x, _Float16* __restrict__ y, long long n
+) {
+    const long long i = (long long)blockIdx.x * 256 + threadIdx.x;
+    if (i < n) y[i] = (_Float16)fminf(fmaxf(x[i], -65504.0f), 65504.0f);
+}
+extern "C" __global__ void hc_streams_to_f32(
+    const _Float16* __restrict__ x, float* __restrict__ y, long long n
+) {
+    const long long i = (long long)blockIdx.x * 256 + threadIdx.x;
+    if (i < n) y[i] = (float)x[i];
 }
 
 // One residual READ's front half for a few rows (a verify, a draft, decode),

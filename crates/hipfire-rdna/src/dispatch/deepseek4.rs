@@ -4246,10 +4246,13 @@ impl Gpu {
     /// `owed_block_out` (`[rows, group]`): the previous block's residual write,
     /// applied to `x` in place on the way in with the gates `inject` holds on
     /// entry (`hc_residual_inject_rows` fused; `inject` is then overwritten).
+    /// `x_f16`: the streams are f16 ([`Self::hc_streams_cast`]); the owed write
+    /// rounds (saturating) and the norm reads the rounded values.
     #[allow(clippy::too_many_arguments)]
     pub fn hc_norm_read_rows(
         &mut self,
         x: &GpuTensor,
+        x_f16: bool,
         weight: &GpuTensor,
         inject_w: Option<&GpuTensor>,
         scale: &GpuTensor,
@@ -4263,11 +4266,12 @@ impl Gpu {
     ) -> HipResult<()> {
         self.bind_thread()?;
         self.ensure_mq_signs()?;
-        self.ensure_kernel(
-            "hc_grouped_rmsnorm",
-            kernels::HC_GROUPED_RMSNORM_SRC,
-            "hc_norm_read_rows",
-        )?;
+        let func = if x_f16 {
+            "hc_norm_read_rows_sh"
+        } else {
+            "hc_norm_read_rows"
+        };
+        self.ensure_kernel("hc_grouped_rmsnorm", kernels::HC_GROUPED_RMSNORM_SRC, func)?;
         let bo = owed_block_out.map_or(std::ptr::null_mut(), |t| t.buf.as_ptr());
         let s1 = self.mq_signs1.as_ref().unwrap().buf.as_ptr();
         let s2 = self.mq_signs2.as_ref().unwrap().buf.as_ptr();
@@ -4276,13 +4280,37 @@ impl Gpu {
         assert!(hc <= 4 && group % 256 == 0 && group <= 4096);
         let lds = (4 * 256 * 4) as u32;
         self.launch_kernargs(
-            "hc_norm_read_rows",
+            func,
             [rows as u32, 1, 1],
             [256, 1, 1],
             lds,
             &kernargs![ptr x.buf.as_ptr(), ptr weight.buf.as_ptr(), ptr s1, ptr s2, ptr iw,
                        ptr scale.buf.as_ptr(), ptr xrot16.buf.as_ptr(), ptr inject.buf.as_ptr(),
                        ptr bo, i32 group as i32, i32 hc as i32, f32 eps],
+        )
+    }
+
+    /// `n` stream elements between f32 and f16 (`to_f16` saturates).
+    pub fn hc_streams_cast(
+        &mut self,
+        src: &GpuTensor,
+        dst: &GpuTensor,
+        n: usize,
+        to_f16: bool,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        let func = if to_f16 {
+            "hc_streams_to_f16"
+        } else {
+            "hc_streams_to_f32"
+        };
+        self.ensure_kernel("hc_grouped_rmsnorm", kernels::HC_GROUPED_RMSNORM_SRC, func)?;
+        self.launch_kernargs(
+            func,
+            [n.div_ceil(256) as u32, 1, 1],
+            [256, 1, 1],
+            0,
+            &kernargs![ptr src.buf.as_ptr(), ptr dst.buf.as_ptr(), u64 n as u64],
         )
     }
 
@@ -4295,6 +4323,7 @@ impl Gpu {
         mix: &GpuTensor,
         mix_f16: bool,
         streams: &GpuTensor,
+        streams_f16: bool,
         scale: &GpuTensor,
         weight: &GpuTensor,
         x_out: &GpuTensor,
@@ -4303,10 +4332,16 @@ impl Gpu {
         rows: usize,
     ) -> HipResult<()> {
         self.bind_thread()?;
-        let func = if mix_f16 {
-            "hc_input_map_norm_sig_h"
-        } else {
-            "hc_input_map_norm_sig"
+        let func = match (mix_f16, streams_f16) {
+            (true, true) => "hc_input_map_norm_sig_hh",
+            (true, false) => "hc_input_map_norm_sig_h",
+            (false, false) => "hc_input_map_norm_sig",
+            (false, true) => {
+                return Err(hip_bridge::HipError::new(
+                    0,
+                    "hc_input_map: f16 streams need the f16 mix",
+                ))
+            }
         };
         self.ensure_kernel(
             "hc_input_map_perchannel",

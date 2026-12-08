@@ -391,6 +391,29 @@ so greedy text can differ between processes when a class sits near the 20%
 line; `HIPFIRE_HIPBLASLT_TUNE=0` keeps the heuristic's first. Exact wt2 KLD
 0.05849.
 
+### f16 residual streams
+
+The hyper-connection read is two bandwidth-bound passes over the streams
+(`[rows, 4 x 2048]` f32, 89 MB): `hc_norm_read_rows` reads and rewrites them,
+`hc_input_map_norm_sig` reads them again. Probed over two prompts, the streams
+peak at |x| ~ 1e2 (layer 39; rms 0.01 at layer 0 to 1.8 at the end), 600x under
+f16's 65504, and 1.7% of layer-0 values (0.01% later) fall in f16's subnormal
+range, where the absolute error is still < 3e-8.
+
+So the fused read keeps them f16 (`hc_norm_read_rows_sh`,
+`hc_input_map_norm_sig_hh`; stores saturate; the norm reads the rounded
+values, so both kernels see the same row). The f32 copy is rebuilt for the PLE
+tail and the chunk's last row. `hc_norm_read_rows` 1.28 -> 0.88 ms
+(`bench_hc_norm_read`, `SH=1`); prefill 1150 -> 1103 ms.
+
+Exact wt2 KLD with the hipBLASLt tuner pinned off (deterministic A/B): 0.05845
+f32, 0.05861 f16, inside the +-0.0004 routing-noise band. Rounding is 2^-11
+relative a write, 80 writes: ~0.2% of the stream, against a few percent of
+weight-quantization error. bf16 streams (the reference implementation's dtype,
+and halogen's) would be 8x coarser; not tried. `HIPFIRE_QWEN4EXP_HC_F16=0` = f32
+streams. Flash-Next takes the same path; its stream range was not probed (the
+saturating store bounds the damage, the switch undoes it).
+
 ## Result so far
 
 | | 2.7K-token prefill, ms |
@@ -411,6 +434,7 @@ line; `HIPFIRE_HIPBLASLT_TUNE=0` keeps the heuristic's first. Exact wt2 KLD
 | + router picks through a pinned tap, shared expert behind the router | 1202, 1201 |
 | + router and shared gate as one f16 hipBLASLt GEMM | 1178, 1179 |
 | + hipBLASLt candidates timed once per small shape | 1153, 1152 |
+| + f16 residual streams in the fused read | 1103, 1106 |
 
 Exact wt2 KLD 0.05846 through the rotate-and-narrow row (bit-identical
 steps); 0.0582-0.0590 after (see the noise note above; 0.05894 at the last

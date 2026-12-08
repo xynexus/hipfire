@@ -115,6 +115,35 @@ extern "C" __global__ void hc_input_map_norm_sig_h(
     x_out[d] = acc / (float)hc_mult;
 }
 
+// hc_input_map_norm_sig_h over f16 streams (hc_norm_read_rows_sh's).
+__launch_bounds__(BLOCK_HIDDEN)
+extern "C" __global__ void hc_input_map_norm_sig_hh(
+    const _Float16* __restrict__ mix,     // [rows, hc_mult, hidden] pre-sigmoid
+    const _Float16* __restrict__ streams, // [rows, hc_mult, hidden] raw
+    const float* __restrict__ scale,      // [rows, hc_mult]
+    const float* __restrict__ weight,     // [hc_mult, hidden] norm weight
+    float*       __restrict__ x_out,      // [rows, hidden]
+    int hidden,
+    int hc_mult
+) {
+    const int d = blockIdx.x * BLOCK_HIDDEN + threadIdx.x;
+    if (d >= hidden) return;
+    const long long r = blockIdx.y;
+    mix += r * hc_mult * hidden;
+    streams += r * hc_mult * hidden;
+    scale += r * hc_mult;
+    x_out += r * hidden;
+
+    float acc = 0.0f;
+    for (int s = 0; s < hc_mult; ++s) {
+        const long long i = (long long)s * hidden + d;
+        const float m = 1.0f / (1.0f + __expf(-(float)mix[i]));
+        const float nv = (float)streams[i] * scale[s] * (1.0f + weight[i]);
+        acc = fmaf(m, nv, acc);
+    }
+    x_out[d] = acc / (float)hc_mult;
+}
+
 // hc_input_map_perchannel after hc_read_split_rows: the same per-channel mean,
 // and block x == 0 also finishes the write gates from the per-stream partial
 // inject dots: inject[r][j] = 2 * sigmoid(sum_g inj_part[r][g][j] * inv)

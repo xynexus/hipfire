@@ -63,6 +63,7 @@ fn main() {
     // ── check: owed write, scale, inject dots, rotated bf16 row
     gpu.hc_norm_read_rows(
         &x,
+        false,
         &w,
         Some(&iw),
         &scale,
@@ -147,11 +148,14 @@ fn main() {
     );
 
     // ── time: no owed write (it would compound over the iterations)
+    // SH=1: time the f16-stream read (x reinterpreted; values are not checked).
+    let sh = std::env::var("SH").is_ok();
     let noinj = std::env::var("NOINJ").is_ok();
     let owed = std::env::var("OWED").is_ok();
     let run = |gpu: &mut Gpu| {
         gpu.hc_norm_read_rows(
             &x,
+            sh,
             &w,
             (!noinj).then_some(&iw),
             &scale,

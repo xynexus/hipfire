@@ -415,6 +415,17 @@ impl Gpu {
         Ok(true)
     }
 
+    /// Whether [`Self::gemm_q8_0_f16out_hipblaslt`] takes this shape.
+    pub fn q8_0_f16out_hipblaslt_ok(&mut self, m: usize, k: usize, n: usize) -> bool {
+        k % 32 == 0
+            && self.arch_caps.has_wmma_w32()
+            && route_enabled()
+            && self.hipblaslt_ready()
+            && self.hipblaslt.as_ref().is_some_and(|lt| {
+                lt.has_algo(true, false, m, n, k, HipDataType::F16, HipDataType::F16)
+            })
+    }
+
     /// `y16[N,M] = x[N,K] . W[M,K]^T` for a Q8_0 `w` through hipBLASLt f16 (f32
     /// accumulate), written as f16 -- at a short K hipBLASLt's f32-output kernels
     /// are ~5x slower (10240x320, N 2760: 3.3 vs 0.64 ms). `x` is f32. Returns
@@ -429,14 +440,7 @@ impl Gpu {
         k: usize,
         n: usize,
     ) -> HipResult<bool> {
-        if k % 32 != 0
-            || !self.arch_caps.has_wmma_w32()
-            || !route_enabled()
-            || !self.hipblaslt_ready()
-            || !self.hipblaslt.as_ref().is_some_and(|lt| {
-                lt.has_algo(true, false, m, n, k, HipDataType::F16, HipDataType::F16)
-            })
-        {
+        if !self.q8_0_f16out_hipblaslt_ok(m, k, n) {
             return Ok(false);
         }
         self.bind_thread()?;
