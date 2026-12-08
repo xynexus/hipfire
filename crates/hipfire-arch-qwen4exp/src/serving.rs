@@ -239,6 +239,10 @@ fn mtp_log(p: &Pending, accepted: usize) {
 /// a backend without one should not carry the fields.
 struct MtpState {
     head: crate::mtp_gpu::MtpWeightsGpu,
+    /// A chained draft below this confidence is dropped and ends the chain.
+    /// It is the head's calibration, so the sidecar carries it
+    /// (`mtp_draft_min_prob` in its metadata); [`MTP_TAU_STOCK`] without.
+    tau: f32,
     scratch: crate::mtp_gpu::MtpScratchGpu,
     /// The head's OWN attention cache — it is a full QSA layer.
     cache: crate::attn_gpu::QsaCache,
@@ -292,6 +296,7 @@ impl MtpState {
             owed: _,
             script: _,
             stats: _,
+            tau: _,
         } = self;
         let _ = gpu.free_tensor(chain);
         if let Some(c) = draft_tier {
@@ -813,7 +818,15 @@ impl Qwen4ExpBackend {
             crate::mtp_gpu::MtpWeightsGpu::upload(gpu, &self.cfg, &reader)
                 .map_err(|e| format!("qwen4_exp mtp: upload head: {e:?}"))?
         };
-        self.attach_mtp_weights(gpu, head, drafts)
+        self.attach_mtp_weights(gpu, head, drafts)?;
+        let own = serde_json::from_str::<serde_json::Value>(&hfq.metadata_json)
+            .ok()
+            .and_then(|v| v.get("mtp_draft_min_prob")?.as_f64());
+        if let (Some(t), None, Some(m)) = (own, mtp_tau_env(), self.mtp.as_mut()) {
+            m.tau = t as f32;
+            eprintln!("qwen4_exp: MTP chain cutoff {t} (the sidecar's own)");
+        }
+        Ok(())
     }
 
     /// [`Self::attach_mtp`] for a head already on the GPU (tests build one from
@@ -831,6 +844,7 @@ impl Qwen4ExpBackend {
         let rows = drafts.clamp(1, 7) + 1;
         let state = MtpState {
             head,
+            tau: mtp_tau_env().unwrap_or(MTP_TAU_STOCK),
             scratch: crate::mtp_gpu::MtpScratchGpu::new(gpu, cfg, self.max_seq).map_err(e)?,
             cache: crate::attn_gpu::QsaCache::with_kv(gpu, cfg, self.max_seq, self.kv_mode)
                 .map_err(e)?,
@@ -1017,7 +1031,7 @@ impl Qwen4ExpBackend {
             .max(1);
         let mut drafts: Vec<u32> = Vec::with_capacity(k);
         let mut probs: Vec<f32> = Vec::new();
-        let tau = mtp_tau();
+        let tau = m.tau;
         // Fixed drafts skip the head: a test script, or a prompt-lookup match.
         // A prompt-lookup continuation, taken past the head's first draft when
         // the two agree on it.
@@ -2153,12 +2167,18 @@ fn mtp_chain_trunk() -> bool {
     *T.get_or_init(|| std::env::var("HIPFIRE_QWEN4EXP_MTP_CHAIN").as_deref() == Ok("trunk"))
 }
 
-fn mtp_tau() -> f32 {
-    static T: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+/// The chain cutoff for a head that does not carry its own: the stock heads of
+/// this family are over-confident past the first draft, and 0.85 is where the
+/// served sweep peaks for both.
+const MTP_TAU_STOCK: f32 = 0.85;
+
+/// `HIPFIRE_QWEN4EXP_MTP_TAU`: debug override of the chain cutoff (0 = a fixed
+/// chain of `mtp_k` drafts).
+fn mtp_tau_env() -> Option<f32> {
+    static T: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
     *T.get_or_init(|| {
         std::env::var("HIPFIRE_QWEN4EXP_MTP_TAU")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(0.85)
     })
 }

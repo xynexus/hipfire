@@ -578,3 +578,84 @@ comparison this work is for is at equal quality.
 Not done: these two tensors and the earlier 8-bit `mix_up` / PLE projections
 are still explicit `--tensor-format` overrides, not the family's default policy
 in `hipfire-arch-qwen4exp-spec`. Flash-Next can take the `mix_down` half only.
+
+**Caveat on every stdin-daemon number above (found 2026-12-09).** The expert
+warm-up that pages all 10240 modules in and builds the 40 per-layer expert
+tables is idle work: a piped session never idles, so it never runs, and a layer
+gets its table only once traffic has touched at least half of its experts. In
+the plain traces above four or five layers were still untabled: the shared
+expert is not folded there (two 24 us `gemv_oq_compact_grouped` launches, a
+separate `down`, and a host round trip for the ids that shows up as a 50-250 us
+gap), about 1.1 ms of a 17.9 ms token. Both arms of each A/B paid it, so the
+differences stand, but the absolute plain rates (57-61 tok/s, and the 59 set
+against halogen's 70) are low by roughly 6%; the served numbers are not
+affected (`expert tables built for 40 layers` at load).
+
+### A chain-trained draft head (2026-12-09)
+
+The pilot above, at full size: 700 greedy replies from the served model
+(377K reply tokens, 481K rows captured, 35 conversations held out),
+`train.py train --depth 3 --epochs 3`, 1995 steps an epoch at ~0.85 s. Held-out
+agreement with the trunk at draft depth 1 / 2 / 3:
+
+| | d1 | d2 | d3 |
+|---|---|---|---|
+| stock head | 0.866 | 0.520 | 0.293 |
+| epoch 0 | 0.868 | 0.788 | 0.727 |
+| epoch 2 | 0.869 | 0.793 | 0.738 |
+
+That is Flash-Next's stock head (0.87 / 0.80 / 0.75), from a head that was a
+one-step predictor. The first draft does not move.
+
+**What a verify costs.** Five daemon arms (stock head, and the trained head at
+four cutoffs; six 256-token chat prompts, expert tables built before the first
+prompt) put the cycle at about 12.1 ms + 4.9 ms a row:
+
+| head | cutoff | tokens / verify | rows / verify | ms / verify | hmean tok/s |
+|---|---|---|---|---|---|
+| stock | 0.85 | 1.96 | 2.14 | 22.6 | 86.8, 87.1, 87.6 |
+| epoch 0 | 0.85 | 2.24 | 2.38 | 25.7 | 86.9 |
+| epoch 0 | 0.60 | 2.39 | 2.84 | 26.3 | 90.8, 90.8, 90.3 |
+| epoch 0 | 0.45 | 2.52 | 3.56 | 29.9 | 84.4 |
+| epoch 0 | 0.30 | 2.75 | 4.88 | 36.1 | 76.1 |
+
+So a drafted row pays for itself only while its chance of being reached and
+accepted is above ~0.45, and a head that holds 0.85 a step is worth +4%, not
+the +25% a longer chain suggests. A fixed chain of 7 with the trained head
+(`HIPFIRE_QWEN4EXP_MTP_TAU=0`, 567 verifies) accepts 1.90 drafts a verify
+(0.75 / 0.68 / 0.61 / 0.57 / 0.50 by depth, unconditioned on confidence);
+replayed through that cost model (`scripts/experiments/fn_mtp_distill/gatesim.py`):
+
+| stopping rule | tokens / verify | rows / verify | tok/s |
+|---|---|---|---|
+| fixed 1 / 2 / 3 / 7 drafts | | | 80.0 / 84.5 / 81.3 / 56.6 |
+| own confidence >= 0.85 / 0.7 / 0.6 / 0.5 | 2.05 / 2.27 / 2.41 / 2.55 | 2.33 / 2.62 / 2.89 / 3.35 | 87.2 / 90.9 / 91.7 / 89.3 |
+| product of confidences >= 0.6 / 0.45 / 0.3 | 2.29 / 2.43 / 2.61 | 2.62 / 2.91 / 3.40 | 91.7 / 92.3 / 90.8 |
+| stop at the first miss (one wasted row) | 2.90 | 3.89 | 93.2 |
+| stop before the first miss | 2.90 | 2.90 | 110 |
+
+The trained head's confidence is calibrated (accepted fraction by confidence
+decile from 0.1: 0.14, 0.26, 0.37, 0.41, 0.51, 0.68, 0.72, 0.88, 0.97), so the
+plain per-draft cutoff is within 1% of the cumulative-product rule and within
+2% of stopping at the first miss; the rule stays. What differs per head is the
+cutoff: the stock head is over-confident at depth and peaks at 0.85, the
+trained one at 0.6. The cutoff is the head's calibration, so the sidecar
+carries it: `hipfire hfq meta-set <in> <out> --key mtp_draft_min_prob --value
+0.6 --json`, read by `attach_mtp`; a sidecar without the key runs at 0.85 and
+`HIPFIRE_QWEN4EXP_MTP_TAU` still overrides both.
+
+The epoch-2 head, cutoff 0.6 in its metadata, quantized like the stock sidecar
+(`export.py`, `hipfire-quantize --include-prefix mtp. --format oq8`): 91.7 and
+92.4 on that harness against 87.4 for the stock head the same hour (0.7: 92.0,
+0.5: 87.2), 2.45 tokens a verify against 1.96. Deployed as the model's
+`--mtp.oq8.hfq`. Served, idle, decode tok/s (wall in brackets):
+
+| head | code | proof | prose |
+|---|---|---|---|
+| stock | 108.2 (101) | 93.1 (88) | 85.0 (80) |
+| chain-trained | 109.2 (102) | 107.6 (101) | 85.7 (81) |
+
+Negative: a frequency-limited draft vocabulary, to shrink the draft step's
+1-bit coarse pass (0.55 of the step's 1.95 ms). The 24.5K distinct tokens of 600
+replies cover 91.1% of the held-out replies' tokens, 96.4% with the request's
+own context added: the misses cost more acceptance than the pass saves.
