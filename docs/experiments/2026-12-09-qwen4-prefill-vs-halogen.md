@@ -363,6 +363,34 @@ while the host built its tables.
   gate logit on. Logits round to f16 on the way out. Prefill 1200 -> 1178 ms;
   exact wt2 KLD 0.05845 (band 0.0582-0.0590).
 
+### hipBLASLt's first candidate, shape by shape
+
+`bench_hipblaslt_dtype` (`SHAPES=<m>,<k>;... NS=<n> ALL=1`) times all 16
+heuristic candidates. bf16, N 2714, TFLOPS:
+
+| W shape (m x k) | first candidate | best | |
+|---|---|---|---|
+| 9216 x 2048 (qkv) | 31.8 | 31.8 | |
+| 2048 x 4096 (out proj) | 36.0 | 36.0 | |
+| 4096 x 2048 | 34.5 | 34.5 | |
+| 512 x 2048 (shared gate, up) | 33.5 | 33.5 | |
+| 2048 x 512 (shared down) | **9.5** | 30.7 | every other candidate is 26-31, at every N tried (300-4096) |
+| 256 x 8192 (mix_down) | 21.2 | 26.3 | not reproduced on real activations |
+| 640 x 2048, 257 x 2048 | 28-29, 19-20 | 35, 24 | winner changes with N: noise |
+
+So the heuristic is right for the wide shapes (as on the 27B) and 3x off for
+K = 512. `HipblasLt::tune_class` now times the candidates once per (m, k,
+types) on the first call of at least 256 rows and at most 24 GFLOP, in place on
+the real operands, and keeps the first candidate unless another is 20% faster
+(three runs of a sub-millisecond GEMM cannot rank the rest: an earlier cut
+that took the plain minimum moved mix_down to a candidate 6% slower on real
+data). Later row counts of the class start on the winner's solution index.
+Shared down 0.61 -> 0.19 ms a layer; prefill 1179 -> 1152 ms. The first wide
+prefill of a process pays ~0.2 s for it. Candidates differ in summation order,
+so greedy text can differ between processes when a class sits near the 20%
+line; `HIPFIRE_HIPBLASLT_TUNE=0` keeps the heuristic's first. Exact wt2 KLD
+0.05849.
+
 ## Result so far
 
 | | 2.7K-token prefill, ms |
@@ -382,6 +410,7 @@ while the host built its tables.
 | + routed expert outputs stored f16 | 1223, 1226 |
 | + router picks through a pinned tap, shared expert behind the router | 1202, 1201 |
 | + router and shared gate as one f16 hipBLASLt GEMM | 1178, 1179 |
+| + hipBLASLt candidates timed once per small shape | 1153, 1152 |
 
 Exact wt2 KLD 0.05846 through the rotate-and-narrow row (bit-identical
 steps); 0.0582-0.0590 after (see the noise note above; 0.05894 at the last

@@ -8,13 +8,32 @@ use std::time::Instant;
 fn main() {
     let mut gpu = Gpu::init().unwrap();
     let lt = HipblasLt::load().expect("hipblaslt");
-    for (label, m, k) in [
-        ("gate+up", 34816usize, 5120usize),
-        ("down", 5120, 17408),
-        ("dn qkvz", 16384, 5120),
-        ("out proj", 5120, 6144),
-    ] {
-        for n in [512usize, 2048, 8192] {
+    // SHAPES=<m>,<k>[;...] and NS=<n>[,...] replace the 27B table; F16=1 runs
+    // f16 operands and output; ALL=1 prints every candidate.
+    let nums =
+        |v: &str| -> Vec<usize> { v.split(',').map(|t| t.trim().parse().unwrap()).collect() };
+    let shapes: Vec<(String, usize, usize)> = match std::env::var("SHAPES") {
+        Ok(v) => v
+            .split(';')
+            .map(|s| (s.to_string(), nums(s)[0], nums(s)[1]))
+            .collect(),
+        Err(_) => [
+            ("gate+up", 34816usize, 5120usize),
+            ("down", 5120, 17408),
+            ("dn qkvz", 16384, 5120),
+            ("out proj", 5120, 6144),
+        ]
+        .map(|(l, m, k)| (l.to_string(), m, k))
+        .to_vec(),
+    };
+    let ns = std::env::var("NS").map_or(vec![512usize, 2048, 8192], |v| nums(&v));
+    let ab = if std::env::var("F16").is_ok() {
+        HipDataType::F16
+    } else {
+        HipDataType::Bf16
+    };
+    for (label, m, k) in shapes {
+        for &n in &ns {
             let w = gpu.hip.malloc(m * k * 2).unwrap();
             let x = gpu.hip.malloc(n * k * 2).unwrap();
             let y = gpu.hip.malloc(n * m * 4).unwrap();
@@ -42,13 +61,13 @@ fn main() {
                     k,
                     x.as_ptr(),
                     k,
-                    HipDataType::Bf16,
+                    ab,
                     y.as_ptr(),
                     m,
-                    HipDataType::Bf16,
+                    ab,
                     false,
                     std::ptr::null_mut(),
-                    3,
+                    5,
                     || {
                         gpu.hip.device_synchronize().unwrap();
                     },
@@ -67,7 +86,12 @@ fn main() {
                 best.0,
                 fl / best.1
             );
-            for dt in [HipDataType::Bf16] {
+            if std::env::var("ALL").is_ok() {
+                for (i, ms) in &tuned {
+                    row += &format!(" #{i} {:.1}", fl / ms);
+                }
+            }
+            for dt in [ab] {
                 let run = |gpu: &mut Gpu| unsafe {
                     lt.matmul(
                         true,
@@ -79,7 +103,7 @@ fn main() {
                         k,
                         x.as_ptr(),
                         k,
-                        HipDataType::Bf16,
+                        ab,
                         y.as_ptr(),
                         m,
                         dt,

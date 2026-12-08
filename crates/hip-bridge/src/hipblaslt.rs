@@ -56,6 +56,12 @@ struct Algo {
     data: [u8; 16],
     max_workspace_bytes: usize,
 }
+impl Algo {
+    /// The library's solution index (the first word of the opaque data).
+    fn solution(&self) -> i32 {
+        i32::from_le_bytes([self.data[0], self.data[1], self.data[2], self.data[3]])
+    }
+}
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct HeuristicResult {
@@ -96,6 +102,9 @@ pub struct HipblasLt {
     _lib: Library,
     handle: Handle,
     plans: Mutex<HashMap<Key, Plan>>,
+    /// (m, k, operand type, output type) -> the solution [`Self::tune_class`]
+    /// measured fastest; new plans of the class start on it.
+    tuned: Mutex<HashMap<(u64, u64, HipDataType, HipDataType), i32>>,
     f_desc_create: unsafe extern "C" fn(*mut Handle, u32, u32) -> u32,
     f_desc_set: unsafe extern "C" fn(Handle, u32, *const c_void, usize) -> u32,
     f_layout_create: unsafe extern "C" fn(*mut Handle, u32, u64, u64, i64) -> u32,
@@ -191,6 +200,7 @@ impl HipblasLt {
             f_matmul: sym!("hipblasLtMatmul"),
             handle,
             plans: Mutex::new(HashMap::new()),
+            tuned: Mutex::new(HashMap::new()),
             _lib: lib,
         })
     }
@@ -388,6 +398,66 @@ impl HipblasLt {
         Ok(out)
     }
 
+    /// Whether [`Self::tune_class`] has run for this (m, k, types).
+    pub fn class_tuned(&self, m: usize, k: usize, ab: HipDataType, d: HipDataType) -> bool {
+        self.tuned
+            .lock()
+            .unwrap()
+            .contains_key(&(m as u64, k as u64, ab, d))
+    }
+
+    /// [`Self::tune`] once for the problem's (m, k, types) class: the winning
+    /// solution becomes the starting pick of every later plan of the class
+    /// that lists it (other `n`). The heuristic's first candidate is not
+    /// always close: 9.5 against 31 TFLOPS at m 2048, k 512 on gfx1151. It is
+    /// kept unless another measures 20% faster.
+    ///
+    /// # Safety
+    /// As [`Self::tune`].
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn tune_class(
+        &self,
+        m: usize,
+        n: usize,
+        k: usize,
+        a: *const c_void,
+        b: *const c_void,
+        ab_type: HipDataType,
+        d: *mut c_void,
+        d_type: HipDataType,
+        stream: *mut c_void,
+        sync: impl FnMut(),
+    ) -> HipblasLtResult<()> {
+        let class = (m as u64, k as u64, ab_type, d_type);
+        // Recorded first, so a failing tune is not retried every call.
+        self.tuned.lock().unwrap().insert(class, -1);
+        let (ta, tb, acc) = (true, false, false);
+        let times = self.tune(
+            ta, tb, m, n, k, a, k, b, k, ab_type, d, m, d_type, acc, stream, 3, sync,
+        )?;
+        // The first candidate stays unless another is clearly faster: three
+        // runs of a sub-millisecond GEMM do not rank the rest.
+        let ms = |i: usize| times.iter().find(|t| t.0 == i).map_or(f64::MAX, |t| t.1);
+        let best = times
+            .iter()
+            .min_by(|x, y| x.1.partial_cmp(&y.1).unwrap())
+            .map_or(0, |t| t.0);
+        let pick = if ms(best) * 1.2 < ms(0) { best } else { 0 };
+        let mut plans = self.plans.lock().unwrap();
+        let plan = plans.iter_mut().find(|(key, _)| {
+            (key.m, key.n, key.k, key.ab, key.d) == (class.0, n as u64, class.1, ab_type, d_type)
+                && key.trans_a
+                && !key.trans_b
+                && !key.accumulate
+        });
+        if let Some((_, p)) = plan {
+            p.pick = pick;
+            let id = p.algos[pick].solution();
+            self.tuned.lock().unwrap().insert(class, id);
+        }
+        Ok(())
+    }
+
     fn make_plan(&self, key: &Key) -> HipblasLtResult<Plan> {
         unsafe {
             let mut desc: Handle = std::ptr::null_mut();
@@ -485,17 +555,25 @@ impl HipblasLt {
                     ),
                 ));
             }
+            let algos: Vec<Algo> = res[..got as usize]
+                .iter()
+                .filter(|r| r.state == HIPBLAS_STATUS_SUCCESS)
+                .map(|r| r.algo)
+                .collect();
+            let pick = self
+                .tuned
+                .lock()
+                .unwrap()
+                .get(&(key.m, key.k, key.ab, key.d))
+                .and_then(|id| algos.iter().position(|a| a.solution() == *id))
+                .unwrap_or(0);
             Ok(Plan {
                 desc,
                 a,
                 b,
                 d,
-                algos: res[..got as usize]
-                    .iter()
-                    .filter(|r| r.state == HIPBLAS_STATUS_SUCCESS)
-                    .map(|r| r.algo)
-                    .collect(),
-                pick: 0,
+                algos,
+                pick,
             })
         }
     }

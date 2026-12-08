@@ -183,32 +183,58 @@ impl Gpu {
             0,
             &kernargs![ptr wp, ptr w16, i32 mi, i32 ki, i32 bsi],
         )?;
+        self.hblt_matmul(m, n, k, w16, x16 as *mut c_void, y16, HipDataType::Bf16)
+    }
+
+    /// `y16[N,M] = x16[N,K] . w16[M,K]^T`, all `dt`, packed, on hipBLASLt.
+    ///
+    /// The first wide call of a small (m, k) times the heuristic's candidates
+    /// in place (`HipblasLt::tune_class`: ~16 x 6 runs, once a process) and
+    /// later calls of that shape start on the winner.
+    /// `HIPFIRE_HIPBLASLT_TUNE=0` keeps the heuristic's first.
+    #[allow(clippy::too_many_arguments)]
+    fn hblt_matmul(
+        &mut self,
+        m: usize,
+        n: usize,
+        k: usize,
+        w16: *const c_void,
+        x16: *const c_void,
+        y16: *mut c_void,
+        dt: HipDataType,
+    ) -> HipResult<()> {
+        // Larger problems: the first candidate is the best one measured, and
+        // timing sixteen of them costs seconds.
+        const TUNE_MAX_FLOP: usize = 24_000_000_000;
+        const TUNE_MIN_ROWS: usize = 256;
+        static TUNE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let stream = self
             .active_stream
             .as_ref()
             .map_or(std::ptr::null_mut(), |s| s.raw_ptr());
+        let lt = self.hipblaslt.as_ref().expect("caller checked the route");
+        let e = |e: hip_bridge::HipblasLtError| hip_bridge::HipError::new(e.status, &e.to_string());
+        if n >= TUNE_MIN_ROWS
+            && 2 * m * n * k <= TUNE_MAX_FLOP
+            && self.active_capture.is_none()
+            && self.verify_capturing_b.is_none()
+            && self.replay_capturing_n.is_none()
+            && !lt.class_tuned(m, k, dt, dt)
+            && *TUNE.get_or_init(|| std::env::var("HIPFIRE_HIPBLASLT_TUNE").as_deref() != Ok("0"))
+        {
+            let hip = &self.hip;
+            unsafe {
+                lt.tune_class(m, n, k, w16, x16, dt, y16, dt, stream, || {
+                    let _ = hip.device_synchronize();
+                })
+                .map_err(e)?;
+            }
+        }
         unsafe {
-            self.hipblaslt
-                .as_ref()
-                .expect("oq_compact_bf16_route checked")
-                .matmul(
-                    true,
-                    false,
-                    m,
-                    n,
-                    k,
-                    w16,
-                    k,
-                    x16 as *mut c_void,
-                    k,
-                    HipDataType::Bf16,
-                    y16,
-                    m,
-                    HipDataType::Bf16,
-                    false,
-                    stream,
-                )
-                .map_err(|e| hip_bridge::HipError::new(e.status, &e.to_string()))
+            lt.matmul(
+                true, false, m, n, k, w16, k, x16, k, dt, y16, m, dt, false, stream,
+            )
+            .map_err(e)
         }
     }
 
@@ -373,33 +399,7 @@ impl Gpu {
             n * m * 2,
             &self.hip,
         )?;
-        let stream = self
-            .active_stream
-            .as_ref()
-            .map_or(std::ptr::null_mut(), |s| s.raw_ptr());
-        unsafe {
-            self.hipblaslt
-                .as_ref()
-                .expect("checked above")
-                .matmul(
-                    true,
-                    false,
-                    m,
-                    n,
-                    k,
-                    w.buf.as_ptr(),
-                    k,
-                    x16,
-                    k,
-                    HipDataType::F16,
-                    y16,
-                    m,
-                    HipDataType::F16,
-                    false,
-                    stream,
-                )
-                .map_err(|e| hip_bridge::HipError::new(e.status, &e.to_string()))?;
-        }
+        self.hblt_matmul(m, n, k, w.buf.as_ptr(), x16, y16, HipDataType::F16)?;
         self.ensure_kernel(
             HBLT_MODULE,
             kernels::OQ_COMPACT_DEQUANT_BF16_SRC,
@@ -478,33 +478,7 @@ impl Gpu {
             0,
             &kernargs![ptr w.buf.as_ptr(), ptr w16, u64 (m * k) as u64],
         )?;
-        let stream = self
-            .active_stream
-            .as_ref()
-            .map_or(std::ptr::null_mut(), |s| s.raw_ptr());
-        unsafe {
-            self.hipblaslt
-                .as_ref()
-                .expect("checked above")
-                .matmul(
-                    true,
-                    false,
-                    m,
-                    n,
-                    k,
-                    w16,
-                    k,
-                    x16,
-                    k,
-                    HipDataType::F16,
-                    y16.buf.as_ptr(),
-                    m,
-                    HipDataType::F16,
-                    false,
-                    stream,
-                )
-                .map_err(|e| hip_bridge::HipError::new(e.status, &e.to_string()))?;
-        }
+        self.hblt_matmul(m, n, k, w16, x16, y16.buf.as_ptr(), HipDataType::F16)?;
         Ok(true)
     }
 
@@ -714,33 +688,7 @@ impl Gpu {
                 &kernargs![ptr w.buf.as_ptr(), ptr ws.buf.as_ptr(), ptr w16, i32 m as i32, i32 k as i32],
             )?;
         }
-        let stream = self
-            .active_stream
-            .as_ref()
-            .map_or(std::ptr::null_mut(), |s| s.raw_ptr());
-        unsafe {
-            self.hipblaslt
-                .as_ref()
-                .expect("oq_compact_bf16_route checked")
-                .matmul(
-                    true,
-                    false,
-                    m,
-                    n,
-                    k,
-                    w16,
-                    k,
-                    x16,
-                    k,
-                    HipDataType::Bf16,
-                    y16,
-                    m,
-                    HipDataType::Bf16,
-                    false,
-                    stream,
-                )
-                .map_err(|e| hip_bridge::HipError::new(e.status, &e.to_string()))?;
-        }
+        self.hblt_matmul(m, n, k, w16, x16, y16, HipDataType::Bf16)?;
         self.hblt_store_f32(y16, y, n * m, false)
     }
 
