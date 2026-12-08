@@ -728,6 +728,11 @@ static SQ_OUTLIER_SPLIT: OnceLock<f32> = OnceLock::new();
 // Consumed by the mixed `oq<BITS>` compact-overlay codec.
 static OQPLUS_W8_FRAC: OnceLock<f32> = OnceLock::new();
 
+// --spill-dir <dir>: where the tensor spill file goes. Defaults to the output's
+// directory, which then needs about TWICE the artifact (spill, then the final
+// file) on one filesystem.
+static SPILL_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
+
 // Carries the AWQ sidecar scales out of the HFQ-source per-tensor quantizer
 // (`quantize_hfq_source_tensor`'s Oq4 arm) up to the tensor-write loop, which
 // emits the `<weight>.awq_scale.weight` sidecar. The HFQ-source path returns a
@@ -6992,7 +6997,10 @@ fn run_hfq_source_pipeline(
     // Keep completed output tensors bounded instead of retaining an entire
     // mixed-precision model in RAM. Real QTIP is a post-pass over the staged
     // tensors and therefore still requires them to remain resident.
-    let spill_dir = output.parent().unwrap_or(Path::new("."));
+    let spill_dir = SPILL_DIR
+        .get()
+        .map(|p| p.as_path())
+        .unwrap_or_else(|| output.parent().unwrap_or(Path::new(".")));
     let mut spill = if matches!(format, HfqInputFormat::Qtip3 | HfqInputFormat::Qtip4) {
         None
     } else {
@@ -8517,6 +8525,8 @@ OPTIONS:
     --npu-embedding            emit the typed AIE2P embedding workload/storage contract;
                                requires SentenceTransformers sidecars and --format oq8+
     --threads <N>              rayon worker threads (default 80% of cores; env HIPFIRE_QUANT_THREADS)
+    --spill-dir <DIR>          tensor spill file location (default: the output's directory,
+                               which then needs ~2x the artifact on one filesystem)
     --verbose-tensors          print one detail line per tensor while quantizing
     --beam <N>                 QTIP trellis beam-search width (default 128, near-Viterbi); lower =
                                much faster encode on big models, slight quality loss (env HIPFIRE_QTIP_BEAM)
@@ -8836,6 +8846,14 @@ pub fn main() {
         .build_global();
     eprintln!("Rayon: {threads} worker threads ({cores} cores available, default 80% = {default_threads})");
 
+    if let Some(dir) = arg_value(&args, "--spill-dir") {
+        let dir = std::path::PathBuf::from(dir);
+        if !dir.is_dir() {
+            eprintln!("--spill-dir {} is not a directory", dir.display());
+            std::process::exit(1);
+        }
+        let _ = SPILL_DIR.set(dir);
+    }
     let input_dir = arg_value(&args, "--input").unwrap_or_else(|| {
         eprintln!("Usage: hipfire-quantize --input <model_dir|.gguf|.hfq> --output <output.hfq> [--format <FMT>]");
         std::process::exit(1);
@@ -10999,7 +11017,10 @@ pub fn main() {
     let mut quantized_params = 0u64;
     // Spill file for large models — keeps peak RSS bounded by flushing
     // completed tensor data to disk when accumulated memory exceeds 32 GB.
-    let spill_dir = output_path.parent().unwrap_or(Path::new("."));
+    let spill_dir = SPILL_DIR
+        .get()
+        .map(|p| p.as_path())
+        .unwrap_or_else(|| output_path.parent().unwrap_or(Path::new(".")));
     let mut spill = TensorSpill::new(spill_dir).ok();
     let mut total_quant_error = 0.0f64;
     let mut max_quant_error = 0.0f32;

@@ -465,3 +465,34 @@ Paired over 3,070 positions (2 where halogen's token count differed dropped),
 
 KLD is a tie within noise; hipfire agrees with the teacher's argmax slightly
 more often. halogen's tail is a little lighter, hipfire's median a little lower.
+
+## Head-to-head rerun with the deployed oq4.5 build (2026-12-08)
+
+Same method as the 2026-12-03 section (every 8th scored wt2 row, the engine's
+top 20 + rest against the BF16 teacher, paired, CIs from resampling whole
+chunks). halogen 0.21.0 reproduces its earlier number exactly.
+
+| | coarse KLD | top-1 | minus halogen (KLD) | minus halogen (top-1) |
+|---|---|---|---|---|
+| halogen 0.21.0 | 0.0708 | 89.15% | | |
+| hipfire oq4.5, shared expert folded (deployed) | 0.0806 | 89.54% | +0.0098 [+0.0013, +0.0182] | +0.39 pt [-0.68, +1.43] |
+| same + all 48 output projections 4-bit trellis | 0.0949 | 88.47% | +0.0241 [+0.0164, +0.0319] | -0.68 pt [-1.66, +0.26] |
+
+The deployed build is behind halogen on mean KLD by a margin that just clears
+noise, and tied on top-1. Moving the output projections to halogen's 4-bit
+allocation (exact wt2 KLD 0.0879 -> 0.1058) puts hipfire clearly behind, so it
+is rejected: halogen's 4-bit trunk costs it far less than ours costs us.
+`top20h.py` (halogen / hfkref / report modes) and a paired bootstrap were
+rebuilt for this; the teacher text round-trips token for token.
+
+Hyper-connection `input_mix_weight_down` (96 tensors, 320 x 10240, read on
+every sublayer) at OQ8 instead of OQ4, everything else as deployed: exact wt2
+KLD 0.0879 -> 0.0832, p99 0.2130 -> 0.1950, top-1 89.45% -> 89.80%, for
++155 MB read per token (+3.4%). halogen keeps these at 6.5-6.8 bits. Most of
+what an all-BF16 dense trunk buys (0.0871 -> 0.0806 on the older oq4 build) is
+this one tensor class; the 8-bit GDN / attention linears are nearly free. Not
+deployed: it buys quality at 0.030 KLD per GB, and the cheapest bytes to give
+back (early `out_proj` at 4-bit trellis, 0.022 KLD per GB) barely cover it.
+
+    hipfire-quantize --input <oq4.5> --tensor-source <source .hfa> --format oq8 \
+      --copy-untargeted --tensor-format '*hyper_connection.input_mix_weight_down.weight=oq8'
