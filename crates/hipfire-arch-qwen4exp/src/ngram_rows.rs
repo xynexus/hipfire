@@ -153,6 +153,35 @@ impl NgramRows for HfqShardRows<'_> {
         let eb = self.elem_bytes();
         let row_bytes = head_dim * eb;
         let mut out = Vec::with_capacity(rows.len() * head_dim);
+        // A prefill chunk's rows: threaded reads when the file allows them.
+        #[cfg(unix)]
+        if rows.len() >= 1024 {
+            let mut names: Vec<String> = Vec::new();
+            let ranges: Vec<(u32, usize)> = rows
+                .iter()
+                .map(|&r| {
+                    let loc = self.hasher.locate(r);
+                    while names.len() <= loc.shard as usize {
+                        names.push(format!("{}{}.weight", self.prefix, names.len()));
+                    }
+                    (loc.shard as u32, loc.row_in_shard as usize * row_bytes)
+                })
+                .collect();
+            if let Some(raw) = self.hfq.tensor_byte_ranges(&names, &ranges, row_bytes) {
+                // The last row once more through the single-row reader: a wrong
+                // offset here is a valid-looking embedding from the wrong row.
+                let (i, o) = ranges[ranges.len() - 1];
+                let one = self.hfq.tensor_byte_range(&names[i as usize], o, row_bytes);
+                if one.as_deref() != Some(&raw[raw.len() - row_bytes..]) {
+                    return Err("qwen4_exp: threaded n-gram row read disagrees with the \
+                                single-row read"
+                        .into());
+                }
+                self.decode(&raw, &mut out);
+                return Ok(out);
+            }
+            self.prefetch(rows, head_dim);
+        }
         for &r in rows {
             let loc = self.hasher.locate(r);
             let name = format!("{}{}.weight", self.prefix, loc.shard);

@@ -163,6 +163,66 @@ impl Gpu {
         self.invalidate_x_caches_for(xrp);
         result
     }
+    /// [`Self::rotate_x_mq_batched`] (`group` 256) or
+    /// [`Self::rotate_x_mq_128_batched`] (`group` 128) writing 16-bit values to
+    /// `out` (`batch_size * k` of them): f16 with `f16`, else bf16. Bit-identical
+    /// to the rotation followed by `convert_f32_to_f16` / `convert_f32_to_bf16`,
+    /// in one launch. bf16 exists for group 256 only.
+    pub fn rotate_x_mq_narrow(
+        &mut self,
+        x: &GpuTensor,
+        out: *mut c_void,
+        k: usize,
+        batch_size: usize,
+        group: usize,
+        f16: bool,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        let (func, s1, s2) = match (group, f16) {
+            (256, _) => {
+                self.ensure_mq_signs()?;
+                (
+                    if f16 {
+                        "mq_rotate_x_f16"
+                    } else {
+                        "mq_rotate_x_bf16"
+                    },
+                    self.mq_signs1.as_ref().unwrap().buf.as_ptr(),
+                    self.mq_signs2.as_ref().unwrap().buf.as_ptr(),
+                )
+            }
+            (128, true) => {
+                self.ensure_mq_signs_128()?;
+                (
+                    "mq_rotate_x_128_f16",
+                    self.mq_signs1_128.as_ref().unwrap().buf.as_ptr(),
+                    self.mq_signs2_128.as_ref().unwrap().buf.as_ptr(),
+                )
+            }
+            _ => {
+                return Err(hip_bridge::HipError::new(
+                    0,
+                    &format!("rotate_x_mq_narrow: no kernel for group {group}, f16 {f16}"),
+                ))
+            }
+        };
+        if k % group != 0 {
+            return Err(hip_bridge::HipError::new(
+                0,
+                &format!("rotate_x_mq_narrow: K {k} is not a multiple of {group}"),
+            ));
+        }
+        self.ensure_kernel("mq_rotate_x_narrow", kernels::MQ_ROTATE_X_NARROW_SRC, func)?;
+        let r = self.launch_kernargs(
+            func,
+            [(k / group) as u32, batch_size as u32, 1],
+            [32, 1, 1],
+            0,
+            &kernargs![ptr x.buf.as_ptr(), ptr out, ptr s1, ptr s2, i32 k as i32],
+        );
+        self.invalidate_x_caches_for(out);
+        r
+    }
     /// FWHT-128 standalone rotation for MQ4G128 activations.
     ///
     /// Mirrors `rotate_x_mq` but targets G128 groups (32 threads × 4 elems).

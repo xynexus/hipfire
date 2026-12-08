@@ -10,7 +10,8 @@
 //! `GU=<block_stride>` the same format at the gate_up shape.
 //!
 //! `SHAPE=<experts>,<m>,<k>` sets another model's shape. `CHECK=1` reruns the
-//! call through the `_tt` kernels and asserts the two agree.
+//! call through the `_tt` kernels and asserts the two agree; `FUSED=1` (gate_up
+//! shapes) checks and times the kernel that gathers and applies SwiGLU itself.
 //!
 //! Prints time, TFLOPS, weight GB/s and an FNV hash of Y; run once per kernel
 //! (`HIPFIRE_MOE_TILES_GU_ROWS=16` selects the 16-row kernel) and compare the
@@ -155,6 +156,52 @@ fn main() {
         }
         println!("max |q - tt| {md:.3e} of max |y| {mx:.3e}");
         assert!(md <= 2e-4 * mx, "q kernel disagrees with tt");
+    }
+    // FUSED=1: the gather + GEMM + SwiGLU kernel, rows reversed, against the
+    // gather, the GEMM above and the SwiGLU kernel.
+    if std::env::var("FUSED").is_ok() {
+        let wt = match compact {
+            None => MoeTileWeights::Oq4G256,
+            Some(bs) => MoeTileWeights::OqCompactG128 { block_stride: bs },
+        };
+        let ids: Vec<u8> = (0..total as i32)
+            .rev()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let map = gpu.upload_raw(&ids, &[ids.len()]).unwrap();
+        let xg = gpu.zeros(&[total * k / 2], DType::F32).unwrap();
+        gpu.zaya_gather_rows_f32(&xg, &x16, &map.buf, k / 2, total * k / 2)
+            .unwrap();
+        gpu.gemm_moe_tiles_f16_wmma(wt, &tiles, n_tiles, &xg, &y, m, k)
+            .unwrap();
+        let want = gpu.zeros(&[total * m / 2], DType::F32).unwrap();
+        gpu.zaya_silu_mul_gate_up_f32(&want, &y, m / 2, total * m / 2)
+            .unwrap();
+        let got = gpu.zeros(&[total * m / 2], DType::F32).unwrap();
+        let fused = |gpu: &mut Gpu| {
+            assert!(gpu
+                .gemm_moe_tiles_gu_swiglu_f16_wmma(wt, &tiles, n_tiles, &x16, &map, &got, m, k)
+                .unwrap());
+        };
+        fused(&mut gpu);
+        gpu.device_synchronize().unwrap();
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            fused(&mut gpu);
+        }
+        gpu.device_synchronize().unwrap();
+        let ms = t0.elapsed().as_secs_f64() / iters as f64 * 1e3;
+        let (a, b) = (
+            gpu.download_f32(&got).unwrap(),
+            gpu.download_f32(&want).unwrap(),
+        );
+        let (mut md, mut mx) = (0f32, 0f32);
+        for (x, y) in a.iter().zip(&b) {
+            md = md.max((x - y).abs());
+            mx = mx.max(y.abs());
+        }
+        println!("fused gather+GEMM+SwiGLU {ms:.3} ms; max |fused - split| {md:.3e} of {mx:.3e}");
+        assert!(md <= 2e-4 * mx, "fused gate_up disagrees");
     }
     let active = cnt.iter().filter(|&&c| c > 0).count();
     let per_expert = match compact {

@@ -98,6 +98,40 @@ a chunk now go through one gather and one quantize launch; the window ring gets
 the last whole block and the open tail, as before. Records are bit-identical
 (exact KLD unchanged to the last digit).
 
+## Glue and host time (second pass)
+
+Re-traced after the two changes above: 39.7 ms a layer, 84 launches, of which
+the routed GEMMs are 7.5 ms. The rest is spread thin, so the next steps were
+the ones that remove a launch or a host wait outright. All bit-identical
+(exact KLD equal to the last printed digit).
+
+- **gate_up gathers and applies SwiGLU itself** (`_qgu` kernels). The two
+  weight tiles of a wave become 16 rows of the gate half and the same 16 of
+  the up half, so the epilogue stores `silu(gate) * up` and the `[R][2 * inter]`
+  product never reaches memory; the token staging loads follow the sorted-row
+  map, which is the whole gather (the token rows stay `[tokens][K]`, 11 MB
+  instead of 89). Costs what the GEMM alone did. -1.4 ms a layer.
+- **Rotation and narrowing in one launch** (`mq_rotate_x_narrow.hip`). Every
+  16-bit-activation GEMM ran an FWHT launch and then a conversion launch over
+  its f32 result. One kernel stores bf16 / f16 directly, and the weights that
+  share an activation (DeltaNet qkv / z / alpha / beta, attention q / k / v)
+  share one rotated copy on the hipBLASLt route: per DeltaNet layer 4
+  rotations + 4 conversions became 1 launch. -2 ms a layer.
+- **n-gram rows read on 8 threads.** One layer looks up 16 hashed embedding
+  rows a token from the model file: 43K `posix_fadvise` + 43K `pread` calls,
+  50-58 ms on one thread with the GPU idle. `HfqFile::tensor_byte_ranges`
+  spreads them (a raw fd is `Sync`, the file handle is not). -48 ms a prefill.
+- The routed-row map was built with a `HashMap` lookup per (token, slot); a
+  vector indexed by expert. Within noise on its own (~0.3 ms a layer of host
+  time, hidden behind the router sync).
+
+What is left per layer after this pass (ms, DeltaNet layer): routed GEMMs
+5.3 + 2.3 against halogen's 2.6 + 1.7; hyper-connection read / inject 7.8
+(f32 streams: each of the three kernels moves 89-180 MB) against 3.9; qkv
+hipBLASLt 3.4 against 2.7; widening every hipBLASLt result to f32 1.1; conv,
+norm, recurrence, gate 2.9 against 1.1; shared expert and router 3.8 against
+1.2; and ~1 ms of host time between the router and the routed GEMMs.
+
 ## Result so far
 
 | | 2.7K-token prefill, ms |
@@ -105,5 +139,8 @@ the last whole block and the open tail, as before. Records are bit-identical
 | start | 1947, 1962 |
 | `_q` routed GEMMs | 1821, 1839 |
 | + batched KVarN close | 1712, 1731 |
+| + gate_up with gather and SwiGLU | 1635, 1659 |
+| + threaded n-gram rows | 1599, 1616 |
+| + rotate-and-narrow, shared rotated activation | 1522, 1526 |
 
-Exact wt2 KLD 0.05846 before and after both.
+Exact wt2 KLD 0.05846 before and after every step.

@@ -434,6 +434,45 @@ impl Gpu {
         )
     }
 
+    /// The Opus dense bf16 GEMMs ([`Self::gemm_oq4_bf16_hipblaslt`] and its
+    /// Oq8 / trellis twins) for one or more weights reading the SAME unrotated
+    /// f32 activation `x[n][k]`: rotated and narrowed to bf16 in one launch for
+    /// all of them (per weight it was a rotation and a conversion each).
+    /// `ws`: `(weight, dtype, y, m)` with dtype Oq4G256, Oq8G256 or Qtip4G256.
+    /// Bit-identical to the per-weight calls. Callers gate on the routes.
+    pub fn gemm_opus_bf16_hipblaslt_shared_x(
+        &mut self,
+        x: &GpuTensor,
+        ws: &[(&GpuTensor, DType, &GpuTensor, usize)],
+        k: usize,
+        n: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        let x16 = Self::grow_scratch(
+            &mut self.hblt_x_bf16,
+            &mut self.hblt_x_bytes,
+            n * k * 2,
+            &self.hip,
+        )?;
+        self.hblt_x_key = None;
+        self.rotate_x_mq_narrow(x, x16, k, n, 256, false)?;
+        for &(w, dtype, y, m) in ws {
+            let fmt = match dtype {
+                DType::Oq4G256 => OpusBf16::Oq4,
+                DType::Oq8G256 => OpusBf16::Oq8,
+                DType::Qtip4G256 => OpusBf16::Qtip4,
+                other => {
+                    return Err(hip_bridge::HipError::new(
+                        0,
+                        &format!("gemm_opus_bf16_hipblaslt_shared_x: {other:?} is not Opus dense"),
+                    ))
+                }
+            };
+            self.gemm_opus_bf16_hipblaslt_x(w, fmt, Bf16Act::Raw(x16), y, m, k, n)?;
+        }
+        Ok(())
+    }
+
     /// DFlash drafter plain Opus blocks (`block_stride` 130 = int4, 258 = int8)
     /// times an f32 activation through hipBLASLt bf16 (prefill widths: the
     /// drafter's pass over the whole context). Callers gate on
@@ -483,6 +522,7 @@ impl Gpu {
                 self.hblt_x16(x_rot.buf.as_ptr() as *const c_void, n, k, None)?
             }
             Bf16Act::Ready(x16) => x16.buf.as_ptr(),
+            Bf16Act::Raw(p) => p,
         };
         let y16 = Self::grow_scratch(
             &mut self.hblt_y_bf16,
@@ -706,6 +746,8 @@ impl Gpu {
 enum Bf16Act<'a> {
     Convert(&'a GpuTensor),
     Ready(&'a GpuTensor),
+    /// bf16 in the route's own activation scratch.
+    Raw(*mut c_void),
 }
 
 /// Weight formats [`Gpu::gemm_opus_bf16_hipblaslt`] expands to bf16.

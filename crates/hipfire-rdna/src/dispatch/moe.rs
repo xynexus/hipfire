@@ -759,6 +759,54 @@ impl Gpu {
     /// Every expert of a layer in one WMMA launch: `tiles` holds `n_tiles`
     /// `{weight ptr, row0 | nrows << 32}` u64 pairs over the expert-sorted rows
     /// of `x16` (f16 `[R][k]`); writes `y` (`[R][m]` f32). gfx11 only.
+    /// [`Self::gemm_moe_tiles_f16_wmma`] for gate_up with the gather before it
+    /// and the SwiGLU after it in the kernel: `x16` is `[tokens][k]` f16 (NOT
+    /// gathered), `rows[r]` the token row of sorted row `r` (i32), `y` =
+    /// `[R][m / 2]` f32 = `silu(gate) * up`. `m` = 2 * intermediate, gate half
+    /// first. `Ok(false)`: no kernel for this format or shape, nothing launched.
+    /// `HIPFIRE_MOE_TILES_GU_FUSED=0` is the debug A/B.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_moe_tiles_gu_swiglu_f16_wmma(
+        &mut self,
+        weights: MoeTileWeights,
+        tiles: &GpuTensor,
+        n_tiles: usize,
+        x16: &GpuTensor,
+        rows: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+    ) -> HipResult<bool> {
+        self.bind_thread()?;
+        let func = match weights {
+            MoeTileWeights::Oq4G256 if k % 256 == 0 => "gemm_oq4_moe_tiles_f16_wmma_qgu",
+            MoeTileWeights::OqCompactG128 { block_stride: 68 } if k % 128 == 0 => {
+                "gemm_oqc128_moe_tiles_f16_wmma_qgu_o1"
+            }
+            MoeTileWeights::OqCompactG128 { block_stride: 72 } if k % 128 == 0 => {
+                "gemm_oqc128_moe_tiles_f16_wmma_qgu_o3"
+            }
+            _ => return Ok(false),
+        };
+        if !moe_tiles_q(m) || std::env::var("HIPFIRE_MOE_TILES_GU_FUSED").as_deref() == Ok("0") {
+            return Ok(false);
+        }
+        self.ensure_kernel(
+            "gemm_moe_tiles_f16_wmma",
+            kernels::GEMM_MOE_TILES_F16_WMMA_SRC,
+            func,
+        )?;
+        self.launch_kernargs(
+            func,
+            [(m / 2).div_ceil(128) as u32, n_tiles as u32, 1],
+            [256, 1, 1],
+            0,
+            &kernargs![ptr tiles.buf.as_ptr(), ptr x16.buf.as_ptr(), ptr rows.buf.as_ptr(),
+                       ptr y.buf.as_ptr(), i32 m as i32, i32 k as i32],
+        )?;
+        Ok(true)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn gemm_moe_tiles_f16_wmma(
         &mut self,
@@ -777,7 +825,7 @@ impl Gpu {
         {
             // 128 weight rows per workgroup sharing the token tile via LDS. The
             // `_tt` twin takes entries of up to 64 rows (see `MOE_TILE_ROWS_GU`),
-            // and `_q` runs 4 weight tiles a wave (512 rows a workgroup).
+            // and `_q` runs 2 weight tiles a wave (256 rows a workgroup).
             let q = moe_tiles_q(m);
             let func = if q && moe_tile_rows_gu() > 16 {
                 "gemm_oq4_moe_tiles_f16_wmma_q"
@@ -893,10 +941,10 @@ impl Gpu {
     }
 }
 
-/// The 4-weight-tile `_q` MoE tile kernels need whole 64-row wave blocks.
+/// The `_q` MoE tile kernels (2 weight tiles a wave) need whole wave blocks.
 /// `HIPFIRE_MOE_TILES_Q=0` falls back to the `_tt` kernels for an A/B.
 fn moe_tiles_q(m: usize) -> bool {
-    m % 64 == 0 && std::env::var("HIPFIRE_MOE_TILES_Q").as_deref() != Ok("0")
+    m % 32 == 0 && std::env::var("HIPFIRE_MOE_TILES_Q").as_deref() != Ok("0")
 }
 
 /// Weight rows a `_q` workgroup covers: 8 waves x 2 tiles of 16.

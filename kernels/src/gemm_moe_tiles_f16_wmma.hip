@@ -618,18 +618,25 @@ extern "C" __global__ void gemm_oqc128_moe_tiles_f16_wmma_lds_tt_o3(
     gmt_oqc128_tt_body<3>(tiles, X, Y, M, K);
 }
 
-// The `_tt` kernels with 4 weight tiles (64 rows) per wave, 512 per workgroup:
-// a token tile is read from LDS once for four weight tiles (the `_tt` shape
-// read it once per WMMA), and the nibbles of the NEXT 32 columns are loaded
-// before the current 32 are multiplied, so the wave never waits on a weight
-// load. Ablation of the `_tt` down kernel at Qwen4-35B-A3B's shape (256
+// The `_tt` kernels with NW = 2 weight tiles (32 rows) per wave, 256 per
+// workgroup: a token tile is read from LDS once for both weight tiles (the
+// `_tt` shape read it once per WMMA), and the nibbles of the NEXT 32 columns
+// are loaded before the current 32 are multiplied. NW = 4 needs 256 VGPRs and
+// a scratch frame (2.4x slower). Ablation of the `_tt` down kernel at Qwen4-35B-A3B's shape (256
 // experts [2048 x 512], 21.7K rows, gfx1151): 3.71 ms; without the weight
 // loads 2.88; without the LDS reads 3.05; with neither 2.05, against a 1.45 ms
 // WMMA-only floor. One accumulator per output tile (16 WMMAs sit between two
 // uses of it), so sums differ from `_tt` in f32 rounding only.
 // NOUT = 0: Oq4G256 (f32 scale per 256 columns). NOUT = 1 or 3: compact Opus
-// G128 with that many overlay entries. Requires M % 64 == 0 and K % 256 == 0.
-// Grid: [ceil(M / 512), n_tiles]. Block: [256].
+// G128 with that many overlay entries. Requires M % 32 == 0 and K % 128 == 0
+// (256 for Oq4G256). Grid: [ceil(M / 256), n_tiles]. Block: [256].
+//
+// GU = 1 is the gate_up projection with its gather and SwiGLU: the wave's two
+// weight tiles are 16 rows of the gate half and the same 16 of the up half (M
+// = 2 * inter, gate half first), so Y is [R][inter] = silu(gate) * up and the
+// [R][2 * inter] product never reaches memory; and `rows` maps a sorted row to
+// its token row in X ([tokens][K], not gathered: the staging loads follow the
+// map, which is the whole gather). Grid: [ceil(inter / 128), n_tiles].
 typedef uint32_t __attribute__((ext_vector_type(8))) gmt_uint8v;
 // gmt_deq8 into 4 packed f16 pairs.
 __device__ __forceinline__ void gmt_deq8d(uint32_t w, gmt_half2 sw2, uint32_t* out) {
@@ -651,10 +658,11 @@ __device__ __forceinline__ void gmt_deq8d(uint32_t w, gmt_half2 sw2, uint32_t* o
 // Pairs of 16-column steps the nibble loads run ahead of their use (1, 2 and
 // 4 measure the same: the loads cost throughput, not latency).
 #define GMT_PD 1
-template <int NOUT, int NW>
+template <int NOUT, int NW, int GU>
 __device__ __forceinline__ void gmt_q_body(
     const unsigned long long* __restrict__ tiles,
     const _Float16* __restrict__ X,
+    const int* __restrict__ rows,
     float* __restrict__ Y,
     int M, int K
 ) {
@@ -662,8 +670,12 @@ __device__ __forceinline__ void gmt_q_body(
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
     const int lane = tid & 15;
-    const int row_start = blockIdx.x * (128 * NW) + wave * (16 * NW);
-    const bool live = row_start < M;
+    // Rows between a lane's weight tiles, and the output columns of Y.
+    const int wrows = GU ? M / 2 : 16;
+    const int out_m = GU ? M / 2 : M;
+    const int row_start = GU ? blockIdx.x * 128 + wave * 16
+                             : blockIdx.x * (128 * NW) + wave * (16 * NW);
+    const bool live = row_start < out_m;
     // The expert's address as an offset from a kernel argument: a pointer cast
     // from the table's integer is FLAT to the compiler (it may be LDS or
     // scratch), and a flat load is waited on with every LDS read.
@@ -677,19 +689,20 @@ __device__ __forceinline__ void gmt_q_body(
     const int ng = K >> 7;
     const int n_pairs = K >> 5;
     const long long stride = K / 2;
-    // Weight tile w of this lane is row `row_start + 16 * w + lane`.
+    // Weight tile w of this lane is row `row_start + wrows * w + lane`.
     const int a_row = live ? row_start + lane : lane;
     const uint8_t* n_row = W + (long long)a_row * stride;
     constexpr int SS = NOUT == 0 ? 4 : 2 + 2 * NOUT; // side bytes per record
     const int n_side = NOUT == 0 ? (K >> 8) : ng;     // records per row
     const uint8_t* s_row = W + (long long)M * stride + (long long)a_row * n_side * SS;
-    const long long s_tile = 16ll * n_side * SS;
+    const long long s_tile = (long long)wrows * n_side * SS;
 
     // Staging is unconditional (rows past the entry repeat its last row): a
     // load under a divergent branch is spilled to scratch and waited on at once.
     const int st_r = tid >> 2;
     const int st_c = (tid & 3) * 32;
-    const _Float16* x_src = X + (long long)(row0 + (st_r < nrows ? st_r : nrows - 1)) * K + st_c;
+    const int st_row = row0 + (st_r < nrows ? st_r : nrows - 1);
+    const _Float16* x_src = X + (long long)(GU ? rows[st_row] : st_row) * K + st_c;
     uint4 pre0 = *(const uint4*)(x_src);
     uint4 pre1 = *(const uint4*)(x_src + 8);
     uint4 pre2 = *(const uint4*)(x_src + 16);
@@ -701,7 +714,7 @@ __device__ __forceinline__ void gmt_q_body(
     for (int w = 0; w < NW; ++w) {
         #pragma unroll
         for (int d = 0; d < GMT_PD; ++d)
-            nx[d][w] = *(const uint4*)(n_row + w * 16 * stride + (d < n_pairs ? d : n_pairs - 1) * 16);
+            nx[d][w] = *(const uint4*)(n_row + w * wrows * stride + (d < n_pairs ? d : n_pairs - 1) * 16);
         #pragma unroll
         for (int i = 0; i < SS / 4 + (SS % 4 != 0); ++i)
             nsd[w][i] = *(const uint32_t*)(s_row + w * s_tile + 4 * i);
@@ -776,7 +789,7 @@ __device__ __forceinline__ void gmt_q_body(
                 cur[w] = nx[0][w];
                 #pragma unroll
                 for (int d = 0; d + 1 < GMT_PD; ++d) nx[d][w] = nx[d + 1][w];
-                nx[GMT_PD - 1][w] = *(const uint4*)(n_row + w * 16 * stride + (long long)qn * 16);
+                nx[GMT_PD - 1][w] = *(const uint4*)(n_row + w * wrows * stride + (long long)qn * 16);
             }
             #pragma unroll
             for (int h = 0; h < 2; ++h) {
@@ -834,7 +847,7 @@ __device__ __forceinline__ void gmt_q_body(
     }
     if (live) {
         #pragma unroll
-        for (int w = 0; w < NW; ++w) {
+        for (int w = 0; w < (GU ? 1 : NW); ++w) {
             #pragma unroll
             for (int t = 0; t < GMT_TT; ++t) {
                 const int r = t * 16 + lane;
@@ -842,7 +855,10 @@ __device__ __forceinline__ void gmt_q_body(
                     #pragma unroll
                     for (int j = 0; j < 8; ++j) {
                         const int out_row = row_start + w * 16 + 2 * j + (tid >> 4 & 1);
-                        Y[(long long)(row0 + r) * M + out_row] = acc[w][t][j];
+                        // expf, as zaya_silu_mul_gate_up_f32 does.
+                        const float g = acc[0][t][j];
+                        Y[(long long)(row0 + r) * out_m + out_row] =
+                            GU ? (g / (1.0f + expf(-g))) * acc[NW - 1][t][j] : acc[w][t][j];
                     }
                 }
             }
@@ -855,7 +871,7 @@ extern "C" __global__ void gemm_oq4_moe_tiles_f16_wmma_q(
     const unsigned long long* __restrict__ tiles, const _Float16* __restrict__ X,
     float* __restrict__ Y, int M, int K
 ) {
-    gmt_q_body<0, GMT_NW>(tiles, X, Y, M, K);
+    gmt_q_body<0, GMT_NW, 0>(tiles, X, nullptr, Y, M, K);
 }
 
 __launch_bounds__(256)
@@ -863,7 +879,7 @@ extern "C" __global__ void gemm_oqc128_moe_tiles_f16_wmma_q_o1(
     const unsigned long long* __restrict__ tiles, const _Float16* __restrict__ X,
     float* __restrict__ Y, int M, int K, int /*block_stride*/
 ) {
-    gmt_q_body<1, GMT_NW>(tiles, X, Y, M, K);
+    gmt_q_body<1, GMT_NW, 0>(tiles, X, nullptr, Y, M, K);
 }
 
 __launch_bounds__(256)
@@ -871,8 +887,20 @@ extern "C" __global__ void gemm_oqc128_moe_tiles_f16_wmma_q_o3(
     const unsigned long long* __restrict__ tiles, const _Float16* __restrict__ X,
     float* __restrict__ Y, int M, int K, int /*block_stride*/
 ) {
-    gmt_q_body<3, GMT_NW>(tiles, X, Y, M, K);
+    gmt_q_body<3, GMT_NW, 0>(tiles, X, nullptr, Y, M, K);
 }
+
+#define GMT_QGU(NAME, NOUT) \
+__launch_bounds__(256) \
+extern "C" __global__ void NAME( \
+    const unsigned long long* __restrict__ tiles, const _Float16* __restrict__ X, \
+    const int* __restrict__ rows, float* __restrict__ Y, int M, int K \
+) { \
+    gmt_q_body<NOUT, 2, 1>(tiles, X, rows, Y, M, K); \
+}
+GMT_QGU(gemm_oq4_moe_tiles_f16_wmma_qgu, 0)
+GMT_QGU(gemm_oqc128_moe_tiles_f16_wmma_qgu_o1, 1)
+GMT_QGU(gemm_oqc128_moe_tiles_f16_wmma_qgu_o3, 3)
 
 // out[t] += sum_j w[t*k + j] * eo[inv[t*k + j]]: every routed expert's output
 // for token row t, in slot order. `inv` maps a (token, slot) to its row in the

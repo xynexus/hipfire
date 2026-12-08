@@ -1780,6 +1780,10 @@ pub fn weight_gemm_rows_shared_x(
                 )
         });
     if !shared {
+        // Prefill widths: one rotated bf16 x for all of them.
+        if opus_bf16_shared_x(gpu, x, outs, n, oq4_act_bits)? {
+            return Ok(());
+        }
         for (w, y) in outs {
             weight_gemm_oq4_act(gpu, w, x, y, n, oq4_act_bits)?;
         }
@@ -1867,6 +1871,47 @@ pub fn weight_gemm_rows_shared_x(
     r
 }
 
+/// The Opus dense weights of `outs` (same K, no AWQ) through the bf16 hipBLASLt
+/// route on ONE rotated bf16 copy of `x`, when every one of them would take
+/// that route on its own; `Ok(false)` otherwise, nothing launched.
+/// `HIPFIRE_GEMM_SHARED_X=0` is the debug A/B.
+fn opus_bf16_shared_x(
+    gpu: &mut Gpu,
+    x: &GpuTensor,
+    outs: &[(&WeightTensor, &GpuTensor)],
+    n: usize,
+    oq4_act_bits: Option<u8>,
+) -> HipResult<bool> {
+    let Some(k) = outs.first().map(|(w, _)| w.k) else {
+        return Ok(false);
+    };
+    // The Oq4 arm takes the route at A16 only, and the env overrides the caller.
+    let a16 = oq4_act_bits == Some(16) && std::env::var("HIPFIRE_OQ4_PREFILL_ACT_BITS").is_err();
+    let fits = n > Gpu::GEMV_ROWS_MAX
+        && gpu.active_capture.is_none()
+        && outs.iter().all(|(w, _)| {
+            w.k == k
+                && w.awq_scale.is_none()
+                && match w.gpu_dtype {
+                    DType::Oq8G256 | DType::Qtip4G256 => true,
+                    DType::Oq4G256 => a16,
+                    _ => false,
+                }
+        })
+        && std::env::var("HIPFIRE_GEMM_SHARED_X").as_deref() != Ok("0")
+        && gpu.opus_dense_bf16_route(n, k)
+        && gpu.qtip_bf16_route(n, k);
+    if !fits {
+        return Ok(false);
+    }
+    let ws: Vec<_> = outs
+        .iter()
+        .map(|(w, y)| (&w.buf, w.gpu_dtype, *y, w.m))
+        .collect();
+    gpu.gemm_opus_bf16_hipblaslt_shared_x(x, &ws, k, n)?;
+    Ok(true)
+}
+
 pub fn weight_gemm_oq4_act(
     gpu: &mut Gpu,
     w: &WeightTensor,
@@ -1891,6 +1936,10 @@ pub fn weight_gemm_oq4_act(
         if let Some(r) = weight_gemm_small(gpu, w, x, y, batch_size) {
             return r;
         }
+    }
+    // Rotation and bf16 narrowing in one launch when the route below applies.
+    if opus_bf16_shared_x(gpu, x, &[(w, y)], batch_size, oq4_act_bits)? {
+        return Ok(());
     }
     match w.gpu_dtype {
         DType::F16 => gpu.gemm_f16_x_f32_wmma(&w.buf, x, y, w.m, w.k, batch_size),

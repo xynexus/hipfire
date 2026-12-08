@@ -1867,6 +1867,85 @@ impl HfqFile {
         }
     }
 
+    /// `len` bytes at each `(names[i], offset)` of `ranges`, concatenated: the
+    /// many-small-reads form of [`Self::tensor_byte_range`], spread over 8
+    /// threads, each hinting its ranges WILLNEED before reading them (cold ones
+    /// queue on the device together). 43K n-gram rows took 50 ms of hint and
+    /// pread syscalls on one thread. `None`: a range is out of bounds or
+    /// unreadable, or a tensor is not plain bytes in this file.
+    #[cfg(unix)]
+    pub fn tensor_byte_ranges(
+        &self,
+        names: &[String],
+        ranges: &[(u32, usize)],
+        len: usize,
+    ) -> Option<Vec<u8>> {
+        use std::os::unix::io::AsRawFd;
+        if self.st_source.is_some() || len == 0 {
+            return None;
+        }
+        // (file offset, size) per name: `&self` is not Sync, a raw fd is.
+        let mut at = Vec::with_capacity(names.len());
+        for n in names {
+            let idx = self.resolve_idx(n)?;
+            if self.bf16_packed[idx].is_some() {
+                return None;
+            }
+            at.push((self.tensors[idx].data_offset, self.tensors[idx].data_size));
+        }
+        let mut offs = Vec::with_capacity(ranges.len());
+        for &(i, o) in ranges {
+            let (base, size) = *at.get(i as usize)?;
+            if o.checked_add(len)? > size {
+                return None;
+            }
+            offs.push((base + o) as libc::off_t);
+        }
+        let fd = self._file.as_raw_fd();
+        let mut out = vec![0u8; ranges.len() * len];
+        let per = ranges.len().div_ceil(8).max(1);
+        let ok = std::thread::scope(|sc| {
+            let hs: Vec<_> = out
+                .chunks_mut(per * len)
+                .zip(offs.chunks(per))
+                .map(|(buf, offs)| {
+                    sc.spawn(move || {
+                        for &o in offs {
+                            unsafe {
+                                libc::posix_fadvise(
+                                    fd,
+                                    o,
+                                    len as libc::off_t,
+                                    libc::POSIX_FADV_WILLNEED,
+                                );
+                            }
+                        }
+                        buf.chunks_exact_mut(len).zip(offs).all(|(b, &o)| {
+                            let mut got = 0usize;
+                            while got < len {
+                                let n = unsafe {
+                                    libc::pread(
+                                        fd,
+                                        b[got..].as_mut_ptr() as *mut libc::c_void,
+                                        len - got,
+                                        o + got as libc::off_t,
+                                    )
+                                };
+                                if n <= 0 {
+                                    return false;
+                                }
+                                got += n as usize;
+                            }
+                            true
+                        })
+                    })
+                })
+                .collect();
+            hs.into_iter().all(|h| h.join().unwrap_or(false))
+        });
+        ok.then_some(out)
+    }
+
     /// Ask the kernel to start reading `[offset, offset + len)` of `name` into
     /// the page cache (`POSIX_FADV_WILLNEED`), without waiting. Issued for many
     /// small ranges before reading them with [`Self::tensor_byte_range`], the

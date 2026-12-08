@@ -1656,15 +1656,15 @@ fn moe_rows_grouped(
     // The sorted position of every (token, slot), filled expert by expert in the
     // same order the caller built `m_rows`.
     let mut next: Vec<usize> = spans.iter().map(|s| s.1).collect();
-    let span_of: std::collections::HashMap<usize, usize> =
-        spans.iter().enumerate().map(|(i, s)| (s.0, i)).collect();
+    let mut span_of = vec![0u32; m.num_experts];
+    for (i, s) in spans.iter().enumerate() {
+        span_of[s.0] = i as u32;
+    }
     let mut inv = vec![0i32; total];
-    for t in 0..n {
-        for j in 0..k {
-            let si = span_of[&idx[t * k + j]];
-            inv[t * k + j] = next[si] as i32;
-            next[si] += 1;
-        }
+    for (slot, &e) in inv.iter_mut().zip(&idx[..total]) {
+        let si = span_of[e] as usize;
+        *slot = next[si] as i32;
+        next[si] += 1;
     }
     let u64_bytes = |v: &[u64]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
     gpu.memcpy_htod_auto(&b.m_tiles_gu.buf, &u64_bytes(&t_gu))?;
@@ -1674,41 +1674,43 @@ fn moe_rows_grouped(
 
     gpu.ensure_mq_signs()?;
     gpu.ensure_mq_signs_128()?;
-    // Rotate and narrow the n token rows ONCE, then gather the f16 rows into
-    // sorted (token, slot) order: per-row ops commute with the gather, and the
-    // other order did both k times over. The f32 gather moves f16 rows as
-    // 32-bit words of half the width.
-    let xr = rows(&b.m_eo, n, hidden);
-    match gf {
-        GuFmt::Oq4 => gpu.rotate_x_mq_batched(&x.sub_offset(0, n * hidden), &xr, hidden, n)?,
-        GuFmt::Compact128(_) => {
-            gpu.rotate_x_mq_128(&x.sub_offset(0, n * hidden), &xr, n * hidden)?
-        }
-        GuFmt::Oq8(_) => unreachable!("rejected by `fits`"),
-    }
+    // Rotate and narrow the n token rows ONCE (one launch), then gather the
+    // f16 rows into sorted (token, slot) order: per-row ops commute with the
+    // gather, and the other order did both k times over. The f32 gather moves
+    // f16 rows as 32-bit words of half the width.
+    let fwht = |f: GuFmt| if f == GuFmt::Oq4 { 256 } else { 128 };
     let xh = b.m_x.sub_offset(0, n * hidden / 2);
-    gpu.convert_f32_to_f16_into(&xr, &xh, n * hidden)?;
-    let x16 = b.m_x16.sub_offset(0, total * hidden / 2);
-    gpu.zaya_gather_rows_f32(&x16, &xh, &b.m_rows.buf, hidden / 2, total * hidden / 2)?;
-    let gu_out = rows(&b.m_gu, total, 2 * mi);
-    gpu.gemm_moe_tiles_f16_wmma(
+    let xin = x.sub_offset(0, n * hidden);
+    gpu.rotate_x_mq_narrow(&xin, xh.buf.as_ptr(), hidden, n, fwht(gf), true)?;
+    let inter = rows(&b.m_inter, total, mi);
+    // The gate_up kernel that follows `m_rows` itself and applies SwiGLU in its
+    // epilogue; else gather, GEMM and SwiGLU as three launches.
+    if !gpu.gemm_moe_tiles_gu_swiglu_f16_wmma(
         tw(gf),
         &b.m_tiles_gu,
         n_tiles,
-        &x16,
-        &gu_out,
+        &xh,
+        &b.m_rows,
+        &inter,
         2 * mi,
         hidden,
-    )?;
-    let inter = rows(&b.m_inter, total, mi);
-    gpu.zaya_silu_mul_gate_up_f32(&inter, &gu_out, mi, total * mi)?;
-    let ir = rows(&b.m_x, total, mi);
-    match df {
-        GuFmt::Oq4 => gpu.rotate_x_mq_batched(&inter, &ir, mi, total)?,
-        _ => gpu.rotate_x_mq_128(&inter, &ir, total * mi)?,
+    )? {
+        let x16 = b.m_x16.sub_offset(0, total * hidden / 2);
+        gpu.zaya_gather_rows_f32(&x16, &xh, &b.m_rows.buf, hidden / 2, total * hidden / 2)?;
+        let gu_out = rows(&b.m_gu, total, 2 * mi);
+        gpu.gemm_moe_tiles_f16_wmma(
+            tw(gf),
+            &b.m_tiles_gu,
+            n_tiles,
+            &x16,
+            &gu_out,
+            2 * mi,
+            hidden,
+        )?;
+        gpu.zaya_silu_mul_gate_up_f32(&inter, &gu_out, mi, total * mi)?;
     }
     let i16 = b.m_x16.sub_offset(0, total * mi / 2);
-    gpu.convert_f32_to_f16_into(&ir, &i16, total * mi)?;
+    gpu.rotate_x_mq_narrow(&inter, i16.buf.as_ptr(), mi, total, fwht(df), true)?;
     let eo = rows(&b.m_eo, total, hidden);
     gpu.gemm_moe_tiles_f16_wmma(tw(df), &b.m_tiles_dn, n_tiles_dn, &i16, &eo, hidden, mi)?;
     gpu.moe_combine_sorted(out, &eo, &b.m_inv, &rows(&b.m_w, n, k), hidden, k, n)?;
@@ -1808,11 +1810,11 @@ pub fn prefill_chunk_into(
                         hasher.rows(hist[i], &preds)
                     })
                     .collect();
-                src.prefetch(&all_rows.concat(), hd);
-                let mut emb: Vec<f32> = Vec::with_capacity(n * ng.embed_dim);
-                for r in &all_rows {
-                    emb.extend(src.gather(r, hd).map_err(|e| HipError::new(0, &e))?);
-                }
+                // One gather for the chunk: the paged table reads a batch
+                // this size on several threads.
+                let emb = src
+                    .gather(&all_rows.concat(), hd)
+                    .map_err(|e| HipError::new(0, &e))?;
                 let g_emb = gpu.upload_f32(&emb, &[emb.len()])?;
                 let r = (|| -> HipResult<()> {
                     weight_gemm(gpu, &pw.key_proj, &g_emb, &b.ple_key, n)?;
