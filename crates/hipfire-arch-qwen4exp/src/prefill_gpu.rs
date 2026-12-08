@@ -126,6 +126,10 @@ pub struct BatchScratch {
     m_inv: GpuTensor,
     m_tiles_gu: GpuTensor,
     m_tiles_dn: GpuTensor,
+    /// The router's picks where the host reads them without draining the
+    /// queue: `[rows * k]` ids, then `[rows * k]` weights.
+    /// `HIPFIRE_QWEN4EXP_ROUTE_TAP=0` = the synchronous downloads.
+    m_route: Option<hipfire_rdna::HostTap>,
     m_sg: GpuTensor,
     m_su: GpuTensor,
     m_sinter: GpuTensor,
@@ -205,6 +209,9 @@ impl BatchScratch {
             // one partial per expert: 4 f32 slots per tile.
             m_tiles_gu: g_tiles(gpu, rows * m.experts_per_tok + m.num_experts)?,
             m_tiles_dn: g_tiles(gpu, rows * m.experts_per_tok + m.num_experts)?,
+            m_route: (std::env::var("HIPFIRE_QWEN4EXP_ROUTE_TAP").as_deref() != Ok("0"))
+                .then(|| gpu.host_tap(2 * rows * m.experts_per_tok))
+                .flatten(),
             m_sg: z(gpu, m.shared_intermediate)?,
             m_su: z(gpu, m.shared_intermediate)?,
             m_sinter: z(gpu, m.shared_intermediate)?,
@@ -286,6 +293,7 @@ impl BatchScratch {
             m_inv,
             m_tiles_gu,
             m_tiles_dn,
+            m_route,
             m_sg,
             m_su,
             m_sinter,
@@ -305,6 +313,9 @@ impl BatchScratch {
         .chain(logits)
         {
             let _ = gpu.free_tensor(t);
+        }
+        if let Some(t) = m_route {
+            gpu.free_host_tap(t);
         }
     }
 }
@@ -1427,45 +1438,90 @@ fn moe_rows(
     let (hidden, mi, ne, k) = (cfg.hidden, m.intermediate, m.num_experts, m.experts_per_tok);
     let smi = m.shared_intermediate;
 
-    // ── shared expert first: its output SEEDS `out`, so the routed scatter can
+    // ── shared expert: its output SEEDS `out`, so the routed scatter can
     // accumulate without a separate zero-fill.
     // One rotated copy of x for both; compact G128 pairs take hipBLASLt.
-    weight_gemm_rows_shared_x(
-        gpu,
-        x,
-        &[(&w.shared_gate, &b.m_sg), (&w.shared_up, &b.m_su)],
-        &[],
-        n,
-        None,
-    )?;
-    gpu.silu_mul_f32(
-        &rows(&b.m_sg, n, smi),
-        &rows(&b.m_su, n, smi),
-        &rows(&b.m_sinter, n, smi),
-    )?;
-    weight_gemm(gpu, &w.shared_down, &b.m_sinter, out, n)?;
-    weight_gemm(gpu, &w.shared_expert_gate, x, &b.m_sgate, n)?;
-    let o = rows(out, n, hidden);
-    gpu.moe_shared_gate_rows(&o, &rows(&b.m_sgate, n, 1), &o, hidden as i32, n)?;
+    let shared = |gpu: &mut Gpu, gate: bool| -> HipResult<()> {
+        weight_gemm_rows_shared_x(
+            gpu,
+            x,
+            &[(&w.shared_gate, &b.m_sg), (&w.shared_up, &b.m_su)],
+            &[],
+            n,
+            None,
+        )?;
+        gpu.silu_mul_f32(
+            &rows(&b.m_sg, n, smi),
+            &rows(&b.m_su, n, smi),
+            &rows(&b.m_sinter, n, smi),
+        )?;
+        weight_gemm(gpu, &w.shared_down, &b.m_sinter, out, n)?;
+        if gate {
+            weight_gemm(gpu, &w.shared_expert_gate, x, &b.m_sgate, n)?;
+        }
+        let o = rows(out, n, hidden);
+        gpu.moe_shared_gate_rows(&o, &rows(&b.m_sgate, n, 1), &o, hidden as i32, n)
+    };
 
-    // ── routing
-    weight_gemm(gpu, &w.router, x, &b.m_logits, n)?;
+    // ── routing. The host groups rows by expert, so the picks come back to it:
+    // through the tap, with the shared expert queued behind the router and
+    // running meanwhile, or by a download that drains the queue.
+    let tap = b.m_route.as_ref();
+    let (idx_t, w_t) = match tap {
+        Some(t) => (t.tensor(0, n * k), t.tensor(b.rows * k, n * k)),
+        None => (rows(&b.m_idx, n, k), rows(&b.m_w, n, k)),
+    };
+    // The router with the shared gate as its last row, f16 on hipBLASLt: the
+    // bf16 WMMA GEMM runs this shape at a fifth of the rate. Logits round to
+    // f16 (2^-11 relative).
+    let sg16 = match &w.router_sg16 {
+        Some(p) if tap.is_some() && gpu.active_capture.is_none() => {
+            gpu.gemm_f16_f32out_hipblaslt(p, x, &rows(&b.m_logits, n, ne + 1), ne + 1, hidden, n)?
+        }
+        _ => false,
+    };
+    let lw = ne + sg16 as usize;
+    if tap.is_none() {
+        shared(gpu, true)?;
+    }
+    if !sg16 {
+        weight_gemm(gpu, &w.router, x, &b.m_logits, n)?;
+    }
     gpu.moe_softmax_topk_renorm_rows(
-        &rows(&b.m_logits, n, ne),
-        &rows(&b.m_idx, n, k),
-        &rows(&b.m_w, n, k),
+        &rows(&b.m_logits, n, lw),
+        &idx_t,
+        &w_t,
         ne,
         m.norm_topk_prob,
         k,
         n,
         None,
-        None,
+        sg16.then_some(&rows(&b.m_sgate, n, 1)),
     )?;
-    let idx: Vec<usize> = gpu.download_f32(&rows(&b.m_idx, n, k))?[..n * k]
-        .iter()
-        .map(|v| (v.to_bits() as i32).max(0) as usize)
-        .collect();
-    let wts: Vec<f32> = gpu.download_f32(&rows(&b.m_w, n, k))?[..n * k].to_vec();
+    let (idx, wts): (Vec<usize>, Vec<f32>) = match tap {
+        Some(t) => {
+            gpu.host_tap_mark(t)?;
+            shared(gpu, !sg16)?;
+            let words = gpu.host_tap_wait(t)?;
+            (
+                words[..n * k]
+                    .iter()
+                    .map(|&v| (v as i32).max(0) as usize)
+                    .collect(),
+                words[b.rows * k..][..n * k]
+                    .iter()
+                    .map(|&v| f32::from_bits(v))
+                    .collect(),
+            )
+        }
+        None => (
+            gpu.download_f32(&idx_t)?[..n * k]
+                .iter()
+                .map(|v| (v.to_bits() as i32).max(0) as usize)
+                .collect(),
+            gpu.download_f32(&w_t)?[..n * k].to_vec(),
+        ),
+    };
 
     use hipfire_runtime::dispatch::moe_telemetry as telemetry;
     if let Some(layer) = layer.filter(|_| telemetry::moe_router_histogram_active()) {
@@ -1484,8 +1540,9 @@ fn moe_rows(
         .filter(|_| layer.is_some())
     {
         tr.ids.extend(idx.iter().map(|&e| e as u16));
+        let all = gpu.download_f32(&rows(&b.m_logits, n, lw))?;
         tr.logits
-            .extend(gpu.download_f32(&rows(&b.m_logits, n, ne))?);
+            .extend(all.chunks_exact(lw).flat_map(|r| &r[..ne]));
     }
 
     // ── group rows by expert: one host pass, one upload of each table.
@@ -1515,7 +1572,7 @@ fn moe_rows(
     let as_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|f| f.to_le_bytes()).collect() };
     gpu.memcpy_htod_auto(&b.m_rows.buf, &as_bytes(&row_ids))?;
 
-    if moe_rows_grouped(gpu, cfg, w, b, x, out, n, &idx, &spans, layer)? {
+    if moe_rows_grouped(gpu, cfg, w, b, x, out, n, &idx, &w_t, &spans, layer)? {
         page_timing::admission(n * k);
         return Ok(());
     }
@@ -1607,6 +1664,7 @@ fn moe_rows_grouped(
     out: &GpuTensor,
     n: usize,
     idx: &[usize],
+    wts: &GpuTensor,
     spans: &[(usize, usize, usize)],
     layer: Option<usize>,
 ) -> HipResult<bool> {
@@ -1741,7 +1799,7 @@ fn moe_rows_grouped(
     if !eo_h {
         gpu.gemm_moe_tiles_f16_wmma(tw(df), &b.m_tiles_dn, n_tiles_dn, &i16, &eo, hidden, mi)?;
     }
-    gpu.moe_combine_sorted(out, &eo, &b.m_inv, &rows(&b.m_w, n, k), hidden, k, n, eo_h)?;
+    gpu.moe_combine_sorted(out, &eo, &b.m_inv, wts, hidden, k, n, eo_h)?;
     Ok(true)
 }
 

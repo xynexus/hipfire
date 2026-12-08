@@ -390,6 +390,9 @@ pub struct MoeWeights {
     /// router GEMV also yields the shared gate logit (one launch, not two).
     /// Set by [`MoeWeights::fuse_shared`].
     pub router_sg: Option<WeightTensor>,
+    /// `router_sg` as f16 (exact: bf16 has the shorter mantissa), for the
+    /// prefill's f16 hipBLASLt route.
+    pub router_sg16: Option<GpuTensor>,
 }
 
 pub struct MoeScratch {
@@ -1229,6 +1232,17 @@ impl MoeWeights {
             let cat = gpu.alloc_tensor(&[(r.m + 1) * r.k], DType::BF16)?;
             gpu.memcpy_dtod_at_auto(&cat.buf, 0, &r.buf.buf, 0, rb)?;
             gpu.memcpy_dtod_at_auto(&cat.buf, rb, &sg.buf.buf, 0, gb)?;
+            let wide: Vec<f32> = gpu
+                .download_raw(&cat, rb + gb)?
+                .chunks_exact(2)
+                .map(|b| f32::from_bits((u16::from_le_bytes([b[0], b[1]]) as u32) << 16))
+                .collect();
+            let wide = gpu.upload_f32(&wide, &[wide.len()])?;
+            let half = gpu.alloc_tensor(&[(r.m + 1) * r.k], DType::F16)?;
+            let c = gpu.cast_f32_to_f16(&wide, &half);
+            gpu.free_tensor(wide)?;
+            c?;
+            self.router_sg16 = Some(half);
             self.router_sg = Some(WeightTensor {
                 buf: cat,
                 gpu_dtype: DType::BF16,
@@ -1280,10 +1294,11 @@ impl MoeWeights {
             shared_expert_gate,
             shared_gu,
             router_sg,
+            router_sg16,
         } = self;
         gate_up.free(gpu);
         down.free(gpu);
-        if let Some(t) = shared_gu {
+        for t in [shared_gu, router_sg16].into_iter().flatten() {
             let _ = gpu.free_tensor(t);
         }
         if let Some(t) = router_sg {

@@ -5697,3 +5697,54 @@ mod oq8_batched_scratch_tests {
         );
     }
 }
+
+/// Pinned host memory a kernel writes and the host reads without draining the
+/// queue: [`Gpu::host_tap_mark`] after the writing launch, more launches, then
+/// [`Gpu::host_tap_wait`] returns once the write has run, whatever was queued
+/// behind it. A synchronous download would wait for all of it.
+pub struct HostTap {
+    buf: hip_bridge::HostBuffer,
+    ev: hip_bridge::Event,
+}
+
+impl HostTap {
+    /// An f32-typed view of `len` elements at element `off`, to hand a kernel.
+    pub fn tensor(&self, off: usize, len: usize) -> GpuTensor {
+        assert!((off + len) * 4 <= self.buf.size());
+        GpuTensor {
+            buf: unsafe {
+                hip_bridge::DeviceBuffer::from_raw(
+                    (self.buf.as_ptr() as *mut u8).add(off * 4) as *mut std::ffi::c_void,
+                    len * 4,
+                )
+            },
+            shape: vec![len],
+            dtype: DType::F32,
+        }
+    }
+}
+
+impl Gpu {
+    /// `None` where the runtime has no pinned allocation.
+    pub fn host_tap(&mut self, elems: usize) -> Option<HostTap> {
+        let buf = self.hip.host_malloc(elems.max(1) * 4, 0).ok()?;
+        let ev = self.hip.event_create().ok()?;
+        Some(HostTap { buf, ev })
+    }
+
+    pub fn host_tap_mark(&mut self, t: &HostTap) -> HipResult<()> {
+        self.hip.event_record(&t.ev, self.active_stream.as_ref())
+    }
+
+    /// The tap's words, once everything launched before the mark has run.
+    pub fn host_tap_wait<'a>(&mut self, t: &'a HostTap) -> HipResult<&'a [u32]> {
+        self.hip.event_synchronize(&t.ev)?;
+        let b = t.buf.as_slice();
+        // hipHostMalloc memory is page aligned.
+        Ok(unsafe { std::slice::from_raw_parts(b.as_ptr() as *const u32, b.len() / 4) })
+    }
+
+    pub fn free_host_tap(&mut self, t: HostTap) {
+        let _ = self.hip.event_destroy(t.ev);
+    }
+}

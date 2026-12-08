@@ -343,6 +343,26 @@ The mode is a template parameter. As a runtime kernel argument it slowed the
 f32 store path by 25% (2.49 vs 1.95 ms in `bench_moe_tiles`): the branch sits
 inside the unrolled epilogue.
 
+### The router's round trip
+
+The host groups routed rows by expert, so every layer's picks come back to it.
+The download drained the queue and the device then idled for 0.67 ms a layer
+while the host built its tables.
+
+- **Pinned tap** (`HostTap`): the top-k kernel writes ids and weights into
+  `hipHostMalloc` memory, an event is recorded behind it, and the shared expert
+  (1.3 ms of device work that does not depend on routing) is launched after the
+  router instead of before it. `hipEventSynchronize` returns when the picks are
+  written, not when the queue is empty, so the tables are built while the
+  shared expert runs. Bit-identical. Prefill 1223 -> 1200 ms.
+  `HIPFIRE_QWEN4EXP_ROUTE_TAP=0` = the downloads.
+- **Router on f16 hipBLASLt.** Router (256 x 2048) and shared gate (1 x 2048)
+  were two bf16 WMMA GEMMs, each converting x: 0.9 ms a layer for 2.9 GFLOP.
+  An f16 copy of the stacked `router_sg` weight (exact: bf16 has the shorter
+  mantissa) runs as one 257-row hipBLASLt GEMM; the top-k kernel hands the
+  gate logit on. Logits round to f16 on the way out. Prefill 1200 -> 1178 ms;
+  exact wt2 KLD 0.05845 (band 0.0582-0.0590).
+
 ## Result so far
 
 | | 2.7K-token prefill, ms |
@@ -360,6 +380,8 @@ inside the unrolled epilogue.
 | + attention reads K/V as operands, no staging, loads fenced ahead | 1287, 1290 |
 | + indexer projection on hipBLASLt f16; streams seeded on the device; n-gram rows gathered a layer early | 1241, 1241 |
 | + routed expert outputs stored f16 | 1223, 1226 |
+| + router picks through a pinned tap, shared expert behind the router | 1202, 1201 |
+| + router and shared gate as one f16 hipBLASLt GEMM | 1178, 1179 |
 
 Exact wt2 KLD 0.05846 through the rotate-and-narrow row (bit-identical
 steps); 0.0582-0.0590 after (see the noise note above; 0.05894 at the last
