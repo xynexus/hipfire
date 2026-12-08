@@ -4951,7 +4951,11 @@ fn quantize_hfq_source_tensor(
             // each column's rows -- so row outliers spread like column ones do.
             // The Hessian is per input column, so it applies unchanged.
             let m_rows = f32_data.len() / k;
-            let rowrot = !real && hipfire_env::QTIP_ROWROT.flag() && m_rows % 256 == 0;
+            let rownorm_req = hipfire_env::QTIP_ROWROT
+                .get()
+                .is_some_and(|v| v.trim() == "2");
+            let rowrot =
+                !real && (hipfire_env::QTIP_ROWROT.flag() || rownorm_req) && m_rows % 256 == 0;
             let (rs1, rs2) = (gen_fwht_signs(7, 256), gen_fwht_signs(1007, 256));
             let rows_fwht = |w: &mut [f32], a: &[f32], b: &[f32]| {
                 use rayon::prelude::*;
@@ -4971,6 +4975,24 @@ fn quantize_hfq_source_tensor(
                     }
                 }
             };
+            // `HIPFIRE_QTIP_ROWROT=2`: divide each row by its RMS first (and multiply
+            // back after), so the error the rotation spreads is RELATIVE to each
+            // output row rather than equal in absolute terms across a block.
+            let rownorm = rowrot && rownorm_req;
+            let row_s: Vec<f32> = if rownorm {
+                wf.chunks(k)
+                    .map(|r| {
+                        let ms =
+                            r.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>() / k as f64;
+                        (ms.sqrt() as f32).max(1e-12)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            for (r, s) in wf.chunks_mut(k).zip(&row_s) {
+                r.iter_mut().for_each(|v| *v /= *s);
+            }
             if rowrot {
                 rows_fwht(&mut wf, &rs1, &rs2);
             }
@@ -4998,7 +5020,13 @@ fn quantize_hfq_source_tensor(
             }
             if rowrot {
                 rows_fwht(&mut wf, &rs2, &rs1);
-                eprintln!("  rowrot: {name} output-side FWHT-256");
+                eprintln!(
+                    "  rowrot: {name} output-side FWHT-256{}",
+                    if rownorm { ", row-normalized" } else { "" }
+                );
+            }
+            for (r, s) in wf.chunks_mut(k).zip(&row_s) {
+                r.iter_mut().for_each(|v| *v *= *s);
             }
             if format == HfqInputFormat::Qtip4SimG {
                 return Ok((f32_slice_to_bf16_bytes(&wf), QuantType::BF16, 0, "BF16"));

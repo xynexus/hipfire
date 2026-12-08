@@ -214,3 +214,22 @@ so the calibration-size effect is specific to the output projections.
 
 `calibrate_qwen4exp` gained an optional `seq_len` argument (state reset between
 sequences): one 262144-token sequence takes 96 min, 64 x 4096 takes 19.
+
+**Negative: output-side rotation, with or without row normalization
+(2026-12-08).** halogen's Flash-Next checkpoint stores every trunk linear as a
+4.0-bit trellis bitstream with two f16 side vectors: a ±1 sign per input
+channel and a sign times a scale per output row (a two-sided Hadamard rotation;
+its routed experts are plain scalar 4-bit at 4.125 bits with ±1 on both sides).
+The row scale matches the row RMS of the source weights (correlation 0.99998,
+ratio 1.001 +- 0.001), so it is a normalization, not a learned correction.
+Simulated here on the 40 output projections (`qtip4-sim8`, 262144-token
+Hessians, deployed 0.1001):
+
+| output side | wt2 KLD |
+|---|---|
+| none (input rotation only) | 0.1063 |
+| FWHT-256 over rows (`HIPFIRE_QTIP_ROWROT=1`) | 0.1071 |
+| rows divided by their RMS, then FWHT-256 (`=2`) | 0.1075 |
+
+No gain: with a scale per row group already stored, the second rotation buys
+bits (no per-group scales, exactly 4.0), not quality.
