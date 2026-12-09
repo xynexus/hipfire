@@ -496,6 +496,13 @@ Per attention layer (2.7K rows) the trace had 1.29 ms of block selection,
   head_dim) and the kernel only applies the relu, the head sum and the
   top-k: 1289 us -> 113 us + a 260 us f32 GEMM. Skipped when no row has more
   blocks than the top-k keeps.
+  - **This GEMM must stay out of the hipBLASLt tuner.** The tuner's class is
+    (M, K, type) and this product's M is the prompt's block count: every new
+    prompt length was a new class and paid the ~16 x 6 timing runs (~25-30 ms)
+    for a 0.26 ms GEMM. It showed as the third request of the test script
+    (a different length) running ~25 ms slower than the second, and would
+    have hit every distinct prompt length when serving. f32 products are now
+    excluded; the heuristic's first pick is the 0.26 ms one anyway.
   - **f16 scores are faster and were dropped.** An f16 GEMM read as f16 is
     ~125 us, but scores then differ by ~1e-3 relative and blocks move across
     the top-k boundary. Greedy long-context generations diverged from the
@@ -615,6 +622,7 @@ materialises the f32 block with the old two kernels.
 | + routed tables in the pinned tap buffer (no blocking upload) | 985, 1016 |
 | + bf16 block output into the fused read; shared expert chain in bf16 | 971, 999 |
 | + routed combine and shared gate inside the next read | 947, 976 |
+| + selection-score GEMM kept out of the tuner (it re-tuned per prompt length) | 950, 958 |
 
 Exact wt2 KLD 0.05846 through the rotate-and-narrow row (bit-identical
 steps); 0.0582-0.0590 after (see the noise note above). With the hipBLASLt

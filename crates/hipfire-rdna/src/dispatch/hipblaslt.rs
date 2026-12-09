@@ -214,7 +214,11 @@ impl Gpu {
             .map_or(std::ptr::null_mut(), |s| s.raw_ptr());
         let lt = self.hipblaslt.as_ref().expect("caller checked the route");
         let e = |e: hip_bridge::HipblasLtError| hip_bridge::HipError::new(e.status, &e.to_string());
+        // Not the f32 products: their M is a prompt's block count, so every
+        // new prompt length would be a new class and pay the timing runs
+        // (~30 ms) for a 0.3 ms GEMM.
         if n >= TUNE_MIN_ROWS
+            && dt != HipDataType::F32
             && 2 * m * n * k <= TUNE_MAX_FLOP
             && self.active_capture.is_none()
             && self.verify_capturing_b.is_none()
