@@ -567,6 +567,26 @@ that can read bf16 as well (all bit-identical, KLD unchanged):
 
 Layer span 24.18 -> 23.73 ms, 68 -> 63 launches a layer.
 
+### The routed combine inside the next read
+
+halogen's `k_slot_sum_scatter_norm` sums a token's expert outputs, writes the
+residual streams and norms them in one kernel (1.09 ms); here that was
+`moe_shared_gate` (0.14 ms), `moe_combine_sorted` (0.77 ms, one element a
+thread, writing a combined f32 row) and then the fused read (0.79 ms) loading
+that row back.
+
+The MoE block is now left uncombined (`Owed::Routed`): the shared expert's
+bf16 down product, its gate logits, the sorted f16 expert rows, and the
+inverse map and weights already sitting in the pinned tap. The next read
+(`hc_norm_read_rows_sh_rc`) gates the seed and runs the k-slot fmaf chain
+on its own 8 elements a thread as it loads the streams -- the same
+expressions in the same order, so byte-identical (`bench_hc_norm_read`
+checks every output against the three-kernel path). A consumer that cannot
+take it (the PLE flush, a non-fused read, the per-expert fallback)
+materialises the f32 block with the old two kernels.
+
+2.7K prefill 971/999 -> 947/976 ms; KLD identical.
+
 ## Result so far
 
 | | 2.7K-token prefill, ms |
@@ -594,6 +614,7 @@ Layer span 24.18 -> 23.73 ms, 68 -> 63 launches a layer.
 | + selection scores by GEMM, faster KVarN quantizer, gates write the rotated bf16 operand | 997, 1027 |
 | + routed tables in the pinned tap buffer (no blocking upload) | 985, 1016 |
 | + bf16 block output into the fused read; shared expert chain in bf16 | 971, 999 |
+| + routed combine and shared gate inside the next read | 947, 976 |
 
 Exact wt2 KLD 0.05846 through the rotate-and-narrow row (bit-identical
 steps); 0.0582-0.0590 after (see the noise note above). With the hipBLASLt

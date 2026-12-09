@@ -4254,6 +4254,10 @@ impl Gpu {
     /// entry (`hc_residual_inject_rows` fused; `inject` is then overwritten).
     /// `x_f16`: the streams are f16 ([`Self::hc_streams_cast`]); the owed write
     /// rounds (saturating) and the norm reads the rounded values.
+    /// `routed`: the owed block is an MoE's, uncombined -- `owed_block_out` is
+    /// the shared expert's bf16 down product and `(shared gate logits [rows],
+    /// sorted f16 expert rows, inv [rows, k], weights [rows, k], k)` the rest;
+    /// the kernel does `moe_shared_gate` and `moe_combine_sorted` as it loads.
     #[allow(clippy::too_many_arguments)]
     pub fn hc_norm_read_rows(
         &mut self,
@@ -4265,6 +4269,7 @@ impl Gpu {
         xrot16: &GpuTensor,
         inject: &GpuTensor,
         owed_block_out: Option<&GpuTensor>,
+        routed: Option<(&GpuTensor, &GpuTensor, &GpuTensor, &GpuTensor, usize)>,
         group: usize,
         hc: usize,
         eps: f32,
@@ -4274,7 +4279,14 @@ impl Gpu {
         self.ensure_mq_signs()?;
         // A BF16-typed owed block (f16 streams only) is read as it is.
         let ob = owed_block_out.is_some_and(|t| t.dtype == DType::BF16);
+        if routed.is_some() && !(x_f16 && ob) {
+            return Err(hip_bridge::HipError::new(
+                0,
+                "hc_norm_read_rows: a routed block needs f16 streams and a bf16 seed",
+            ));
+        }
         let func = match (x_f16, ob) {
+            (true, true) if routed.is_some() => "hc_norm_read_rows_sh_rc",
             (true, true) => "hc_norm_read_rows_sh_ob",
             (true, false) => "hc_norm_read_rows_sh",
             (false, false) => "hc_norm_read_rows",
@@ -4293,6 +4305,19 @@ impl Gpu {
         // hc <= 4 and group a multiple of 256 up to 4096: the kernel's limits.
         assert!(hc <= 4 && group % 256 == 0 && group <= 4096);
         let lds = (4 * 256 * 4) as u32;
+        if let Some((sgate, eo, inv, rw, k)) = routed {
+            return self.launch_kernargs(
+                func,
+                [rows as u32, 1, 1],
+                [256, 1, 1],
+                lds,
+                &kernargs![ptr x.buf.as_ptr(), ptr weight.buf.as_ptr(), ptr s1, ptr s2, ptr iw,
+                           ptr scale.buf.as_ptr(), ptr xrot16.buf.as_ptr(),
+                           ptr inject.buf.as_ptr(), ptr bo, i32 group as i32, i32 hc as i32,
+                           f32 eps, ptr sgate.buf.as_ptr(), ptr eo.buf.as_ptr(),
+                           ptr inv.buf.as_ptr(), ptr rw.buf.as_ptr(), i32 k as i32],
+            );
+        }
         self.launch_kernargs(
             func,
             [rows as u32, 1, 1],

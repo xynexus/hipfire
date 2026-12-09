@@ -411,6 +411,53 @@ pub(crate) fn hc_read_split_ok(w: &HcWeights, n: usize, hidden: usize, hc: usize
         })
 }
 
+/// What the previous block left for the next read to write into the streams.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Owed {
+    No,
+    /// `b.block_out`, f32.
+    F32,
+    /// `b.block_out`'s storage, as the bf16 its GEMM produced.
+    Bf16,
+    /// An MoE block left uncombined ([`moe_rows`]): the shared expert's bf16
+    /// down product in `b.m_sh`, its gate logits in `b.m_sgate`, the sorted
+    /// f16 expert rows in `b.m_eo`, and the inverse map and weights in the tap.
+    Routed,
+}
+
+/// The f32 `b.block_out` of an [`Owed::Routed`] block, for a consumer that
+/// cannot take it uncombined.
+fn moe_block_materialize(
+    gpu: &mut Gpu,
+    cfg: &Qwen4ExpConfig,
+    b: &BatchScratch,
+    n: usize,
+) -> HipResult<()> {
+    let (hidden, k) = (cfg.hidden, cfg.moe.experts_per_tok);
+    let (seed, sgate, eo, inv, wts) = routed_parts(cfg, b, n);
+    let out = rows(&b.block_out, n, hidden);
+    gpu.moe_shared_gate_rows(&seed, &sgate, &out, hidden as i32, n)?;
+    gpu.moe_combine_sorted(&b.block_out, &eo, &inv, &wts, hidden, k, n, true)
+}
+
+/// `(seed bf16, shared gate logits, sorted f16 expert rows, inv, weights)` of an
+/// [`Owed::Routed`] block.
+fn routed_parts(
+    cfg: &Qwen4ExpConfig,
+    b: &BatchScratch,
+    n: usize,
+) -> (GpuTensor, GpuTensor, GpuTensor, GpuTensor, GpuTensor) {
+    let (hidden, k) = (cfg.hidden, cfg.moe.experts_per_tok);
+    let t = b.m_route.as_ref().expect("a routed block needs the tap");
+    (
+        bf16_view(&b.m_sh, n * hidden),
+        rows(&b.m_sgate, n, 1),
+        rows(&b.m_eo, n * k, hidden),
+        t.tensor(3 * b.rows * k, n * k),
+        t.tensor(b.rows * k, n * k),
+    )
+}
+
 /// How [`hc_read_rows`] will run: `(split, fused, owed_fused, sh)`. `sh`: f16
 /// streams for the fused read of the chunk's own streams, when it also applies
 /// any owed write and feeds an f16 mix; every other path reads f32. With
@@ -452,21 +499,29 @@ fn hc_read_rows(
     streams: &GpuTensor,
     mixed_out: &GpuTensor,
     n: usize,
-    owed: bool,
-    owed_bf16: bool,
+    owed: Owed,
 ) -> HipResult<()> {
     let hc = cfg.gated_residual.count;
     let hidden = cfg.hidden;
     let width = hc * hidden;
     let inv = 1.0 / hc as f32;
 
-    let (split, fused, owed_fused, sh) = hc_read_mode(gpu, cfg, w, b, streams, n, owed);
-    if owed_bf16 && !(owed_fused && sh) {
-        return Err(HipError::new(
-            0,
-            "hc_read_rows: a bf16 block needs the fused f16 read",
-        ));
-    }
+    let (split, fused, owed_fused, sh) = hc_read_mode(gpu, cfg, w, b, streams, n, owed != Owed::No);
+    // Only the fused f16 read takes a block that is not f32.
+    let owed_kind = match owed {
+        Owed::Routed if !(owed_fused && sh) => {
+            moe_block_materialize(gpu, cfg, b, n)?;
+            Owed::F32
+        }
+        Owed::Bf16 if !(owed_fused && sh) => {
+            return Err(HipError::new(
+                0,
+                "hc_read_rows: a bf16 block needs the fused f16 read",
+            ));
+        }
+        o => o,
+    };
+    let owed = owed_kind != Owed::No;
     wide_as(gpu, b, n, width, sh)?;
 
     if split && hc_read_split_g_ok(w, n) {
@@ -591,6 +646,12 @@ fn hc_read_rows(
         // sigmoid runs on read. The bf16 operand borrows `hc_normed`.
         let x16 = b.hc_normed.sub_offset(0, n * width / 2);
         let block16 = bf16_view(&b.block_out, n * hidden);
+        let parts = if owed_kind == Owed::Routed {
+            routed_parts(cfg, b, n)
+        } else {
+            let z = || b.block_out.sub_offset(0, 1);
+            (z(), z(), z(), z(), z())
+        };
         let st = if sh {
             b.wide16.sub_offset(0, n * width / 2)
         } else {
@@ -604,7 +665,18 @@ fn hc_read_rows(
             &rows(&b.hc_scale, n, hc),
             &x16,
             &rows(&b.hc_inject, n, hc),
-            owed_fused.then_some(if owed_bf16 { &block16 } else { &b.block_out }),
+            owed_fused.then_some(match owed_kind {
+                Owed::Bf16 => &block16,
+                Owed::Routed => &parts.0,
+                _ => &b.block_out,
+            }),
+            (owed_kind == Owed::Routed).then_some((
+                &parts.1,
+                &parts.2,
+                &parts.3,
+                &parts.4,
+                cfg.moe.experts_per_tok,
+            )),
             hidden,
             hc,
             cfg.rms_norm_eps,
@@ -1659,10 +1731,16 @@ fn moe_rows(
     out: &GpuTensor,
     n: usize,
     layer: Option<usize>,
-) -> HipResult<()> {
+) -> HipResult<bool> {
     let m = &cfg.moe;
     let (hidden, mi, ne, k) = (cfg.hidden, m.intermediate, m.num_experts, m.experts_per_tok);
     let smi = m.shared_intermediate;
+    // The block may be left uncombined for the next read ([`Owed::Routed`]):
+    // the shared expert's gate and the routed sum then run inside that read.
+    let defer = b.m_route.is_some()
+        && std::ptr::eq(out, &b.block_out)
+        && std::env::var("HIPFIRE_QWEN4EXP_COMBINE_FUSED").as_deref() != Ok("0");
+    let seed_deferred = std::cell::Cell::new(false);
 
     // ── shared expert: its output SEEDS `out`, so the routed scatter can
     // accumulate without a separate zero-fill.
@@ -1696,6 +1774,10 @@ fn moe_rows(
             }
             if gate {
                 weight_gemm(gpu, &w.shared_expert_gate, x, &b.m_sgate, n)?;
+            }
+            if defer {
+                seed_deferred.set(true);
+                return Ok(());
             }
             return gpu.moe_shared_gate_rows(
                 &o16,
@@ -1847,11 +1929,36 @@ fn moe_rows(
         }
     };
 
-    if moe_rows_grouped(
-        gpu, cfg, w, b, x, out, n, &idx, &w_t, &rows_t, &spans, layer,
+    let seed = |gpu: &mut Gpu| {
+        gpu.moe_shared_gate_rows(
+            &bf16_view(&b.m_sh, n * hidden),
+            &rows(&b.m_sgate, n, 1),
+            &rows(out, n, hidden),
+            hidden as i32,
+            n,
+        )
+    };
+    if let Some(d) = moe_rows_grouped(
+        gpu,
+        cfg,
+        w,
+        b,
+        x,
+        out,
+        n,
+        &idx,
+        &w_t,
+        &rows_t,
+        &spans,
+        layer,
+        seed_deferred.get(),
     )? {
         page_timing::admission(n * k);
-        return Ok(());
+        return Ok(d);
+    }
+    // The per-expert path accumulates into `out`: it needs its seed.
+    if seed_deferred.get() {
+        seed(gpu)?;
     }
     if tap.is_some() {
         gpu.memcpy_htod_auto(&b.m_rows.buf, &as_bytes(&row_ids))?;
@@ -1893,7 +2000,7 @@ fn moe_rows(
         gpu.zaya_scatter_scaled_add_f32(out, &eo, &ids.buf, &sc, hidden, cnt * hidden)?;
     }
     page_timing::admission(n * k);
-    Ok(())
+    Ok(false)
 }
 
 /// `HIPFIRE_QWEN4EXP_PLE_ROWS=0`: the PLE tail per row, as before.
@@ -1948,7 +2055,8 @@ fn moe_rows_grouped(
     m_rows: &GpuTensor,
     spans: &[(usize, usize, usize)],
     layer: Option<usize>,
-) -> HipResult<bool> {
+    defer: bool,
+) -> HipResult<Option<bool>> {
     let m = &cfg.moe;
     let (hidden, mi, k) = (cfg.hidden, m.intermediate, m.experts_per_tok);
     if !moe_grouped_enabled()
@@ -1957,7 +2065,7 @@ fn moe_rows_grouped(
         || hidden % 256 != 0
         || mi % 128 != 0
     {
-        return Ok(false);
+        return Ok(None);
     }
     let _ = layer;
     // Cold experts page in one blocking read at a time below; hint them all to
@@ -1970,7 +2078,7 @@ fn moe_rows_grouped(
     }
     let experts: Vec<usize> = spans.iter().map(|s| s.0).collect();
     if !w.gate_up.all_resident(&experts)? {
-        return Ok(false);
+        return Ok(None);
     }
     use crate::moe_gpu::{gu_fmt, slot_fmt, GuFmt};
     let gf = gu_fmt(&pairs[0].0, mi, hidden);
@@ -1983,7 +2091,7 @@ fn moe_rows_grouped(
             .iter()
             .all(|(gu, dn)| gu_fmt(gu, mi, hidden) == gf && slot_fmt(dn, hidden, mi) == df);
     if !fits {
-        return Ok(false);
+        return Ok(None);
     }
     let (gf, df) = (gf.unwrap(), df.unwrap());
     let tw = |f: GuFmt| match f {
@@ -2095,8 +2203,21 @@ fn moe_rows_grouped(
     if !eo_h {
         gpu.gemm_moe_tiles_f16_wmma(tw(df), &m_tiles_dn, n_tiles_dn, &i16, &eo, hidden, mi)?;
     }
+    // Left for the next read: it gates the seed and sums these rows itself.
+    if defer && eo_h {
+        return Ok(Some(true));
+    }
+    if defer {
+        gpu.moe_shared_gate_rows(
+            &bf16_view(&b.m_sh, n * hidden),
+            &rows(&b.m_sgate, n, 1),
+            &rows(out, n, hidden),
+            hidden as i32,
+            n,
+        )?;
+    }
     gpu.moe_combine_sorted(out, &eo, &m_inv, wts, hidden, k, n, eo_h)?;
-    Ok(true)
+    Ok(Some(false))
 }
 
 /// Run positions `pos0 .. history.len()` through the trunk as one chunk.
@@ -2203,16 +2324,20 @@ pub fn prefill_chunk_into(
     let result = (|| -> HipResult<()> {
         // Each block's residual write is left to the next read (hc_read_rows
         // applies it); PLE reads the streams, so it flushes first.
-        let mut owed = false;
+        let mut owed = Owed::No;
         for l in 0..cfg.layers {
             let lw = &w.layers[l];
             if lw.ple.is_some() {
                 // The PLE tail reads and writes f32 streams.
                 wide_as(gpu, b, n, width, false)?;
             }
-            if owed && lw.ple.is_some() {
+            if owed == Owed::Routed && lw.ple.is_some() {
+                moe_block_materialize(gpu, cfg, b, n)?;
+                owed = Owed::F32;
+            }
+            if owed != Owed::No && lw.ple.is_some() {
                 hc_write_rows(gpu, cfg, b, &b.wide, &b.block_out, n)?;
-                owed = false;
+                owed = Owed::No;
             }
 
             if let (Some(pw), Some(ps), Some(ng), Some(src)) = (
@@ -2283,8 +2408,7 @@ pub fn prefill_chunk_into(
                 &b.wide,
                 &b.mixed,
                 n,
-                std::mem::take(&mut owed),
-                false,
+                std::mem::replace(&mut owed, Owed::No),
             )?;
             if let Some(t) = s.taps.as_mut() {
                 t.write(gpu, l, &b.mixed, pos0, n, cfg.hidden)?;
@@ -2350,7 +2474,8 @@ pub fn prefill_chunk_into(
                     )?;
                 }
             }
-            hc_read_rows(gpu, cfg, &lw.mlp_hc, b, &b.wide, &b.mixed, n, true, block16)?;
+            let after_mixer = if block16 { Owed::Bf16 } else { Owed::F32 };
+            hc_read_rows(gpu, cfg, &lw.mlp_hc, b, &b.wide, &b.mixed, n, after_mixer)?;
             if let (Some(ng), Some(src)) = (cfg.ngram.as_ref(), ngram_rows) {
                 if ple_at == Some(l + 1) && n > MOE_SMALL_ROWS {
                     ple_emb = Some(
@@ -2359,6 +2484,7 @@ pub fn prefill_chunk_into(
                     );
                 }
             }
+            let mut deferred = false;
             if n <= MOE_SMALL_ROWS
                 && moe_small_rows_enabled()
                 && moe_small_rows(
@@ -2389,12 +2515,12 @@ pub fn prefill_chunk_into(
                     )?;
                 }
             } else {
-                moe_rows(gpu, cfg, &lw.moe, b, &b.mixed, &b.block_out, n, Some(l))?;
+                deferred = moe_rows(gpu, cfg, &lw.moe, b, &b.mixed, &b.block_out, n, Some(l))?;
             }
-            owed = true;
+            owed = if deferred { Owed::Routed } else { Owed::F32 };
         }
 
-        hc_read_rows(gpu, cfg, &w.mixer, b, &b.wide, &b.collapsed, n, owed, false)?;
+        hc_read_rows(gpu, cfg, &w.mixer, b, &b.wide, &b.collapsed, n, owed)?;
         wide_as(gpu, b, n, width, false)?;
         let last = n - 1;
         gpu.memcpy_dtod_auto(&s.wide.buf, &row(&b.wide, last, width).buf, width * 4)?;
@@ -2626,8 +2752,7 @@ pub fn mtp_cache_rows(
         &hb.wide,
         &hb.mixed,
         n,
-        false,
-        false,
+        Owed::No,
     )?;
     let vis: Vec<f32> = (0..pos0 + n).map(bits).collect();
     let visible = gpu.upload_f32(&vis, &[vis.len()])?;

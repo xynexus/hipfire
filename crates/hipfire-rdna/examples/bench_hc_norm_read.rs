@@ -70,6 +70,7 @@ fn main() {
         &x16,
         &inj,
         Some(&bo),
+        None,
         hidden,
         hc,
         eps,
@@ -147,6 +148,73 @@ fn main() {
         got16.len()
     );
 
+    // ── the routed variant against the kernels it absorbs: moe_shared_gate
+    // over the bf16 seed, moe_combine_sorted over f16 expert rows, then the
+    // f16-stream read of the combined f32 block. Everything it writes must be
+    // byte-identical.
+    {
+        let k = 8usize;
+        let eo_b: Vec<u8> = (0..n * k * hidden)
+            .flat_map(|_| f16_bits(r()).to_le_bytes())
+            .collect();
+        let seed_b: Vec<u8> = (0..n * hidden)
+            .flat_map(|_| ((r().to_bits() >> 16) as u16).to_le_bytes())
+            .collect();
+        // A permutation of the sorted rows (7919 is prime).
+        assert!((n * k) % 7919 != 0);
+        let inv_b: Vec<u8> = (0..n * k)
+            .flat_map(|i| (((i * 7919) % (n * k)) as i32).to_le_bytes())
+            .collect();
+        let rw: Vec<f32> = (0..n * k).map(|_| 0.125 + 0.1 * r()).collect();
+        let sg: Vec<f32> = (0..n).map(|_| 2.0 * r()).collect();
+        let eo = gpu.upload_raw(&eo_b, &[eo_b.len()]).unwrap();
+        let mut seed = gpu.upload_raw(&seed_b, &[seed_b.len()]).unwrap();
+        seed.dtype = DType::BF16;
+        let inv = gpu.upload_raw(&inv_b, &[inv_b.len()]).unwrap();
+        let rwt = gpu.upload_f32(&rw, &[n * k]).unwrap();
+        let sgt = gpu.upload_f32(&sg, &[n]).unwrap();
+        let comb = gpu.zeros(&[n * hidden], DType::F32).unwrap();
+        gpu.moe_shared_gate_rows(&seed, &sgt, &comb, hidden as i32, n)
+            .unwrap();
+        gpu.moe_combine_sorted(&comb, &eo, &inv, &rwt, hidden, k, n, true)
+            .unwrap();
+        let gates: Vec<u8> = gh.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let xs = gpu.zeros(&[n * width / 2], DType::F32).unwrap();
+        let mut run = |gpu: &mut Gpu, routed: bool| -> [Vec<u8>; 4] {
+            gpu.hc_streams_cast(&x, &xs, n * width, true).unwrap();
+            gpu.memcpy_htod_auto(&inj.buf, &gates).unwrap();
+            gpu.hc_norm_read_rows(
+                &xs,
+                true,
+                &w,
+                Some(&iw),
+                &scale,
+                &x16,
+                &inj,
+                Some(if routed { &seed } else { &comb }),
+                routed.then_some((&sgt, &eo, &inv, &rwt, k)),
+                hidden,
+                hc,
+                eps,
+                n,
+            )
+            .unwrap();
+            gpu.device_synchronize().unwrap();
+            [
+                gpu.download_raw(&xs, n * width * 2).unwrap(),
+                gpu.download_raw(&scale, n * hc * 4).unwrap(),
+                gpu.download_raw(&x16, n * width * 2).unwrap(),
+                gpu.download_raw(&inj, n * hc * 4).unwrap(),
+            ]
+        };
+        let (want, got) = (run(&mut gpu, false), run(&mut gpu, true));
+        assert!(
+            want == got,
+            "routed read differs from shared gate + combine + read"
+        );
+        println!("check ok: routed read is byte-identical to shared gate + combine + read");
+    }
+
     // ── time: no owed write (it would compound over the iterations)
     // SH=1: time the f16-stream read (x reinterpreted; values are not checked).
     let sh = std::env::var("SH").is_ok();
@@ -162,6 +230,7 @@ fn main() {
             &x16,
             &inj,
             owed.then_some(&bo),
+            None,
             hidden,
             hc,
             eps,

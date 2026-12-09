@@ -123,8 +123,13 @@ __device__ __forceinline__ float hnr_widen(uint32_t bits) {
 __device__ __forceinline__ uint32_t hnr_narrow(float v) {
     return __builtin_bit_cast(uint16_t, (_Float16)fminf(fmaxf(v, -65504.0f), 65504.0f));
 }
-// OB: `block_out` is bf16 (a GEMM's product as hipBLASLt left it), widened
+// OB 1: `block_out` is bf16 (a GEMM's product as hipBLASLt left it), widened
 // exactly on load.
+// OB 2: the owed block is an MoE's, not yet combined. `block_out` is the shared
+// expert's bf16 down product, and this kernel gates it (moe_shared_gate_b16's
+// expression) and adds the row's k routed expert outputs (moe_combine_sorted's
+// fmaf chain, slot order), so neither of those kernels runs and the combined
+// f32 row is never written.
 template <int SH, int OB>
 __device__ __forceinline__ void hnr_rows_body(
     float*          __restrict__ red,        // LDS [HNR_MAXG][BLOCK]
@@ -139,7 +144,12 @@ __device__ __forceinline__ void hnr_rows_body(
     const float*    __restrict__ block_out,  // [rows, group] or null
     int   group,
     int   hc,
-    float eps
+    float eps,
+    const float*    __restrict__ sgate = nullptr,  // OB 2: [rows] shared gate logits
+    const _Float16* __restrict__ eo = nullptr,     // OB 2: [rows * k, group] sorted expert rows
+    const int*      __restrict__ inv = nullptr,    // OB 2: [rows, k] (token, slot) -> eo row
+    const float*    __restrict__ rw = nullptr,     // OB 2: [rows, k] routing weights
+    int   k = 0
 ) {
     const int width = group * hc;
     const int tid = threadIdx.x;
@@ -157,6 +167,42 @@ __device__ __forceinline__ void hnr_rows_body(
         _Pragma("unroll") for (int g = 0; g < HNR_MAXG; ++g) \
         _Pragma("unroll") for (int it = 0; it < HNR_MAXI; ++it) \
             if (g < hc && HNR_BLK(it) < nb)
+
+    // The owed block's 8 elements a pass: the same for every stream.
+    float bo[HNR_MAXI][8];
+    #pragma unroll
+    for (int it = 0; it < HNR_MAXI; ++it) {
+        if (owed && HNR_BLK(it) < nb) {
+            const long long e = row * group + HNR_BLK(it) * 256 + d0;
+            if (OB) {
+                const uint4 h = *(const uint4*)((const unsigned short*)block_out + e);
+                const uint32_t w16[8] = {h.x & 0xffffu, h.x >> 16, h.y & 0xffffu, h.y >> 16,
+                                         h.z & 0xffffu, h.z >> 16, h.w & 0xffffu, h.w >> 16};
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) bo[it][i] = __uint_as_float(w16[i] << 16);
+            } else {
+                const float4 blo = *(const float4*)(block_out + e);
+                const float4 bhi = *(const float4*)(block_out + e + 4);
+                const float f[8] = {blo.x, blo.y, blo.z, blo.w, bhi.x, bhi.y, bhi.z, bhi.w};
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) bo[it][i] = f[i];
+            }
+            if (OB == 2) {
+                const float den = 1.0f + __expf(-sgate[row]);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) bo[it][i] = bo[it][i] / den;
+                for (int j = 0; j < k; ++j) {
+                    const float wj = rw[row * k + j];
+                    const uint4 h = *(const uint4*)(eo + (long long)inv[row * k + j] * group
+                                                    + HNR_BLK(it) * 256 + d0);
+                    const uint32_t w16[8] = {h.x & 0xffffu, h.x >> 16, h.y & 0xffffu, h.y >> 16,
+                                             h.z & 0xffffu, h.z >> 16, h.w & 0xffffu, h.w >> 16};
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) bo[it][i] = fmaf(wj, hnr_widen(w16[i]), bo[it][i]);
+                }
+            }
+        }
+    }
 
     float xv[HNR_MAXG][HNR_MAXI][8];
     #pragma unroll
@@ -179,17 +225,8 @@ __device__ __forceinline__ void hnr_rows_body(
                     hi = *(const float4*)(xr + g * group + e + 4);
                 }
                 if (owed) {
-                    float4 blo, bhi;
-                    if (OB) {
-                        const uint4 h = *(const uint4*)((const unsigned short*)block_out + row * group + e);
-                        #define HNR_B(w) __uint_as_float(((w) & 0xffffu) << 16), __uint_as_float(((w) >> 16) << 16)
-                        blo = make_float4(HNR_B(h.x), HNR_B(h.y));
-                        bhi = make_float4(HNR_B(h.z), HNR_B(h.w));
-                        #undef HNR_B
-                    } else {
-                        blo = *(const float4*)(block_out + row * group + e);
-                        bhi = *(const float4*)(block_out + row * group + e + 4);
-                    }
+                    const float4 blo = make_float4(bo[it][0], bo[it][1], bo[it][2], bo[it][3]);
+                    const float4 bhi = make_float4(bo[it][4], bo[it][5], bo[it][6], bo[it][7]);
                     lo = make_float4(fmaf(gate, blo.x, lo.x), fmaf(gate, blo.y, lo.y),
                                      fmaf(gate, blo.z, lo.z), fmaf(gate, blo.w, lo.w));
                     hi = make_float4(fmaf(gate, bhi.x, hi.x), fmaf(gate, bhi.y, hi.y),
@@ -343,6 +380,21 @@ extern "C" __global__ void NAME( \
 HNR_ROWS(hc_norm_read_rows, 0, 0)
 HNR_ROWS(hc_norm_read_rows_sh, 1, 0)
 HNR_ROWS(hc_norm_read_rows_sh_ob, 1, 1)
+
+__launch_bounds__(BLOCK)
+extern "C" __global__ void hc_norm_read_rows_sh_rc(
+    float* __restrict__ x, const float* __restrict__ weight,
+    const float* __restrict__ signs1, const float* __restrict__ signs2,
+    const _Float16* __restrict__ inject_w, float* __restrict__ scale_out,
+    unsigned short* __restrict__ xrot16, float* __restrict__ inject_out,
+    const float* __restrict__ block_out, int group, int hc, float eps,
+    const float* __restrict__ sgate, const _Float16* __restrict__ eo,
+    const int* __restrict__ inv, const float* __restrict__ rw, int k
+) {
+    extern __shared__ float red[];
+    hnr_rows_body<1, 2>(red, x, weight, signs1, signs2, inject_w, scale_out, xrot16,
+                        inject_out, block_out, group, hc, eps, sgate, eo, inv, rw, k);
+}
 
 // The streams between f32 and the f16 the `_sh` read keeps (saturating).
 // Grid ceil(n / 256), block 256.
