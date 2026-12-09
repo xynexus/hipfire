@@ -439,6 +439,51 @@ in another order, so not bit-identical). Prefill 1077 -> 1045 ms. Exact KLD
 0.05896 with the tuner pinned off (0.05861 before; noise is +-0.0004).
 `HIPFIRE_QWEN4EXP_QSA_QPREP=0` = the separate passes.
 
+### DeltaNet: the recurrence norms q/k itself; its fused gate norm does not pay
+
+`gdn_chunk_wmma` already had both options (Qwen3.5/3.8 use them): L2-norm q/k
+as it stages them, and apply the gate norm as it writes. Measured a DeltaNet
+layer at 2.7K rows:
+
+| | recurrence | L2 pass | gate norm pass | sum |
+|---|---|---|---|---|
+| separate passes | 1.06 | 0.41 | 0.54 | 2.01 |
+| L2 in the kernel | 1.00 | - | 0.54 | 1.54 |
+| L2 and gate norm in the kernel (a sigmoid/bf16-z variant) | 1.98 | - | - | 1.98 |
+
+The in-kernel L2 is free; the fused gate norm costs the recurrence 0.98 ms
+where the separate kernel is 0.54 (per-lane scalar z loads and stores inside
+the chain), so the sigmoid variant was not kept. Prefill 1047 -> 1033 ms, exact
+KLD 0.05853 (tuner off). `HIPFIRE_QWEN4EXP_GDN_L2_IN_KERNEL=0` = the pass.
+Worth the same A/B on Qwen3.8-27B, which runs with the fused gate norm.
+
+### The 8192-wide trunk GEMM: 3.3 ms here, 2.7 in halogen (open)
+
+Same hipBLASLt solution (`MT96x128x64`), same shape (8192 x 2048, 2714 rows),
+and the next GEMM (`in_proj_z`, 4096 wide) takes 1.18 ms in both engines. What
+was measured:
+
+- Isolated (`bench_hipblaslt_dtype`): 2.84-3.0 ms. Throughput falls with the
+  output width (3072: 41 TFLOPS, 4096: 37, 8192: 32), so three 3072-row
+  products should take 2.65 ms. **In the prefill they do not**: split, the
+  parts ran 1.52 + 1.21 + 0.90 ms and the prefill was 12-30 ms slower.
+  Reverted.
+- In the prefill, run twice back to back, the first product takes ~3.3 ms and
+  the second ~2.9, **whatever the second reads or writes**: with the first
+  product run entirely on spare buffers the second is as fast. So it is not
+  cold operands, page mapping of the scratch buffers, or the freshly written
+  weight copy (re-created in the bench: no effect).
+- A different GEMM first helps in proportion to its length: 0.35 ms of one
+  (-0.2 ms), 1.1 ms (-0.22), 3.2 ms (-0.4). A GEMM that follows about a
+  millisecond of light kernels (the input map, the rotation, the dequant)
+  starts slow and recovers over milliseconds of matrix load. halogen's GEMM
+  follows its WMMA input-map kernel and a 0.17 ms dequant.
+- Not the clock governor at request scale: a prefill after 8 s idle takes the
+  same time as back-to-back ones (the sysfs `pp_dpm_sclk` figure is a slow
+  average, not the clock).
+
+Not resolved. A dummy product to warm up costs more than it returns.
+
 ## Result so far
 
 | | 2.7K-token prefill, ms |
@@ -462,6 +507,7 @@ in another order, so not bit-identical). Prefill 1077 -> 1045 ms. Exact KLD
 | + f16 residual streams in the fused read | 1103, 1106 |
 | + DeltaNet conv and gate norm read the GEMM's bf16 | 1074, 1078 |
 | + attention query path in one launch | 1041, 1049 |
+| + q/k L2 norm inside the DeltaNet recurrence | 1031, 1036 |
 
 Exact wt2 KLD 0.05846 through the rotate-and-narrow row (bit-identical
 steps); 0.0582-0.0590 after (see the noise note above; 0.05894 at the last

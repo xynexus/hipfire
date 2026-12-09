@@ -688,6 +688,7 @@ fn gdn_rows_prep_unfused(
     qkv: &GpuTensor,
     n: usize,
     snap: Option<(&GpuTensor, &GpuTensor, Option<&GpuTensor>)>,
+    l2: bool,
 ) -> HipResult<()> {
     let d = &cfg.deltanet;
     let hd = d.key_head_dim;
@@ -707,6 +708,9 @@ fn gdn_rows_prep_unfused(
         n,
         snap.map(|(_, conv, _)| conv),
     )?;
+    if !l2 {
+        return Ok(());
+    }
     gpu.fused_qk_l2_norm_scale_f32_batched(
         &b.g_q_raw,
         &b.g_k_raw,
@@ -795,6 +799,15 @@ fn gdn_rows(
             Some(16),
         )?;
     }
+    // The chunked recurrence L2-norms q/k as it stages them (a pass over both
+    // fewer, 0.4 ms a layer at 2.7K rows); the norm's two multiplies fold, so
+    // not bit-identical to the separate kernel. Its fused gate norm is NOT
+    // used: measured, the recurrence slows by 0.98 ms where the separate
+    // gate norm is 0.54. `HIPFIRE_QWEN4EXP_GDN_L2_IN_KERNEL=0` = the pass.
+    let l2_in_kernel = wmma_ok
+        && vh % d.key_heads == 0
+        && gpu.gdn_chunk_wmma_available()
+        && std::env::var("HIPFIRE_QWEN4EXP_GDN_L2_IN_KERNEL").as_deref() != Ok("0");
     if prep {
         gpu.gdn_decode_prep_f32(
             &b.g_q,
@@ -816,7 +829,7 @@ fn gdn_rows(
             snap.map(|(_, conv, _)| conv),
         )?;
     } else {
-        gdn_rows_prep_unfused(gpu, cfg, w, b, st, qkv, n, snap)?;
+        gdn_rows_prep_unfused(gpu, cfg, w, b, st, qkv, n, snap, !l2_in_kernel)?;
     }
 
     // The chunked WMMA recurrence (the qwen35 prefill kernel, same 48/16-head
@@ -835,11 +848,18 @@ fn gdn_rows(
             n,
             vh,
             d.key_heads,
-            false,
-            1.0,
+            l2_in_kernel,
+            if l2_in_kernel {
+                1.0 / (hd as f32).sqrt()
+            } else {
+                1.0
+            },
             cfg.rms_norm_eps,
             None,
         )?;
+    if l2_in_kernel && !ran_wmma {
+        return Err(HipError::new(0, "gdn_rows: chunked recurrence unavailable"));
+    }
     if ran_wmma || prep {
     } else if ratio > 1 {
         gpu.repeat_interleave_qk_f32_batched(
