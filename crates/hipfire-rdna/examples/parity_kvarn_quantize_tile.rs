@@ -208,6 +208,41 @@ fn main() {
         println!("  determinism r={dr} c={dc} bits=4: {bad} of 1024 copies differ");
         all_pass &= bad == 0;
     }
+    // A prefill's worth of distinct tiles: an FNV-1a fingerprint of every record
+    // (a kernel change that should be bit-identical keeps it) and the time.
+    for &bits in &[4usize, 8] {
+        let tiles = 44;
+        let n = dr * dc;
+        let record_bytes = n.div_ceil(8 / bits) + dr * 2 * 2 + dc * 2;
+        let src = lcg_normal(23, tiles * n);
+        let bytes: Vec<u8> = (0..tiles * n)
+            .flat_map(|i| {
+                let (t, e) = (i / n, i % n);
+                let v = src[i]
+                    * 0.05
+                    * 40f32.powf((e / dc) as f32 / dr as f32)
+                    * (1.0 + 0.3 * ((t * 7 + e % dc) % 11) as f32);
+                v.to_le_bytes()
+            })
+            .collect();
+        let td = gpu.upload_raw(&bytes, &[tiles * n]).unwrap();
+        let rd = gpu
+            .upload_raw(&vec![0u8; tiles * record_bytes], &[tiles * record_bytes])
+            .unwrap();
+        let mut ms = f64::MAX;
+        for _ in 0..6 {
+            let t = std::time::Instant::now();
+            gpu.kvarn_quantize_tile(&td, &rd, tiles, dr, dc, record_bytes, bits)
+                .unwrap();
+            gpu.device_synchronize().unwrap();
+            ms = ms.min(t.elapsed().as_secs_f64() * 1e3);
+        }
+        let rec = gpu.download_raw(&rd, tiles * record_bytes).unwrap();
+        let fnv = rec.iter().fold(0xcbf29ce484222325u64, |h, &b| {
+            (h ^ b as u64).wrapping_mul(0x100000001b3)
+        });
+        println!("  {tiles} tiles r={dr} c={dc} bits={bits}: {ms:.3} ms, records fnv {fnv:016x}");
+    }
     println!(
         "parity_kvarn_quantize_tile r={r} c={c} on {} (naive-4bit={cs_naive:.5}) -> {}",
         gpu.arch,

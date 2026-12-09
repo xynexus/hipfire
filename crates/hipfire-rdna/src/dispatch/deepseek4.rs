@@ -4781,6 +4781,33 @@ impl Gpu {
         } else {
             None
         };
+        // Prefill widths: every row's per-head q . key as ONE f32 hipBLASLt
+        // GEMM ([rows * heads] x [blocks], K = head_dim), where the select
+        // kernel's own scoring is a scalar dot per thread (1.29 -> 0.37 ms an
+        // attention layer at 2.7K rows, GEMM included). f32, not f16: an
+        // f16 GEMM is faster still but moves blocks across the top-k boundary
+        // (a long-context recall slip showed up within two generations).
+        // `HIPFIRE_QSA_SCORE_GEMM=0` = the kernel's scoring.
+        let mut pre_heads = 0usize;
+        let pre = match pre {
+            // (pos0 + rows) / ratio <= k_max: every row keeps all its blocks.
+            None if rows > 8
+                && (pos0 + rows) / ratio > k_max
+                && std::env::var("HIPFIRE_QSA_SCORE_GEMM").as_deref() != Ok("0") =>
+            {
+                let sc = self.alloc_tensor(&[rows * n_heads * nb], DType::F32)?;
+                let ran =
+                    self.gemm_f32_hipblaslt(block_keys, ix_q, &sc, nb, head_dim, rows * n_heads);
+                if ran? {
+                    pre_heads = n_heads;
+                    Some(sc)
+                } else {
+                    self.free_tensor(sc)?;
+                    None
+                }
+            }
+            p => p,
+        };
         let r = self.launch_kernargs(
             "qsa_select_rows_mask",
             [rows as u32, 1, 1],
@@ -4790,7 +4817,7 @@ impl Gpu {
                        i32 pos0 as i32, i32 ratio as i32, i32 k_max as i32, i32 n_heads as i32,
                        i32 head_dim as i32, i32 words as i32,
                        ptr pre.as_ref().map_or(std::ptr::null_mut(), |t| t.buf.as_ptr()),
-                       i32 nb as i32],
+                       i32 nb as i32, i32 pre_heads as i32],
         );
         if let Some(t) = pre {
             self.free_tensor(t)?;

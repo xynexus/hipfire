@@ -484,6 +484,56 @@ was measured:
 
 Not resolved. A dummy product to warm up costs more than it returns.
 
+### Attention-layer extras: selection scores, the K-cache quantizer, the gates
+
+Per attention layer (2.7K rows) the trace had 1.29 ms of block selection,
+1.2 ms of KVarN quantization and 0.9 ms of output gate + rotation ahead of
+`o_proj`; halogen's equivalents total about 2.2 ms for the whole layer.
+
+- **Block selection** (`qsa_select_rows_mask`, one workgroup a row): its
+  scoring was a scalar dot per thread. At prefill widths every row's per-head
+  `q . key` is now one hipBLASLt GEMM (`[rows * heads] x [blocks]`, K =
+  head_dim) and the kernel only applies the relu, the head sum and the
+  top-k: 1289 us -> 113 us + a 260 us f32 GEMM. Skipped when no row has more
+  blocks than the top-k keeps.
+  - **f16 scores are faster and were dropped.** An f16 GEMM read as f16 is
+    ~125 us, but scores then differ by ~1e-3 relative and blocks move across
+    the top-k boundary. Greedy long-context generations diverged from the
+    in-kernel scoring's, and one of two misread a digit that the f32 scoring
+    recalled. Two generations prove nothing either way; the f32 product is
+    the kernel's own score up to summation order and costs 1.2 ms a prefill
+    more, so that is what runs. The wt2 KLD (2048-token windows) does not
+    see this path at all: every block is kept there.
+- **KVarN tile quantizer** (`kvarn_quantize_tile`, 44 tiles of 256 x 128 a
+  layer, ten Sinkhorn iterations over a tile read from global memory):
+  1262 -> 522 us in the bench (1200 -> 577 in the prefill), records
+  byte-identical (FNV over all records in `parity_kvarn_quantize_tile`).
+  - `exp(-scale)` once per update in LDS, not once per element per pass:
+    -6%.
+  - The column pass reuses the variances the previous iteration's imbalance
+    pass measured at those same scales (one of four tile sweeps an
+    iteration), and min/max go through LDS atomics on the float bits (the
+    values are >= 0) instead of four barrier trees: 1262 -> 939 us.
+  - `#pragma unroll 16` on the sweeps, so the loads of a step are issued
+    together (the sums keep their order): 939 -> 522 us. Unroll 32 and
+    unrolling the final min/max pass: no better (562, 565).
+- **Gates that write the projection's operand.** `o_proj` and the DeltaNet
+  `out_proj` take a rotated bf16 activation; the gate before each wrote f32
+  and a rotate-and-narrow launch re-read it. `qsa_gate_rotate_bf16` (gate,
+  FWHT-256, bf16) and `gdn_gate_norm_rotate_bf16` (RMS norm x weight x
+  sigmoid(z), two 128-wide heads a group, FWHT-256, bf16) do it in one
+  launch, and the bf16 GEMM route accepts an activation typed bf16 as
+  already rotated: 910 -> 494 us an attention layer, ~860 -> 421 us a
+  DeltaNet layer. Both are bit-identical to the pair they replace
+  (`bench_qsa_query_prep` asserts it).
+  - The first DeltaNet version summed the norm's squares in lane order: 102
+    of 2M bf16 words differed and the exact KLD moved 0.05853 -> 0.05914 --
+    the routing-chaos amplification again, from a change at the last float
+    bit. Summing in the reference kernel's order (strided partials, its
+    xor tree, and the fused multiply-adds its loop compiles to) made it
+    bit-identical and the KLD exactly the baseline. When a fusion can be
+    made bit-identical cheaply, that beats arguing with the noise band.
+
 ## Result so far
 
 | | 2.7K-token prefill, ms |
@@ -508,7 +558,9 @@ Not resolved. A dummy product to warm up costs more than it returns.
 | + DeltaNet conv and gate norm read the GEMM's bf16 | 1074, 1078 |
 | + attention query path in one launch | 1041, 1049 |
 | + q/k L2 norm inside the DeltaNet recurrence | 1031, 1036 |
+| + selection scores by GEMM, faster KVarN quantizer, gates write the rotated bf16 operand | 997, 1027 |
 
 Exact wt2 KLD 0.05846 through the rotate-and-narrow row (bit-identical
-steps); 0.0582-0.0590 after (see the noise note above; 0.05894 at the last
-row).
+steps); 0.0582-0.0590 after (see the noise note above). With the hipBLASLt
+tuner off the figure is deterministic: 0.05853 at the L2-norm row and,
+identical to the last digit, at the last row.

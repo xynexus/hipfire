@@ -343,6 +343,39 @@ impl Gpu {
         self.gemm_opus_bf16_hipblaslt(w, OpusBf16::Oq4, x_rot, y, m, k, n)
     }
 
+    /// `y[N,M] = x[N,K] . W[M,K]^T`, all f32, through hipBLASLt: for a product
+    /// whose consumer needs f32 scores (a top-k over them). Returns `false`,
+    /// doing nothing, when the route is unavailable.
+    pub fn gemm_f32_hipblaslt(
+        &mut self,
+        w: &GpuTensor,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> HipResult<bool> {
+        if !route_enabled()
+            || !self.hipblaslt_ready()
+            || !self.hipblaslt.as_ref().is_some_and(|lt| {
+                lt.has_algo(true, false, m, n, k, HipDataType::F32, HipDataType::F32)
+            })
+        {
+            return Ok(false);
+        }
+        self.bind_thread()?;
+        self.hblt_matmul(
+            m,
+            n,
+            k,
+            w.buf.as_ptr(),
+            x.buf.as_ptr(),
+            y.buf.as_ptr(),
+            HipDataType::F32,
+        )?;
+        Ok(true)
+    }
+
     /// `y[N,M] = x[N,K] . W[M,K]^T` for an F16 `w` through hipBLASLt f16 (f32
     /// accumulate; `y` passes through f16, so the caller's outputs must fit
     /// it -- this is an opt-in, not the F16 GEMM's default). `x`, `y` f32.
@@ -518,7 +551,8 @@ impl Gpu {
     /// (bit-identical to the per-weight calls), or ALL OqCompactG128 (the
     /// FWHT-128 frame; those had no bf16 form, only W4A8). Callers gate on the
     /// routes. A `y` typed `DType::BF16` receives the bf16 product itself (no
-    /// widening pass), for a reader that takes bf16.
+    /// widening pass), for a reader that takes bf16. An `x` typed `DType::BF16`
+    /// is taken as already rotated (FWHT-256 only) and narrowed.
     pub fn gemm_opus_bf16_hipblaslt_shared_x(
         &mut self,
         x: &GpuTensor,
@@ -527,21 +561,28 @@ impl Gpu {
         n: usize,
     ) -> HipResult<()> {
         self.bind_thread()?;
-        let x16 = Self::grow_scratch(
-            &mut self.hblt_x_bf16,
-            &mut self.hblt_x_bytes,
-            n * k * 2,
-            &self.hip,
-        )?;
-        self.hblt_x_key = None;
         let g128 = ws.iter().filter(|w| w.1 == DType::OqCompactG128).count();
-        if g128 != 0 && g128 != ws.len() {
+        if g128 != 0 && (g128 != ws.len() || x.dtype == DType::BF16) {
             return Err(hip_bridge::HipError::new(
                 0,
                 "gemm_opus_bf16_hipblaslt_shared_x: FWHT-128 and FWHT-256 weights share no rotation",
             ));
         }
-        self.rotate_x_mq_narrow(x, x16, k, n, if g128 != 0 { 128 } else { 256 }, false)?;
+        // A BF16-typed `x` is the activation already in the FWHT-256 frame,
+        // narrowed (a kernel that produced it rotated as it wrote).
+        let x16 = if x.dtype == DType::BF16 {
+            x.buf.as_ptr()
+        } else {
+            let x16 = Self::grow_scratch(
+                &mut self.hblt_x_bf16,
+                &mut self.hblt_x_bytes,
+                n * k * 2,
+                &self.hip,
+            )?;
+            self.hblt_x_key = None;
+            self.rotate_x_mq_narrow(x, x16, k, n, if g128 != 0 { 128 } else { 256 }, false)?;
+            x16
+        };
         for &(w, dtype, y, m) in ws {
             let fmt = match dtype {
                 DType::Oq4G256 => OpusBf16::Oq4,

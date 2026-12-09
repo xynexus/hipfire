@@ -36,7 +36,8 @@ use crate::trunk_gpu::{TokenMixer, TrunkScratch, TrunkState, TrunkWeights};
 use hipfire_rdna::{DType, Gpu, GpuTensor, HipError, HipResult};
 use hipfire_runtime::weight_pager::page_timing;
 use hipfire_runtime::weights::{
-    weight_gemm_oq4_act, weight_gemm_rows_shared_x, weight_gemv, WeightTensor,
+    weight_gemm_oq4_act, weight_gemm_rows_bf16_route, weight_gemm_rows_shared_x,
+    weight_gemm_takes_rotated_bf16, weight_gemv, WeightTensor,
 };
 
 /// Every batched linear in this module. Oq4G256 runs at f16 ACTIVATIONS rather
@@ -759,7 +760,7 @@ fn gdn_rows(
         && d.output_gate_sigmoid
         && gpu.arch_caps.is_gfx1151()
         && std::env::var("HIPFIRE_QWEN4EXP_GDN_BF16").as_deref() != Ok("0")
-        && hipfire_runtime::weights::weight_gemm_rows_bf16_route(
+        && weight_gemm_rows_bf16_route(
             gpu,
             x,
             &[
@@ -906,6 +907,21 @@ fn gdn_rows(
             pre,
         )?,
     }
+    // The gate norm writes out_proj's activation as the GEMM takes it
+    // (rotated, bf16): one launch where there were two and an f32 round trip.
+    if narrow
+        && d.value_head_dim == 128
+        && vh % 2 == 0
+        && weight_gemm_takes_rotated_bf16(gpu, &w.out_proj, y, n, Some(16))
+        && std::env::var("HIPFIRE_QWEN4EXP_GATE_ROT").as_deref() != Ok("0")
+    {
+        let x16 = bf16_view(&b.g_gated, n * d.z_dim());
+        gpu.gdn_gate_norm_rotate_bf16(&b.g_attn, z, &w.norm_weight, &x16, vh, n, cfg.rms_norm_eps)?;
+        if weight_gemm_rows_bf16_route(gpu, &x16, &[(&w.out_proj, y)], n, Some(16))? {
+            return Ok(());
+        }
+        return Err(HipError::new(0, "gdn_rows: out_proj left the bf16 route"));
+    }
     if d.output_gate_sigmoid {
         gpu.gated_norm_sigmoid_f32(
             &b.g_attn,
@@ -984,6 +1000,11 @@ fn qsa_rows(
     // `fused`: the query is final in `q_qn` and the gate is still in the bf16
     // `q_qg` row (only where every row takes the batched attention below).
     let fused = qsa_project_write(gpu, cfg, w, b, cache, x, pos0, n, visible, batched)?;
+    // The gate writes o_proj's activation as the GEMM takes it (rotated,
+    // bf16). `fused` implies every row is batched and head_dim 256.
+    let gate_rot = fused
+        && weight_gemm_takes_rotated_bf16(gpu, &w.o_proj, out, n, Some(16))
+        && std::env::var("HIPFIRE_QWEN4EXP_GATE_ROT").as_deref() != Ok("0");
     if batched {
         let mask = if nb_total > ix.block_topk() {
             // A pooled, rotated block key depends only on its positions' keys,
@@ -1136,6 +1157,15 @@ fn qsa_rows(
                     sel,
                 )?;
             }
+            if gate_rot {
+                return gpu.qsa_gate_rotate_bf16(
+                    &ctx,
+                    &b.q_qg,
+                    &bf16_view(&b.q_gated, n * qw),
+                    cfg.n_heads,
+                    n,
+                );
+            }
             if fused {
                 return gpu.qsa_apply_output_gate_qg(
                     &ctx,
@@ -1172,6 +1202,13 @@ fn qsa_rows(
             n_vis,
             &row(&b.q_gated, t, qw),
         )?;
+    }
+    if gate_rot {
+        let x16 = bf16_view(&b.q_gated, n * qw);
+        if weight_gemm_rows_bf16_route(gpu, &x16, &[(&w.o_proj, out)], n, Some(16))? {
+            return Ok(());
+        }
+        return Err(HipError::new(0, "qsa_rows: o_proj left the bf16 route"));
     }
     weight_gemm(gpu, &w.o_proj, &b.q_gated, out, n)
 }
@@ -1257,7 +1294,7 @@ fn qsa_project_write(
     let fused = fuse
         && gpu.qsa_query_prep_ok(nh, hd, cfg.rotary_dim())
         && std::env::var("HIPFIRE_QWEN4EXP_QSA_QPREP").as_deref() != Ok("0")
-        && hipfire_runtime::weights::weight_gemm_rows_bf16_route(
+        && weight_gemm_rows_bf16_route(
             gpu,
             x,
             &[(&w.q_proj, &qg16), (&w.k_proj, &b.q_k), (&w.v_proj, &b.q_v)],

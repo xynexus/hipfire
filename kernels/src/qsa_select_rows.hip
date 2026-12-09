@@ -76,7 +76,8 @@ extern "C" __launch_bounds__(QSR_T) __global__ void qsa_select_rows_mask(
     unsigned int* __restrict__ mask,       // [rows][words]
     int pos0, int ratio, int k_max, int n_heads, int head_dim, int words,
     const float* __restrict__ pre,         // [rows][pre_stride] qsa_score_rows, or null
-    int pre_stride
+    int pre_stride,
+    int pre_heads                          // > 0: pre is [rows][pre_heads][pre_stride] raw q.k
 ) {
     extern __shared__ float sc[];
     __shared__ float qs[4 * 256];
@@ -103,7 +104,15 @@ extern "C" __launch_bounds__(QSR_T) __global__ void qsa_select_rows_mask(
     for (int i = tid; i < qw; i += QSR_T) qs[i] = ix_q[(long long)r * qw + i];
     __syncthreads();
     const float inv = 1.0f / sqrtf((float)head_dim);
-    if (pre) {
+    if (pre && pre_heads > 0) {
+        // Per-head dot products from a GEMM: the relu and the head sum are here.
+        for (int b = tid; b < nb; b += QSR_T) {
+            float total = 0.0f;
+            for (int h = 0; h < pre_heads; ++h)
+                total += fmaxf(pre[((long long)r * pre_heads + h) * pre_stride + b], 0.0f);
+            sc[b] = total * inv;
+        }
+    } else if (pre) {
         for (int b = tid; b < nb; b += QSR_T) sc[b] = pre[(long long)r * pre_stride + b];
     } else for (int b = tid; b < nb; b += QSR_T) {
         const float* bk = block_keys + (long long)b * head_dim;

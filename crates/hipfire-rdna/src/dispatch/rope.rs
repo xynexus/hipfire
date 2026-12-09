@@ -227,6 +227,74 @@ impl Gpu {
         self.invalidate_x_caches_for(out);
         r
     }
+    /// The attention output gate and the FWHT-256 rotate-and-narrow in one
+    /// launch: `out` (bf16, `rows * n_heads * 256`) = rotate(ctx * sigmoid(gate)),
+    /// the gate read from each head's second half of the bf16 `qg` rows.
+    /// Bit-identical to `qsa_apply_output_gate_qg` + [`Self::rotate_x_mq_narrow`].
+    pub fn qsa_gate_rotate_bf16(
+        &mut self,
+        ctx: &GpuTensor,
+        qg: &GpuTensor,
+        out: &GpuTensor,
+        n_heads: usize,
+        rows: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        self.ensure_mq_signs()?;
+        let func = "qsa_gate_rotate_bf16";
+        self.ensure_kernel("mq_rotate_x_narrow", kernels::MQ_ROTATE_X_NARROW_SRC, func)?;
+        let s1 = self.mq_signs1.as_ref().unwrap().buf.as_ptr();
+        let s2 = self.mq_signs2.as_ref().unwrap().buf.as_ptr();
+        let r = self.launch_kernargs(
+            func,
+            [n_heads as u32, rows as u32, 1],
+            [32, 1, 1],
+            0,
+            &kernargs![ptr ctx.buf.as_ptr(), ptr qg.buf.as_ptr(), ptr out.buf.as_ptr(),
+                       ptr s1, ptr s2, i32 n_heads as i32],
+        );
+        self.invalidate_x_caches_for(out.buf.as_ptr());
+        r
+    }
+
+    /// `gated_norm_sigmoid_f32` over a bf16 `z` and the FWHT-256
+    /// rotate-and-narrow in one launch, for 128-wide heads (`n_heads` even):
+    /// `out` (bf16, `rows * n_heads * 128`). Bit-identical to the pair.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_gate_norm_rotate_bf16(
+        &mut self,
+        x: &GpuTensor,
+        z: &GpuTensor,
+        weight: &GpuTensor,
+        out: &GpuTensor,
+        n_heads: usize,
+        rows: usize,
+        eps: f32,
+    ) -> HipResult<()> {
+        if n_heads % 2 != 0 || z.dtype != crate::DType::BF16 {
+            return Err(hip_bridge::HipError::new(
+                0,
+                "gdn_gate_norm_rotate_bf16: shape or z dtype",
+            ));
+        }
+        self.bind_thread()?;
+        self.ensure_mq_signs()?;
+        let func = "gdn_gate_norm_rotate_bf16";
+        self.ensure_kernel("mq_rotate_x_narrow", kernels::MQ_ROTATE_X_NARROW_SRC, func)?;
+        let s1 = self.mq_signs1.as_ref().unwrap().buf.as_ptr();
+        let s2 = self.mq_signs2.as_ref().unwrap().buf.as_ptr();
+        let r = self.launch_kernargs(
+            func,
+            [(n_heads / 2) as u32, rows as u32, 1],
+            [32, 1, 1],
+            0,
+            &kernargs![ptr x.buf.as_ptr(), ptr z.buf.as_ptr(), ptr weight.buf.as_ptr(),
+                       ptr out.buf.as_ptr(), ptr s1, ptr s2, i32 n_heads as i32, f32 eps],
+        );
+        self.invalidate_x_caches_for(out.buf.as_ptr());
+        r
+    }
+
     /// FWHT-128 standalone rotation for MQ4G128 activations.
     ///
     /// Mirrors `rotate_x_mq` but targets G128 groups (32 threads × 4 elems).

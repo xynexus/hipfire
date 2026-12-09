@@ -98,6 +98,47 @@ fn main() {
     println!("gate: max |diff| {d:.3e}");
     assert!(d == 0.0, "qsa_apply_output_gate_qg differs");
 
+    // The gates that also rotate and narrow for the output projection, against
+    // the pair of launches each replaces. bf16 words: (differing, max |delta|).
+    let words = |gpu: &Gpu, t: &hipfire_rdna::GpuTensor| -> Vec<u16> {
+        gpu.download_raw(t, n * qw * 2)
+            .unwrap()
+            .chunks(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect()
+    };
+    let delta = |a: &[u16], b: &[u16]| {
+        let d = a.iter().zip(b).filter(|(x, y)| x != y);
+        (
+            d.clone().count(),
+            d.map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0),
+        )
+    };
+    let bf = |gpu: &mut Gpu| gpu.zeros(&[n * qw], DType::BF16).unwrap();
+    let (r16, f16) = (bf(&mut gpu), bf(&mut gpu));
+    gpu.rotate_x_mq_narrow(&g_new, r16.buf.as_ptr(), qw, n, 256, false)
+        .unwrap();
+    gpu.qsa_gate_rotate_bf16(&ctx, &qg_b, &f16, nh, n).unwrap();
+    let (cnt, _) = delta(&words(&gpu, &r16), &words(&gpu, &f16));
+    println!("gate+rotate: {cnt} bf16 words differ");
+    assert!(cnt == 0, "qsa_gate_rotate_bf16 differs");
+
+    let mut zb = qg_b.sub_offset(0, n * qw);
+    zb.dtype = DType::BF16;
+    let w128 = gpu.upload_f32(&wh[..128], &[128]).unwrap();
+    gpu.gated_norm_sigmoid_f32(&ctx, &zb, &w128, &g_ref, 2 * nh as i32, 128, n as i32, eps)
+        .unwrap();
+    gpu.rotate_x_mq_narrow(&g_ref, r16.buf.as_ptr(), qw, n, 256, false)
+        .unwrap();
+    gpu.gdn_gate_norm_rotate_bf16(&ctx, &zb, &w128, &f16, 2 * nh, n, eps)
+        .unwrap();
+    let (cnt, max) = delta(&words(&gpu, &r16), &words(&gpu, &f16));
+    println!(
+        "gate norm+rotate: {cnt} of {} bf16 words differ, by at most {max}",
+        n * qw
+    );
+    assert!(cnt == 0, "gdn_gate_norm_rotate_bf16 differs");
+
     let time = |gpu: &mut Gpu, f: &mut dyn FnMut(&mut Gpu)| {
         f(gpu);
         gpu.device_synchronize().unwrap();

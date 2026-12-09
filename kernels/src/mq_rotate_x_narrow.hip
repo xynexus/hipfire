@@ -15,23 +15,13 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 
+// The FWHT of one group and the narrow store. `v`: this lane's E elements,
+// already times signs1; `out`: the lane's first element.
 template <int E, int F16>
-__device__ __forceinline__ void mq_rotate_narrow(
-    const float* __restrict__ x_in,
-    uint16_t* __restrict__ x_out,
-    const float* __restrict__ signs1,
-    const float* __restrict__ signs2,
-    int K
+__device__ __forceinline__ void mq_fwht_narrow(
+    float* v, uint16_t* __restrict__ out, const float* __restrict__ signs2, int d0
 ) {
-    const int group = blockIdx.x;
     const int tid = threadIdx.x;
-    if (group >= K / (32 * E)) return;
-    const int d0 = tid * E;
-    const long long base = (long long)blockIdx.y * K + group * (32 * E) + d0;
-
-    float v[E];
-    #pragma unroll
-    for (int i = 0; i < E; ++i) v[i] = x_in[base + i] * signs1[d0 + i];
     // Local butterfly: strides 1 .. E / 2.
     #pragma unroll
     for (int h = 1; h < E; h <<= 1) {
@@ -63,12 +53,110 @@ __device__ __forceinline__ void mq_rotate_narrow(
     for (int i = 0; i < E; ++i) {
         const float r = v[i] * s * signs2[d0 + i];
         if (F16) {
-            x_out[base + i] = __builtin_bit_cast(uint16_t, (_Float16)r);
+            out[i] = __builtin_bit_cast(uint16_t, (_Float16)r);
         } else {
             const uint32_t bits = __float_as_uint(r);
-            x_out[base + i] = (uint16_t)((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+            out[i] = (uint16_t)((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
         }
     }
+}
+
+template <int E, int F16>
+__device__ __forceinline__ void mq_rotate_narrow(
+    const float* __restrict__ x_in,
+    uint16_t* __restrict__ x_out,
+    const float* __restrict__ signs1,
+    const float* __restrict__ signs2,
+    int K
+) {
+    const int group = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (group >= K / (32 * E)) return;
+    const int d0 = tid * E;
+    const long long base = (long long)blockIdx.y * K + group * (32 * E) + d0;
+
+    float v[E];
+    #pragma unroll
+    for (int i = 0; i < E; ++i) v[i] = x_in[base + i] * signs1[d0 + i];
+    mq_fwht_narrow<E, F16>(v, x_out + base, signs2, d0);
+}
+
+__device__ __forceinline__ float mqn_bf16(const uint16_t* p, long long i) {
+    return __uint_as_float((unsigned int)p[i] << 16);
+}
+
+// `qsa_apply_output_gate_qg` then `mq_rotate_x_bf16` in one launch (bit-identical
+// to the pair): the attention output times the sigmoid of its gate -- each
+// head's second half of the bf16 q_proj row -- rotated to the FWHT-256 frame
+// and stored bf16, ready to be the output projection's activation. head_dim
+// 256, so a head is a group. Grid: [n_heads, rows]. Block: [32].
+extern "C" __launch_bounds__(32, 16)
+__global__ void qsa_gate_rotate_bf16(
+    const float* __restrict__ ctx,       // [rows, n_heads, 256]
+    const uint16_t* __restrict__ qg,     // [rows, n_heads, 512] bf16: query | gate
+    uint16_t* __restrict__ out,          // [rows, n_heads, 256] bf16
+    const float* __restrict__ signs1, const float* __restrict__ signs2, int n_heads
+) {
+    const int d0 = threadIdx.x * 8;
+    const long long head = (long long)blockIdx.y * n_heads + blockIdx.x;
+    const long long base = head * 256 + d0;
+    float v[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float g = mqn_bf16(qg, head * 512 + 256 + d0 + i);
+        v[i] = (ctx[base + i] / (1.0f + __expf(-g))) * signs1[d0 + i];
+    }
+    mq_fwht_narrow<8, 0>(v, out + base, signs2, d0);
+}
+
+// `gated_norm_sigmoid_f32` (over a bf16 z) then `mq_rotate_x_bf16` in one
+// launch: rmsnorm(x) * weight * sigmoid(z) per 128-wide head, two heads a
+// group (lanes 0-15 and 16-31), rotated and stored bf16. Bit-identical to the
+// pair.
+// Grid: [n_heads / 2, rows]. Block: [32].
+extern "C" __launch_bounds__(32, 16)
+__global__ void gdn_gate_norm_rotate_bf16(
+    const float* __restrict__ x,         // [rows, n_heads, 128]
+    const uint16_t* __restrict__ z,      // [rows, n_heads, 128] bf16
+    const float* __restrict__ weight,    // [128]
+    uint16_t* __restrict__ out,          // [rows, n_heads, 128] bf16
+    const float* __restrict__ signs1, const float* __restrict__ signs2,
+    int n_heads, float eps
+) {
+    const int tid = threadIdx.x;
+    const int d0 = tid * 8, dh = (tid & 15) * 8;
+    const long long base = ((long long)blockIdx.y * n_heads + 2 * blockIdx.x) * 128 + d0;
+    float v[8], p[8];
+    // The sum of squares in gated_norm_sigmoid's order, so the result is the
+    // same bits: there lane t adds elements t, t+32, t+64, t+96 and the 32
+    // partials reduce by xor 16, 8, 4, 2, 1. Here element e sits in lane e/8,
+    // slot e%8, so partial 8L+s forms in lane L < 4 from lanes L, L+4, L+8,
+    // L+12, and the tree is lanes ^2, ^1 then slots ^4, ^2, ^1. Lanes 0-3 of
+    // each half hold the true sum; lane 0's is broadcast. The fmaf chain is
+    // what that kernel's `sq += x * x` loop compiles to (bench_qsa_query_prep
+    // checks the two stay equal).
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        v[i] = x[base + i];
+        const float a = __shfl_xor(v[i], 4), b = __shfl_xor(v[i], 8), c = __shfl_xor(v[i], 12);
+        p[i] = fmaf(c, c, fmaf(b, b, fmaf(a, a, v[i] * v[i])));
+    }
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) p[i] += __shfl_xor(p[i], 2);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) p[i] += __shfl_xor(p[i], 1);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) p[i] += p[i + 4];
+    p[0] += p[2]; p[1] += p[3];
+    const float sq = __shfl(p[0] + p[1], tid & 16);
+    const float inv_rms = rsqrtf(sq / 128.0f + eps);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float normed = v[i] * inv_rms * weight[dh + i];
+        const float gate = 1.0f / (1.0f + __expf(-mqn_bf16(z, base + i)));
+        v[i] = (normed * gate) * signs1[d0 + i];
+    }
+    mq_fwht_narrow<8, 0>(v, out + base, signs2, d0);
 }
 
 #define MQ_ROTATE_NARROW(NAME, E, F16) \

@@ -1889,8 +1889,27 @@ fn opus_bf16_shared_x(
     oq4_act_bits: Option<u8>,
     compact128: bool,
 ) -> HipResult<bool> {
-    let Some(k) = outs.first().map(|(w, _)| w.k) else {
+    if !opus_bf16_route_fits(gpu, outs, n, oq4_act_bits, compact128) {
         return Ok(false);
+    }
+    let k = outs[0].0.k;
+    let ws: Vec<_> = outs
+        .iter()
+        .map(|(w, y)| (&w.buf, w.gpu_dtype, *y, w.m))
+        .collect();
+    gpu.gemm_opus_bf16_hipblaslt_shared_x(x, &ws, k, n)?;
+    Ok(true)
+}
+
+fn opus_bf16_route_fits(
+    gpu: &mut Gpu,
+    outs: &[(&WeightTensor, &GpuTensor)],
+    n: usize,
+    oq4_act_bits: Option<u8>,
+    compact128: bool,
+) -> bool {
+    let Some(k) = outs.first().map(|(w, _)| w.k) else {
+        return false;
     };
     // The Oq4 arm takes the route at A16 only, and the env overrides the caller.
     let a16 = oq4_act_bits == Some(16) && std::env::var("HIPFIRE_OQ4_PREFILL_ACT_BITS").is_err();
@@ -1898,7 +1917,7 @@ fn opus_bf16_shared_x(
         && outs
             .iter()
             .all(|(w, _)| w.gpu_dtype == DType::OqCompactG128 && w.k % 128 == 0);
-    let fits = n > Gpu::GEMV_ROWS_MAX
+    n > Gpu::GEMV_ROWS_MAX
         && gpu.active_capture.is_none()
         && outs.iter().all(|(w, _)| {
             w.k == k
@@ -1915,22 +1934,28 @@ fn opus_bf16_shared_x(
             gpu.oq_compact_bf16_route(n, k)
         } else {
             gpu.opus_dense_bf16_route(n, k) && gpu.qtip_bf16_route(n, k)
-        };
-    if !fits {
-        return Ok(false);
-    }
-    let ws: Vec<_> = outs
-        .iter()
-        .map(|(w, y)| (&w.buf, w.gpu_dtype, *y, w.m))
-        .collect();
-    gpu.gemm_opus_bf16_hipblaslt_shared_x(x, &ws, k, n)?;
-    Ok(true)
+        }
+}
+
+/// Whether [`weight_gemm_oq4_act`] of `w` at `n` rows takes the hipBLASLt bf16 route
+/// in the FWHT-256 frame -- i.e. whether [`weight_gemm_rows_bf16_route`] will
+/// accept an activation a producer already rotated and narrowed for it.
+pub fn weight_gemm_takes_rotated_bf16(
+    gpu: &mut Gpu,
+    w: &WeightTensor,
+    y: &GpuTensor,
+    n: usize,
+    oq4_act_bits: Option<u8>,
+) -> bool {
+    opus_bf16_route_fits(gpu, &[(w, y)], n, oq4_act_bits, false)
 }
 
 /// The prefill-width arm of [`weight_gemm_rows_shared_x`] alone: `false`,
 /// nothing launched, when the hipBLASLt bf16 route does not take these weights
 /// at this width. A `y` typed `DType::BF16` then receives the bf16 product
 /// unwidened (its reader must take bf16); f32 outputs are widened as usual.
+/// An `x` typed `DType::BF16` is the activation already in the weights'
+/// FWHT-256 frame and narrowed (no compact-G128 weight then).
 pub fn weight_gemm_rows_bf16_route(
     gpu: &mut Gpu,
     x: &GpuTensor,
