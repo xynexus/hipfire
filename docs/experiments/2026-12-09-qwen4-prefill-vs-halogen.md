@@ -534,6 +534,22 @@ Per attention layer (2.7K rows) the trace had 1.29 ms of block selection,
     bit-identical and the KLD exactly the baseline. When a fusion can be
     made bit-identical cheaply, that beats arguing with the noise band.
 
+### The routed tables: written where the kernels read them
+
+The trace showed the device idle ~0.2 ms a layer between the shared expert
+and the routed experts. Host timers around the router tap: 1.2 ms from the
+picks arriving to the first routed launch. The first table upload was a
+synchronous copy, which waits out everything queued -- the shared expert,
+~0.8 ms, queued behind the router precisely so the host could work
+meanwhile -- and the host then built the tile tables and the inverse map
+with the device idle.
+
+The sorted rows, the inverse map and both tile tables now go into the same
+pinned buffer the picks arrive in, and the kernels read them there: no
+upload, nothing blocks. Host time 1.2 -> 0.57 ms a layer, inside the shared
+expert's window; idle gaps 0.36 -> 0.11 ms a layer (what is left is one-off);
+layer span 24.45 -> 24.18 ms. KLD identical.
+
 ## Result so far
 
 | | 2.7K-token prefill, ms |
@@ -559,6 +575,7 @@ Per attention layer (2.7K rows) the trace had 1.29 ms of block selection,
 | + attention query path in one launch | 1041, 1049 |
 | + q/k L2 norm inside the DeltaNet recurrence | 1031, 1036 |
 | + selection scores by GEMM, faster KVarN quantizer, gates write the rotated bf16 operand | 997, 1027 |
+| + routed tables in the pinned tap buffer (no blocking upload) | 985, 1016 |
 
 Exact wt2 KLD 0.05846 through the rotate-and-narrow row (bit-identical
 steps); 0.0582-0.0590 after (see the noise note above). With the hipBLASLt

@@ -217,7 +217,9 @@ impl BatchScratch {
             m_tiles_gu: g_tiles(gpu, rows * m.experts_per_tok + m.num_experts)?,
             m_tiles_dn: g_tiles(gpu, rows * m.experts_per_tok + m.num_experts)?,
             m_route: (std::env::var("HIPFIRE_QWEN4EXP_ROUTE_TAP").as_deref() != Ok("0"))
-                .then(|| gpu.host_tap(2 * rows * m.experts_per_tok))
+                // Picks and weights (2 x rows x k), then the grouped path's
+                // tables: sorted rows, inverse map, two tile tables.
+                .then(|| gpu.host_tap(12 * rows * m.experts_per_tok + 8 * m.num_experts))
                 .flatten(),
             m_sg: z(gpu, m.shared_intermediate)?,
             m_su: z(gpu, m.shared_intermediate)?,
@@ -1762,11 +1764,28 @@ fn moe_rows(
         }
     }
     let as_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|f| f.to_le_bytes()).collect() };
-    gpu.memcpy_htod_auto(&b.m_rows.buf, &as_bytes(&row_ids))?;
+    // With the tap the tables are written where the kernels read them: an
+    // upload here would wait out the shared expert queued above, and the
+    // device then idled while the host built the rest (0.2 ms a layer).
+    let rows_t = match tap {
+        Some(t) => {
+            t.write(2 * b.rows * k, &as_bytes(&row_ids));
+            t.tensor(2 * b.rows * k, n * k)
+        }
+        None => {
+            gpu.memcpy_htod_auto(&b.m_rows.buf, &as_bytes(&row_ids))?;
+            b.m_rows.sub_offset(0, n * k)
+        }
+    };
 
-    if moe_rows_grouped(gpu, cfg, w, b, x, out, n, &idx, &w_t, &spans, layer)? {
+    if moe_rows_grouped(
+        gpu, cfg, w, b, x, out, n, &idx, &w_t, &rows_t, &spans, layer,
+    )? {
         page_timing::admission(n * k);
         return Ok(());
+    }
+    if tap.is_some() {
+        gpu.memcpy_htod_auto(&b.m_rows.buf, &as_bytes(&row_ids))?;
     }
     gpu.memcpy_htod_auto(&b.m_scale.buf, &as_bytes(&scales))?;
 
@@ -1857,6 +1876,7 @@ fn moe_rows_grouped(
     n: usize,
     idx: &[usize],
     wts: &GpuTensor,
+    m_rows: &GpuTensor,
     spans: &[(usize, usize, usize)],
     layer: Option<usize>,
 ) -> HipResult<bool> {
@@ -1939,10 +1959,33 @@ fn moe_rows_grouped(
         next[si] += 1;
     }
     let u64_bytes = |v: &[u64]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
-    gpu.memcpy_htod_auto(&b.m_tiles_gu.buf, &u64_bytes(&t_gu))?;
-    gpu.memcpy_htod_auto(&b.m_tiles_dn.buf, &u64_bytes(&t_dn))?;
     let inv_bytes: Vec<u8> = inv.iter().flat_map(|v| v.to_le_bytes()).collect();
-    gpu.memcpy_htod_auto(&b.m_inv.buf, &inv_bytes)?;
+    // In the tap after the picks, weights and sorted rows (see `moe_rows`).
+    let (m_tiles_gu, m_tiles_dn, m_inv) = match b.m_route.as_ref() {
+        Some(t) => {
+            let rk = b.rows * k;
+            let (o_inv, o_gu) = (3 * rk, 4 * rk);
+            let o_dn = o_gu + 4 * (rk + m.num_experts);
+            t.write(o_inv, &inv_bytes);
+            t.write(o_gu, &u64_bytes(&t_gu));
+            t.write(o_dn, &u64_bytes(&t_dn));
+            (
+                t.tensor(o_gu, 4 * n_tiles),
+                t.tensor(o_dn, 4 * n_tiles_dn),
+                t.tensor(o_inv, total),
+            )
+        }
+        None => {
+            gpu.memcpy_htod_auto(&b.m_tiles_gu.buf, &u64_bytes(&t_gu))?;
+            gpu.memcpy_htod_auto(&b.m_tiles_dn.buf, &u64_bytes(&t_dn))?;
+            gpu.memcpy_htod_auto(&b.m_inv.buf, &inv_bytes)?;
+            (
+                b.m_tiles_gu.sub_offset(0, 4 * n_tiles),
+                b.m_tiles_dn.sub_offset(0, 4 * n_tiles_dn),
+                b.m_inv.sub_offset(0, total),
+            )
+        }
+    };
 
     gpu.ensure_mq_signs()?;
     gpu.ensure_mq_signs_128()?;
@@ -1959,26 +2002,18 @@ fn moe_rows_grouped(
     // epilogue; else gather, GEMM and SwiGLU as three launches.
     if !gpu.gemm_moe_tiles_gu_swiglu_f16_wmma(
         tw(gf),
-        &b.m_tiles_gu,
+        &m_tiles_gu,
         n_tiles,
         &xh,
-        &b.m_rows,
+        m_rows,
         &inter,
         2 * mi,
         hidden,
     )? {
         let x16 = b.m_x16.sub_offset(0, total * hidden / 2);
-        gpu.zaya_gather_rows_f32(&x16, &xh, &b.m_rows.buf, hidden / 2, total * hidden / 2)?;
+        gpu.zaya_gather_rows_f32(&x16, &xh, &m_rows.buf, hidden / 2, total * hidden / 2)?;
         let gu_out = rows(&b.m_gu, total, 2 * mi);
-        gpu.gemm_moe_tiles_f16_wmma(
-            tw(gf),
-            &b.m_tiles_gu,
-            n_tiles,
-            &x16,
-            &gu_out,
-            2 * mi,
-            hidden,
-        )?;
+        gpu.gemm_moe_tiles_f16_wmma(tw(gf), &m_tiles_gu, n_tiles, &x16, &gu_out, 2 * mi, hidden)?;
         gpu.zaya_silu_mul_gate_up_f32(&inter, &gu_out, mi, total * mi)?;
     }
     let i16 = b.m_x16.sub_offset(0, total * mi / 2);
@@ -1987,11 +2022,11 @@ fn moe_rows_grouped(
     // f16 expert outputs where the kernel writes them: the combine sums them
     // in f32.
     let eo_h =
-        gpu.gemm_moe_tiles_f16_wmma_yh(tw(df), &b.m_tiles_dn, n_tiles_dn, &i16, &eo, hidden, mi)?;
+        gpu.gemm_moe_tiles_f16_wmma_yh(tw(df), &m_tiles_dn, n_tiles_dn, &i16, &eo, hidden, mi)?;
     if !eo_h {
-        gpu.gemm_moe_tiles_f16_wmma(tw(df), &b.m_tiles_dn, n_tiles_dn, &i16, &eo, hidden, mi)?;
+        gpu.gemm_moe_tiles_f16_wmma(tw(df), &m_tiles_dn, n_tiles_dn, &i16, &eo, hidden, mi)?;
     }
-    gpu.moe_combine_sorted(out, &eo, &b.m_inv, wts, hidden, k, n, eo_h)?;
+    gpu.moe_combine_sorted(out, &eo, &m_inv, wts, hidden, k, n, eo_h)?;
     Ok(true)
 }
 

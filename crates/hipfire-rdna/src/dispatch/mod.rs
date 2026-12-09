@@ -5736,6 +5736,23 @@ impl HostTap {
     }
 }
 
+impl HostTap {
+    /// Host bytes into the tap at element `off`, for a kernel to read through
+    /// [`Self::tensor`]: a table that needs no upload (a synchronous copy
+    /// would wait out everything queued). The caller orders this against the
+    /// kernels that read it.
+    pub fn write(&self, off: usize, src: &[u8]) {
+        assert!(off * 4 + src.len() <= self.buf.size());
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                src.as_ptr(),
+                (self.buf.raw_ptr() as *mut u8).add(off * 4),
+                src.len(),
+            )
+        }
+    }
+}
+
 impl Gpu {
     /// `None` where the runtime has no pinned allocation.
     pub fn host_tap(&mut self, elems: usize) -> Option<HostTap> {
