@@ -393,6 +393,8 @@ Examples:
   hipfire repack --input <hf_dir> --output <archive.hfa>   # pack, lossless
   hipfire repack --input <archive.hfa> --output <hf_dir>   # restore, byte-identical
   hipfire repack --input <archive.hfa> --check             # verify stored checksums
+  hipfire repack --input <hf_dir> --base <base.hfa> --output <delta.hfa>   # fine-tune as a delta
+  hipfire repack --input <delta.hfa> --recode --output <smaller.hfa>       # shrink an older delta
 
 Not to be confused with `hipfire optimize`, which rewrites a .hfq into
 an arch-optimal weight layout.
@@ -404,6 +406,8 @@ an arch-optimal weight layout.
 * `--verify <VERIFY>` — Verify the restored tree against this directory
 * `--check` — Verify stored checksums without writing anything
 * `--upgrade` — Upgrade an older archive in place
+* `--recode` — Rewrite a delta archive with its residuals behind a low-rank predictor where that is smaller. Needs only the delta and its base
+* `--base <BASE>` — Pack a fine-tune as a delta against this `.hfa` of the model it was tuned from. With a delta as `--input`: where its base is, when not beside it
 
 
 

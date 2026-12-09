@@ -141,6 +141,11 @@ fn usage() {
          repack --input <hf_dir> --output <archive.hfa>   (lossless, no arch needed)\n\
          repack --input <archive.hfa> --output <hf_dir>   (restore, byte-identical)\n\
          repack --input <archive.hfa> --check             (verify stored checksums)\n\
+         repack --input <hf_dir> --base <base.hfa> --output <delta.hfa>\n\
+         repack --input <delta.hfa> --recode --output <smaller.hfa>\n\
+         \x20            (a fine-tune as its difference from the model it was tuned from;\n\
+         \x20            restore/--verify/--check then need that base: beside the delta,\n\
+         \x20            or named with --base)\n\
          npu pair-hfp --in <whole-scaled.rdna2.hfp> --out <paired.rdna2.hfp>"
     );
 }
