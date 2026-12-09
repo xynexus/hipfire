@@ -746,14 +746,9 @@ fn gdn_rows(
     // gfx1151 conv and the sigmoid gate norm): the f32 copies were a widening
     // pass each, of values that are bf16 anyway. Bit-identical.
     // `HIPFIRE_QWEN4EXP_GDN_BF16=0` = the f32 copies.
-    let bf16 = |t: &GpuTensor, len: usize| {
-        let mut v = t.sub_offset(0, len.div_ceil(2));
-        (v.dtype, v.shape) = (DType::BF16, vec![len]);
-        v
-    };
     let (qkv16, z16) = (
-        bf16(&b.g_qkv, n * w.in_proj_qkv.m),
-        bf16(&b.g_z, n * w.in_proj_z.m),
+        bf16_view(&b.g_qkv, n * w.in_proj_qkv.m),
+        bf16_view(&b.g_z, n * w.in_proj_z.m),
     );
     let narrow = wmma_ok
         && !prep
@@ -923,6 +918,14 @@ fn gdn_rows(
 /// keys are written first; each row then selects over `visible[..=pos]`, which
 /// never names a later position, so writing ahead is exact.
 #[allow(clippy::too_many_arguments)]
+/// The first `len` bf16 of an f32 scratch tensor, typed so a GEMM leaves its
+/// bf16 product there unwidened.
+fn bf16_view(t: &GpuTensor, len: usize) -> GpuTensor {
+    let mut v = t.sub_offset(0, len.div_ceil(2));
+    (v.dtype, v.shape) = (DType::BF16, vec![len]);
+    v
+}
+
 fn qsa_rows(
     gpu: &mut Gpu,
     cfg: &Qwen4ExpConfig,
@@ -936,7 +939,6 @@ fn qsa_rows(
     n: usize,
     visible: &GpuTensor,
 ) -> HipResult<()> {
-    qsa_project_write(gpu, cfg, w, b, cache, x, pos0, n, visible)?;
     let (qw, ix_qw) = (
         cfg.n_heads * cfg.head_dim,
         cfg.indexer.n_heads * cfg.indexer.head_dim,
@@ -959,6 +961,9 @@ fn qsa_rows(
         && words <= 512
         && nb_total <= 12_000;
     let dense = if batched { n } else { 0 };
+    // `fused`: the query is final in `q_qn` and the gate is still in the bf16
+    // `q_qg` row (only where every row takes the batched attention below).
+    let fused = qsa_project_write(gpu, cfg, w, b, cache, x, pos0, n, visible, batched)?;
     if batched {
         let mask = if nb_total > ix.block_topk() {
             // A pooled, rotated block key depends only on its positions' keys,
@@ -1039,14 +1044,14 @@ fn qsa_rows(
                 None => cache.gather(gpu, cfg, &vis, l, &s.gath_k, &s.gath_v)?,
             }
             let qn = rows(&b.q_qn, n, qw);
-            let q = if cache.k_rotated() {
+            let q = if cache.k_rotated() && !fused {
                 let qr = rows(&b.q_query, n, qw);
                 gpu.rotate_x_mq_batched(&qn, &qr, qw, n)?;
                 qr
             } else {
                 qn
             };
-            let ctx = rows(&b.q_qg, n, qw);
+            let ctx = rows(if fused { &b.q_gate } else { &b.q_qg }, n, qw);
             let sel = mask.as_ref().map(|m| (m, words, ratio));
             if splitk {
                 // A verify's few rows: the decode split-K kernel over the shared
@@ -1110,6 +1115,15 @@ fn qsa_rows(
                     pos0,
                     sel,
                 )?;
+            }
+            if fused {
+                return gpu.qsa_apply_output_gate_qg(
+                    &ctx,
+                    &b.q_qg,
+                    &rows(&b.q_gated, n, qw),
+                    cfg.head_dim,
+                    n * qw,
+                );
             }
             gpu.qsa_apply_output_gate(
                 &ctx,
@@ -1191,6 +1205,13 @@ fn qsa_dense_enabled() -> bool {
 /// left in `b`) and its K/V/indexer key WRITTEN to `cache`. On its own it is
 /// what an MTP head needs for positions whose output nobody reads — a later
 /// position's attention only ever sees this layer's cache, never its output.
+///
+/// `fuse` (the caller reads only `q_qn` and gates through
+/// `qsa_apply_output_gate_qg`) allows the one-launch query path: `q_proj`'s
+/// bf16 product stays in `q_qg`, and `qsa_query_prep` norms, RoPEs and rotates
+/// its query half into `q_qn` -- where that was a widening, a split, a norm, a
+/// RoPE pass and a rotation. Returns whether it ran.
+/// `HIPFIRE_QWEN4EXP_QSA_QPREP=0` = the separate passes.
 #[allow(clippy::too_many_arguments)]
 fn qsa_project_write(
     gpu: &mut Gpu,
@@ -1202,7 +1223,8 @@ fn qsa_project_write(
     pos0: usize,
     n: usize,
     visible: &GpuTensor,
-) -> HipResult<()> {
+    fuse: bool,
+) -> HipResult<bool> {
     let (nh, nkv, hd) = (cfg.n_heads, cfg.n_kv_heads, cfg.head_dim);
     let ix = &cfg.indexer;
     let eps = cfg.rms_norm_eps;
@@ -1211,35 +1233,48 @@ fn qsa_project_write(
     let ix_row = (ix.n_heads + ix.kv_heads) * ix.head_dim;
     let ix_qw = ix.n_heads * ix.head_dim;
 
-    weight_gemm_rows_shared_x(
-        gpu,
-        x,
-        &[
-            (&w.q_proj, &b.q_qg),
-            (&w.k_proj, &b.q_k),
-            (&w.v_proj, &b.q_v),
-        ],
-        &[],
-        n,
-        Some(16),
-    )?;
-    gpu.qsa_split_query_gate_rows(
-        &rows(&b.q_qg, n, 2 * qw),
-        &rows(&b.q_query, n, qw),
-        &rows(&b.q_gate, n, qw),
-        nh as i32,
-        hd as i32,
-        n,
-    )?;
-    // One shared per-head weight, so n rows of heads are just more heads.
-    gpu.rms_norm_heads_shared_w(
-        &rows(&b.q_query, n, qw),
-        &w.q_norm,
-        &rows(&b.q_qn, n, qw),
-        hd as i32,
-        (n * nh) as i32,
-        eps,
-    )?;
+    let qg16 = bf16_view(&b.q_qg, n * 2 * qw);
+    let fused = fuse
+        && gpu.qsa_query_prep_ok(nh, hd, cfg.rotary_dim())
+        && std::env::var("HIPFIRE_QWEN4EXP_QSA_QPREP").as_deref() != Ok("0")
+        && hipfire_runtime::weights::weight_gemm_rows_bf16_route(
+            gpu,
+            x,
+            &[(&w.q_proj, &qg16), (&w.k_proj, &b.q_k), (&w.v_proj, &b.q_v)],
+            n,
+            Some(16),
+        )?;
+    if !fused {
+        weight_gemm_rows_shared_x(
+            gpu,
+            x,
+            &[
+                (&w.q_proj, &b.q_qg),
+                (&w.k_proj, &b.q_k),
+                (&w.v_proj, &b.q_v),
+            ],
+            &[],
+            n,
+            Some(16),
+        )?;
+        gpu.qsa_split_query_gate_rows(
+            &rows(&b.q_qg, n, 2 * qw),
+            &rows(&b.q_query, n, qw),
+            &rows(&b.q_gate, n, qw),
+            nh as i32,
+            hd as i32,
+            n,
+        )?;
+        // One shared per-head weight, so n rows of heads are just more heads.
+        gpu.rms_norm_heads_shared_w(
+            &rows(&b.q_query, n, qw),
+            &w.q_norm,
+            &rows(&b.q_qn, n, qw),
+            hd as i32,
+            (n * nh) as i32,
+            eps,
+        )?;
+    }
     gpu.rms_norm_heads_shared_w(
         &rows(&b.q_k, n, kvw),
         &w.k_norm,
@@ -1251,11 +1286,26 @@ fn qsa_project_write(
 
     // `visible` is 0..pos0+n in the same i32-as-f32 encoding RoPE reads.
     let pos_buf = visible.sub_offset(pos0, n);
+    if fused {
+        gpu.qsa_query_prep_rows(
+            &qg16,
+            &w.q_norm,
+            &pos_buf,
+            &rows(&b.q_qn, n, qw),
+            nh,
+            hd,
+            cfg.rotary_dim(),
+            cfg.rope_theta,
+            eps,
+            cache.k_rotated(),
+            n,
+        )?;
+    }
     gpu.rope_partial_interleaved_f32_batched(
         &b.q_qn,
         &b.q_kn,
         &pos_buf,
-        nh,
+        if fused { 0 } else { nh },
         nkv,
         hd,
         cfg.rotary_dim(),
@@ -1370,7 +1420,8 @@ fn qsa_project_write(
         cfg.rope_theta,
         n,
         0,
-    )
+    )?;
+    Ok(fused)
 }
 
 /// Batched [`crate::moe_gpu::moe_forward`]. Routing runs per row; the rows are
@@ -2389,7 +2440,10 @@ pub fn mtp_cache_rows(
     hc_read_rows(gpu, cfg, &head.attn_hc, hb, &hb.wide, &hb.mixed, n, false)?;
     let vis: Vec<f32> = (0..pos0 + n).map(bits).collect();
     let visible = gpu.upload_f32(&vis, &[vis.len()])?;
-    let r = qsa_project_write(gpu, cfg, &head.qsa, hb, cache, &hb.mixed, pos0, n, &visible);
+    let r = qsa_project_write(
+        gpu, cfg, &head.qsa, hb, cache, &hb.mixed, pos0, n, &visible, false,
+    )
+    .map(|_| ());
     gpu.free_tensor(visible)?;
     r
 }

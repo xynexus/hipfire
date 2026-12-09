@@ -425,6 +425,20 @@ bf16. Same values, so the output is bit-identical (greedy text checked with
 the tuner pinned off). Prefill 1135 -> 1105 ms tuner off, 1103 -> 1076 on.
 `HIPFIRE_QWEN4EXP_GDN_BF16=0` = the f32 copies.
 
+### The attention query path in one launch
+
+An attention layer's queries took five passes over `[rows, heads * 256]` f32:
+the widening of `q_proj`'s bf16 product, the query/gate split, the per-head RMS
+norm, RoPE, and the FWHT rotation into the cached keys' frame. `qsa_query_prep`
+reads the query half of the bf16 row and does the rest in registers (a wave per
+head, 8 dims a lane; RoPE partners and the FWHT's upper strides are lane
+exchanges), and `qsa_apply_output_gate_qg` reads the gate from the same bf16
+row after the attention. `bench_qsa_query_prep` (2714 rows, 16 heads): 2.90 ms
+for the separate passes, 0.44 fused; within 1e-6 of them (the norm's sum runs
+in another order, so not bit-identical). Prefill 1077 -> 1045 ms. Exact KLD
+0.05896 with the tuner pinned off (0.05861 before; noise is +-0.0004).
+`HIPFIRE_QWEN4EXP_QSA_QPREP=0` = the separate passes.
+
 ## Result so far
 
 | | 2.7K-token prefill, ms |
@@ -447,6 +461,7 @@ the tuner pinned off). Prefill 1135 -> 1105 ms tuner off, 1103 -> 1076 on.
 | + hipBLASLt candidates timed once per small shape | 1153, 1152 |
 | + f16 residual streams in the fused read | 1103, 1106 |
 | + DeltaNet conv and gate norm read the GEMM's bf16 | 1074, 1078 |
+| + attention query path in one launch | 1041, 1049 |
 
 Exact wt2 KLD 0.05846 through the rotate-and-narrow row (bit-identical
 steps); 0.0582-0.0590 after (see the noise note above; 0.05894 at the last

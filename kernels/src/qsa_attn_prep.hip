@@ -212,3 +212,118 @@ extern "C" __global__ void moe_shared_gate(
     const long long r = blockIdx.y;
     out[r * n + i] = a[r * n + i] / (1.0f + __expf(-g[r]));
 }
+
+// One row's query path in one pass, where it was a widening of the q_proj row,
+// qsa_split_query_gate, rms_norm_heads_shared_w, the RoPE pass and mq_rotate_x
+// (five passes over [rows, n_heads * 256] f32): the query half of each head is
+// read as the bf16 the GEMM wrote, RMS-normed, rotated by partial half-split
+// RoPE and, when `rot`, taken to the FWHT-256 frame the cached keys are in.
+// Same expressions as those kernels; the reductions run in another order.
+// A wave per head, 8 dims a lane. head_dim 256; n_rot a multiple of 16, at
+// most 256 (basis == n_rot). Block 32 * n_heads (128..1024), grid = rows.
+__launch_bounds__(1024)
+extern "C" __global__ void qsa_query_prep(
+    const unsigned short* __restrict__ qg,   // [rows, n_heads, 512] bf16: query | gate
+    const float* __restrict__ weight,        // [256] norm weight
+    const int*   __restrict__ positions,     // [rows]
+    const float* __restrict__ signs1,        // [256] (rot)
+    const float* __restrict__ signs2,        // [256] (rot)
+    float*       __restrict__ out,           // [rows, n_heads, 256]
+    int n_heads, int n_rot, float freq_base, float eps, int rot
+) {
+    __shared__ float cs[256];  // cos [128] | sin [128]
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int h = tid >> 5;
+    const int d0 = lane * 8;
+    const long long r = blockIdx.x;
+    const int half = n_rot / 2;
+    if (tid < half) {
+        const float freq = 1.0f / powf(freq_base, (float)(2 * tid) / (float)n_rot);
+        const float angle = (float)positions[r] * freq;
+        cs[tid] = cosf(angle);
+        cs[128 + tid] = sinf(angle);
+    }
+    __syncthreads();
+
+    const uint4 hb = *(const uint4*)(qg + (r * n_heads + h) * 512 + d0);
+    const unsigned int hw[4] = {hb.x, hb.y, hb.z, hb.w};
+    float v[8];
+    float acc = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        v[i] = __uint_as_float(((hw[i >> 1] >> (16 * (i & 1))) & 0xffffu) << 16);
+        acc = fmaf(v[i], v[i], acc);
+    }
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor(acc, o);
+    const float scale = rsqrtf(acc / 256.0f + eps);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) v[i] = v[i] * scale * (1.0f + weight[d0 + i]);
+
+    // RoPE pairs (i, i + half), i < half: `half / 8` lanes apart.
+    const bool lo = d0 < half;
+    const bool hi = !lo && d0 < 2 * half;
+    const int src = lo ? lane + (half >> 3) : (hi ? lane - (half >> 3) : lane);
+    float p[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) p[i] = __shfl(v[i], src);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int idx = ((lo ? d0 : d0 - half) + i) & 127;
+        const float c = cs[idx];
+        const float s = cs[128 + idx];
+        if (lo) v[i] = v[i] * c - p[i] * s;
+        else if (hi) v[i] = p[i] * s + v[i] * c;
+    }
+
+    if (rot) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) v[i] *= signs1[d0 + i];
+        float t;
+        #pragma unroll
+        for (int st = 1; st < 8; st <<= 1) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                if ((i & st) == 0) { t = v[i]; v[i] = v[i] + v[i + st]; v[i + st] = t - v[i + st]; }
+            }
+        }
+        #define QQP_BFLY(x, pat, str) do { \
+            float _p = __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(x), (pat))); \
+            if (lane & (str)) { (x) = _p - (x); } else { (x) = (x) + _p; } \
+        } while (0)
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) QQP_BFLY(v[i], 0x041F, 1);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) QQP_BFLY(v[i], 0x081F, 2);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) QQP_BFLY(v[i], 0x101F, 4);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) QQP_BFLY(v[i], 0x201F, 8);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) QQP_BFLY(v[i], 0x401F, 16);
+        #undef QQP_BFLY
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) v[i] = v[i] * 0.0625f * signs2[d0 + i];
+    }
+    float* o = out + (r * n_heads + h) * 256 + d0;
+    *(float4*)o = make_float4(v[0], v[1], v[2], v[3]);
+    *(float4*)(o + 4) = make_float4(v[4], v[5], v[6], v[7]);
+}
+
+// qsa_apply_output_gate with the gate read where the bf16 q_proj row has it
+// (each head's second half): no split pass. Grid ceil(n / BLOCK).
+__launch_bounds__(BLOCK)
+extern "C" __global__ void qsa_apply_output_gate_qg(
+    const float* __restrict__ ctx,           // [n] = rows * n_heads * head_dim
+    const unsigned short* __restrict__ qg,   // [rows * n_heads, 2 * head_dim] bf16
+    float*       __restrict__ out,
+    int head_dim,
+    long long n
+) {
+    const long long i = (long long)blockIdx.x * BLOCK + threadIdx.x;
+    if (i >= n) return;
+    const long long hh = i / head_dim;
+    const int d = (int)(i - hh * head_dim);
+    const float g = __uint_as_float((unsigned int)qg[hh * 2 * head_dim + head_dim + d] << 16);
+    out[i] = ctx[i] / (1.0f + __expf(-g));
+}

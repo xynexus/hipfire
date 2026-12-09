@@ -4621,6 +4621,85 @@ impl Gpu {
         )
     }
 
+    /// The query path of `rows` rows in one launch: each head's query half of
+    /// the bf16 `q_proj` row `qg [rows, n_heads, 512]`, RMS-normed (`weight`),
+    /// RoPE'd (`positions`, i32-as-f32, half-split, `n_rot` dims) and, when
+    /// `rot`, in the FWHT-256 frame; f32 to `out [rows, n_heads, 256]`.
+    /// Shapes per [`Self::qsa_query_prep_ok`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_query_prep_rows(
+        &mut self,
+        qg: &GpuTensor,
+        weight: &GpuTensor,
+        positions: &GpuTensor,
+        out: &GpuTensor,
+        n_heads: usize,
+        head_dim: usize,
+        n_rot: usize,
+        freq_base: f32,
+        eps: f32,
+        rot: bool,
+        rows: usize,
+    ) -> HipResult<()> {
+        if !self.qsa_query_prep_ok(n_heads, head_dim, n_rot) {
+            return Err(hip_bridge::HipError::new(0, "qsa_query_prep: shape"));
+        }
+        self.bind_thread()?;
+        self.ensure_mq_signs()?;
+        self.ensure_kernel(
+            "qsa_split_query_gate",
+            kernels::QSA_ATTN_PREP_SRC,
+            "qsa_query_prep",
+        )?;
+        let s1 = self.mq_signs1.as_ref().unwrap().buf.as_ptr();
+        let s2 = self.mq_signs2.as_ref().unwrap().buf.as_ptr();
+        self.launch_kernargs(
+            "qsa_query_prep",
+            [rows as u32, 1, 1],
+            [32 * n_heads as u32, 1, 1],
+            0,
+            &kernargs![ptr qg.buf.as_ptr(), ptr weight.buf.as_ptr(), ptr positions.buf.as_ptr(),
+                       ptr s1, ptr s2, ptr out.buf.as_ptr(), i32 n_heads as i32,
+                       i32 n_rot as i32, f32 freq_base, f32 eps, i32 rot as i32],
+        )
+    }
+
+    /// Whether [`Self::qsa_query_prep_rows`] takes this shape (and RoPE is the
+    /// half-split form it implements).
+    pub fn qsa_query_prep_ok(&self, n_heads: usize, head_dim: usize, n_rot: usize) -> bool {
+        head_dim == 256
+            && (4..=32).contains(&n_heads)
+            && n_rot % 16 == 0
+            && n_rot <= 256
+            && !self.flags.rope_interleaved_legacy
+    }
+
+    /// [`Self::qsa_apply_output_gate`] reading the gate from the bf16 `q_proj`
+    /// rows `qg [rows * n_heads, 2 * head_dim]` (each head's second half).
+    pub fn qsa_apply_output_gate_qg(
+        &mut self,
+        ctx: &GpuTensor,
+        qg: &GpuTensor,
+        out: &GpuTensor,
+        head_dim: usize,
+        n: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        self.ensure_kernel(
+            "qsa_split_query_gate",
+            kernels::QSA_ATTN_PREP_SRC,
+            "qsa_apply_output_gate_qg",
+        )?;
+        self.launch_kernargs(
+            "qsa_apply_output_gate_qg",
+            [n.div_ceil(256) as u32, 1, 1],
+            [256, 1, 1],
+            0,
+            &kernargs![ptr ctx.buf.as_ptr(), ptr qg.buf.as_ptr(), ptr out.buf.as_ptr(),
+                       i32 head_dim as i32, u64 n as u64],
+        )
+    }
+
     /// [`Self::qsa_cache_write`] for `rows` consecutive positions from `pos0`;
     /// source rows are `src_stride` floats apart.
     #[allow(clippy::too_many_arguments)]
