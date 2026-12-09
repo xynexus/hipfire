@@ -257,6 +257,42 @@ impl Gpu {
         r
     }
 
+    /// `silu(gate) * up` over two bf16 GEMM products, rotated to the FWHT-256
+    /// frame and stored bf16 (`rows * k` each; `k` a multiple of 256), in one
+    /// launch. Bit-identical to widening both, `silu_mul_f32` and
+    /// [`Self::rotate_x_mq_narrow`].
+    pub fn silu_mul_rotate_bf16(
+        &mut self,
+        gate: &GpuTensor,
+        up: &GpuTensor,
+        out: &GpuTensor,
+        k: usize,
+        rows: usize,
+    ) -> HipResult<()> {
+        if k % 256 != 0 {
+            return Err(hip_bridge::HipError::new(
+                0,
+                "silu_mul_rotate_bf16: K % 256",
+            ));
+        }
+        self.bind_thread()?;
+        self.ensure_mq_signs()?;
+        let func = "silu_mul_rotate_bf16";
+        self.ensure_kernel("mq_rotate_x_narrow", kernels::MQ_ROTATE_X_NARROW_SRC, func)?;
+        let s1 = self.mq_signs1.as_ref().unwrap().buf.as_ptr();
+        let s2 = self.mq_signs2.as_ref().unwrap().buf.as_ptr();
+        let r = self.launch_kernargs(
+            func,
+            [(k / 256) as u32, rows as u32, 1],
+            [32, 1, 1],
+            0,
+            &kernargs![ptr gate.buf.as_ptr(), ptr up.buf.as_ptr(), ptr out.buf.as_ptr(),
+                       ptr s1, ptr s2, i32 k as i32],
+        );
+        self.invalidate_x_caches_for(out.buf.as_ptr());
+        r
+    }
+
     /// `gated_norm_sigmoid_f32` over a bf16 `z` and the FWHT-256
     /// rotate-and-narrow in one launch, for 128-wide heads (`n_heads` even):
     /// `out` (bf16, `rows * n_heads * 128`). Bit-identical to the pair.

@@ -4272,10 +4272,18 @@ impl Gpu {
     ) -> HipResult<()> {
         self.bind_thread()?;
         self.ensure_mq_signs()?;
-        let func = if x_f16 {
-            "hc_norm_read_rows_sh"
-        } else {
-            "hc_norm_read_rows"
+        // A BF16-typed owed block (f16 streams only) is read as it is.
+        let ob = owed_block_out.is_some_and(|t| t.dtype == DType::BF16);
+        let func = match (x_f16, ob) {
+            (true, true) => "hc_norm_read_rows_sh_ob",
+            (true, false) => "hc_norm_read_rows_sh",
+            (false, false) => "hc_norm_read_rows",
+            (false, true) => {
+                return Err(hip_bridge::HipError::new(
+                    0,
+                    "hc_norm_read_rows: a bf16 owed block needs f16 streams",
+                ))
+            }
         };
         self.ensure_kernel("hc_grouped_rmsnorm", kernels::HC_GROUPED_RMSNORM_SRC, func)?;
         let bo = owed_block_out.map_or(std::ptr::null_mut(), |t| t.buf.as_ptr());
@@ -4572,6 +4580,7 @@ impl Gpu {
     }
 
     /// [`Self::moe_shared_gate`] over `rows` rows (`g` holds one gate per row).
+    /// A BF16-typed `a` (a GEMM product, unwidened) is read as it is.
     pub fn moe_shared_gate_rows(
         &mut self,
         a: &GpuTensor,
@@ -4581,13 +4590,14 @@ impl Gpu {
         rows: usize,
     ) -> HipResult<()> {
         self.bind_thread()?;
-        self.ensure_kernel(
-            "moe_shared_gate",
-            kernels::QSA_ATTN_PREP_SRC,
-            "moe_shared_gate",
-        )?;
+        let func = if a.dtype == DType::BF16 {
+            "moe_shared_gate_b16"
+        } else {
+            "moe_shared_gate"
+        };
+        self.ensure_kernel("moe_shared_gate", kernels::QSA_ATTN_PREP_SRC, func)?;
         self.launch_kernargs(
-            "moe_shared_gate",
+            func,
             [((n + 255) / 256) as u32, rows as u32, 1],
             [256, 1, 1],
             0,

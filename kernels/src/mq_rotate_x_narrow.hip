@@ -159,6 +159,27 @@ __global__ void gdn_gate_norm_rotate_bf16(
     mq_fwht_narrow<8, 0>(v, out + base, signs2, d0);
 }
 
+// `silu_mul_f32` over a bf16 gate and up (two GEMM products as hipBLASLt left
+// them) then `mq_rotate_x_bf16`, in one launch: the SwiGLU of a dense expert
+// written as its down projection's operand. Bit-identical to widening both,
+// silu_mul_f32 and the rotate-and-narrow. Grid: [K / 256, rows]. Block: [32].
+extern "C" __launch_bounds__(32, 16)
+__global__ void silu_mul_rotate_bf16(
+    const uint16_t* __restrict__ gate, const uint16_t* __restrict__ up,
+    uint16_t* __restrict__ out,
+    const float* __restrict__ signs1, const float* __restrict__ signs2, int K
+) {
+    const int d0 = threadIdx.x * 8;
+    const long long base = (long long)blockIdx.y * K + blockIdx.x * 256 + d0;
+    float v[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float g = mqn_bf16(gate, base + i);
+        v[i] = ((g / (1.0f + expf(-g))) * mqn_bf16(up, base + i)) * signs1[d0 + i];
+    }
+    mq_fwht_narrow<8, 0>(v, out + base, signs2, d0);
+}
+
 #define MQ_ROTATE_NARROW(NAME, E, F16) \
 extern "C" __launch_bounds__(32, 16) \
 __global__ void NAME( \

@@ -123,7 +123,9 @@ __device__ __forceinline__ float hnr_widen(uint32_t bits) {
 __device__ __forceinline__ uint32_t hnr_narrow(float v) {
     return __builtin_bit_cast(uint16_t, (_Float16)fminf(fmaxf(v, -65504.0f), 65504.0f));
 }
-template <int SH>
+// OB: `block_out` is bf16 (a GEMM's product as hipBLASLt left it), widened
+// exactly on load.
+template <int SH, int OB>
 __device__ __forceinline__ void hnr_rows_body(
     float*          __restrict__ red,        // LDS [HNR_MAXG][BLOCK]
     float*          __restrict__ x,          // [rows, hc * group]; updated when owed
@@ -177,8 +179,17 @@ __device__ __forceinline__ void hnr_rows_body(
                     hi = *(const float4*)(xr + g * group + e + 4);
                 }
                 if (owed) {
-                    const float4 blo = *(const float4*)(block_out + row * group + e);
-                    const float4 bhi = *(const float4*)(block_out + row * group + e + 4);
+                    float4 blo, bhi;
+                    if (OB) {
+                        const uint4 h = *(const uint4*)((const unsigned short*)block_out + row * group + e);
+                        #define HNR_B(w) __uint_as_float(((w) & 0xffffu) << 16), __uint_as_float(((w) >> 16) << 16)
+                        blo = make_float4(HNR_B(h.x), HNR_B(h.y));
+                        bhi = make_float4(HNR_B(h.z), HNR_B(h.w));
+                        #undef HNR_B
+                    } else {
+                        blo = *(const float4*)(block_out + row * group + e);
+                        bhi = *(const float4*)(block_out + row * group + e + 4);
+                    }
                     lo = make_float4(fmaf(gate, blo.x, lo.x), fmaf(gate, blo.y, lo.y),
                                      fmaf(gate, blo.z, lo.z), fmaf(gate, blo.w, lo.w));
                     hi = make_float4(fmaf(gate, bhi.x, hi.x), fmaf(gate, bhi.y, hi.y),
@@ -316,7 +327,7 @@ __device__ __forceinline__ void hnr_rows_body(
     #undef HNR_BLK
 }
 
-#define HNR_ROWS(NAME, SH) \
+#define HNR_ROWS(NAME, SH, OB) \
 __launch_bounds__(BLOCK) \
 extern "C" __global__ void NAME( \
     float* __restrict__ x, const float* __restrict__ weight, \
@@ -326,11 +337,12 @@ extern "C" __global__ void NAME( \
     const float* __restrict__ block_out, int group, int hc, float eps \
 ) { \
     extern __shared__ float red[]; \
-    hnr_rows_body<SH>(red, x, weight, signs1, signs2, inject_w, scale_out, xrot16, \
+    hnr_rows_body<SH, OB>(red, x, weight, signs1, signs2, inject_w, scale_out, xrot16, \
                       inject_out, block_out, group, hc, eps); \
 }
-HNR_ROWS(hc_norm_read_rows, 0)
-HNR_ROWS(hc_norm_read_rows_sh, 1)
+HNR_ROWS(hc_norm_read_rows, 0, 0)
+HNR_ROWS(hc_norm_read_rows_sh, 1, 0)
+HNR_ROWS(hc_norm_read_rows_sh_ob, 1, 1)
 
 // The streams between f32 and the f16 the `_sh` read keeps (saturating).
 // Grid ceil(n / 256), block 256.

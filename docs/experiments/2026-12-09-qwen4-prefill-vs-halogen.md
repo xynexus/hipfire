@@ -550,6 +550,23 @@ upload, nothing blocks. Host time 1.2 -> 0.57 ms a layer, inside the shared
 expert's window; idle gaps 0.36 -> 0.11 ms a layer (what is left is one-off);
 layer span 24.45 -> 24.18 ms. KLD identical.
 
+### Widening passes that only fed the next kernel
+
+Two more places where a GEMM's bf16 product was widened to f32 for a kernel
+that can read bf16 as well (all bit-identical, KLD unchanged):
+
+- **The mixer's output projection into the next read.** `o_proj` /
+  `out_proj` leave their product bf16 when the hyper-connection read after
+  them is the fused f16-stream one, and that kernel
+  (`hc_norm_read_rows_sh_ob`) widens on load: one 0.12 ms pass a layer gone.
+- **The shared expert.** gate/up products unwidened ->
+  `silu_mul_rotate_bf16` (SwiGLU written as the down projection's rotated
+  bf16 operand, 15 us where two widenings, `silu_mul_f32` and a rotation
+  took 82) -> down product unwidened -> `moe_shared_gate_b16`. 944 -> 773 us
+  for the chain.
+
+Layer span 24.18 -> 23.73 ms, 68 -> 63 launches a layer.
+
 ## Result so far
 
 | | 2.7K-token prefill, ms |
@@ -576,6 +593,7 @@ layer span 24.45 -> 24.18 ms. KLD identical.
 | + q/k L2 norm inside the DeltaNet recurrence | 1031, 1036 |
 | + selection scores by GEMM, faster KVarN quantizer, gates write the rotated bf16 operand | 997, 1027 |
 | + routed tables in the pinned tap buffer (no blocking upload) | 985, 1016 |
+| + bf16 block output into the fused read; shared expert chain in bf16 | 971, 999 |
 
 Exact wt2 KLD 0.05846 through the rotate-and-narrow row (bit-identical
 steps); 0.0582-0.0590 after (see the noise note above). With the hipBLASLt

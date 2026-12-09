@@ -213,6 +213,19 @@ extern "C" __global__ void moe_shared_gate(
     out[r * n + i] = a[r * n + i] / (1.0f + __expf(-g[r]));
 }
 
+// moe_shared_gate over a bf16 `a` (the down projection's product, unwidened).
+extern "C" __global__ void moe_shared_gate_b16(
+    const unsigned short* __restrict__ a,
+    const float* __restrict__ g,   // [rows]
+    float*       __restrict__ out,
+    int n
+) {
+    const int i = blockIdx.x * BLOCK + threadIdx.x;
+    if (i >= n) return;
+    const long long r = blockIdx.y;
+    out[r * n + i] = __uint_as_float((unsigned int)a[r * n + i] << 16) / (1.0f + __expf(-g[r]));
+}
+
 // One row's query path in one pass, where it was a widening of the q_proj row,
 // qsa_split_query_gate, rms_norm_heads_shared_w, the RoPE pass and mq_rotate_x
 // (five passes over [rows, n_heads * 256] f32): the query half of each head is

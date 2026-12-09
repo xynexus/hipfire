@@ -411,6 +411,35 @@ pub(crate) fn hc_read_split_ok(w: &HcWeights, n: usize, hidden: usize, hc: usize
         })
 }
 
+/// How [`hc_read_rows`] will run: `(split, fused, owed_fused, sh)`. `sh`: f16
+/// streams for the fused read of the chunk's own streams, when it also applies
+/// any owed write and feeds an f16 mix; every other path reads f32. With
+/// `owed_fused && sh` the read takes the owed block as bf16.
+fn hc_read_mode(
+    gpu: &mut Gpu,
+    cfg: &Qwen4ExpConfig,
+    w: &HcWeights,
+    b: &BatchScratch,
+    streams: &GpuTensor,
+    n: usize,
+    owed: bool,
+) -> (bool, bool, bool, bool) {
+    let (hc, hidden) = (cfg.gated_residual.count, cfg.hidden);
+    let split = hc_read_split_ok(w, n, hidden, hc);
+    let fused = !split && hc_read_fused_ok(gpu, w, n, hidden, hc);
+    let owed_fused = owed
+        && fused
+        && w.block_inject.is_some()
+        && std::env::var("HIPFIRE_QWEN4EXP_HC_OWED_FUSED").as_deref() != Ok("0");
+    let sh = fused
+        && owed == owed_fused
+        && hc_f16_enabled()
+        && std::ptr::eq(streams, &b.wide)
+        && w.mix_up.gpu_dtype == DType::Q8_0
+        && gpu.q8_0_f16out_hipblaslt_ok(hc * hidden, w.mix_up.k, n);
+    (split, fused, owed_fused, sh)
+}
+
 /// Batched [`crate::hc_gpu::hc_read`] over `n` rows of `streams`. `owed`: the
 /// previous block's write (`b.block_out` gated by `b.hc_inject`) has not been
 /// applied to `streams` yet; the split read fuses it, other paths apply it first.
@@ -424,26 +453,20 @@ fn hc_read_rows(
     mixed_out: &GpuTensor,
     n: usize,
     owed: bool,
+    owed_bf16: bool,
 ) -> HipResult<()> {
     let hc = cfg.gated_residual.count;
     let hidden = cfg.hidden;
     let width = hc * hidden;
     let inv = 1.0 / hc as f32;
 
-    // f16 streams for the fused read of the chunk's own streams, when it also
-    // applies any owed write and feeds an f16 mix; every other path reads f32.
-    let split = hc_read_split_ok(w, n, hidden, hc);
-    let fused = !split && hc_read_fused_ok(gpu, w, n, hidden, hc);
-    let owed_fused = owed
-        && fused
-        && w.block_inject.is_some()
-        && std::env::var("HIPFIRE_QWEN4EXP_HC_OWED_FUSED").as_deref() != Ok("0");
-    let sh = fused
-        && owed == owed_fused
-        && hc_f16_enabled()
-        && std::ptr::eq(streams, &b.wide)
-        && w.mix_up.gpu_dtype == DType::Q8_0
-        && gpu.q8_0_f16out_hipblaslt_ok(width, w.mix_up.k, n);
+    let (split, fused, owed_fused, sh) = hc_read_mode(gpu, cfg, w, b, streams, n, owed);
+    if owed_bf16 && !(owed_fused && sh) {
+        return Err(HipError::new(
+            0,
+            "hc_read_rows: a bf16 block needs the fused f16 read",
+        ));
+    }
     wide_as(gpu, b, n, width, sh)?;
 
     if split && hc_read_split_g_ok(w, n) {
@@ -567,6 +590,7 @@ fn hc_read_rows(
         // the f32 normed row is never written (input_map rebuilds it) and the
         // sigmoid runs on read. The bf16 operand borrows `hc_normed`.
         let x16 = b.hc_normed.sub_offset(0, n * width / 2);
+        let block16 = bf16_view(&b.block_out, n * hidden);
         let st = if sh {
             b.wide16.sub_offset(0, n * width / 2)
         } else {
@@ -580,7 +604,7 @@ fn hc_read_rows(
             &rows(&b.hc_scale, n, hc),
             &x16,
             &rows(&b.hc_inject, n, hc),
-            owed_fused.then_some(&b.block_out),
+            owed_fused.then_some(if owed_bf16 { &block16 } else { &b.block_out }),
             hidden,
             hc,
             cfg.rms_norm_eps,
@@ -739,7 +763,8 @@ fn gdn_rows(
     y: &GpuTensor,
     n: usize,
     snap: Option<(&GpuTensor, &GpuTensor, Option<&GpuTensor>)>,
-) -> HipResult<()> {
+    y_bf16: bool,
+) -> HipResult<bool> {
     let d = &cfg.deltanet;
     let hd = d.key_head_dim;
     let vh = d.value_heads;
@@ -919,8 +944,10 @@ fn gdn_rows(
     {
         let x16 = bf16_view(&b.g_gated, n * d.z_dim());
         gpu.gdn_gate_norm_rotate_bf16(&b.g_attn, z, &w.norm_weight, &x16, vh, n, cfg.rms_norm_eps)?;
-        if weight_gemm_rows_bf16_route(gpu, &x16, &[(&w.out_proj, y)], n, Some(16))? {
-            return Ok(());
+        let yb = bf16_view(y, n * cfg.hidden);
+        let yo = if y_bf16 { &yb } else { y };
+        if weight_gemm_rows_bf16_route(gpu, &x16, &[(&w.out_proj, yo)], n, Some(16))? {
+            return Ok(y_bf16);
         }
         return Err(HipError::new(0, "gdn_rows: out_proj left the bf16 route"));
     }
@@ -949,7 +976,8 @@ fn gdn_rows(
             )?;
         }
     }
-    weight_gemm(gpu, &w.out_proj, &b.g_gated, y, n)
+    weight_gemm(gpu, &w.out_proj, &b.g_gated, y, n)?;
+    Ok(false)
 }
 
 /// Batched [`crate::attn_gpu::qsa_decode_step`]. The whole chunk's K/V/indexer
@@ -976,7 +1004,8 @@ fn qsa_rows(
     pos0: usize,
     n: usize,
     visible: &GpuTensor,
-) -> HipResult<()> {
+    out_bf16: bool,
+) -> HipResult<bool> {
     let (qw, ix_qw) = (
         cfg.n_heads * cfg.head_dim,
         cfg.indexer.n_heads * cfg.indexer.head_dim,
@@ -1207,12 +1236,15 @@ fn qsa_rows(
     }
     if gate_rot {
         let x16 = bf16_view(&b.q_gated, n * qw);
-        if weight_gemm_rows_bf16_route(gpu, &x16, &[(&w.o_proj, out)], n, Some(16))? {
-            return Ok(());
+        let ob = bf16_view(out, n * cfg.hidden);
+        let oo = if out_bf16 { &ob } else { out };
+        if weight_gemm_rows_bf16_route(gpu, &x16, &[(&w.o_proj, oo)], n, Some(16))? {
+            return Ok(out_bf16);
         }
         return Err(HipError::new(0, "qsa_rows: o_proj left the bf16 route"));
     }
-    weight_gemm(gpu, &w.o_proj, &b.q_gated, out, n)
+    weight_gemm(gpu, &w.o_proj, &b.q_gated, out, n)?;
+    Ok(false)
 }
 
 /// `HIPFIRE_QWEN4EXP_QSA_ROWS_SPLITK=0` sends verify rows through the WMMA tile.
@@ -1636,6 +1668,43 @@ fn moe_rows(
     // accumulate without a separate zero-fill.
     // One rotated copy of x for both; compact G128 pairs take hipBLASLt.
     let shared = |gpu: &mut Gpu, gate: bool| -> HipResult<()> {
+        // The chain in bf16 where every link takes it: the gate/up products
+        // unwidened, SwiGLU written as the down projection's rotated operand,
+        // the down product unwidened into the gate. Same values as below.
+        let (sg16, su16) = (bf16_view(&b.m_sg, n * smi), bf16_view(&b.m_su, n * smi));
+        if smi % 256 == 0
+            && std::env::var("HIPFIRE_QWEN4EXP_SHARED_BF16").as_deref() != Ok("0")
+            && weight_gemm_takes_rotated_bf16(gpu, &w.shared_down, out, n, Some(16))
+            && weight_gemm_rows_bf16_route(
+                gpu,
+                x,
+                &[(&w.shared_gate, &sg16), (&w.shared_up, &su16)],
+                n,
+                None,
+            )?
+        {
+            let (i16, o16) = (
+                bf16_view(&b.m_sinter, n * smi),
+                bf16_view(&b.m_sh, n * hidden),
+            );
+            gpu.silu_mul_rotate_bf16(&sg16, &su16, &i16, smi, n)?;
+            if !weight_gemm_rows_bf16_route(gpu, &i16, &[(&w.shared_down, &o16)], n, Some(16))? {
+                return Err(HipError::new(
+                    0,
+                    "moe_rows: shared_down left the bf16 route",
+                ));
+            }
+            if gate {
+                weight_gemm(gpu, &w.shared_expert_gate, x, &b.m_sgate, n)?;
+            }
+            return gpu.moe_shared_gate_rows(
+                &o16,
+                &rows(&b.m_sgate, n, 1),
+                &rows(out, n, hidden),
+                hidden as i32,
+                n,
+            );
+        }
         weight_gemm_rows_shared_x(
             gpu,
             x,
@@ -2215,10 +2284,18 @@ pub fn prefill_chunk_into(
                 &b.mixed,
                 n,
                 std::mem::take(&mut owed),
+                false,
             )?;
             if let Some(t) = s.taps.as_mut() {
                 t.write(gpu, l, &b.mixed, pos0, n, cfg.hidden)?;
             }
+            // The mixer leaves its output projection bf16 when the read after
+            // it takes that (no widening pass between them).
+            let bf16_ok = {
+                let (_, _, of, sh) = hc_read_mode(gpu, cfg, &lw.mlp_hc, b, &b.wide, n, true);
+                of && sh && std::env::var("HIPFIRE_QWEN4EXP_BLOCK_BF16").as_deref() != Ok("0")
+            };
+            let block16;
             match &lw.mixer {
                 TokenMixer::Gdn(gw) => {
                     let gs = st.gdn[l].as_ref().expect("gdn state on a linear layer");
@@ -2238,7 +2315,18 @@ pub fn prefill_chunk_into(
                     if let Some(dir) = gdn_input_dump_dir() {
                         dump_rows(gpu, dir, l, &rows(&b.mixed, n, cfg.hidden))?;
                     }
-                    gdn_rows(gpu, cfg, gw, b, gs, &b.mixed, &b.block_out, n, snap)?;
+                    block16 = gdn_rows(
+                        gpu,
+                        cfg,
+                        gw,
+                        b,
+                        gs,
+                        &b.mixed,
+                        &b.block_out,
+                        n,
+                        snap,
+                        bf16_ok,
+                    )?;
                     if swap {
                         let (c, g) = (ckpt.as_deref_mut().unwrap(), st.gdn[l].as_mut().unwrap());
                         std::mem::swap(&mut g.recurrent, c.pre[l].as_mut().unwrap());
@@ -2246,7 +2334,7 @@ pub fn prefill_chunk_into(
                 }
                 TokenMixer::Qsa(qw) => {
                     let cache = st.qsa[l].as_mut().expect("kv cache on a sparse-attn layer");
-                    qsa_rows(
+                    block16 = qsa_rows(
                         gpu,
                         cfg,
                         qw,
@@ -2258,10 +2346,11 @@ pub fn prefill_chunk_into(
                         pos0,
                         n,
                         &visible,
+                        bf16_ok,
                     )?;
                 }
             }
-            hc_read_rows(gpu, cfg, &lw.mlp_hc, b, &b.wide, &b.mixed, n, true)?;
+            hc_read_rows(gpu, cfg, &lw.mlp_hc, b, &b.wide, &b.mixed, n, true, block16)?;
             if let (Some(ng), Some(src)) = (cfg.ngram.as_ref(), ngram_rows) {
                 if ple_at == Some(l + 1) && n > MOE_SMALL_ROWS {
                     ple_emb = Some(
@@ -2305,7 +2394,7 @@ pub fn prefill_chunk_into(
             owed = true;
         }
 
-        hc_read_rows(gpu, cfg, &w.mixer, b, &b.wide, &b.collapsed, n, owed)?;
+        hc_read_rows(gpu, cfg, &w.mixer, b, &b.wide, &b.collapsed, n, owed, false)?;
         wide_as(gpu, b, n, width, false)?;
         let last = n - 1;
         gpu.memcpy_dtod_auto(&s.wide.buf, &row(&b.wide, last, width).buf, width * 4)?;
@@ -2529,7 +2618,17 @@ pub fn mtp_cache_rows(
     })();
     gpu.free_tensor(e)?;
     r?;
-    hc_read_rows(gpu, cfg, &head.attn_hc, hb, &hb.wide, &hb.mixed, n, false)?;
+    hc_read_rows(
+        gpu,
+        cfg,
+        &head.attn_hc,
+        hb,
+        &hb.wide,
+        &hb.mixed,
+        n,
+        false,
+        false,
+    )?;
     let vis: Vec<f32> = (0..pos0 + n).map(bits).collect();
     let visible = gpu.upload_f32(&vis, &[vis.len()])?;
     let r = qsa_project_write(
