@@ -176,7 +176,9 @@ pub fn run_export(args: ExportArgs) -> anyhow::Result<()> {
 #[command(after_help = "Examples:\n  \
         hipfire repack --input <hf_dir> --output <archive.hfa>   # pack, lossless\n  \
         hipfire repack --input <archive.hfa> --output <hf_dir>   # restore, byte-identical\n  \
-        hipfire repack --input <archive.hfa> --check             # verify stored checksums\n\
+        hipfire repack --input <archive.hfa> --check             # verify stored checksums\n  \
+        hipfire repack --input <hf_dir> --base <base.hfa> --output <delta.hfa>   # fine-tune as a delta\n  \
+        hipfire repack --input <delta.hfa> --recode --output <smaller.hfa>       # shrink an older delta\n\
         \nNot to be confused with `hipfire optimize`, which rewrites a .hfq into\n\
         an arch-optimal weight layout.")]
 pub struct RepackArgs {
@@ -195,6 +197,15 @@ pub struct RepackArgs {
     /// Upgrade an older archive in place.
     #[arg(long)]
     upgrade: bool,
+    /// Rewrite a delta archive with its residuals behind a low-rank predictor
+    /// where that is smaller. Needs only the delta and its base.
+    #[arg(long)]
+    recode: bool,
+    /// Pack a fine-tune as a delta against this `.hfa` of the model it was
+    /// tuned from. With a delta as `--input`: where its base is, when not
+    /// beside it.
+    #[arg(long)]
+    base: Option<PathBuf>,
 }
 
 pub fn run_repack(args: RepackArgs) -> anyhow::Result<()> {
@@ -203,8 +214,13 @@ pub fn run_repack(args: RepackArgs) -> anyhow::Result<()> {
             ("--input", Some(args.input.display().to_string())),
             ("--output", args.output.map(|p| p.display().to_string())),
             ("--verify", args.verify.map(|p| p.display().to_string())),
+            ("--base", args.base.map(|p| p.display().to_string())),
         ],
-        vec![("--check", args.check), ("--upgrade", args.upgrade)],
+        vec![
+            ("--check", args.check),
+            ("--upgrade", args.upgrade),
+            ("--recode", args.recode),
+        ],
     );
     hipfire_coexistence::repack::run_cli(&argv).map_err(|e| anyhow::anyhow!("{e}"))
 }

@@ -61,11 +61,50 @@
 //! The intended end state, once every live archive has been re-packed with a
 //! table, is to stop writing `xxh3`/`src_xxh3` and keep reading them so older
 //! archives still verify — the same treatment [`MAGIC_V1`] already gets.
+//!
+//! # Delta archives
+//!
+//! `repack --base <base.hfa>` packs a fine-tune as what differs from the model
+//! it was tuned from. Most of a fine-tune is the base, byte for byte, and what
+//! did change moved a little: measured on two Qwen4-35B-A3B fine-tunes, ~70 GiB
+//! standalone becomes 5–8 GiB.
+//!
+//! Tensors are matched to the base **by name**, never by position — a
+//! fine-tune is routinely re-sharded (33 shards became 17 in one of the two) —
+//! and only when dtype and byte length agree. A matched piece is stored as
+//! whichever is smallest:
+//!
+//! - `ref` — identical to the base; nothing stored;
+//! - `d16` — a [`hipfire_primitives::delta16`] residual against the base bytes;
+//! - `lr16` — the same residual against the base plus a fitted low-rank
+//!   correction ([`hipfire_primitives::lowrank16`]), for a BF16 matrix whose
+//!   edit has that shape: an ablation, a merged LoRA;
+//! - its ordinary standalone encoding, for a tensor that was re-initialised
+//!   rather than tuned and so shares nothing with the base.
+//!
+//! `repack --recode` rewrites an existing delta with its `d16` pieces moved to
+//! `lr16` where that is smaller. It needs the delta and its base, not the
+//! fine-tune's files.
+//!
+//! The delta codecs record `base: {path, off}`, the base shard and blob offset
+//! they are coded against, and the index gains a top-level `base` naming the
+//! archive by file name, length and index hash. Everything else — headers,
+//! non-tensor files, chunk tables, `src_xxh3` — is exactly as in a full
+//! archive, so restore and `--verify` prove a delta the same way.
+//!
+//! No magic bump: a binary that predates this fails on the unknown codec's
+//! length check rather than misreading it. The cost of the format is the
+//! obvious one — **a delta is unreadable without the exact base it names**.
+//!
+//! Decode lives in `hipfire_quant_format::hfa`, next to the in-place reader, so
+//! a delta is also consumed without restoring it.
 
 use std::error::Error;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+
+use hipfire_quant_format::hfa::HfaArchive;
 
 /// v2 records an XXH3-64 over every stored payload. v1 archives predate that
 /// and stay readable -- they hold the only copy of models whose sources are
@@ -145,16 +184,20 @@ pub fn run_cli(args: &[String]) -> Result<(), Box<dyn Error>> {
     let mut input: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
     let mut verify: Option<PathBuf> = None;
+    let mut base: Option<PathBuf> = None;
     let mut check_only = false;
     let mut upgrade = false;
+    let mut recode_only = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--input" => input = it.next().map(PathBuf::from),
             "--output" => output = it.next().map(PathBuf::from),
             "--verify" => verify = it.next().map(PathBuf::from),
+            "--base" => base = it.next().map(PathBuf::from),
             "--check" => check_only = true,
             "--upgrade" => upgrade = true,
+            "--recode" => recode_only = true,
             other => return Err(format!("repack: unexpected argument {other:?}").into()),
         }
     }
@@ -163,23 +206,27 @@ pub fn run_cli(args: &[String]) -> Result<(), Box<dyn Error>> {
     // nothing left to compare against, so the stored checksums are the only
     // remaining evidence they are still what was written.
     if check_only {
-        return check(&input);
+        return check(&input, base.as_deref());
     }
     if upgrade {
         let output = output.ok_or("repack --upgrade requires --output")?;
         return upgrade_archive(&input, &output);
     }
+    if recode_only {
+        let output = output.ok_or("repack --recode requires --output")?;
+        return recode(&input, &output, base.as_deref());
+    }
     // Verify compares the archive against the source without materialising it.
     // A restore-then-diff needs temp space equal to the whole model, which is
     // exactly what is unavailable when the model is large enough to matter.
     if let Some(src) = verify {
-        return restore(&input, None, Some(&src));
+        return restore(&input, None, Some(&src), base.as_deref());
     }
     let output = output.ok_or("repack requires --output")?;
     if input.is_dir() {
-        pack(&input, &output)
+        pack(&input, &output, base.as_deref())
     } else {
-        restore(&input, Some(&output), None)
+        restore(&input, Some(&output), None, base.as_deref())
     }
 }
 
@@ -209,6 +256,8 @@ pub(crate) struct ArchiveWriter {
     w: std::io::BufWriter<File>,
     pos: u64,
     files: Vec<serde_json::Value>,
+    /// The index's `base` record, for a delta archive.
+    base: Option<serde_json::Value>,
     /// Start offset and running hash of the payload currently being appended.
     cur: Option<(u64, twox_hash::xxhash3_64::Hasher)>,
     pub stats: Stats,
@@ -222,6 +271,7 @@ impl ArchiveWriter {
             w,
             pos: MAGIC.len() as u64,
             files: Vec::new(),
+            base: None,
             cur: None,
             stats: Stats::default(),
         })
@@ -308,6 +358,7 @@ impl ArchiveWriter {
             w,
             pos,
             files,
+            base: None,
             cur: None,
             stats,
         })
@@ -340,6 +391,16 @@ impl ArchiveWriter {
         self.files.len()
     }
 
+    /// Mark this archive as a delta against `base`.
+    fn set_base(&mut self, base: &HfaArchive) {
+        let (len, index_xxh3) = base.identity();
+        let file = base
+            .path()
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned());
+        self.base = Some(serde_json::json!({ "file": file, "len": len, "index_xxh3": index_xxh3 }));
+    }
+
     /// A position the archive can be returned to by [`Self::rollback`].
     pub fn mark(&self) -> (u64, usize) {
         (self.pos, self.files.len())
@@ -364,8 +425,11 @@ impl ArchiveWriter {
 
     /// Write the index and trailer. Returns the archive's final size.
     pub fn finish(mut self) -> std::io::Result<(u64, Stats)> {
-        let index = serde_json::to_vec(&serde_json::json!({ "files": self.files }))
-            .map_err(std::io::Error::other)?;
+        let mut index = serde_json::json!({ "files": self.files });
+        if let Some(b) = self.base.take() {
+            index["base"] = b;
+        }
+        let index = serde_json::to_vec(&index).map_err(std::io::Error::other)?;
         let index_off = self.pos;
         self.w.write_all(&index)?;
         self.w.write_all(&index_off.to_le_bytes())?;
@@ -387,7 +451,8 @@ pub(crate) struct Entry {
     /// Offset within the shard's data blob.
     pub off: u64,
     pub len: u64,
-    /// The codec the payload was stored under: `bf16h`, `bf16l3`, or `raw`.
+    /// The codec the payload was stored under: `bf16h`, `bf16l3`, `raw`, or —
+    /// in a delta archive — `ref`, `d16` or `lr16`.
     pub codec: &'static str,
     pub stored_off: u64,
     pub stored_len: u64,
@@ -401,6 +466,9 @@ pub(crate) struct Entry {
     /// `Max quant error: 0.00000000` reported alongside. Hashing the source
     /// content makes a restore verifiable end to end, codec included.
     src_xxh3: u64,
+    /// The delta codecs only: the base shard and blob offset this piece is coded
+    /// against.
+    base: Option<(String, u64)>,
 }
 
 fn read_st_header(path: &Path) -> Option<(u64, Vec<u8>, serde_json::Value, u64)> {
@@ -532,12 +600,134 @@ pub(crate) fn blob_plan(parsed: &serde_json::Value, blob_len: u64) -> Option<Vec
     Some(out)
 }
 
-fn pack(dir: &Path, out: &Path) -> Result<(), Box<dyn Error>> {
+/// The archive a delta is packed against, indexed by tensor name.
+struct Base {
+    ar: HfaArchive,
+    /// name -> (shard, blob offset, byte length, dtype)
+    tensors: std::collections::HashMap<String, (String, u64, u64, String)>,
+}
+
+impl Base {
+    fn open(path: &Path) -> Result<Self, Box<dyn Error>> {
+        let ar = HfaArchive::open(path)?;
+        let mut tensors = std::collections::HashMap::new();
+        for rel in ar.safetensors_names() {
+            // A shard the base stored verbatim has no header to read; its
+            // tensors simply have no counterpart to code against.
+            let Ok(hdr) = ar.shard_header(&rel) else {
+                continue;
+            };
+            for (name, m) in hdr.as_object().into_iter().flatten() {
+                if let (Some((s, l)), Some(dtype)) =
+                    (tensor_span(m), m.get("dtype").and_then(|v| v.as_str()))
+                {
+                    tensors.insert(name.clone(), (rel.clone(), s, l, dtype.to_string()));
+                }
+            }
+        }
+        Ok(Self { ar, tensors })
+    }
+
+    /// The base bytes `piece` can be coded against, and where they live: the
+    /// same range of the same-named tensor, when that tensor has the same
+    /// dtype and size. `tensor` is the piece's own tensor, `(offset, length)`.
+    fn reference(
+        &self,
+        piece: &Piece,
+        tensor: (u64, u64),
+    ) -> Result<Option<((String, u64), Vec<u8>)>, String> {
+        let Some((rel, start, len, dtype)) = self.tensors.get(&piece.name) else {
+            return Ok(None);
+        };
+        if *dtype != piece.dtype || *len != tensor.1 {
+            return Ok(None);
+        }
+        let off = start + (piece.off - tensor.0);
+        let bytes = self.ar.read_blob_range(rel, off, off + piece.len)?;
+        Ok(Some(((rel.clone(), off), bytes)))
+    }
+}
+
+/// `(offset, length)` of a tensor in its shard's blob, from its header entry.
+fn tensor_span(meta: &serde_json::Value) -> Option<(u64, u64)> {
+    let o = meta.get("data_offsets")?.as_array()?;
+    let (s, e) = (o.first()?.as_u64()?, o.get(1)?.as_u64()?);
+    Some((s, e.checked_sub(s)?))
+}
+
+/// What packing against a base saved, for the summary line.
+#[derive(Default)]
+struct DeltaStats {
+    n_ref: usize,
+    ref_bytes: u64,
+    n_d16: usize,
+    d16_before: u64,
+    d16_after: u64,
+    /// Of `n_d16`, how many went behind a low-rank predictor.
+    n_lr: usize,
+}
+
+/// The codecs that are coded against a range of the base archive.
+fn is_delta(codec: &str) -> bool {
+    matches!(codec, "ref" | "d16" | "lr16")
+}
+
+/// The matrix shape the low-rank predictor may fit: the last two dimensions of
+/// a BF16 tensor that `len` bytes hold whole. A tensor split across pieces is
+/// left to the plain residual.
+///
+/// ponytail: one piece only. Tensors over [`UNIT`] would need the factors
+/// shared across pieces; add that when a model's edited tensors are that big.
+fn matrix_dims(meta: Option<&serde_json::Value>, len: u64) -> Option<(usize, usize)> {
+    let meta = meta?;
+    let shape: Vec<u64> = meta
+        .get("shape")?
+        .as_array()?
+        .iter()
+        .map(|d| d.as_u64())
+        .collect::<Option<_>>()?;
+    let whole = shape.iter().try_fold(2u64, |a, &d| a.checked_mul(d))? == len;
+    (meta.get("dtype")?.as_str()? == "BF16" && shape.len() >= 2 && whole).then(|| {
+        (
+            shape[shape.len() - 2] as usize,
+            shape[shape.len() - 1] as usize,
+        )
+    })
+}
+
+fn pack(dir: &Path, out: &Path, base: Option<&Path>) -> Result<(), Box<dyn Error>> {
+    pack_with(dir, out, base, true)
+}
+
+/// `lowrank: false` writes plain residuals only, as archives packed before the
+/// predictor existed hold them.
+fn pack_with(
+    dir: &Path,
+    out: &Path,
+    base: Option<&Path>,
+    lowrank: bool,
+) -> Result<(), Box<dyn Error>> {
     let mut paths: Vec<PathBuf> = Vec::new();
     collect(dir, dir, 0, &mut paths);
     paths.sort();
 
+    // Creating the output truncates it, and the base is the one file every
+    // delta packed against it depends on.
+    if let Some(b) = base {
+        if out.exists() && std::fs::canonicalize(b).ok() == std::fs::canonicalize(out).ok() {
+            return Err(format!(
+                "repack: --output {} is the base archive; packing would overwrite it",
+                out.display()
+            )
+            .into());
+        }
+    }
+    let against = base.map(Base::open).transpose()?;
+    let mut delta = DeltaStats::default();
     let mut aw = ArchiveWriter::create(out)?;
+    if let Some(b) = &against {
+        aw.set_base(&b.ar);
+    }
 
     for p in &paths {
         let rel = p.strip_prefix(dir)?.to_string_lossy().replace('\\', "/");
@@ -576,7 +766,16 @@ fn pack(dir: &Path, out: &Path) -> Result<(), Box<dyn Error>> {
             let mut buf = vec![0u8; piece.len as usize];
             f.read_exact(&mut buf)?;
             ch.update(&buf);
-            entries.push(encode_and_store(&mut aw, piece, buf)?);
+            // Gap pieces have no header entry, so they never match the base.
+            let reference = match (&against, parsed.get(&piece.name).and_then(tensor_span)) {
+                (Some(b), Some(tensor)) => b.reference(piece, tensor)?,
+                _ => None,
+            };
+            let dims = matrix_dims(parsed.get(&piece.name), piece.len).filter(|_| lowrank);
+            entries.push(match reference {
+                Some((at, r)) => store_against(&mut aw, piece, buf, &r, at, dims, &mut delta)?,
+                None => encode_and_store(&mut aw, piece, buf)?,
+            });
         }
         let table = ch.finish();
         // A plan that failed to tile its blob would yield a table describing
@@ -612,6 +811,19 @@ fn pack(dir: &Path, out: &Path) -> Result<(), Box<dyn Error>> {
         .map(|m| m.len())
         .sum();
     eprintln!("{}", summary(n_files, total, src, &stats));
+    if let Some(b) = &against {
+        eprintln!(
+            "repack: delta against {}: {} piece(s) identical to it ({:.2} GB, nothing stored), \
+             {} stored as residuals, {} of them behind a low-rank predictor ({:.2} GB -> {:.2} GB)",
+            b.ar.path().display(),
+            delta.n_ref,
+            delta.ref_bytes as f64 / 1e9,
+            delta.n_d16,
+            delta.n_lr,
+            delta.d16_before as f64 / 1e9,
+            delta.d16_after as f64 / 1e9
+        );
+    }
     Ok(())
 }
 
@@ -630,13 +842,69 @@ pub(crate) fn encode_and_store(
         piece.len,
         "piece filled to the wrong size"
     );
-    aw.stats.before += piece.len;
     let src_hash = xxh3(&buf);
     let (codec, bytes) = encode_piece(&piece.dtype, buf);
+    store_encoded(aw, piece, src_hash, codec, &bytes, None)
+}
+
+/// Store a piece that has a counterpart in the base, as whichever is smallest:
+/// a reference to identical base bytes, a residual against them (behind a
+/// low-rank predictor when `dims` allows one and it pays), or the piece's
+/// ordinary standalone encoding.
+fn store_against(
+    aw: &mut ArchiveWriter,
+    piece: &Piece,
+    buf: Vec<u8>,
+    reference: &[u8],
+    at: (String, u64),
+    dims: Option<(usize, usize)>,
+    delta: &mut DeltaStats,
+) -> std::io::Result<Entry> {
+    let src_hash = xxh3(&buf);
+    if buf == reference {
+        delta.n_ref += 1;
+        delta.ref_bytes += piece.len;
+        return store_encoded(aw, piece, src_hash, "ref", &[], Some(at));
+    }
+    let residual = if matches!(piece.dtype.as_str(), "BF16" | "F16") {
+        hipfire_primitives::delta16::encode(&buf, reference)
+    } else {
+        None
+    };
+    let lr = residual.as_ref().zip(dims).and_then(|(r, (m, n))| {
+        hipfire_primitives::lowrank16::encode(&buf, reference, m, n, r.len())
+    });
+    // A tensor that was re-initialised rather than tuned shares nothing with
+    // the base, and its residual is then larger than the tensor coded alone.
+    let (codec, bytes) = encode_piece(&piece.dtype, buf);
+    // `lr` is only ever returned smaller than the plain residual.
+    let lr_codec = if lr.is_some() { "lr16" } else { "d16" };
+    match lr.or(residual) {
+        Some(r) if r.len() < bytes.len() => {
+            delta.n_d16 += 1;
+            delta.n_lr += (lr_codec == "lr16") as usize;
+            delta.d16_before += piece.len;
+            delta.d16_after += r.len() as u64;
+            store_encoded(aw, piece, src_hash, lr_codec, &r, Some(at))
+        }
+        _ => store_encoded(aw, piece, src_hash, codec, &bytes, None),
+    }
+}
+
+/// Append an already-encoded piece and describe it.
+fn store_encoded(
+    aw: &mut ArchiveWriter,
+    piece: &Piece,
+    src_hash: u64,
+    codec: &'static str,
+    bytes: &[u8],
+    base: Option<(String, u64)>,
+) -> std::io::Result<Entry> {
+    aw.stats.before += piece.len;
     if codec == "bf16h" {
         aw.stats.n_bf16h += 1;
     }
-    let (stored_off, stored_len, x) = aw.store(&bytes)?;
+    let (stored_off, stored_len, x) = aw.store(bytes)?;
     aw.stats.after += stored_len;
     Ok(Entry {
         name: if piece.part == 0 {
@@ -651,6 +919,7 @@ pub(crate) fn encode_and_store(
         stored_len,
         xxh3: x,
         src_xxh3: src_hash,
+        base,
     })
 }
 
@@ -681,11 +950,17 @@ pub(crate) fn safetensors_file_entry(
     let mut e = serde_json::json!({
         "path": rel, "kind": "safetensors",
         "header_off": header_off, "header_len": header_len, "blob_len": blob_len,
-        "tensors": entries.iter().map(|e| serde_json::json!({
-            "name": e.name, "off": e.off, "len": e.len,
-            "codec": e.codec, "stored_off": e.stored_off, "stored_len": e.stored_len,
-            "xxh3": e.xxh3, "src_xxh3": e.src_xxh3
-        })).collect::<Vec<_>>()
+        "tensors": entries.iter().map(|e| {
+            let mut t = serde_json::json!({
+                "name": e.name, "off": e.off, "len": e.len,
+                "codec": e.codec, "stored_off": e.stored_off, "stored_len": e.stored_len,
+                "xxh3": e.xxh3, "src_xxh3": e.src_xxh3
+            });
+            if let Some((path, off)) = &e.base {
+                t["base"] = serde_json::json!({ "path": path, "off": off });
+            }
+            t
+        }).collect::<Vec<_>>()
     });
     if let (Some(t), Some(map)) = (chunks, e.as_object_mut()) {
         map.insert("src_len".into(), t.src_len().into());
@@ -738,10 +1013,33 @@ fn collect(root: &Path, dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
 /// Reconstruct the archive, either writing it to `out_dir` or comparing it
 /// against `check` byte for byte. One code path, so verification exercises
 /// exactly the bytes a restore would produce.
+/// Expand one tensor piece from its index record. The delta codecs read their
+/// reference bytes out of `base`.
+fn decode_tensor(
+    t: &serde_json::Value,
+    codec: &str,
+    stored: Vec<u8>,
+    len: u64,
+    base: Option<&HfaArchive>,
+) -> Result<Vec<u8>, String> {
+    match codec {
+        c if is_delta(c) => {
+            let at = t
+                .get("base")
+                .and_then(|b| Some((b.get("path")?.as_str()?, b.get("off")?.as_u64()?)));
+            hipfire_quant_format::hfa::decode_stored(codec, stored, len, at, base)
+        }
+        _ => decode_piece(codec, stored, len).ok_or_else(|| format!("corrupt {codec} payload")),
+    }
+}
+
+/// `base` names a delta archive's base explicitly; without it the base is
+/// looked for beside the archive.
 fn restore(
     archive: &Path,
     out_dir: Option<&Path>,
     check: Option<&Path>,
+    base: Option<&Path>,
 ) -> Result<(), Box<dyn Error>> {
     let mut f = File::open(archive)?;
     let mut magic = [0u8; 8];
@@ -759,6 +1057,13 @@ fn restore(
     let mut ib = vec![0u8; index_len as usize];
     f.read_exact(&mut ib)?;
     let index: serde_json::Value = serde_json::from_slice(&ib)?;
+    // Opening a delta through the reader is what finds its base and refuses
+    // the wrong one.
+    let delta = match index.get("base") {
+        Some(_) => Some(HfaArchive::open_with_base(archive, base)?),
+        None => None,
+    };
+    let delta_base = delta.as_ref().and_then(|d| d.base());
 
     let files = index
         .get("files")
@@ -859,12 +1164,10 @@ fn restore(
                     f.seek(SeekFrom::Start(so))?;
                     let mut sb = vec![0u8; sl as usize];
                     f.read_exact(&mut sb)?;
-                    let logical: Vec<u8> = decode_piece(&codec, sb, ln).ok_or_else(|| {
-                        format!(
-                            "corrupt {codec} payload for {:?} (expected {ln} bytes)",
-                            t.get("name")
-                        )
-                    })?;
+                    let logical: Vec<u8> =
+                        decode_tensor(t, &codec, sb, ln, delta_base).map_err(|e| {
+                            format!("{e} for {:?} (expected {ln} bytes)", t.get("name"))
+                        })?;
                     // The decoded content must match what was packed. A payload
                     // can be byte-perfect and still decode wrong; this is the
                     // only check that would have caught that.
@@ -1134,7 +1437,13 @@ fn hash_range(f: &mut File, off: u64, len: u64) -> std::io::Result<u64> {
 /// A read sweep proves the bytes are *readable*; this proves they are the same
 /// bytes. On an array with no redundancy those are different questions, and
 /// only the second one catches silent corruption.
-pub fn check(archive: &Path) -> Result<(), Box<dyn Error>> {
+///
+/// A delta archive's `ref` and `d16` pieces only mean anything against its
+/// base, so they are decoded through it and the base is read in full. Without
+/// the base they cannot be verified at all, and that is reported as a failure
+/// rather than passed over: "checksums match" on a delta whose base is gone
+/// would be true and useless.
+pub fn check(archive: &Path, base: Option<&Path>) -> Result<(), Box<dyn Error>> {
     let mut f = File::open(archive)?;
     let mut magic = [0u8; 8];
     f.read_exact(&mut magic)?;
@@ -1174,9 +1483,21 @@ pub fn check(archive: &Path) -> Result<(), Box<dyn Error>> {
         .get("files")
         .and_then(|v| v.as_array())
         .ok_or("no files")?;
+    let delta = index
+        .get("base")
+        .map(|_| HfaArchive::open_with_base(archive, base));
+    let delta_base = match &delta {
+        Some(Ok(d)) => d.base(),
+        Some(Err(e)) => {
+            println!("  NO-BASE    {e}");
+            None
+        }
+        None => None,
+    };
 
     let (mut checked, mut unchecked, mut bad, mut bytes) = (0usize, 0usize, 0usize, 0u64);
     let mut decoded = 0usize;
+    let mut no_base = 0usize;
 
     for fe in files {
         let path = fe.get("path").and_then(|v| v.as_str()).unwrap_or("?");
@@ -1241,20 +1562,23 @@ pub fn check(archive: &Path) -> Result<(), Box<dyn Error>> {
                         // still reproduces the original bytes, not merely that
                         // it is unchanged since it was written.
                         let codec = t.get("codec").and_then(|v| v.as_str()).unwrap_or("raw");
-                        if codec == "bf16h" || codec == "bf16l3" {
+                        let is_delta = is_delta(codec);
+                        if is_delta && delta_base.is_none() {
+                            no_base += 1;
+                        } else if codec == "bf16h" || codec == "bf16l3" || is_delta {
                             if let Some(want) = t.get("src_xxh3").and_then(|v| v.as_u64()) {
                                 let ln = t.get("len").and_then(|v| v.as_u64()).unwrap_or(0);
                                 if f.seek(SeekFrom::Start(off)).is_ok() {
                                     let mut sb = vec![0u8; len as usize];
                                     if f.read_exact(&mut sb).is_ok() {
-                                        match decode_piece(codec, sb, ln) {
-                                            Some(d) if xxh3(&d) == want => decoded += 1,
-                                            Some(_) => {
+                                        match decode_tensor(t, codec, sb, ln, delta_base) {
+                                            Ok(d) if xxh3(&d) == want => decoded += 1,
+                                            Ok(_) => {
                                                 println!("  DECODE-BAD {path} {nm}: content hash mismatch");
                                                 bad += 1;
                                             }
-                                            None => {
-                                                println!("  DECODE-FAIL {path} {nm}");
+                                            Err(e) => {
+                                                println!("  DECODE-FAIL {path} {nm}: {e}");
                                                 bad += 1;
                                             }
                                         }
@@ -1281,6 +1605,12 @@ pub fn check(archive: &Path) -> Result<(), Box<dyn Error>> {
     );
     if bad > 0 {
         return Err(format!("{bad} payload(s) failed integrity check").into());
+    }
+    if no_base > 0 {
+        return Err(format!(
+            "{no_base} delta piece(s) could not be verified: the base archive is unavailable"
+        )
+        .into());
     }
     Ok(())
 }
@@ -1421,6 +1751,154 @@ fn upgrade_archive(src: &Path, dst: &Path) -> Result<(), Box<dyn Error>> {
     eprintln!(
         "repack: upgraded {} -> v2, {n_pay} payload(s) checksummed, {n_dec} content-hashed",
         src.file_name().unwrap_or_default().to_string_lossy()
+    );
+    Ok(())
+}
+
+/// The index JSON of an archive.
+fn read_index(archive: &Path) -> Result<serde_json::Value, Box<dyn Error>> {
+    let mut f = File::open(archive)?;
+    let total = f.metadata()?.len();
+    let mut b = [0u8; 16];
+    f.seek(SeekFrom::Start(
+        total.checked_sub(16).ok_or("archive is truncated")?,
+    ))?;
+    f.read_exact(&mut b)?;
+    let (io, il) = (
+        u64::from_le_bytes(b[..8].try_into()?),
+        u64::from_le_bytes(b[8..].try_into()?),
+    );
+    if io.checked_add(il).map_or(true, |end| end + 16 != total) {
+        return Err(format!("{}: no valid index footer", archive.display()).into());
+    }
+    f.seek(SeekFrom::Start(io))?;
+    let mut ib = vec![0u8; il as usize];
+    f.read_exact(&mut ib)?;
+    Ok(serde_json::from_slice(&ib)?)
+}
+
+/// Rewrite a delta archive with its plain residuals put behind a low-rank
+/// predictor wherever that is smaller. Everything else is carried across
+/// unchanged, so the result restores to the same bytes.
+///
+/// This needs the delta and its base, not the fine-tune's original files:
+/// base + delta already reproduces them. It writes a new file for the same
+/// reason [`upgrade_archive`] does.
+fn recode(src: &Path, dst: &Path, base: Option<&Path>) -> Result<(), Box<dyn Error>> {
+    let ar = HfaArchive::open_with_base(src, base)?;
+    let b = ar.base().ok_or_else(|| {
+        format!(
+            "{} is not a delta archive; there is nothing to re-code",
+            src.display()
+        )
+    })?;
+    for held in [src, b.path()] {
+        if dst.exists() && std::fs::canonicalize(held).ok() == std::fs::canonicalize(dst).ok() {
+            return Err(format!(
+                "repack: --output {} would overwrite an archive it reads",
+                dst.display()
+            )
+            .into());
+        }
+    }
+    let index = read_index(src)?;
+    let files = index
+        .get("files")
+        .and_then(|v| v.as_array())
+        .ok_or("no files")?;
+    let mut aw = ArchiveWriter::create(dst)?;
+    aw.set_base(b);
+    let num = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
+    let (mut n, mut before, mut after) = (0usize, 0u64, 0u64);
+
+    for fe in files {
+        let mut e = fe.clone();
+        match fe.get("kind").and_then(|v| v.as_str()) {
+            Some("raw") => {
+                let (o, _, x) =
+                    aw.store_file_range(src, num(fe, "off"), Some(num(fe, "len")), None)?;
+                (e["off"], e["xxh3"]) = (o.into(), x.into());
+            }
+            Some("safetensors") => {
+                let rel = fe
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .ok_or("shard with no path")?;
+                let header = ar.shard_header(rel)?;
+                let mut tensors = fe
+                    .get("tensors")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                for t in tensors.iter_mut() {
+                    let (off, stored_len, len) =
+                        (num(t, "stored_off"), num(t, "stored_len"), num(t, "len"));
+                    let name = t
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let dims = (t.get("codec").and_then(|v| v.as_str()) == Some("d16"))
+                        .then(|| matrix_dims(header.get(&name), len))
+                        .flatten();
+                    let mut lr = None;
+                    if let (Some((m, cols)), Some(at)) = (dims, t.get("base")) {
+                        let (path, at) = (
+                            at.get("path")
+                                .and_then(|v| v.as_str())
+                                .ok_or("no base path")?,
+                            num(at, "off"),
+                        );
+                        let reference = b.read_blob_range(path, at, at + len)?;
+                        let mut stored = vec![0u8; stored_len as usize];
+                        let mut f = File::open(src)?;
+                        f.seek(SeekFrom::Start(off))?;
+                        f.read_exact(&mut stored)?;
+                        let target = hipfire_primitives::delta16::decode(&stored, &reference)
+                            .filter(|d| xxh3(d) == num(t, "src_xxh3"))
+                            .ok_or_else(|| {
+                                format!("{rel}: {name} does not decode to its recorded content")
+                            })?;
+                        lr = hipfire_primitives::lowrank16::encode(
+                            &target,
+                            &reference,
+                            m,
+                            cols,
+                            stored.len(),
+                        );
+                    }
+                    let (o, l, x) = match &lr {
+                        Some(bytes) => {
+                            (n, before, after) =
+                                (n + 1, before + stored_len, after + bytes.len() as u64);
+                            t["codec"] = "lr16".into();
+                            aw.store(bytes)?
+                        }
+                        None => aw.store_file_range(src, off, Some(stored_len), None)?,
+                    };
+                    (t["stored_off"], t["stored_len"], t["xxh3"]) = (o.into(), l.into(), x.into());
+                }
+                let (o, _, _) = aw.store_file_range(
+                    src,
+                    num(fe, "header_off"),
+                    Some(num(fe, "header_len")),
+                    None,
+                )?;
+                e["header_off"] = o.into();
+                e["tensors"] = serde_json::Value::Array(tensors);
+            }
+            _ => {}
+        }
+        aw.push_file(e);
+    }
+    let (total, _) = aw.finish()?;
+    eprintln!(
+        "repack: re-coded {n} residual(s) behind a low-rank predictor ({:.2} GB -> {:.2} GB); \
+         archive {:.2} GB -> {:.2} GB",
+        before as f64 / 1e9,
+        after as f64 / 1e9,
+        std::fs::metadata(src)?.len() as f64 / 1e9,
+        total as f64 / 1e9
     );
     Ok(())
 }
@@ -1632,7 +2110,7 @@ mod tests {
         let files = synth_chunked_model();
         write_model(&src, &files);
         let archive = t.join("a.hfa");
-        pack(&src, &archive).expect("pack");
+        pack(&src, &archive, None).expect("pack");
 
         let index = read_index(&archive);
         let (mut checked, mut multi) = (0usize, false);
@@ -1680,7 +2158,7 @@ mod tests {
         write_model(&src, &files);
 
         let packed = t.join("packed.hfa");
-        pack(&src, &packed).expect("pack");
+        pack(&src, &packed, None).expect("pack");
 
         // 7 bytes at a time splits the length prefix, the header, and every
         // tensor boundary — the state machine never gets an aligned chunk.
@@ -1715,7 +2193,7 @@ mod tests {
         std::fs::create_dir_all(&src).expect("model dir");
         write_model(&src, &synth_model(0));
         let archive = t.join("a.hfa");
-        pack(&src, &archive).expect("pack");
+        pack(&src, &archive, None).expect("pack");
 
         let index = read_index(&archive);
         let head = index["files"]
@@ -1744,7 +2222,7 @@ mod tests {
         write_model(&src, &files);
 
         let archive = t.join("a.hfa");
-        pack(&src, &archive).expect("pack");
+        pack(&src, &archive, None).expect("pack");
         let index = read_index(&archive);
 
         let padded = index["files"]
@@ -1773,7 +2251,7 @@ mod tests {
         );
 
         // And it still reproduces the source exactly, padding included.
-        restore(&archive, None, Some(&src)).expect("verify against source");
+        restore(&archive, None, Some(&src), None).expect("verify against source");
 
         // The streaming path has to agree on the segmentation too, or a fetch
         // and a repack of the same checkpoint would disagree.
@@ -1795,15 +2273,226 @@ mod tests {
         write_model(&src, &files);
 
         let archive = t.join("a.hfa");
-        pack(&src, &archive).expect("pack");
-        check(&archive).expect("stored checksums verify");
+        pack(&src, &archive, None).expect("pack");
+        check(&archive, None).expect("stored checksums verify");
 
         let out = t.join("restored");
-        restore(&archive, Some(&out), None).expect("restore");
+        restore(&archive, Some(&out), None, None).expect("restore");
         for (name, want) in &files {
             let got = std::fs::read(out.join(name)).expect("restored file");
             assert!(&got == want, "{name} did not round-trip");
         }
+    }
+
+    /// A fine-tune of [`synth_model`]: one tensor nudged, one added, the rest
+    /// untouched — and re-sharded into a single file, so nothing lines up with
+    /// the base by position.
+    fn synth_finetune() -> Vec<(String, Vec<u8>)> {
+        let mut tuned = bf16_weights(8192, 2);
+        for (i, e) in tuned.chunks_mut(2).enumerate() {
+            let v = u16::from_le_bytes([e[0], e[1]])
+                .wrapping_add((i % 7) as u16)
+                .wrapping_sub(3);
+            e.copy_from_slice(&v.to_le_bytes());
+        }
+        vec![
+            (
+                "config.json".into(),
+                br#"{"model_type":"test","tuned":true}"#.to_vec(),
+            ),
+            (
+                "model.safetensors".into(),
+                synth_safetensors(
+                    &[
+                        ("lm_head.weight", "BF16", bf16_weights(4096, 3)),
+                        ("model.norm.weight", "F32", vec![0x11; 512]),
+                        ("adapter.weight", "BF16", bf16_weights(1024, 9)),
+                        ("model.layers.0.mlp.up.weight", "BF16", tuned),
+                        ("model.embed_tokens.weight", "BF16", bf16_weights(4096, 1)),
+                    ],
+                    0,
+                ),
+            ),
+            ("tokenizer.json".into(), vec![b'{'; 4096]),
+        ]
+    }
+
+    /// Pack `synth_model` as `base.hfa` and `synth_finetune` against it.
+    fn delta_fixture(t: &Tmp) -> (PathBuf, PathBuf, PathBuf, Vec<(String, Vec<u8>)>) {
+        let (base_dir, ft_dir) = (t.join("base"), t.join("ft"));
+        std::fs::create_dir_all(&base_dir).expect("base dir");
+        std::fs::create_dir_all(&ft_dir).expect("fine-tune dir");
+        write_model(&base_dir, &synth_model(0));
+        let files = synth_finetune();
+        write_model(&ft_dir, &files);
+        let (base, delta) = (t.join("base.hfa"), t.join("ft.hfa"));
+        pack(&base_dir, &base, None).expect("pack base");
+        pack(&ft_dir, &delta, Some(&base)).expect("pack delta");
+        (base, delta, ft_dir, files)
+    }
+
+    #[test]
+    fn delta_archive_reproduces_the_fine_tune_exactly() {
+        let t = Tmp::new("delta");
+        let (_base, delta, ft_dir, files) = delta_fixture(&t);
+
+        // Blob order: three tensors identical to the base (F32 included — a
+        // reference needs no codec), the new one coded alone, the tuned one as
+        // a residual.
+        let index = read_index(&delta);
+        assert_eq!(codecs(&index), ["ref", "ref", "bf16h", "d16", "ref"]);
+        assert_eq!(index["base"]["file"], "base.hfa");
+
+        check(&delta, None).expect("delta verifies through its base");
+        restore(&delta, None, Some(&ft_dir), None).expect("verify against source");
+        let out = t.join("restored");
+        restore(&delta, Some(&out), None, None).expect("restore");
+        for (name, want) in &files {
+            assert!(
+                &std::fs::read(out.join(name)).expect("restored file") == want,
+                "{name}"
+            );
+        }
+
+        // The in-place reader resolves the same pieces without a restore.
+        let full = t.join("full.hfa");
+        pack(&ft_dir, &full, None).expect("pack standalone");
+        let (ar, standalone) = (
+            HfaArchive::open(&delta).expect("open delta in place"),
+            HfaArchive::open(&full).expect("open standalone"),
+        );
+        for name in [
+            "model.layers.0.mlp.up.weight",
+            "lm_head.weight",
+            "adapter.weight",
+        ] {
+            let got = ar.tensor_bytes("model.safetensors", name).expect(name).0;
+            let want = standalone
+                .tensor_bytes("model.safetensors", name)
+                .expect(name)
+                .0;
+            assert!(got == want, "{name} differs between delta and standalone");
+        }
+        let size = |p: &Path| std::fs::metadata(p).expect("stat").len();
+        assert!(
+            size(&delta) * 2 < size(&full),
+            "delta {} vs standalone {}",
+            size(&delta),
+            size(&full)
+        );
+    }
+
+    /// A stack of two 64x128 matrices, and the same after a rank-2 edit of
+    /// each: what an ablation or a merged LoRA leaves behind.
+    fn low_rank_pair() -> (Vec<u8>, Vec<u8>) {
+        use hipfire_primitives::conv::{bf16_bits_to_f32, f32_to_bf16_bits};
+        let (m, n) = (64, 128);
+        let base = bf16_weights(2 * m * n, 5);
+        let dir = bf16_weights(2 * 2 * (m + n), 6);
+        let f = |b: &[u8], i: usize| bf16_bits_to_f32(u16::from_le_bytes([b[2 * i], b[2 * i + 1]]));
+        let mut tuned = Vec::with_capacity(base.len());
+        for i in 0..2 * m * n {
+            let (s, r, c) = (i / (m * n), i / n % m, i % n);
+            let at = s * 2 * (m + n);
+            let d: f32 = (0..2)
+                .map(|k| f(&dir, at + k * (m + n) + r) * f(&dir, at + k * (m + n) + m + c) * 2.0)
+                .sum();
+            tuned.extend_from_slice(&f32_to_bf16_bits(f(&base, i) + d).to_le_bytes());
+        }
+        (base, tuned)
+    }
+
+    /// One shard holding one `[2, 64, 128]` BF16 tensor.
+    fn matrix_shard(data: &[u8]) -> Vec<u8> {
+        let hb = serde_json::to_vec(&serde_json::json!({ "w": {
+            "dtype": "BF16", "shape": [2, 64, 128], "data_offsets": [0, data.len()],
+        }}))
+        .expect("header json");
+        [&(hb.len() as u64).to_le_bytes()[..], &hb, data].concat()
+    }
+
+    #[test]
+    fn low_rank_edit_goes_behind_the_predictor_when_packed_or_recoded() {
+        let t = Tmp::new("lowrank");
+        let (base_w, tuned_w) = low_rank_pair();
+        let (base_dir, ft_dir) = (t.join("base"), t.join("ft"));
+        for (dir, w) in [(&base_dir, &base_w), (&ft_dir, &tuned_w)] {
+            std::fs::create_dir_all(dir).expect("dir");
+            std::fs::write(dir.join("model.safetensors"), matrix_shard(w)).expect("shard");
+        }
+        let (base, plain, packed, recoded) = (
+            t.join("base.hfa"),
+            t.join("plain.hfa"),
+            t.join("packed.hfa"),
+            t.join("recoded.hfa"),
+        );
+        pack(&base_dir, &base, None).expect("pack base");
+        pack_with(&ft_dir, &plain, Some(&base), false).expect("pack as archives were before");
+        pack(&ft_dir, &packed, Some(&base)).expect("pack");
+        recode(&plain, &recoded, None).expect("recode");
+
+        let size = |p: &Path| std::fs::metadata(p).expect("stat").len();
+        assert_eq!(codecs(&read_index(&plain)), ["d16"]);
+        for ar in [&packed, &recoded] {
+            assert_eq!(codecs(&read_index(ar)), ["lr16"]);
+            check(ar, None).expect("checks through its base");
+            restore(ar, None, Some(&ft_dir), None).expect("verifies against the source");
+            let got = HfaArchive::open(ar).expect("open in place");
+            assert!(got.tensor_bytes("model.safetensors", "w").expect("w").0 == tuned_w);
+            assert!(
+                size(ar) * 2 < size(&plain),
+                "{} vs plain {}",
+                size(ar),
+                size(&plain)
+            );
+        }
+        // Re-coding reaches what packing from the source would have.
+        assert_eq!(size(&packed), size(&recoded));
+
+        // Nothing to do on an archive with no base, and no writing over an input.
+        assert!(recode(&base, &t.join("x.hfa"), None).is_err());
+        for held in [&plain, &base] {
+            let before = size(held);
+            assert!(recode(&plain, held, None).is_err());
+            assert_eq!(size(held), before);
+        }
+    }
+
+    /// A delta decoded against anything but its base yields plausible, wrong
+    /// weights, so the base is identified, not assumed.
+    #[test]
+    fn delta_archive_refuses_a_missing_or_different_base() {
+        let t = Tmp::new("delta-base");
+        let (base, delta, ft_dir, _) = delta_fixture(&t);
+        let moved = t.join("elsewhere.hfa");
+        std::fs::rename(&base, &moved).expect("move base");
+
+        let out = t.join("restored");
+        let msg = restore(&delta, Some(&out), None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("base.hfa"), "{msg}");
+        let msg = check(&delta, None).unwrap_err().to_string();
+        assert!(msg.contains("base archive is unavailable"), "{msg}");
+        assert!(HfaArchive::open(&delta).is_err());
+
+        // Named explicitly, it is found again.
+        restore(&delta, None, Some(&ft_dir), Some(&moved)).expect("explicit base");
+        check(&delta, Some(&moved)).expect("explicit base");
+
+        // The base is never the output: creating it would truncate the base.
+        assert!(pack(&ft_dir, &moved, Some(&moved)).is_err());
+        check(&delta, Some(&moved)).expect("base survived");
+
+        // A different archive under the recorded name is not the base.
+        let other = t.join("other");
+        std::fs::create_dir_all(&other).expect("other dir");
+        write_model(&other, &synth_model(8));
+        pack(&other, &base, None).expect("pack impostor");
+        let msg = restore(&delta, Some(&out), None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("not the archive"), "{msg}");
     }
 
     /// Overlap is the one case that genuinely cannot be segmented: two tensors
@@ -1873,11 +2562,11 @@ mod check_footer_tests {
         let p = dir.join("partial.hfa");
         // Valid magic followed by payload bytes cut off mid-write: no footer.
         std::fs::write(&p, [&super::MAGIC[..], &[0u8; 4096]].concat()).unwrap();
-        let msg = super::check(&p).unwrap_err().to_string();
+        let msg = super::check(&p, None).unwrap_err().to_string();
         assert!(msg.contains("truncated"), "got: {msg}");
         // Shorter than even a footer.
         std::fs::write(&p, &super::MAGIC[..]).unwrap();
-        let msg = super::check(&p).unwrap_err().to_string();
+        let msg = super::check(&p, None).unwrap_err().to_string();
         assert!(msg.contains("truncated"), "got: {msg}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
