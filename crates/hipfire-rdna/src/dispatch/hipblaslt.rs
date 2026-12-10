@@ -39,9 +39,12 @@ fn route_enabled() -> bool {
     std::env::var("HIPFIRE_PREFILL_HIPBLASLT").ok().as_deref() != Some("0")
 }
 
-/// Prefill chunk for models whose dense FFN takes the route: best of
-/// 1024/1536/2048/3072/4096 on Qwen3.8-27B (gfx1151).
-pub const WIDE_PREFILL_CHUNK: usize = 2048;
+/// Prefill chunk for models whose dense FFN takes the route. 2048 was best
+/// before the K-split in [`Gpu::hblt_matmul_io`]; with it, Qwen3.8-27B
+/// (gfx1151) 2.7K / 3.6K / 18.5K tokens at 2048 vs 3072: 5.25 / 6.49 / 37.5 s
+/// vs 4.79 / 6.50 / 36.9 (4096: 37.5 at 18.5K). A prompt under a chunk runs
+/// as one pass: a remainder under the route's 1024 rows falls to W4A8.
+pub const WIDE_PREFILL_CHUNK: usize = 3072;
 
 static WIDE_PREFILL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 

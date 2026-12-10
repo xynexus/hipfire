@@ -774,6 +774,14 @@ no faster; hipBLASLt's f32-output kernels for this shape are 3x slower (best
 ms; wt2 KLD 0.02431 -> 0.02427. Qwen4 never meets the condition at these
 lengths (deterministic KLD identical).
 
+With the K-split the 27B's best prefill chunk moved from 2048 to 3072. A 2.7K
+prompt was a 2048-row hipBLASLt pass plus a 687-row remainder under the
+route's 1024-row floor, which runs W4A8 (iu4 GEMM + overlay + act quantize) at
+~2.0 ms/row-layer-sum against the route's ~1.5. 2048 vs 3072 (s): 2.7K 5.25 vs
+4.79, 3.6K 6.49 vs 6.50, 18.5K 37.5 vs 36.9; 4096 loses at 18.5K (39.4).
+Splitting a prompt into even chunks (no sub-1024 remainder) would also fix
+3.6K; not done -- the chunk loop is repeated across five call sites.
+
 ## Result so far
 
 | | 2.7K-token prefill, ms |
