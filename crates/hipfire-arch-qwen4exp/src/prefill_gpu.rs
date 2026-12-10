@@ -911,9 +911,11 @@ fn gdn_rows(
     // The conv folded into the recurrence's loads: no f32 q/k/v round trip
     // (89 MB a layer at 2.7K rows). Bit-identical.
     // `HIPFIRE_QWEN4EXP_GDN_CONV_FUSED=0` = the separate conv kernel.
+    // Only while a workgroup a head all fit at once (see the dispatch).
     let conv_fused = narrow
         && l2_in_kernel
-        && std::env::var("HIPFIRE_QWEN4EXP_GDN_CONV_FUSED").as_deref() != Ok("0");
+        && std::env::var("HIPFIRE_QWEN4EXP_GDN_CONV_FUSED").as_deref() != Ok("0")
+        && gpu.gdn_chunk_wmma_conv_fits(vh)?;
     if conv_fused {
         gpu.fused_sigmoid_alpha_gate_f32_batched(
             &b.g_beta, &b.g_alpha, &w.dt_bias, &w.a_log, vh, n,

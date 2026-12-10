@@ -508,6 +508,28 @@ impl Gpu {
     /// bf16 input `[n][2*k_dim + v_dim]`; `conv_state` is read for the first
     /// three rows and then committed, as the conv kernel does. Bit-identical
     /// to the two kernels. q/k are L2-normalized in the kernel.
+    /// Whether [`Self::gated_delta_net_chunk_wmma_conv_bf16`]'s one workgroup a
+    /// head all fit on the device at once. Past that the conv-fused kernel
+    /// runs a second round and loses to the separate conv: Flash-Next's 48
+    /// heads on gfx1151 took 3.46 ms against 1.14 + 1.31 ms; Qwen4's 32 win.
+    #[cfg(feature = "deltanet")]
+    pub fn gdn_chunk_wmma_conv_fits(&mut self, n_heads: usize) -> HipResult<bool> {
+        if !self.gdn_chunk_wmma_available() || !self.arch_caps.is_gfx1151() {
+            return Ok(false);
+        }
+        let func = "gdn_chunk_wmma_c16_w8_cv";
+        self.ensure_kernel(
+            "gated_delta_net_chunk_wmma",
+            kernels::GATED_DELTA_NET_CHUNK_WMMA_SRC,
+            func,
+        )?;
+        let per_mp = self
+            .hip
+            .occupancy_max_active_blocks_per_mp(&self.functions[func], 256, 0)?;
+        let mp = self.hip.multiprocessor_count(self.device_id)?;
+        Ok(n_heads <= (per_mp.max(1) as usize) * (mp.max(1) as usize))
+    }
+
     #[cfg(feature = "deltanet")]
     #[allow(clippy::too_many_arguments)]
     pub fn gated_delta_net_chunk_wmma_conv_bf16(

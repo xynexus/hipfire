@@ -670,6 +670,28 @@ Also tried and dropped (gfx1151, routed rows from a real 2.7K prompt):
   standalone it is 2.76-2.86 ms whatever the operand alignment (2 MiB, 64 KiB),
   and the GPU sits at ~2.77 GHz / ~116 W socket during prefill (gpu_metrics,
   no root needed). Still unexplained.
+  Pre-filling the 512 MiB VRAM carve-out (so the operands land in GTT) changes
+  nothing either: 2.95-3.05 ms both ways that session.
+- Outlier-overlay selection in the o3 gate_up (a third of the dequant VALU:
+  three compares and selects a byte permute) compiled out: 5.11-5.19 ms vs
+  4.94-5.08 with it. The kernel is bound by its weight access (16 rows, 16 B
+  each, per load instruction; 31 GB/s of weights), not by dequant VALU.
+
+## Flash-Next: the conv-fused recurrence only while it fits in one round
+
+Flash-Next shares this prefill path. Traced against halogen 0.22.1 on the same
+2.7K prompts: 37.9 ms a layer against 28.3. The conv-fused DeltaNet kernel
+(`gdn_chunk_wmma_c16_w8_cv`) took 3.46 ms there, against 1.14 (conv) + 1.31
+(recurrence) unfused. One workgroup a head: HIP reports 2 a WGP x 20 WGPs = 40
+resident, so Qwen4's 32 heads run in one round and Flash-Next's 48 in two.
+`gdn_chunk_wmma_conv_fits` asks the occupancy API and the fused kernel runs
+only when every head fits; Flash-Next 2.7K prefill 1819-1841 -> 1795-1806 ms,
+Qwen4 unchanged.
+
+Flash-Next gaps per layer that remain (ours / halogen, ms): routed gate_up
+6.00 / 5.23, routed down 3.71 / 3.04, hyper-connection reads 3.47 / 2.20,
+DeltaNet conv 1.14 / 0.48 (halogen's writes bf16), recurrence 1.31 / 1.16,
+attention 1.51 / 1.13. Trunk GEMMs are level (10.8 / 11.4).
 
 ## Result so far
 
