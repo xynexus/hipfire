@@ -846,6 +846,10 @@ pub struct Gpu {
     /// (ptr, n, k): what `gemm_oq_compact_grouped_prequant` feeds the bf16
     /// route, which needs the f32 activation rather than the int8 scratch.
     oq_last_x_rot: Option<(*const c_void, usize, usize)>,
+    /// An activation [`Gpu::quantize_act_oq8_batched_interleaved`] left
+    /// unquantized because the bf16 route takes it: (x_rot, m_max, k, n).
+    /// Quantized on demand by an int8 prequant consumer.
+    oq_act_pending: Option<(GpuTensor, usize, usize, usize)>,
     /// (ptr, n, k, act gen) whose bf16 copy sits in `hblt_x_bf16`.
     hblt_x_key: Option<(*const c_void, usize, usize, Option<u64>)>,
 
@@ -1219,6 +1223,7 @@ impl Gpu {
             hblt_gu_bytes: 0,
             hblt_swiglu_pending: None,
             oq_last_x_rot: None,
+            oq_act_pending: None,
             hblt_x_key: None,
             fp16_shadow_cache: HashMap::new(),
             capture_handler: None,

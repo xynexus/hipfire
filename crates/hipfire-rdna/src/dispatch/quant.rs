@@ -2596,6 +2596,19 @@ impl Gpu {
     /// Quantize, then emit the fragment-interleaved nibble form alongside the
     /// int8 one. Called once per activation; every compact projection off that
     /// activation then reads the interleaved buffer with no in-kernel split.
+    /// Run the quantize [`Self::quantize_act_oq8_batched_interleaved`]
+    /// deferred, if any.
+    fn flush_oq_act_pending(&mut self) -> HipResult<()> {
+        let Some((x, m_max, k, n)) = self.oq_act_pending.take() else {
+            return Ok(());
+        };
+        self.quantize_act_oq8_batched(&x, m_max, k, n)?;
+        if k % 256 == 0 && self.oq_compact_multicol_takes(n, k) {
+            return Ok(());
+        }
+        self.quantize_act_oq8_interleave_tail(n, k)
+    }
+
     pub fn quantize_act_oq8_batched_interleaved(
         &mut self,
         x_rot: &GpuTensor,
@@ -2603,6 +2616,21 @@ impl Gpu {
         k: usize,
         n: usize,
     ) -> HipResult<()> {
+        // Every compact projection off a route-width activation runs bf16 on
+        // hipBLASLt, so the int8 forms below would be dead (~1 ms per 27B
+        // layer at 2.7K rows): defer them to an int8 prequant consumer.
+        if k % 256 == 0 && !oq_compact_a4() && self.oq_compact_bf16_route(n, k) {
+            self.oq_act_gen = self.oq_act_gen.wrapping_add(1);
+            self.oq_last_x_rot = Some((x_rot.buf.as_ptr() as *const c_void, n, k));
+            let x = GpuTensor {
+                buf: unsafe { x_rot.buf.alias() },
+                shape: x_rot.shape.clone(),
+                dtype: x_rot.dtype,
+            };
+            self.oq_act_pending = Some((x, m_max, k, n));
+            return Ok(());
+        }
+        self.oq_act_pending = None;
         self.quantize_act_oq8_batched(x_rot, m_max, k, n)?;
         // At decode widths every projection off this activation runs the
         // multi-column GEMV, which reads only the int8 activation and its scales:
@@ -2611,17 +2639,6 @@ impl Gpu {
         if k % 256 == 0 && self.oq_compact_multicol_takes(n, k) && !oq_compact_a4() {
             return Ok(());
         }
-        let xq = GpuTensor {
-            buf: unsafe { self.oq8_xq_batch.as_ref().unwrap().buf.alias() },
-            shape: vec![n * k],
-            dtype: DType::Raw,
-        };
-        let xilv = GpuTensor {
-            buf: unsafe { self.oq_xilv_batch.as_ref().unwrap().buf.alias() },
-            shape: vec![n * k],
-            dtype: DType::Raw,
-        };
-        self.act_interleave_nibbles(&xq, &xilv, n, k)?;
         // W4A4: same activation, int4 grid. Produced here for the same reason as
         // the interleave -- it is a function of the ACTIVATION, so every compact
         // projection off it reuses one quantize.
@@ -2638,6 +2655,23 @@ impl Gpu {
             };
             self.quantize_act_oq4(x_rot, &x4, &s4, n, k, 256)?;
         }
+        self.quantize_act_oq8_interleave_tail(n, k)
+    }
+
+    /// The interleaved-nibble and k-major forms of the int8 activation in the
+    /// oq8 batch scratch.
+    fn quantize_act_oq8_interleave_tail(&mut self, n: usize, k: usize) -> HipResult<()> {
+        let xq = GpuTensor {
+            buf: unsafe { self.oq8_xq_batch.as_ref().unwrap().buf.alias() },
+            shape: vec![n * k],
+            dtype: DType::Raw,
+        };
+        let xilv = GpuTensor {
+            buf: unsafe { self.oq_xilv_batch.as_ref().unwrap().buf.alias() },
+            shape: vec![n * k],
+            dtype: DType::Raw,
+        };
+        self.act_interleave_nibbles(&xq, &xilv, n, k)?;
         // Also produce the k-major twin the sparse overlay reads. Same argument
         // as the interleave above: it is a function of the ACTIVATION, so doing
         // it here rather than per projection stops gate/up/q/k/v each redoing it.
@@ -2694,7 +2728,9 @@ impl Gpu {
         n: usize,
         group: usize,
     ) -> HipResult<()> {
-        // Any re-quantize invalidates the k-major twin above.
+        // Any re-quantize invalidates the k-major twin above, and supersedes
+        // a deferred one.
+        self.oq_act_pending = None;
         self.oq_act_gen = self.oq_act_gen.wrapping_add(1);
         self.oq_last_x_rot = Some((x_rot.buf.as_ptr() as *const c_void, n, k));
         let group_sz = group;
@@ -2749,6 +2785,7 @@ impl Gpu {
                 );
             }
         }
+        self.flush_oq_act_pending()?;
         self.ensure_oq8_scratch_batched(n, k, m)?;
         let ng = k / GROUP;
         let xq = GpuTensor {
@@ -2790,6 +2827,7 @@ impl Gpu {
         n: usize,
         group: usize,
     ) -> HipResult<()> {
+        self.flush_oq_act_pending()?;
         let group_sz = group;
         self.ensure_oq8_scratch_batched_g(n, k, m, group_sz)?;
         let ng = k / group_sz;

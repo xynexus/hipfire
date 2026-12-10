@@ -782,6 +782,13 @@ route's 1024-row floor, which runs W4A8 (iu4 GEMM + overlay + act quantize) at
 Splitting a prompt into even chunks (no sub-1024 remainder) would also fix
 3.6K; not done -- the chunk loop is repeated across five call sites.
 
+The 27B's attention-input activation was still quantized to int8 (plus its
+interleaved-nibble and k-major forms, ~0.94 ms per layer) although every
+projection off it took the bf16 route. `quantize_act_oq8_batched_interleaved`
+now defers that work when the route takes the activation, and the two int8
+prequant consumers run it on demand. 27B 2.7K prefill 4.81-4.92 -> 4.73-4.76
+s; wt2 KLD identical (0.024273).
+
 ## Result so far
 
 | | 2.7K-token prefill, ms |
