@@ -802,6 +802,21 @@ GPU is power-limited, so constant-fill timings overstate hipBLASLt by ~10%.
 In-situ the trunk GEMMs run ~39 TFLOPS, close to halogen's ~41: the 27B gap
 is in the non-GEMM passes.
 
+### Served 27B TTFT: the DFlash prompt seed
+
+Served 27B TTFT ran ~0.3 s over the stdin daemon's prefill. The served model
+carries a DFlash drafter, and its generate path seeds the drafter from the
+prompt (my stdin A/B had missed it twice: the load key is `draft`, not
+`dflash_draft`, and `max_think_tokens` forces plain AR). Traced, the seed
+spent its time off the GPU: `scatter_hidden_block_to_interleaved` issued one
+synchronous `hipMemcpy` per (prompt row, extract layer) -- 13.5K for 2711 x 5
+-- and the host copy of the same rows (5 x 55 MB D2H plus a ~150 ms host
+reshuffle) sat before the first token. Now one `hipMemcpy2D` per (layer, ring
+segment), and the host copy (read by DDTree and ctx_slice drafts) downloads
+right after the first token is emitted. 27B DFlash-path prefill 4.85-4.97 ->
+4.62-4.80 s (the plain path's 4.67-4.74). Greedy output identical to the
+previous build (two prompts, 160 tokens), tau 3.6-4.0.
+
 ## Result so far
 
 | | 2.7K-token prefill, ms |

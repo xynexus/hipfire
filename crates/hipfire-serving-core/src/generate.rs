@@ -733,11 +733,10 @@ pub fn generate_dflash(
     // with hidden extraction into hidden_rb, then downloads prompt-length
     // worth of rows into target_hidden_host. The draft's first forward
     // uses these as context.
-    if let Err(e) = speculative::seed_target_hidden_from_prompt(
+    if let Err(e) = speculative::prefill_target_capture_hidden(
         gpu,
         &mut target,
         df.hidden_rb.as_mut(),
-        &mut df.target_hidden_host,
         &prompt_tokens,
     ) {
         let _ = writeln!(
@@ -982,6 +981,27 @@ pub fn generate_dflash(
     bytes_fed_to_filter = all_bytes.len();
     let first_filter_stop = emit_filter_action(stdout, id, filter.observe(new_bytes));
     generated += 1;
+
+    // The host copy of the prompt's hidden rows (DDTree and ctx_slice drafts
+    // read it), downloaded after the first token so it is not in the TTFT.
+    if let Some(rb) = df.hidden_rb.as_ref() {
+        match speculative::download_hidden_block(gpu, rb, prompt_tokens.len()) {
+            Ok(block) => df.target_hidden_host.extend_from_slice(&block),
+            Err(e) => {
+                let _ = writeln!(
+                    stdout,
+                    r#"{{"type":"error","id":"{}","message":"download hidden: {}"}}"#,
+                    id, e
+                );
+                let _ = stdout.flush();
+                m.q35_weights = Some(target.weights);
+                put_qwen35_state_into_model(m, target.kv_cache, target.dn_state);
+                m.q35_scratch = Some(target.scratch);
+                m.slot_hfq = Some(target.hfq);
+                return;
+            }
+        }
+    }
 
     // First-token EOS guard. The first token is already emitted above; if
     // it is itself a terminator, do not seed another drafted/verified block.

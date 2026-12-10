@@ -7242,21 +7242,27 @@ pub fn scatter_hidden_block_to_interleaved(
     let row_bytes = hidden * 4;
     let start_slot = (head + max_pos - block_size) % max_pos;
 
-    for r in 0..n_rows {
+    // One strided copy per (extract layer, contiguous ring segment): the
+    // prompt seed is n_rows = prompt_len, and per-row copies were ne x n_rows
+    // synchronous memcpys (~13.5K, ~0.2 s, for a 2.7K-token 27B prompt).
+    let mut r = 0;
+    while r < n_rows {
         let slot = (start_slot + r) % max_pos;
-        let dst_row = dst_row_offset + r;
-        let dst_row_base_bytes = dst_row * num_extract * row_bytes;
+        let rows = (n_rows - r).min(max_pos - slot);
+        let dst_row_base_bytes = (dst_row_offset + r) * num_extract * row_bytes;
         for ext in 0..num_extract {
-            let src_offset_bytes = slot * row_bytes;
-            let dst_offset_bytes = dst_row_base_bytes + ext * row_bytes;
-            gpu.hip.memcpy_dtod_at(
+            gpu.hip.memcpy_dtod_2d_at(
                 &dst.buf,
-                dst_offset_bytes,
+                dst_row_base_bytes + ext * row_bytes,
+                num_extract * row_bytes,
                 &hidden_rb.layer_bufs[ext].buf,
-                src_offset_bytes,
+                slot * row_bytes,
                 row_bytes,
+                row_bytes,
+                rows,
             )?;
         }
+        r += rows;
     }
     Ok(())
 }
@@ -13168,15 +13174,30 @@ pub fn seed_target_hidden_from_prompt(
     target_hidden_host: &mut Vec<f32>,
     prompt_tokens: &[u32],
 ) -> HipResult<()> {
-    // Reset target state to avoid double-prefill of the same context.
+    // One batched prefill populates hidden_rb + KV + dn_state in a single
+    // forward (`forward_prefill_batch` falls back to per-token internally
+    // where the fast path does not apply).
+    prefill_target_capture_hidden(gpu, target, hidden_rb.as_deref_mut(), prompt_tokens)?;
+    // Gather the just-written rows from the ring buffer. Only a drafter reads
+    // them, so with no ring there is nothing to gather.
+    if let Some(hidden_rb) = hidden_rb.as_deref() {
+        let block = download_hidden_block(gpu, hidden_rb, prompt_tokens.len())?;
+        target_hidden_host.extend_from_slice(&block);
+    }
+    Ok(())
+}
+
+/// [`seed_target_hidden_from_prompt`] without the host copy: the prompt's
+/// hidden rows stay in `hidden_rb` for the caller to scatter on the GPU and
+/// download (`download_hidden_block`) once the first token is out -- the
+/// download and its host reshuffle are ~0.2 s of a 2.7K-token 27B prompt.
+pub fn prefill_target_capture_hidden(
+    gpu: &mut Gpu,
+    target: &mut ModelSlot,
+    hidden_rb: Option<&mut HiddenStateRingBuffer>,
+    prompt_tokens: &[u32],
+) -> HipResult<()> {
     target.reset_state(gpu);
-    // Fast path: one batched prefill populates hidden_rb + KV + dn_state in a
-    // single forward, instead of N per-token forwards. On 9B MQ4 with a
-    // 6.2k-token prompt this drops prompt ingest from ~51s (121 tok/s) to
-    // a few seconds, which is the primary cost of an agent's first turn.
-    // `forward_prefill_batch` itself falls back to per-token internally if
-    // the KV quant mode / batch size aren't on the fast path, so the call
-    // is always safe — the effective cadence just varies.
     qwen35::forward_prefill_batch(
         gpu,
         &target.weights,
@@ -13186,18 +13207,11 @@ pub fn seed_target_hidden_from_prompt(
         &mut target.kv_cache,
         &mut target.dn_state,
         &target.scratch,
-        hidden_rb.as_deref_mut(),
+        hidden_rb,
         None,
         None,
         None,
-    )?;
-    // Gather the just-written rows from the ring buffer. Only a drafter reads
-    // them, so with no ring there is nothing to gather.
-    if let Some(hidden_rb) = hidden_rb.as_deref() {
-        let block = download_hidden_block(gpu, hidden_rb, prompt_tokens.len())?;
-        target_hidden_host.extend_from_slice(&block);
-    }
-    Ok(())
+    )
 }
 
 /// Mirror a TriAttention KV eviction into the DFlash draft's GPU-resident

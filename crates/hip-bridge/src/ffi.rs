@@ -273,6 +273,9 @@ pub struct HipRuntime {
     fn_mem_retain_allocation_handle: Option<HipMemRetainAllocationHandleFn>,
     fn_mem_get_allocation_granularity: Option<HipMemGetAllocationGranularityFn>,
     fn_memcpy: unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_uint) -> u32,
+    /// `hipMemcpy2D(dst, dpitch, src, spitch, width, height, kind)`.
+    fn_memcpy_2d:
+        unsafe extern "C" fn(*mut c_void, usize, *const c_void, usize, usize, usize, c_uint) -> u32,
     fn_memcpy_async:
         unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_uint, HipStream) -> u32,
     fn_memset: unsafe extern "C" fn(*mut c_void, c_int, usize) -> u32,
@@ -533,6 +536,19 @@ impl HipRuntime {
                     lib,
                     "hipMemcpy",
                     unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_uint) -> u32
+                ),
+                fn_memcpy_2d: load_fn!(
+                    lib,
+                    "hipMemcpy2D",
+                    unsafe extern "C" fn(
+                        *mut c_void,
+                        usize,
+                        *const c_void,
+                        usize,
+                        usize,
+                        usize,
+                        c_uint,
+                    ) -> u32
                 ),
                 fn_memcpy_async: load_fn!(
                     lib,
@@ -1270,6 +1286,44 @@ impl HipRuntime {
 
     /// Copy bytes between GPU buffers with offsets on both sides.
     #[track_caller]
+    /// Strided device-to-device copy: `height` rows of `width` bytes, from
+    /// `src + src_offset` (row pitch `spitch`) to `dst + dst_offset` (row
+    /// pitch `dpitch`). One call where per-row `memcpy_dtod_at`s would each
+    /// pay a synchronous launch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn memcpy_dtod_2d_at(
+        &self,
+        dst: &DeviceBuffer,
+        dst_offset: usize,
+        dpitch: usize,
+        src: &DeviceBuffer,
+        src_offset: usize,
+        spitch: usize,
+        width: usize,
+        height: usize,
+    ) -> HipResult<()> {
+        if height == 0 {
+            return Ok(());
+        }
+        assert!(width <= dpitch && width <= spitch);
+        assert!(dst_offset + (height - 1) * dpitch + width <= dst.size);
+        assert!(src_offset + (height - 1) * spitch + width <= src.size);
+        let dst_ptr = unsafe { (dst.ptr as *mut u8).add(dst_offset) as *mut c_void };
+        let src_ptr = unsafe { (src.ptr as *const u8).add(src_offset) as *const c_void };
+        let code = unsafe {
+            (self.fn_memcpy_2d)(
+                dst_ptr,
+                dpitch,
+                src_ptr,
+                spitch,
+                width,
+                height,
+                MemcpyKind::DeviceToDevice as c_uint,
+            )
+        };
+        self.check(code, "hipMemcpy2D D2D")
+    }
+
     pub fn memcpy_dtod_at(
         &self,
         dst: &DeviceBuffer,
