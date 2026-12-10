@@ -747,6 +747,33 @@ from the default f16-in/f32-out candidate). Dropped.
 carrying that dropped experiment. Rebuilt: tuner-on wt2 KLD Qwen4 0.0588,
 Flash-Next 0.0878 -- valid, within the tuner's noise.)
 
+Trunk GEMM gap, more ruled out: halogen's container ships the same ROCm 10.1.0
+hipBLASLt code objects (identical md5 for the BB Tensile libraries and
+`Kernels.so`), and under sustained prefill it runs at the same clocks as ours
+(gfxclk ~2.73 vs ~2.74 GHz, fclk ~1.86 vs ~1.89 GHz; it draws 130 W to our ~115
+at 97% vs ~90% GFX activity). Nontemporal (`glc slc dlc`) stores in the bf16
+dequant kernels, so the GEMM's freshly written weights leave no dirty lines,
+made Qwen4 prefill slightly slower (948-964 vs 934-941 ms). Left: hipBLASLt's
+runtime UserArgs (workgroup mapping etc.), which the C API does not expose.
+Tested through the C++ ext API (`GemmTuning::setWgm`) in a standalone harness:
+wgm overrides move the 27B FFN shapes by <=1.5%, so that is not it either;
+`setSplitK` overrides hang the GPU on these kernels (do not retry).
+
+### K-split for activations past the Infinity Cache (Qwen3.8-27B)
+
+Same FLOPs, different shape: 27B's gate_up (M=17408, K=5120, N=2735) runs at
+44 TFLOPS, its down (M=5120, K=17408) at 31. The down's activation operand is
+95 MB, past the ~32 MB Infinity Cache, so every M tile re-streams it from DRAM;
+the gate_up's 28 MB fits. Two half-K GEMMs (the second accumulating into the
+same bf16 output) keep each half resident: at the traced 1368-row chunk 8.2 ->
+6.7 ms (4 chunks 6.9, 8 chunks 7.7). Separate bf16 partials summed later were
+no faster; hipBLASLt's f32-output kernels for this shape are 3x slower (best
+26 ms), so f32 accumulation inside hipBLASLt is not an option. In
+`hblt_matmul_io` when the activation exceeds 32 MiB and K % 512 == 0
+(`HIPFIRE_HBLT_KSPLIT=0` is one GEMM). 27B 2.7K prefill 5301-5369 -> 5155-5239
+ms; wt2 KLD 0.02431 -> 0.02427. Qwen4 never meets the condition at these
+lengths (deterministic KLD identical).
+
 ## Result so far
 
 | | 2.7K-token prefill, ms |

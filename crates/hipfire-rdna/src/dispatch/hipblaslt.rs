@@ -231,6 +231,45 @@ impl Gpu {
             .map_or(std::ptr::null_mut(), |s| s.raw_ptr());
         let lt = self.hipblaslt.as_ref().expect("caller checked the route");
         let e = |e: hip_bridge::HipblasLtError| hip_bridge::HipError::new(e.status, &e.to_string());
+        // An activation past the ~32 MB Infinity Cache (27B's down: K=17408)
+        // is re-streamed from DRAM by every M tile; two half-K GEMMs, the
+        // second accumulating, keep each half cache-resident. 27B down at
+        // 1368 rows: 8.2 -> 6.7 ms. bf16 products only: hipBLASLt's f32-out
+        // kernels are 3x slower here. `HIPFIRE_HBLT_KSPLIT=0` is one GEMM.
+        static KSPLIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if dt == out
+            && dt == HipDataType::Bf16
+            && k % 512 == 0
+            && n * k * 2 > 32 << 20
+            && *KSPLIT.get_or_init(|| std::env::var("HIPFIRE_HBLT_KSPLIT").as_deref() != Ok("0"))
+        {
+            let h = k / 2;
+            unsafe {
+                lt.matmul(
+                    true, false, m, n, h, w16, k, x16, k, dt, y16, m, out, false, stream,
+                )
+                .map_err(e)?;
+                return lt
+                    .matmul(
+                        true,
+                        false,
+                        m,
+                        n,
+                        h,
+                        (w16 as *const u16).add(h) as *const c_void,
+                        k,
+                        (x16 as *const u16).add(h) as *const c_void,
+                        k,
+                        dt,
+                        y16,
+                        m,
+                        out,
+                        true,
+                        stream,
+                    )
+                    .map_err(e);
+            }
+        }
         // Not the f32 products: their M is a prompt's block count, so every
         // new prompt length would be a new class and pay the timing runs
         // (~30 ms) for a 0.3 ms GEMM.
