@@ -743,12 +743,9 @@ products (instead of `gemm_q8_0_wmma_x64`, 0.68 ms a layer) gave no prefill
 change (1630 vs 1629-1633 ms) and, untuned, an invalid KLD run (NaN products
 from the default f16-in/f32-out candidate). Dropped.
 
-Open: a Flash-Next `kld_eval` with the hipBLASLt tuner ON returns an invalid
-score (mean 0.0, ppl null) on this build with either shared-expert path (A16
-f32 products or the old A8), so it is not that change. Served Flash-Next
-answers stay coherent at 2.0K, 2.2K and 2.8K-token prompts with the tuner on.
-KLD runs here use `HIPFIRE_HIPBLASLT_TUNE=0` (deterministic) anyway; not yet
-bisected.
+(An apparent tuner-on `kld_eval` failure here was a stale binary still
+carrying that dropped experiment. Rebuilt: tuner-on wt2 KLD Qwen4 0.0588,
+Flash-Next 0.0878 -- valid, within the tuner's noise.)
 
 ## Result so far
 
