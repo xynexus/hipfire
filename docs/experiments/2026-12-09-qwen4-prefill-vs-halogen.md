@@ -941,3 +941,18 @@ Negative: two DeltaNet chunk workgroups per CU. The 27B's 48 heads run
 `amdgpu_waves_per_eu(8)` (192 VGPRs, no spills) fits two a CU, one round --
 and the kernel went 1.81 -> 1.96 ms. Same result for the 4-wave split.
 
+### bf16-only producers (91faf234d, e2942bab1)
+
+When every reader of a rotated activation is a hipBLASLt GEMM (the compact
+bf16 route, no GDN tape), its producer -- the AWQ rmsnorm-rotate in front of
+gate+up and qkv/z/beta/alpha, the AWQ rotate in front of both wo -- writes
+only the bf16 copy hipBLASLt reads (same RNE as `convert_f32_to_bf16`), and
+`hblt_x16` adopts it. Unlike the earlier side-write (f32 AND bf16, a wash),
+dropping the f32 store pays: `rotate_x_mq_awq` 568 -> 151 us (its scalar f32
+stores were the cost), four converts a layer gone, 27B busy 72.8 -> 71.7
+ms/layer. KLD bit-identical. `HIPFIRE_NORM_X16_ONLY=0` = the old path.
+
+Negative: one gate+up GEMM over `[W_gate; W_up]` (M = 34816). Isolated it is
+23.96 vs 2 x 12.40 ms; in situ 24.35 vs 24.6 ms -- the second separate GEMM
+already reads a cache-warm activation -- and nothing measurable end to end.
+

@@ -982,9 +982,11 @@ pub fn generate_dflash(
     let first_filter_stop = emit_filter_action(stdout, id, filter.observe(new_bytes));
     generated += 1;
 
-    // The host copy of the prompt's hidden rows (DDTree and ctx_slice drafts
-    // read it), downloaded after the first token so it is not in the TTFT.
-    if let Some(rb) = df.hidden_rb.as_ref() {
+    // The host copy of the prompt's hidden rows, downloaded after the first
+    // token so it is not in the TTFT. Only DDTree reads it here (ctx_slice is
+    // always None in this loop); the chain drafter reads the GPU rows. On the
+    // 27B at 2.7K it is ~280 MB of pageable D2H, ~150-200 ms per request.
+    if let Some(rb) = df.hidden_rb.as_ref().filter(|_| df.ddtree.is_some()) {
         match speculative::download_hidden_block(gpu, rb, prompt_tokens.len()) {
             Ok(block) => df.target_hidden_host.extend_from_slice(&block),
             Err(e) => {
