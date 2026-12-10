@@ -1365,6 +1365,12 @@ fn decode_loop_inner(
         if think_budget.observe(&frag) {
             forced_tokens.extend(tok.encode(THINK_CLOSE_FORCED));
         }
+        // The last allowed token is out: feeding it would buy a sample nobody
+        // reads (a whole decode step -- with MTP a draft + verify). The backend
+        // is then left as after an EOS stop, its last token unfed.
+        if generated >= ctx.max_tokens {
+            break;
+        }
 
         backend.decode_step(gpu, next, pos)?;
         pos += 1;
