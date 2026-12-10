@@ -718,6 +718,26 @@ Traced, gate_up + rotation 6.00 + 0.44 -> 6.25 ms a layer; the prefill change
 (~9 ms) is inside run-to-run noise. Flash-Next is now 35.3 ms a layer traced
 (was 37.9; halogen 28.3).
 
+Flash-Next's shared expert (gate/up oq4 + low-rank residual, off the bf16
+chain) ran its gate and up at A8: a rotation, an int8 quantize and an mmq GEMM
+each, the same x twice (2.7 ms a layer with the Q8 down). At A16 the pair
+takes the shared-x hipBLASLt route (one rotated bf16 x). Flash-Next wt2 KLD
+(kvarn4, tuner off) and 2.7K prefill:
+
+| shared gate/up | KLD | PPL | prefill ms |
+|---|---|---|---|
+| A8 mmq (was) | 0.08868 | 3.7778 | 1760-1767 |
+| A16, bf16 products widened | 0.09090 | 3.7747 | 1705-1710 |
+| A16, f32 products (hipBLASLt writes f32) | 0.08747 | 3.7686 | 1691-1692 |
+| f32 products for every Opus GEMM with m <= 640 | 0.08723 | 3.7726 | 1730-1751 |
+| f32 products for every Opus GEMM (untuned) | 0.08750 | 3.7840 | 2178-2191 |
+
+So the bf16 product, not the bf16 activation, was what cost quality. Shipped:
+A16 with f32 products, scoped to the shared expert's call (`Gpu::opus_f32_out`)
+-- on Qwen4 the m <= 640 rule hit other GEMMs and cost 35 ms. f32-output
+classes are tuned like the rest (`hblt_matmul_io`); only all-f32 products skip
+the tuner. `HIPFIRE_QWEN4EXP_SHARED_A16=0` = the old A8.
+
 ## Result so far
 
 | | 2.7K-token prefill, ms |

@@ -600,6 +600,10 @@ pub struct Gpu {
     pub mq_signs2: Option<GpuTensor>,
     /// MagnumQuant FWHT signs for G128 (128 floats each, seeds 43 and 1043).
     pub mq_signs1_128: Option<GpuTensor>,
+    /// Opus hipBLASLt products into an f32 `y` are written f32 by hipBLASLt
+    /// instead of bf16 then widened. Callers set it around the GEMMs it suits
+    /// (Flash-Next's shared expert gate/up: better KLD, faster than A8).
+    pub opus_f32_out: bool,
     pub mq_signs2_128: Option<GpuTensor>,
     pub mq_x_rot: Option<GpuTensor>, // scratch for rotated x, sized to max K
     /// Memoized cooperative grid (blocks) for the ZAYA decode megakernels, sized
@@ -1135,6 +1139,7 @@ impl Gpu {
             mq_signs1: None,
             mq_signs2: None,
             mq_signs1_128: None,
+            opus_f32_out: false,
             mq_signs2_128: None,
             mq_x_rot: None,
             zaya_megakernel_grid: None,

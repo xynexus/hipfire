@@ -44,6 +44,14 @@ use hipfire_runtime::weights::{
 /// than `weight_gemm`'s default small-batch int4: on the shipped 180B, held-out
 /// PPL (4095 tokens) was 4.0868 at the default, 4.0709 at A8, 4.0550 at A16,
 /// against 4.0411 per-token — and A16 was no slower (128 s vs 136 s).
+/// The shared expert's gate/up activation width off the bf16 chain: A16, as
+/// [`weight_gemm`] runs Oq4 (one rotated bf16 x for both, on hipBLASLt).
+/// `HIPFIRE_QWEN4EXP_SHARED_A16=0` = the old A8 (a rotation, an int8 quantize
+/// and an mmq GEMM per weight).
+fn shared_act_bits() -> Option<u8> {
+    (std::env::var("HIPFIRE_QWEN4EXP_SHARED_A16").as_deref() != Ok("0")).then_some(16)
+}
+
 fn weight_gemm(
     gpu: &mut Gpu,
     w: &WeightTensor,
@@ -1830,14 +1838,19 @@ fn moe_rows(
                 n,
             );
         }
-        weight_gemm_rows_shared_x(
+        // f32 products: Flash-Next wt2 KLD 0.0887 (A8) -> 0.0872, 2.7K
+        // prefill 1760 -> 1735 ms (bf16 products: 0.0909, 1700 ms).
+        gpu.opus_f32_out = shared_act_bits().is_some();
+        let r = weight_gemm_rows_shared_x(
             gpu,
             x,
             &[(&w.shared_gate, &b.m_sg), (&w.shared_up, &b.m_su)],
             &[],
             n,
-            None,
-        )?;
+            shared_act_bits(),
+        );
+        gpu.opus_f32_out = false;
+        r?;
         gpu.silu_mul_f32(
             &rows(&b.m_sg, n, smi),
             &rows(&b.m_su, n, smi),

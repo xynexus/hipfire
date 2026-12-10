@@ -203,6 +203,23 @@ impl Gpu {
         y16: *mut c_void,
         dt: HipDataType,
     ) -> HipResult<()> {
+        self.hblt_matmul_io(m, n, k, w16, x16, y16, dt, dt)
+    }
+
+    /// [`Self::hblt_matmul`] with the operands' type `dt` and the product's
+    /// `out` (e.g. bf16 operands, an f32 product).
+    #[allow(clippy::too_many_arguments)]
+    fn hblt_matmul_io(
+        &mut self,
+        m: usize,
+        n: usize,
+        k: usize,
+        w16: *const c_void,
+        x16: *const c_void,
+        y16: *mut c_void,
+        dt: HipDataType,
+        out: HipDataType,
+    ) -> HipResult<()> {
         // Larger problems: the first candidate is the best one measured, and
         // timing sixteen of them costs seconds.
         const TUNE_MAX_FLOP: usize = 24_000_000_000;
@@ -223,12 +240,12 @@ impl Gpu {
             && self.active_capture.is_none()
             && self.verify_capturing_b.is_none()
             && self.replay_capturing_n.is_none()
-            && !lt.class_tuned(m, k, dt, dt)
+            && !lt.class_tuned(m, k, dt, out)
             && *TUNE.get_or_init(|| std::env::var("HIPFIRE_HIPBLASLT_TUNE").as_deref() != Ok("0"))
         {
             let hip = &self.hip;
             unsafe {
-                lt.tune_class(m, n, k, w16, x16, dt, y16, dt, stream, || {
+                lt.tune_class(m, n, k, w16, x16, dt, y16, out, stream, || {
                     let _ = hip.device_synchronize();
                 })
                 .map_err(e)?;
@@ -236,7 +253,7 @@ impl Gpu {
         }
         unsafe {
             lt.matmul(
-                true, false, m, n, k, w16, k, x16, k, dt, y16, m, dt, false, stream,
+                true, false, m, n, k, w16, k, x16, k, dt, y16, m, out, false, stream,
             )
             .map_err(e)
         }
@@ -744,6 +761,19 @@ impl Gpu {
                 0,
                 &kernargs![ptr w.buf.as_ptr(), ptr ws.buf.as_ptr(), ptr w16, i32 m as i32, i32 k as i32],
             )?;
+        }
+        // `opus_f32_out`: the product straight to f32 (no bf16 round trip).
+        if !narrow && self.opus_f32_out {
+            return self.hblt_matmul_io(
+                m,
+                n,
+                k,
+                w16,
+                x16,
+                y.buf.as_ptr(),
+                HipDataType::Bf16,
+                HipDataType::F32,
+            );
         }
         self.hblt_matmul(m, n, k, w16, x16, y16, HipDataType::Bf16)?;
         if narrow {
