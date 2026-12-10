@@ -771,8 +771,15 @@ no faster; hipBLASLt's f32-output kernels for this shape are 3x slower (best
 26 ms), so f32 accumulation inside hipBLASLt is not an option. In
 `hblt_matmul_io` when the activation exceeds 32 MiB and K % 512 == 0
 (`HIPFIRE_HBLT_KSPLIT=0` is one GEMM). 27B 2.7K prefill 5301-5369 -> 5155-5239
-ms; wt2 KLD 0.02431 -> 0.02427. Qwen4 never meets the condition at these
-lengths (deterministic KLD identical).
+ms; wt2 KLD 0.02431 -> 0.02427.
+
+Correction: "Qwen4 never meets the condition" was wrong. The check was a KLD
+run, whose 2048-row windows put Qwen4's HC mix_down (M=256, K=8192) at
+exactly 32 MiB, under the threshold; a 2.7K prefill is over it. There the
+split doubled a small-M GEMM and cost ~100 ms (930 -> 1040 ms), shipped in
+f70a939f8 until the fix restricted it to M >= 2048 (few M tiles re-stream the
+activation cheaply). Lesson: time every model a shared dispatch change can
+reach, at serving shapes, not only score it.
 
 With the K-split the 27B's best prefill chunk moved from 2048 to 3072. A 2.7K
 prompt was a 2048-row hipBLASLt pass plus a 687-row remainder under the

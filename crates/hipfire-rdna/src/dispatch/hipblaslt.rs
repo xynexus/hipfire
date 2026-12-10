@@ -238,11 +238,15 @@ impl Gpu {
         // is re-streamed from DRAM by every M tile; two half-K GEMMs, the
         // second accumulating, keep each half cache-resident. 27B down at
         // 1368 rows: 8.2 -> 6.7 ms. bf16 products only: hipBLASLt's f32-out
-        // kernels are 3x slower here. `HIPFIRE_HBLT_KSPLIT=0` is one GEMM.
+        // kernels are 3x slower here. Only for a wide M: with few M tiles the
+        // re-stream is cheap and the split just doubles a small GEMM (Qwen4's
+        // HC mix_down, M=256 K=8192: 2.7K prefill 930 -> 1040 ms).
+        // `HIPFIRE_HBLT_KSPLIT=0` is one GEMM.
         static KSPLIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if dt == out
             && dt == HipDataType::Bf16
             && k % 512 == 0
+            && m >= 2048
             && n * k * 2 > 32 << 20
             && *KSPLIT.get_or_init(|| std::env::var("HIPFIRE_HBLT_KSPLIT").as_deref() != Ok("0"))
         {
