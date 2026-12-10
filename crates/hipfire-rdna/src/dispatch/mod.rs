@@ -4604,7 +4604,26 @@ impl Gpu {
         let nt = n_tokens as i32;
         let n_channels = 2 * k_dim + v_dim;
         let block = 256u32;
-        let grid = ((n_channels as u32) + block - 1) / block;
+        let mut grid = [(n_channels as u32).div_ceil(block), n_tokens as u32];
+        // Two channels and eight tokens a thread where the widths are even.
+        // `HIPFIRE_CONV_T8=0` = the cell kernel (A/B).
+        let mut conv = conv;
+        if input.dtype == DType::BF16
+            && k_dim % 2 == 0
+            && v_dim % 2 == 0
+            && std::env::var("HIPFIRE_CONV_T8").as_deref() != Ok("0")
+        {
+            conv = "conv1d_silu_split_bf16in_t8_gfx1151";
+            self.ensure_kernel(
+                "conv1d_silu_split_gfx1151",
+                kernels::CONV1D_SILU_SPLIT_GFX1151_SRC,
+                conv,
+            )?;
+            grid = [
+                (n_channels as u32).div_ceil(2 * block),
+                (n_tokens as u32).div_ceil(8),
+            ];
+        }
         let bytes = crate::profile::conv1d_silu_bytes(n_channels) * n_tokens;
         let timer = crate::profile::begin_timer(
             &self.hip,
@@ -4614,7 +4633,7 @@ impl Gpu {
         );
         let result = self.launch_kernargs(
             conv,
-            [grid, n_tokens as u32, 1],
+            [grid[0], grid[1], 1],
             [block, 1, 1],
             0,
             &kernargs![ptr qp, ptr kp, ptr vp, ptr ip, ptr wp, ptr sp, i32 kd, i32 vd, i32 nt],

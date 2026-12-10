@@ -79,6 +79,65 @@ extern "C" __global__ void NAME( \
 CSS_KERNEL(conv1d_silu_split_f32_gfx1151, 0)
 CSS_KERNEL(conv1d_silu_split_bf16in_gfx1151, 1)
 
+// conv1d_silu_split_bf16in_gfx1151 with a thread on two adjacent channels and
+// CSS_T consecutive tokens: each input row is read once (plus three halo rows)
+// instead of four times, as 4-byte pairs, and the weights once. The FMA order
+// is the one the cell kernel compiles to, so the outputs are the same bits.
+// Needs k_dim and v_dim even. Grid: (ceil(n_channels / 512), ceil(n / CSS_T)).
+#define CSS_T 8
+extern "C" __global__ void conv1d_silu_split_bf16in_t8_gfx1151(
+    float* __restrict__ q_out, float* __restrict__ k_out, float* __restrict__ v_out,
+    const unsigned int* __restrict__ input, const float* __restrict__ weight,
+    const float* __restrict__ state, int k_dim, int v_dim, int n_tokens
+) {
+#if HIPFIRE_GFX1151
+    const int n_channels = 2 * k_dim + v_dim;
+    const int c = 2 * (blockIdx.x * blockDim.x + threadIdx.x);
+    const int t0 = blockIdx.y * CSS_T;
+    if (c >= n_channels) return;
+    const int pr = n_channels / 2;
+    float w[2][4];
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) w[j][i] = weight[(c + j) * 4 + i];
+    }
+    // x[m][j]: input row t0 - 3 + m, channel c + j; the rolling state before
+    // row 0 (state slot 0 is row -1, slot 2 row -3).
+    float x[CSS_T + 3][2];
+    #pragma unroll
+    for (int m = 0; m < CSS_T + 3; ++m) {
+        const int t = t0 - 3 + m;
+        if (t >= 0) {
+            const unsigned int u = t < n_tokens ? input[(long long)t * pr + (c >> 1)] : 0u;
+            x[m][0] = __uint_as_float(u << 16);
+            x[m][1] = __uint_as_float(u & 0xffff0000u);
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) x[m][j] = state[(c + j) * 3 + (-1 - t)];
+        }
+    }
+    float* dst;
+    int col, ld;
+    if (c < k_dim) { dst = q_out; col = c; ld = k_dim; }
+    else if (c < 2 * k_dim) { dst = k_out; col = c - k_dim; ld = k_dim; }
+    else { dst = v_out; col = c - 2 * k_dim; ld = v_dim; }
+    #pragma unroll
+    for (int u = 0; u < CSS_T; ++u) {
+        const int t = t0 + u;
+        if (t >= n_tokens) break;
+        float r[2];
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const float y = fmaf(w[j][0], x[u][j], fmaf(w[j][1], x[u + 1][j],
+                                 fmaf(w[j][3], x[u + 3][j], w[j][2] * x[u + 2][j])));
+            r[j] = y / (1.0f + expf(-y));
+        }
+        *(float2*)(dst + (long long)t * ld + col) = make_float2(r[0], r[1]);
+    }
+#endif
+}
+
 template <int BF>
 __device__ __forceinline__ void css_state_body(
     const float* __restrict__ input,

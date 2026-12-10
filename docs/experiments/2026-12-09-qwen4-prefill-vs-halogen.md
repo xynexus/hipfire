@@ -693,6 +693,13 @@ Flash-Next gaps per layer that remain (ours / halogen, ms): routed gate_up
 DeltaNet conv 1.14 / 0.48 (halogen's writes bf16), recurrence 1.31 / 1.16,
 attention 1.51 / 1.13. Trunk GEMMs are level (10.8 / 11.4).
 
+The separate conv then went from a (token, channel) cell a thread -- each bf16
+row read four times, two bytes a load -- to two channels and eight tokens a
+thread (`conv1d_silu_split_bf16in_t8_gfx1151`, same FMA order, bit-identical
+per `parity_gdn_conv_fused`): conv + recurrence at Qwen4 shapes 1.88 -> 1.65
+ms, Flash-Next 2.7K prefill 1794-1801 -> 1784-1791 ms. `HIPFIRE_CONV_T8=0` =
+A/B.
+
 ## Result so far
 
 | | 2.7K-token prefill, ms |
