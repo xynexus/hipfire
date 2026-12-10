@@ -3201,7 +3201,7 @@ mod tests {
 /// Both call sites additionally require `oq4_act_group() == 256`: the compact
 /// GEMM's fold indexes the activation scale by WEIGHT group, so a finer
 /// activation group would silently misalign the two.
-fn oq_compact_a4() -> bool {
+pub(super) fn oq_compact_a4() -> bool {
     std::env::var("HIPFIRE_OQ_COMPACT_A4").as_deref() == Ok("1")
 }
 

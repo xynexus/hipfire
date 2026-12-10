@@ -435,7 +435,7 @@ impl Gpu {
             [n_groups, 1, 1],
             [32, 1, 1],
             0,
-            &kernargs![ptr xp, ptr xrp, ptr awp, ptr s1_ptr, ptr s2_ptr, i32 kv],
+            &kernargs![ptr xp, ptr xrp, ptr awp, ptr s1_ptr, ptr s2_ptr, i32 kv, ptr std::ptr::null_mut::<std::ffi::c_void>()],
         );
         if let Some(t) = timer {
             t.finish(&self.hip);
@@ -589,6 +589,19 @@ impl Gpu {
         let s2 = s2_ptr;
         let kv = k as i32;
         let bytes = (k * 4 * 3 + 2 * 256 * 4) * batch_size;
+        // bf16-only output on request (`want_fresh_x16_only`), as the AWQ norm.
+        let only = std::mem::take(&mut self.hblt_x16_only) && super::fused::norm_x16_only_enabled();
+        let x16 = if only {
+            Self::grow_scratch(
+                &mut self.hblt_x_bf16,
+                &mut self.hblt_x_bytes,
+                batch_size * k * 2,
+                &self.hip,
+            )?
+        } else {
+            std::ptr::null_mut()
+        };
+        let xr_out = if only { std::ptr::null_mut() } else { xrp };
         let timer =
             crate::profile::begin_timer(&self.hip, "fwht", "rotate_x_mq_awq_batched", bytes);
         let result = self.launch_kernargs(
@@ -596,12 +609,16 @@ impl Gpu {
             [n_groups, batch_size as u32, 1],
             [32, 1, 1],
             0,
-            &kernargs![ptr xp, ptr xrp, ptr awp, ptr s1, ptr s2, i32 kv],
+            &kernargs![ptr xp, ptr xr_out, ptr awp, ptr s1, ptr s2, i32 kv, ptr x16],
         );
         if let Some(t) = timer {
             t.finish(&self.hip);
         }
         self.invalidate_x_caches_for(xrp);
+        if only {
+            self.hblt_x_key = None;
+            self.hblt_x_fresh = Some((xrp as *const std::ffi::c_void, batch_size, k));
+        }
         result
     }
     /// Fused FWHT rotation + FP8 pack for the decode FP8 path.

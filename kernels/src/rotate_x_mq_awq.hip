@@ -27,7 +27,8 @@ __global__ void rotate_x_mq_awq(
     const float* __restrict__ awq_scale,   // [K], FP32
     const float* __restrict__ signs1,
     const float* __restrict__ signs2,
-    int K
+    int K,
+    unsigned short* __restrict__ x16   // optional bf16 copy (hipBLASLt input); x_out may then be null
 ) {
     const int group = blockIdx.x;
     const int tid = threadIdx.x;
@@ -91,12 +92,23 @@ __global__ void rotate_x_mq_awq(
     #undef HBFLY
 
     const float s = 0.0625f;
-    x_out_b[base    ] = v0 * s * signs2[d0    ];
-    x_out_b[base + 1] = v1 * s * signs2[d0 + 1];
-    x_out_b[base + 2] = v2 * s * signs2[d0 + 2];
-    x_out_b[base + 3] = v3 * s * signs2[d0 + 3];
-    x_out_b[base + 4] = v4 * s * signs2[d0 + 4];
-    x_out_b[base + 5] = v5 * s * signs2[d0 + 5];
-    x_out_b[base + 6] = v6 * s * signs2[d0 + 6];
-    x_out_b[base + 7] = v7 * s * signs2[d0 + 7];
+    float u[8] = {v0 * s * signs2[d0], v1 * s * signs2[d0 + 1], v2 * s * signs2[d0 + 2],
+                  v3 * s * signs2[d0 + 3], v4 * s * signs2[d0 + 4], v5 * s * signs2[d0 + 5],
+                  v6 * s * signs2[d0 + 6], v7 * s * signs2[d0 + 7]};
+    if (x_out) {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) x_out_b[base + j] = u[j];
+    }
+    if (x16) {
+        // RNE, as convert_f32_to_bf16.
+        unsigned int h[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            unsigned int a = __float_as_uint(u[2 * j]), c = __float_as_uint(u[2 * j + 1]);
+            a = (a + 0x7fffu + ((a >> 16) & 1u)) >> 16;
+            c = (c + 0x7fffu + ((c >> 16) & 1u)) >> 16;
+            h[j] = a | (c << 16);
+        }
+        *(uint4*)(x16 + batch_off + base) = make_uint4(h[0], h[1], h[2], h[3]);
+    }
 }

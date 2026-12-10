@@ -1537,6 +1537,12 @@ impl<'a> Qwen35PrefillBindings<'a> {
         let fa_wo_is_f16 = matches!(layer.wo.gpu_dtype, DType::F16 | DType::BF16);
         let fa_wo_input = if fa_wo_is_mq {
             // F2: AWQ-aware rotate for FullAttention wo (o_proj) input.
+            // The compact wo reads hipBLASLt's bf16 copy only.
+            if matches!(layer.wo.gpu_dtype, DType::OqCompactG256)
+                && gpu.oq_compact_hblt_takes(n, layer.wo.k)
+            {
+                gpu.want_fresh_x16_only();
+            }
             rotate_x_mq_batched_for(
                 gpu,
                 &layer.wo,
@@ -1545,6 +1551,7 @@ impl<'a> Qwen35PrefillBindings<'a> {
                 layer.wo.k,
                 n,
             )?;
+            gpu.clear_fresh_x16_only();
             &pbs.fa_attn_out_rot_batch
         } else {
             &pbs.fa_attn_out_batch
@@ -2602,6 +2609,13 @@ impl<'a> Qwen35PrefillDnBindings<'a> {
         // we reuse x_rot_batch as the "normed, unrotated" output
         // so the subsequent GEMM can read it the same way.
         if is_mq {
+            // Compact qkv/z/beta/alpha all read hipBLASLt's bf16 copy.
+            if matches!(layer.wqkv.gpu_dtype, DType::OqCompactG256)
+                && gdn_tape.is_none()
+                && gpu.oq_compact_hblt_takes(n, layer.wqkv.k)
+            {
+                gpu.want_fresh_x16_only();
+            }
             // AWQ-aware: next linear is LA's fused wqkv.
             fused_rmsnorm_rotate_mq_batched_for(
                 gpu,
@@ -2613,6 +2627,7 @@ impl<'a> Qwen35PrefillDnBindings<'a> {
                 config.norm_eps,
                 n,
             )?;
+            gpu.clear_fresh_x16_only();
         } else {
             gpu.rmsnorm_batched(
                 &pbs.x_batch,
@@ -3603,6 +3618,13 @@ impl<'a> Qwen35PrefillDnBindings<'a> {
         let wo_is_f16 = matches!(layer.wo.gpu_dtype, DType::F16 | DType::BF16);
         let wo_input = if wo_is_mq {
             // F2: AWQ-aware rotate for linear_attn wo (out_proj) input.
+            // The compact wo reads hipBLASLt's bf16 copy only.
+            if matches!(layer.wo.gpu_dtype, DType::OqCompactG256)
+                && gdn_tape.is_none()
+                && gpu.oq_compact_hblt_takes(n, layer.wo.k)
+            {
+                gpu.want_fresh_x16_only();
+            }
             rotate_x_mq_batched_for(
                 gpu,
                 &layer.wo,
@@ -3611,6 +3633,7 @@ impl<'a> Qwen35PrefillDnBindings<'a> {
                 layer.wo.k,
                 n,
             )?;
+            gpu.clear_fresh_x16_only();
             &pbs.dn_normed_rot_batch
         } else {
             &pbs.dn_normed_batch

@@ -934,10 +934,7 @@ impl Gpu {
         // bf16-only output for a caller whose readers all take hipBLASLt's
         // bf16 (`want_fresh_x16_only`): the f32 write and the later convert
         // pass both go. `HIPFIRE_NORM_X16_ONLY=0` = A/B.
-        static X16: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let only = std::mem::take(&mut self.hblt_x16_only)
-            && rows
-            && *X16.get_or_init(|| std::env::var("HIPFIRE_NORM_X16_ONLY").as_deref() != Ok("0"));
+        let only = std::mem::take(&mut self.hblt_x16_only) && rows && norm_x16_only_enabled();
         let x16 = if only {
             Self::grow_scratch(
                 &mut self.hblt_x_bf16,
@@ -3293,4 +3290,11 @@ impl Gpu {
             &kernargs![ptr gp, ptr up, ptr xp, ptr ygp, ptr yup_p, i32 mgate_val, i32 mup_val, i32 k_val, i32 b_val],
         )
     }
+}
+
+/// `HIPFIRE_NORM_X16_ONLY=0`: producers keep writing f32 (A/B for the
+/// bf16-only output of `want_fresh_x16_only`).
+pub(super) fn norm_x16_only_enabled() -> bool {
+    static X16: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *X16.get_or_init(|| std::env::var("HIPFIRE_NORM_X16_ONLY").as_deref() != Ok("0"))
 }

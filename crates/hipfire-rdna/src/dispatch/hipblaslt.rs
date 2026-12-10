@@ -339,6 +339,13 @@ impl Gpu {
         self.hblt_x16_only = false;
     }
 
+    /// Whether compact projections off an `[n, k]` activation all run bf16 on
+    /// hipBLASLt (`quantize_act_oq8_batched_interleaved` defers its int8 pass,
+    /// `gemm_oq_compact_{grouped_prequant,residual_act_batched}` take the route).
+    pub fn oq_compact_hblt_takes(&mut self, n: usize, k: usize) -> bool {
+        k % 256 == 0 && !super::quant::oq_compact_a4() && self.oq_compact_bf16_route(n, k)
+    }
+
     /// Whether [`Self::oq_compact_gate_up_bf16`] would take `n` rows of `k`.
     pub fn oq_compact_gate_up_bf16_takes(&mut self, n: usize, k: usize) -> bool {
         swiglu_bf16_enabled() && self.oq_compact_bf16_route(n, k)
