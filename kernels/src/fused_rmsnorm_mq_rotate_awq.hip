@@ -154,3 +154,115 @@ extern "C" __global__ void fused_rmsnorm_mq_rotate_awq(
         x_rot_b[base + 7] = v7 * s * signs2[d0 + 7];
     }
 }
+
+// Batched prefill form: one 256-thread workgroup per row, the row held in
+// registers. Wave w owns FWHT groups w, w+8, w+16, ...; lane l holds that
+// group's elements l*8 .. l*8+7, loaded as two float4 straight from global, so
+// there is no LDS staging and one barrier (the RMS). The kernel above stages
+// the row through LDS with an 8-step tree reduction -- built for one decode row
+// on a 1024-wide block, it ran the 27B's 2.7K-row prefill at ~130 GB/s.
+// Same per-element expression and the same sum-of-squares order: bit-identical.
+// K <= 8 * 256 * FRR_MAXG.
+#define FRR_MAXG 4
+__launch_bounds__(256)
+extern "C" __global__ void fused_rmsnorm_mq_rotate_awq_rows(
+    const float* __restrict__ x,
+    const float* __restrict__ weight,
+    const float* __restrict__ awq_scale,
+    const float* __restrict__ signs1,
+    const float* __restrict__ signs2,
+    float* __restrict__ x_rot,
+    int K,
+    float eps
+) {
+    __shared__ float red[256];
+    const int lane = threadIdx.x & 31;
+    const int w = threadIdx.x >> 5;
+    const int G = K >> 8;
+    const long long off = (long long)blockIdx.x * K;
+    const int d0 = lane * 8;
+
+    // x * gamma and the AWQ scales need no RMS: loaded and formed before the
+    // barrier, so the only memory latency after it is the signs.
+    float v[FRR_MAXG][8], as[FRR_MAXG][8];
+    #pragma unroll
+    for (int gi = 0; gi < FRR_MAXG; ++gi) {
+        const int g = w + 8 * gi;
+        if (g < G) {
+            const int base = g * 256 + d0;
+            const float4* p = (const float4*)(x + off + base);
+            const float4* pw = (const float4*)(weight + base);
+            const float4* pa = (const float4*)(awq_scale + base);
+            const float4 a = p[0], b = p[1], wa = pw[0], wb = pw[1], aa = pa[0], ab = pa[1];
+            const float xv[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+            const float wv[8] = {wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w};
+            const float av[8] = {aa.x, aa.y, aa.z, aa.w, ab.x, ab.y, ab.z, ab.w};
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                v[gi][j] = xv[j] * wv[j];
+                as[gi][j] = av[j];
+            }
+        }
+    }
+    // The sum of squares in the 256-wide kernel's exact order (thread-strided
+    // partials, then the same pairwise tree), so the output is bit-identical
+    // to it. The row is re-read from cache for this.
+    const int tid = threadIdx.x;
+    float ss = 0.0f;
+    for (int i = tid; i < K; i += 256) {
+        const float t = x[off + i];
+        ss += t * t;
+    }
+    red[tid] = ss;
+    __syncthreads();
+    if (tid < 128) red[tid] += red[tid + 128];
+    __syncthreads();
+    if (tid < 64) red[tid] += red[tid + 64];
+    __syncthreads();
+    if (tid < 32) {
+        float r = red[tid] + red[tid + 32];
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) r += __shfl_down(r, o, 32);
+        if (tid == 0) red[0] = r;
+    }
+    __syncthreads();
+    const float rms = rsqrtf(red[0] / (float)K + eps);
+
+    float sg1[8], sg2[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) { sg1[j] = signs1[d0 + j]; sg2[j] = signs2[d0 + j]; }
+
+    #pragma unroll
+    for (int gi = 0; gi < FRR_MAXG; ++gi) {
+        const int g = w + 8 * gi;
+        if (g >= G) break;
+        const int base = g * 256 + d0;
+        float u[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j)
+            u[j] = v[gi][j] * rms / as[gi][j] * sg1[j];
+
+        float t;
+        #pragma unroll
+        for (int s = 1; s < 8; s <<= 1)
+            #pragma unroll
+            for (int j = 0; j < 8; ++j)
+                if (!(j & s)) { t = u[j]; u[j] = u[j] + u[j + s]; u[j + s] = t - u[j + s]; }
+
+        #define RBFLY(pat, str) _Pragma("unroll") for (int j = 0; j < 8; ++j) { \
+            float _p = __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(u[j]), (pat))); \
+            u[j] = (lane & (str)) ? _p - u[j] : u[j] + _p; }
+        RBFLY(0x041F, 1);
+        RBFLY(0x081F, 2);
+        RBFLY(0x101F, 4);
+        RBFLY(0x201F, 8);
+        RBFLY(0x401F, 16);
+        #undef RBFLY
+
+        float4* q = (float4*)(x_rot + off + base);
+        q[0] = make_float4(u[0] * 0.0625f * sg2[0], u[1] * 0.0625f * sg2[1],
+                           u[2] * 0.0625f * sg2[2], u[3] * 0.0625f * sg2[3]);
+        q[1] = make_float4(u[4] * 0.0625f * sg2[4], u[5] * 0.0625f * sg2[5],
+                           u[6] * 0.0625f * sg2[6], u[7] * 0.0625f * sg2[7]);
+    }
+}

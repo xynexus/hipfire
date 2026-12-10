@@ -914,8 +914,25 @@ impl Gpu {
         let s2 = s2_ptr;
         let kv = k as i32;
         let eps_v = eps;
+        // Wide batches: the row-per-workgroup register kernel (one barrier,
+        // coalesced float4, no LDS staging). `HIPFIRE_RMSNORM_ROWS=0` = A/B.
+        static ROWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let rows = batch_size >= 64
+            && k % 256 == 0
+            && k <= 8 * 256 * 4
+            && *ROWS.get_or_init(|| std::env::var("HIPFIRE_RMSNORM_ROWS").as_deref() != Ok("0"));
+        let kernel = if rows {
+            self.ensure_kernel(
+                "fused_rmsnorm_mq_rotate_awq",
+                kernels::FUSED_RMSNORM_MQ_ROTATE_AWQ_SRC,
+                "fused_rmsnorm_mq_rotate_awq_rows",
+            )?;
+            "fused_rmsnorm_mq_rotate_awq_rows"
+        } else {
+            "fused_rmsnorm_mq_rotate_awq"
+        };
         let block_size = 256u32;
-        let shared_mem = ((k + 256) * 4) as u32;
+        let shared_mem = if rows { 0 } else { ((k + 256) * 4) as u32 };
         let bytes = (k * 4 * 4 + 2 * 256 * 4) * batch_size;
         let timer = crate::profile::begin_timer(
             &self.hip,
@@ -924,7 +941,7 @@ impl Gpu {
             bytes,
         );
         let result = self.launch_kernargs(
-            "fused_rmsnorm_mq_rotate_awq",
+            kernel,
             [batch_size as u32, 1, 1],
             [block_size, 1, 1],
             shared_mem,

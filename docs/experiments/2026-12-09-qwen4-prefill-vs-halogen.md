@@ -817,6 +817,26 @@ right after the first token is emitted. 27B DFlash-path prefill 4.85-4.97 ->
 4.62-4.80 s (the plain path's 4.67-4.74). Greedy output identical to the
 previous build (two prompts, 160 tokens), tau 3.6-4.0.
 
+### 27B attention and norm notes
+
+`attention_prefill_kvarn_wmma` (27B full-attention layers, 9 ms in situ at
+2.7K, 7.75 ms in its bench, 11.7 TFLOPS): dispatching longest-prefix query
+blocks first changed nothing (7.80 ms), so the kernel is not tail-bound.
+Counters (bench, 2.7K): waves wait 88% of cycles -- 25% on LDS (WMMA operands
+re-read per 16-token sub-tile by every wave), 20% on the global K/V prefetch,
+3% at barriers -- at 2 workgroups per WGP (57.6 KB LDS each). halogen's
+Qwen4 attention runs a workgroup per (query token, KV head) over the whole
+GQA group (`k_attn_qs_bt4x`, 3.77 ms/layer at 2.7K). A redesign, not a tweak;
+it matters most at long context (quadratic).
+
+`fused_rmsnorm_mq_rotate_awq` was built for one decode row and ran the
+27B's 2.7K-row prefill at ~130 GB/s (818 us). A row-per-workgroup batched
+form keeps each wave's FWHT groups in registers (coalesced float4, no LDS
+staging): 576 us, but its sum of squares in another order moved wt2 KLD
+0.02427 -> 0.02438. Summing in the original order (thread-strided partials,
+same pairwise tree) costs a cached re-read of the row: 643 us and
+bit-identical KLD. Shipped the bit-identical one.
+
 ## Result so far
 
 | | 2.7K-token prefill, ms |
