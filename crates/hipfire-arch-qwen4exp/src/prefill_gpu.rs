@@ -2206,26 +2206,43 @@ fn moe_rows_grouped(
     let xin = x.sub_offset(0, n * hidden);
     gpu.rotate_x_mq_narrow(&xin, xh.buf.as_ptr(), hidden, n, fwht(gf), true)?;
     let inter = rows(&b.m_inter, total, mi);
+    let i16 = b.m_x16.sub_offset(0, total * mi / 2);
+    // The fused gate_up writes the down projection's rotated f16 input itself
+    // where the down weights are FWHT-256 (bit-identical, no f32 round trip).
+    let rotated = fwht(df) == 256
+        && gpu.gemm_moe_tiles_gu_swiglu_rot_f16_wmma(
+            tw(gf),
+            &m_tiles_gu,
+            n_tiles,
+            &xh,
+            m_rows,
+            &i16,
+            2 * mi,
+            hidden,
+        )?;
     // The gate_up kernel that follows `m_rows` itself and applies SwiGLU in its
     // epilogue; else gather, GEMM and SwiGLU as three launches.
-    if !gpu.gemm_moe_tiles_gu_swiglu_f16_wmma(
-        tw(gf),
-        &m_tiles_gu,
-        n_tiles,
-        &xh,
-        m_rows,
-        &inter,
-        2 * mi,
-        hidden,
-    )? {
+    if !rotated
+        && !gpu.gemm_moe_tiles_gu_swiglu_f16_wmma(
+            tw(gf),
+            &m_tiles_gu,
+            n_tiles,
+            &xh,
+            m_rows,
+            &inter,
+            2 * mi,
+            hidden,
+        )?
+    {
         let x16 = b.m_x16.sub_offset(0, total * hidden / 2);
         gpu.zaya_gather_rows_f32(&x16, &xh, &m_rows.buf, hidden / 2, total * hidden / 2)?;
         let gu_out = rows(&b.m_gu, total, 2 * mi);
         gpu.gemm_moe_tiles_f16_wmma(tw(gf), &m_tiles_gu, n_tiles, &x16, &gu_out, 2 * mi, hidden)?;
         gpu.zaya_silu_mul_gate_up_f32(&inter, &gu_out, mi, total * mi)?;
     }
-    let i16 = b.m_x16.sub_offset(0, total * mi / 2);
-    gpu.rotate_x_mq_narrow(&inter, i16.buf.as_ptr(), mi, total, fwht(df), true)?;
+    if !rotated {
+        gpu.rotate_x_mq_narrow(&inter, i16.buf.as_ptr(), mi, total, fwht(df), true)?;
+    }
     let eo = rows(&b.m_eo, total, hidden);
     // f16 expert outputs where the kernel writes them: the combine sums them
     // in f32.

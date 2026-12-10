@@ -644,6 +644,33 @@ conv state bit-for-bit against the two kernels and times both.
 2.7K prefill 951/954 -> 939/942 ms. `HIPFIRE_QWEN4EXP_GDN_CONV_FUSED=0` = the
 separate conv.
 
+## The down projection's input from the gate_up epilogue
+
+The fused gate_up wrote f32 SwiGLU rows; `mq_rotate_x_f16` then read them back,
+rotated each 256-wide group (signs, FWHT, 1/16, signs) and wrote the f16 down
+operand: 263 us a layer. A gate_up workgroup owns exactly 256 output columns
+(16 waves x 16), so `gemm_*_moe_tiles_f16_wmma_qgu*_r` does the rotation in its
+epilogue: SwiGLU values go through LDS two token tiles at a time, each thread
+takes 16 columns of a row, runs the in-register butterflies (strides 1-8),
+then four `__shfl_xor` stages (16-128). Same stride order and the same f32
+adds as the standalone kernel, so the operand is bit-identical (deterministic
+KLD 0.05856598913669586 unchanged). Used where the down weights are FWHT-256
+(`HIPFIRE_MOE_TILES_GU_ROT=0` = A/B).
+
+Trap on the way: the first version looped `t0` with `#pragma unroll 1` and
+indexed `acc[..][t0 + tt]` -- a runtime index, so the compiler put the whole
+accumulator in scratch and the kernel took 19 ms instead of 3.8. Check
+`.private_segment_fixed_size`, not just `vgpr_spill_count`.
+
+Also tried and dropped (gfx1151, routed rows from a real 2.7K prompt):
+- Two adjacent K-pairs a weight load (32 B a lane a step, +16 VGPRs):
+  bit-identical, split gate_up 5.92 -> 5.49-5.59 ms, but the fused gate_up
+  (the one that runs) 4.97-5.08 -> 4.94-4.98 and down 1.94-1.98 -> 2.00.
+- Trunk GEMM 3.3 ms ours vs 2.66 halogen's with the same hipBLASLt variant:
+  standalone it is 2.76-2.86 ms whatever the operand alignment (2 MiB, 64 KiB),
+  and the GPU sits at ~2.77 GHz / ~116 W socket during prefill (gpu_metrics,
+  no root needed). Still unexplained.
+
 ## Result so far
 
 | | 2.7K-token prefill, ms |
@@ -674,6 +701,7 @@ separate conv.
 | + routed combine and shared gate inside the next read | 947, 976 |
 | + selection-score GEMM kept out of the tuner (it re-tuned per prompt length) | 950, 958 |
 | + DeltaNet conv folded into the chunked recurrence | 939, 942 |
+| + down projection input rotated in the gate_up epilogue | 924-929, 933-934 |
 
 Exact wt2 KLD 0.05846 through the rotate-and-narrow row (bit-identical
 steps); 0.0582-0.0590 after (see the noise note above). With the hipBLASLt

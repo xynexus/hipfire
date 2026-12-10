@@ -808,6 +808,60 @@ impl Gpu {
         Ok(true)
     }
 
+    /// [`Self::gemm_moe_tiles_gu_swiglu_f16_wmma`] writing `y16` (`[R][m / 2]`
+    /// f16) as `rotate_x_mq_narrow(.., 256, f16)` would from its f32 output:
+    /// the down projection's FWHT-256 activation, bit-identical, without the
+    /// f32 round trip. `Ok(false)`, nothing launched, where `m / 2` is not a
+    /// multiple of 256 or there is no fused kernel.
+    /// `HIPFIRE_MOE_TILES_GU_ROT=0` = A/B.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_moe_tiles_gu_swiglu_rot_f16_wmma(
+        &mut self,
+        weights: MoeTileWeights,
+        tiles: &GpuTensor,
+        n_tiles: usize,
+        x16: &GpuTensor,
+        rows: &GpuTensor,
+        y16: &GpuTensor,
+        m: usize,
+        k: usize,
+    ) -> HipResult<bool> {
+        self.bind_thread()?;
+        let func = match moe_tiles_q_func(weights, m, k) {
+            Some("gemm_oq4_moe_tiles_f16_wmma_q") => "gemm_oq4_moe_tiles_f16_wmma_qgu_r",
+            Some("gemm_oqc128_moe_tiles_f16_wmma_q_o1") => {
+                "gemm_oqc128_moe_tiles_f16_wmma_qgu_o1_r"
+            }
+            Some("gemm_oqc128_moe_tiles_f16_wmma_q_o3") => {
+                "gemm_oqc128_moe_tiles_f16_wmma_qgu_o3_r"
+            }
+            _ => return Ok(false),
+        };
+        if (m / 2) % 256 != 0
+            || std::env::var("HIPFIRE_MOE_TILES_GU_FUSED").as_deref() == Ok("0")
+            || std::env::var("HIPFIRE_MOE_TILES_GU_ROT").as_deref() == Ok("0")
+        {
+            return Ok(false);
+        }
+        self.ensure_mq_signs()?;
+        self.ensure_kernel(
+            "gemm_moe_tiles_f16_wmma",
+            kernels::GEMM_MOE_TILES_F16_WMMA_SRC,
+            func,
+        )?;
+        let s1 = self.mq_signs1.as_ref().unwrap().buf.as_ptr();
+        let s2 = self.mq_signs2.as_ref().unwrap().buf.as_ptr();
+        self.launch_kernargs(
+            func,
+            [(m / 2).div_ceil(256) as u32, n_tiles as u32, 1],
+            [512, 1, 1],
+            0,
+            &kernargs![ptr tiles.buf.as_ptr(), ptr x16.buf.as_ptr(), ptr rows.buf.as_ptr(),
+                       ptr y16.buf.as_ptr(), i32 m as i32, i32 k as i32, ptr s1, ptr s2],
+        )?;
+        Ok(true)
+    }
+
     /// [`Self::gemm_moe_tiles_f16_wmma`] writing `y` as f16 (`[rows, m]`
     /// halves), for [`Self::moe_combine_sorted`] with `eo_f16`: the store and
     /// the combine's gather move half the bytes. Only the `_q` kernels do it;
