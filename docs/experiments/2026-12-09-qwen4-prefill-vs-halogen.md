@@ -956,3 +956,18 @@ Negative: one gate+up GEMM over `[W_gate; W_up]` (M = 34816). Isolated it is
 23.96 vs 2 x 12.40 ms; in situ 24.35 vs 24.6 ms -- the second separate GEMM
 already reads a cache-warm activation -- and nothing measurable end to end.
 
+### Request wall, not just TTFT (68cad9fe7, 940ba78f5)
+
+halogen's numbers here are client wall per request (`max_tokens=1`), and two
+hipfire costs sat outside the reported prefill:
+
+- 27B DFlash: after the first token the prompt's hidden rows were copied to
+  the host (2.7K x 5 taps x 5120 f32, ~280 MB pageable D2H, 145-205 ms). Only
+  DDTree reads that copy; now downloaded only with DDTree. 4.83 -> 4.65 s.
+- Seam archs (Flash-Next, Qwen4): the shared decode loop fed the last allowed
+  token through `decode_step` (with MTP a draft + verify) before re-checking
+  `max_tokens`. FN 1.93 -> 1.75 s, Qwen4 0.98 -> 0.96 s.
+
+Greedy 256-token outputs byte-identical for all three. Same-box halogen wall
+(2.7K): 27B 4.31 s (0.21, no drafter) / 4.52 s (drafter), FN 1.39-1.43 s.
+
