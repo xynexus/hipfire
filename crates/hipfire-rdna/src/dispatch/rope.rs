@@ -971,10 +971,17 @@ impl Gpu {
         let grid_x = (n_pairs + block - 1) / block;
         let bytes = crate::profile::rope_bytes(n_heads_q, n_heads_k, head_dim) * batch_size;
         let timer = crate::profile::begin_timer(&self.hip, "rope", entry, bytes);
+        // The halfsplit kernel is (32 pairs x 8 head lanes) per block; the
+        // interleaved one loops over the heads itself.
+        let (grid, blk) = if legacy {
+            ([grid_x, batch_size as u32, 1], [block, 1, 1])
+        } else {
+            ([n_pairs.div_ceil(32), batch_size as u32, 1], [32, 8, 1])
+        };
         let result = self.launch_kernargs(
             entry,
-            [grid_x, batch_size as u32, 1],
-            [block, 1, 1],
+            grid,
+            blk,
             0,
             &kernargs![
                 ptr qp, ptr kp, ptr pp, i32 nhq, i32 nhk, i32 hd, i32 nr, i32 bd, f32 fb, i32 bs, i32 po

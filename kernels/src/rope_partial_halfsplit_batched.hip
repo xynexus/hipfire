@@ -12,7 +12,7 @@
 // the interleaved batched kernel remains available for legacy reproducibility
 // behind HIPFIRE_ROPE_INTERLEAVED_LEGACY=1.
 //
-// Grid: [ceil(n_rot/2 / block), batch_size, 1]
+// Grid: [ceil(n_rot/2 / 32), batch_size, 1], block (32, 8).
 // Q/K are [batch_size × n_heads × head_dim] row-major.
 
 extern "C" __global__ void rope_partial_halfsplit_batched_f32(
@@ -29,35 +29,32 @@ extern "C" __global__ void rope_partial_halfsplit_batched_f32(
     int pos_offset   // added to positions[b] for RoPE angle only;
                      // KV writes still use the raw physical slot.
 ) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    int b = blockIdx.y;
-    int n_pairs = n_rot / 2;
-    int half = basis_dim / 2;
-    if (i >= n_pairs || b >= batch_size) return;
-
-    int pos = positions[b] + pos_offset;
-
-    float freq = 1.0f / powf(freq_base, (float)(2 * i) / (float)basis_dim);
-    float angle = (float)pos * freq;
-    float cos_a = cosf(angle);
-    float sin_a = sinf(angle);
-
-    int q_stride = n_heads_q * head_dim;
-    int k_stride = n_heads_k * head_dim;
-
-    for (int h = 0; h < n_heads_q; h++) {
-        int base = b * q_stride + h * head_dim;
-        float v0 = q[base + i];
-        float v1 = q[base + i + half];
-        q[base + i]        = v0 * cos_a - v1 * sin_a;
-        q[base + i + half] = v0 * sin_a + v1 * cos_a;
+    // blockDim = (32 pairs, 8 head lanes). The angles are computed once per
+    // (token, pair) and shared: cosf/sinf of a large angle is the costly
+    // part, and one thread per pair looping over every head left a 2.7K-row
+    // prefill latency-bound (27B: 2 ms for ~33 MB).
+    __shared__ float cs[2][32];
+    const int i = blockIdx.x * 32 + threadIdx.x;
+    const int b = blockIdx.y;
+    const int n_pairs = n_rot / 2;
+    const int half = basis_dim / 2;
+    if (b >= batch_size) return;
+    if (threadIdx.y == 0 && i < n_pairs) {
+        const int pos = positions[b] + pos_offset;
+        const float freq = 1.0f / powf(freq_base, (float)(2 * i) / (float)basis_dim);
+        const float angle = (float)pos * freq;
+        cs[0][threadIdx.x] = cosf(angle);
+        cs[1][threadIdx.x] = sinf(angle);
     }
-
-    for (int h = 0; h < n_heads_k; h++) {
-        int base = b * k_stride + h * head_dim;
-        float v0 = k[base + i];
-        float v1 = k[base + i + half];
-        k[base + i]        = v0 * cos_a - v1 * sin_a;
-        k[base + i + half] = v0 * sin_a + v1 * cos_a;
+    __syncthreads();
+    if (i >= n_pairs) return;
+    const float cos_a = cs[0][threadIdx.x], sin_a = cs[1][threadIdx.x];
+    for (int h = threadIdx.y; h < n_heads_q + n_heads_k; h += blockDim.y) {
+        float* x = h < n_heads_q ? q + ((long long)b * n_heads_q + h) * head_dim
+                                 : k + ((long long)b * n_heads_k + (h - n_heads_q)) * head_dim;
+        const float v0 = x[i];
+        const float v1 = x[i + half];
+        x[i]        = v0 * cos_a - v1 * sin_a;
+        x[i + half] = v0 * sin_a + v1 * cos_a;
     }
 }
