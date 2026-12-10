@@ -146,7 +146,7 @@ impl Gpu {
         }
     }
 
-    fn grow_scratch(
+    pub(super) fn grow_scratch(
         slot: &mut Option<DeviceBuffer>,
         have: &mut usize,
         need: usize,
@@ -327,6 +327,23 @@ impl Gpu {
         }
     }
 
+    /// The next AWQ rmsnorm-rotate writes ONLY the bf16 copy its hipBLASLt
+    /// consumers read, not the f32 activation: for a caller whose every reader
+    /// of that activation goes through [`Self::hblt_x16`] (the bf16 route). One
+    /// launch; [`Self::clear_fresh_x16_only`] after the call drops it unused.
+    pub fn want_fresh_x16_only(&mut self) {
+        self.hblt_x16_only = true;
+    }
+
+    pub fn clear_fresh_x16_only(&mut self) {
+        self.hblt_x16_only = false;
+    }
+
+    /// Whether [`Self::oq_compact_gate_up_bf16`] would take `n` rows of `k`.
+    pub fn oq_compact_gate_up_bf16_takes(&mut self, n: usize, k: usize) -> bool {
+        swiglu_bf16_enabled() && self.oq_compact_bf16_route(n, k)
+    }
+
     /// bf16 copy of the f32 activation `x[N,K]` in `hblt_x_bf16`. `act_gen`:
     /// the activation-quantize generation when the caller shares one
     /// activation across projections (gate/up, q/k/v) -- it is then converted
@@ -350,7 +367,10 @@ impl Gpu {
             &self.hip,
         )?;
         let key = (x_ptr, n, k, act_gen);
-        if act_gen.is_none() || self.hblt_x_key != Some(key) {
+        if self.hblt_x_fresh.take() == Some((x_ptr, n, k)) {
+            // The producing kernel wrote the bf16 copy (maybe instead of x).
+            self.hblt_x_key = act_gen.map(|_| key);
+        } else if act_gen.is_none() || self.hblt_x_key != Some(key) {
             let nk = (n * k) as i32;
             self.launch_kernargs(
                 "convert_f32_to_bf16",
@@ -360,6 +380,7 @@ impl Gpu {
                 &kernargs![ptr x_ptr, ptr x16, i32 nk],
             )?;
             self.hblt_x_key = act_gen.map(|_| key);
+            self.hblt_x_fresh = None;
         }
         Ok(x16)
     }
@@ -503,6 +524,7 @@ impl Gpu {
         )?;
         // The scratch now holds f16, not the bf16 activation the key names.
         self.hblt_x_key = None;
+        self.hblt_x_fresh = None;
         self.ensure_kernel(
             "convert_f32_to_f16",
             kernels::GEMM_HFQ4G256_RESIDUAL_FP16_SRC,
@@ -574,6 +596,7 @@ impl Gpu {
         )?;
         // The scratch now holds f16, not the bf16 activation the key names.
         self.hblt_x_key = None;
+        self.hblt_x_fresh = None;
         self.ensure_kernel(
             "convert_f32_to_f16",
             kernels::GEMM_HFQ4G256_RESIDUAL_FP16_SRC,
@@ -669,6 +692,7 @@ impl Gpu {
                 &self.hip,
             )?;
             self.hblt_x_key = None;
+            self.hblt_x_fresh = None;
             self.rotate_x_mq_narrow(x, x16, k, n, if g128 != 0 { 128 } else { 256 }, false)?;
             x16
         };
@@ -979,6 +1003,7 @@ impl Gpu {
             &self.hip,
         )?;
         self.hblt_x_key = None;
+        self.hblt_x_fresh = None;
         let s1 = self.mq_signs1.as_ref().unwrap().buf.as_ptr();
         let s2 = self.mq_signs2.as_ref().unwrap().buf.as_ptr();
         let awq = awq_scale.map_or(std::ptr::null_mut(), |a| a.buf.as_ptr());

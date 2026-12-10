@@ -852,6 +852,12 @@ pub struct Gpu {
     oq_act_pending: Option<(GpuTensor, usize, usize, usize)>,
     /// (ptr, n, k, act gen) whose bf16 copy sits in `hblt_x_bf16`.
     hblt_x_key: Option<(*const c_void, usize, usize, Option<u64>)>,
+    /// `hblt_x_bf16` holds the bf16 of this activation `(ptr, n, k)`, written
+    /// by the kernel that produced it (with or without the f32 at `ptr`); the
+    /// next `hblt_x16` for it uses it instead of converting.
+    hblt_x_fresh: Option<(*const c_void, usize, usize)>,
+    /// Set by [`Gpu::want_fresh_x16_only`] for the next producing launch.
+    hblt_x16_only: bool,
 
     /// FP16 shadow cache for HFQ4-G256 weights. Populated lazily on first
     /// batched prefill through the rocBLAS path: we dequantize the MQ4
@@ -1225,6 +1231,8 @@ impl Gpu {
             oq_last_x_rot: None,
             oq_act_pending: None,
             hblt_x_key: None,
+            hblt_x_fresh: None,
+            hblt_x16_only: false,
             fp16_shadow_cache: HashMap::new(),
             capture_handler: None,
         }).map(|mut gpu| {
@@ -3056,6 +3064,12 @@ impl Gpu {
     /// first within a forward pass (silent correctness bug — coherence
     /// detectors miss it because output stays vaguely on-topic).
     fn invalidate_x_caches_for(&mut self, dst_ptr: *mut c_void) {
+        if self
+            .hblt_x_fresh
+            .is_some_and(|f| f.0 == dst_ptr as *const c_void)
+        {
+            self.hblt_x_fresh = None;
+        }
         if self.fp16_x_source_ptr == dst_ptr {
             self.fp16_x_source_ptr = std::ptr::null_mut();
         }

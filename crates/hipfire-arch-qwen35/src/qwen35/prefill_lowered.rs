@@ -1781,6 +1781,13 @@ impl<'a> Qwen35PrefillBindings<'a> {
         let fa_ffn_is_f32 = matches!(layer.w_gate.gpu_dtype, DType::F32);
         let fa_ffn_is_f16 = matches!(layer.w_gate.gpu_dtype, DType::F16 | DType::BF16);
         if fa_ffn_is_mq {
+            // As the LA-FFN: the bf16 gate+up route is the only reader.
+            if matches!(layer.w_gate.gpu_dtype, DType::OqCompactG256)
+                && matches!(layer.w_down.gpu_dtype, DType::OqCompactG256)
+                && gpu.oq_compact_gate_up_bf16_takes(n, layer.w_gate.k)
+            {
+                gpu.want_fresh_x16_only();
+            }
             // AWQ-aware: next linear is w_gate (FA-FFN, gate/up share input).
             fused_rmsnorm_rotate_mq_batched_for(
                 gpu,
@@ -1792,6 +1799,7 @@ impl<'a> Qwen35PrefillBindings<'a> {
                 config.norm_eps,
                 n,
             )?;
+            gpu.clear_fresh_x16_only();
         } else {
             gpu.rmsnorm_batched(
                 &pbs.x_batch,
@@ -3896,6 +3904,15 @@ impl<'a> Qwen35PrefillDnBindings<'a> {
         let ffn_is_f32 = matches!(layer.w_gate.gpu_dtype, DType::F32);
         let ffn_is_f16 = matches!(layer.w_gate.gpu_dtype, DType::F16 | DType::BF16);
         if ffn_is_mq {
+            // The bf16 gate+up route below is the activation's only reader:
+            // the norm writes just hipBLASLt's bf16 copy.
+            if matches!(layer.w_gate.gpu_dtype, DType::OqCompactG256)
+                && matches!(layer.w_down.gpu_dtype, DType::OqCompactG256)
+                && gdn_tape.is_none()
+                && gpu.oq_compact_gate_up_bf16_takes(n, layer.w_gate.k)
+            {
+                gpu.want_fresh_x16_only();
+            }
             // AWQ-aware: next linear is w_gate (gate/up share input → same AWQ scale).
             fused_rmsnorm_rotate_mq_batched_for(
                 gpu,
@@ -3907,6 +3924,7 @@ impl<'a> Qwen35PrefillDnBindings<'a> {
                 config.norm_eps,
                 n,
             )?;
+            gpu.clear_fresh_x16_only();
         } else {
             gpu.rmsnorm_batched(
                 &pbs.x_batch,

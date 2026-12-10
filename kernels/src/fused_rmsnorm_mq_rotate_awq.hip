@@ -171,9 +171,10 @@ extern "C" __global__ void fused_rmsnorm_mq_rotate_awq_rows(
     const float* __restrict__ awq_scale,
     const float* __restrict__ signs1,
     const float* __restrict__ signs2,
-    float* __restrict__ x_rot,
+    float* __restrict__ x_rot,        // null: bf16 only
     int K,
-    float eps
+    float eps,
+    unsigned short* __restrict__ x16  // optional bf16 copy (hipBLASLt input), RNE as convert_f32_to_bf16
 ) {
     __shared__ float red[256];
     const int lane = threadIdx.x & 31;
@@ -259,10 +260,23 @@ extern "C" __global__ void fused_rmsnorm_mq_rotate_awq_rows(
         RBFLY(0x401F, 16);
         #undef RBFLY
 
-        float4* q = (float4*)(x_rot + off + base);
-        q[0] = make_float4(u[0] * 0.0625f * sg2[0], u[1] * 0.0625f * sg2[1],
-                           u[2] * 0.0625f * sg2[2], u[3] * 0.0625f * sg2[3]);
-        q[1] = make_float4(u[4] * 0.0625f * sg2[4], u[5] * 0.0625f * sg2[5],
-                           u[6] * 0.0625f * sg2[6], u[7] * 0.0625f * sg2[7]);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) u[j] = u[j] * 0.0625f * sg2[j];
+        if (x_rot) {
+            float4* q = (float4*)(x_rot + off + base);
+            q[0] = make_float4(u[0], u[1], u[2], u[3]);
+            q[1] = make_float4(u[4], u[5], u[6], u[7]);
+        }
+        if (x16) {
+            uint32_t h[4];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                uint32_t a = __float_as_uint(u[2 * j]), b = __float_as_uint(u[2 * j + 1]);
+                a = (a + 0x7fffu + ((a >> 16) & 1u)) >> 16;
+                b = (b + 0x7fffu + ((b >> 16) & 1u)) >> 16;
+                h[j] = a | (b << 16);
+            }
+            *(uint4*)(x16 + off + base) = make_uint4(h[0], h[1], h[2], h[3]);
+        }
     }
 }

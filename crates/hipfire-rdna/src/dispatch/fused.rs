@@ -931,6 +931,24 @@ impl Gpu {
         } else {
             "fused_rmsnorm_mq_rotate_awq"
         };
+        // bf16-only output for a caller whose readers all take hipBLASLt's
+        // bf16 (`want_fresh_x16_only`): the f32 write and the later convert
+        // pass both go. `HIPFIRE_NORM_X16_ONLY=0` = A/B.
+        static X16: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let only = std::mem::take(&mut self.hblt_x16_only)
+            && rows
+            && *X16.get_or_init(|| std::env::var("HIPFIRE_NORM_X16_ONLY").as_deref() != Ok("0"));
+        let x16 = if only {
+            Self::grow_scratch(
+                &mut self.hblt_x_bf16,
+                &mut self.hblt_x_bytes,
+                batch_size * k * 2,
+                &self.hip,
+            )?
+        } else {
+            std::ptr::null_mut()
+        };
+        let xr_out = if only { std::ptr::null_mut() } else { xrp };
         let block_size = 256u32;
         let shared_mem = if rows { 0 } else { ((k + 256) * 4) as u32 };
         let bytes = (k * 4 * 4 + 2 * 256 * 4) * batch_size;
@@ -940,17 +958,31 @@ impl Gpu {
             "fused_rmsnorm_mq_rotate_awq_batched",
             bytes,
         );
-        let result = self.launch_kernargs(
-            kernel,
-            [batch_size as u32, 1, 1],
-            [block_size, 1, 1],
-            shared_mem,
-            &kernargs![ptr xp, ptr wp, ptr awp, ptr s1, ptr s2, ptr xrp, i32 kv, f32 eps_v],
-        );
+        let result = if rows {
+            self.launch_kernargs(
+                kernel,
+                [batch_size as u32, 1, 1],
+                [block_size, 1, 1],
+                shared_mem,
+                &kernargs![ptr xp, ptr wp, ptr awp, ptr s1, ptr s2, ptr xr_out, i32 kv, f32 eps_v, ptr x16],
+            )
+        } else {
+            self.launch_kernargs(
+                kernel,
+                [batch_size as u32, 1, 1],
+                [block_size, 1, 1],
+                shared_mem,
+                &kernargs![ptr xp, ptr wp, ptr awp, ptr s1, ptr s2, ptr xrp, i32 kv, f32 eps_v],
+            )
+        };
         if let Some(t) = timer {
             t.finish(&self.hip);
         }
         self.invalidate_x_caches_for(xrp);
+        if only {
+            self.hblt_x_key = None;
+            self.hblt_x_fresh = Some((xrp as *const c_void, batch_size, k));
+        }
         result
     }
     pub fn fused_rmsnorm_rotate_mq_batched(
