@@ -880,3 +880,25 @@ Exact wt2 KLD 0.05846 through the rotate-and-narrow row (bit-identical
 steps); 0.0582-0.0590 after (see the noise note above). With the hipBLASLt
 tuner off the figure is deterministic: 0.05853 at the L2-norm row and,
 identical to the last digit, at the last row.
+
+### Negative: producers writing hipBLASLt's bf16 copy
+
+The 27B converts each route-width activation f32 -> bf16 before hipBLASLt
+(3 passes a layer, 1.24 ms). Having the producers (the row rmsnorm-rotate and
+`rotate_x_mq_awq`) also write the bf16 copy into the hipBLASLt scratch, adopted
+by `hblt_x16`, removed the converts but the producers slowed by about as much
+(norm 643 -> 818 us: the extra 2 B/element write at ~170 GB/s). 27B prefill
+within noise (4.64-4.69 vs 4.65-4.68 s), Flash-Next +10 ms, KLD identical.
+Not shipped. Only dropping the f32 write as well would pay, and the f32
+activation still has non-hipBLASLt readers.
+
+### Qwen4 2.7K prefill vs halogen, per category (after the K-split fix)
+
+Ours 934 ms vs halogen ~764. Gaps: routed gate_up tiles 164 vs 104 ms
+(dequant/overlay-VALU-bound: an expert's ~85 rows already fit one 8-tile
+entry, so there is no more amortization), GDN chunk + gated norm 58.7 vs
+34, and the GDN qkv GEMM: the same hipBLASLt kernel and grid runs 3.3 ms
+in our prefill, 2.86 isolated, 2.66 in halogen's. Writing the weights after
+the activation (our order) costs ~3% in isolation; the rest is unexplained.
+Routed down, HC mix GEMMs and attention are at parity or better.
+
