@@ -77,6 +77,9 @@ pub struct BatchScratch {
     /// `wide_half` says which copy is current; [`wide_as`] converts.
     wide16: GpuTensor,
     wide_half: std::cell::Cell<bool>,
+    /// An [`Owed::Routed`] block's seed is `block_out` f32 (the shared expert
+    /// off the bf16 chain), not `m_sh` bf16.
+    m_seed_f32: std::cell::Cell<bool>,
     mixed: GpuTensor,
     block_out: GpuTensor,
     collapsed: GpuTensor,
@@ -162,6 +165,7 @@ impl BatchScratch {
             wide: z(gpu, width)?,
             wide16: z(gpu, width.div_ceil(2))?,
             wide_half: std::cell::Cell::new(false),
+            m_seed_f32: std::cell::Cell::new(false),
             mixed: z(gpu, cfg.hidden)?,
             block_out: z(gpu, cfg.hidden)?,
             collapsed: z(gpu, cfg.hidden)?,
@@ -255,6 +259,7 @@ impl BatchScratch {
     pub fn free(self, gpu: &mut Gpu) {
         let Self {
             rows: _,
+            m_seed_f32: _,
             wide,
             wide16,
             wide_half: _,
@@ -450,7 +455,11 @@ fn routed_parts(
     let (hidden, k) = (cfg.hidden, cfg.moe.experts_per_tok);
     let t = b.m_route.as_ref().expect("a routed block needs the tap");
     (
-        bf16_view(&b.m_sh, n * hidden),
+        if b.m_seed_f32.get() {
+            rows(&b.block_out, n, hidden)
+        } else {
+            bf16_view(&b.m_sh, n * hidden)
+        },
         rows(&b.m_sgate, n, 1),
         rows(&b.m_eo, n * k, hidden),
         t.tensor(3 * b.rows * k, n * k),
@@ -1809,6 +1818,7 @@ fn moe_rows(
                 weight_gemm(gpu, &w.shared_expert_gate, x, &b.m_sgate, n)?;
             }
             if defer {
+                b.m_seed_f32.set(false);
                 seed_deferred.set(true);
                 return Ok(());
             }
@@ -1836,6 +1846,13 @@ fn moe_rows(
         weight_gemm(gpu, &w.shared_down, &b.m_sinter, out, n)?;
         if gate {
             weight_gemm(gpu, &w.shared_expert_gate, x, &b.m_sgate, n)?;
+        }
+        // Deferred: the read gates the f32 product and adds the routed rows.
+        // `HIPFIRE_QWEN4EXP_COMBINE_F32SEED=0` = A/B.
+        if defer && std::env::var("HIPFIRE_QWEN4EXP_COMBINE_F32SEED").as_deref() != Ok("0") {
+            b.m_seed_f32.set(true);
+            seed_deferred.set(true);
+            return Ok(());
         }
         let o = rows(out, n, hidden);
         gpu.moe_shared_gate_rows(&o, &rows(&b.m_sgate, n, 1), &o, hidden as i32, n)
@@ -1964,7 +1981,7 @@ fn moe_rows(
 
     let seed = |gpu: &mut Gpu| {
         gpu.moe_shared_gate_rows(
-            &bf16_view(&b.m_sh, n * hidden),
+            &routed_parts(cfg, b, n).0,
             &rows(&b.m_sgate, n, 1),
             &rows(out, n, hidden),
             hidden as i32,

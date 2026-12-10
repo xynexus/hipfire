@@ -700,6 +700,16 @@ per `parity_gdn_conv_fused`): conv + recurrence at Qwen4 shapes 1.88 -> 1.65
 ms, Flash-Next 2.7K prefill 1794-1801 -> 1784-1791 ms. `HIPFIRE_CONV_T8=0` =
 A/B.
 
+Flash-Next never deferred its routed combine to the next read: only the
+shared expert's bf16 hipBLASLt chain marked the seed deferred, and Flash-Next's
+shared expert is oq4 with a low-rank residual (mmq kernels). The read now also
+takes an f32 seed (`hc_norm_read_rows_sh_rcf`, OB 3: gate and the routed fmaf
+chain as for the bf16 seed), so the fallback leaves its ungated f32 product in
+`block_out`. Bit-identical: Qwen4 forced onto that fallback
+(`HIPFIRE_QWEN4EXP_SHARED_BF16=0`, `_rcf` on 38 of 40 layers) scores the same
+deterministic KLD with it on and off. Flash-Next 2.7K prefill 1792-1793 ->
+1761-1769 ms. `HIPFIRE_QWEN4EXP_COMBINE_F32SEED=0` = A/B.
+
 ## Result so far
 
 | | 2.7K-token prefill, ms |

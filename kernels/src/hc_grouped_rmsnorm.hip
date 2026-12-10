@@ -130,6 +130,8 @@ __device__ __forceinline__ uint32_t hnr_narrow(float v) {
 // expression) and adds the row's k routed expert outputs (moe_combine_sorted's
 // fmaf chain, slot order), so neither of those kernels runs and the combined
 // f32 row is never written.
+// OB 3: OB 2 with an f32 seed (the shared expert's down product where it did
+// not take the bf16 chain), gated and combined the same way.
 template <int SH, int OB>
 __device__ __forceinline__ void hnr_rows_body(
     float*          __restrict__ red,        // LDS [HNR_MAXG][BLOCK]
@@ -174,7 +176,7 @@ __device__ __forceinline__ void hnr_rows_body(
     for (int it = 0; it < HNR_MAXI; ++it) {
         if (owed && HNR_BLK(it) < nb) {
             const long long e = row * group + HNR_BLK(it) * 256 + d0;
-            if (OB) {
+            if (OB == 1 || OB == 2) {
                 const uint4 h = *(const uint4*)((const unsigned short*)block_out + e);
                 const uint32_t w16[8] = {h.x & 0xffffu, h.x >> 16, h.y & 0xffffu, h.y >> 16,
                                          h.z & 0xffffu, h.z >> 16, h.w & 0xffffu, h.w >> 16};
@@ -187,7 +189,7 @@ __device__ __forceinline__ void hnr_rows_body(
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) bo[it][i] = f[i];
             }
-            if (OB == 2) {
+            if (OB >= 2) {
                 const float den = 1.0f + __expf(-sgate[row]);
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) bo[it][i] = bo[it][i] / den;
@@ -393,6 +395,20 @@ extern "C" __global__ void hc_norm_read_rows_sh_rc(
 ) {
     extern __shared__ float red[];
     hnr_rows_body<1, 2>(red, x, weight, signs1, signs2, inject_w, scale_out, xrot16,
+                        inject_out, block_out, group, hc, eps, sgate, eo, inv, rw, k);
+}
+__launch_bounds__(BLOCK)
+extern "C" __global__ void hc_norm_read_rows_sh_rcf(
+    float* __restrict__ x, const float* __restrict__ weight,
+    const float* __restrict__ signs1, const float* __restrict__ signs2,
+    const _Float16* __restrict__ inject_w, float* __restrict__ scale_out,
+    unsigned short* __restrict__ xrot16, float* __restrict__ inject_out,
+    const float* __restrict__ block_out, int group, int hc, float eps,
+    const float* __restrict__ sgate, const _Float16* __restrict__ eo,
+    const int* __restrict__ inv, const float* __restrict__ rw, int k
+) {
+    extern __shared__ float red[];
+    hnr_rows_body<1, 3>(red, x, weight, signs1, signs2, inject_w, scale_out, xrot16,
                         inject_out, block_out, group, hc, eps, sgate, eo, inv, rw, k);
 }
 

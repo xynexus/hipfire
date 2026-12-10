@@ -4279,14 +4279,16 @@ impl Gpu {
         self.ensure_mq_signs()?;
         // A BF16-typed owed block (f16 streams only) is read as it is.
         let ob = owed_block_out.is_some_and(|t| t.dtype == DType::BF16);
-        if routed.is_some() && !(x_f16 && ob) {
+        // A routed block's seed is the shared expert's bf16 or f32 down product.
+        if routed.is_some() && !x_f16 {
             return Err(hip_bridge::HipError::new(
                 0,
-                "hc_norm_read_rows: a routed block needs f16 streams and a bf16 seed",
+                "hc_norm_read_rows: a routed block needs f16 streams",
             ));
         }
         let func = match (x_f16, ob) {
             (true, true) if routed.is_some() => "hc_norm_read_rows_sh_rc",
+            (true, false) if routed.is_some() => "hc_norm_read_rows_sh_rcf",
             (true, true) => "hc_norm_read_rows_sh_ob",
             (true, false) => "hc_norm_read_rows_sh",
             (false, false) => "hc_norm_read_rows",
