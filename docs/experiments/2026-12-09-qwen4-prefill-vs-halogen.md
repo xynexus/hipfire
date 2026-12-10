@@ -921,3 +921,23 @@ Negative: overlapping the dequant with the previous GEMM on a second stream
 the 27B down (slab under 32 MiB): down 15.91 -> 15.66 ms/layer, not worth
 two more bf16 roundings.
 
+### 27B prefill attention: where the time goes, and a dim-split negative
+
+`bench_kvarn_prefill_wmma 2711 2711` (27B shape): 7.77 ms. With the K/V
+staging removed 5.71, with the math (S, softmax, P.V) removed 3.07: the
+math is ~60%. A variant with 8 waves (a 16-row tile's two waves each keep Q
+and O for 128 dims in registers; S's 16-step chain runs dims 0-127 on one
+wave and continues the same accumulator on the other, so it stays
+bit-identical; ~32 KB LDS, 3 workgroups a WGP instead of 2) measured
+7.30 ms at 2.7K but 56.8 vs 55.2 ms at 16K context: not shipped. It still
+sits at 256 VGPRs with spills, and the per-16-token step now has four
+barriers. The structural cost is the 16-token sub-tile (three barriers and a
+softmax per 16 tokens); a 32- or 64-token sub-tile changes the online
+softmax grouping, so it cannot be bit-identical.
+
+Negative: two DeltaNet chunk workgroups per CU. The 27B's 48 heads run
+`gdn_chunk_wmma_c16_w8` in two rounds on 40 CUs (one 8-wave workgroup a CU:
+229 VGPRs, 34.9 KB LDS). Unpadding the transposed K tile (30.8 KB) plus
+`amdgpu_waves_per_eu(8)` (192 VGPRs, no spills) fits two a CU, one round --
+and the kernel went 1.81 -> 1.96 ms. Same result for the 4-wave split.
+
