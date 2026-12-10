@@ -789,6 +789,19 @@ now defers that work when the route takes the activation, and the two int8
 prequant consumers run it on demand. 27B 2.7K prefill 4.81-4.92 -> 4.73-4.76
 s; wt2 KLD identical (0.024273).
 
+The 27B's compact qkv projection now writes `dn_qkv_batch` as bf16 straight
+into the bf16-input t8 conv (built for Flash-Next) where nothing else reads
+the f32 rows (no tape, tree or conv snapshot): per traced layer the widen pass
+goes (bf16_to_f32_store 2.24 -> 1.70 ms) and the conv drops 0.72 -> 0.57 ms,
+~44 ms per 2.7K prefill -- under the end-to-end noise, bit-identical KLD.
+`HIPFIRE_QWEN35_QKV_BF16=0` keeps f32.
+
+GEMM rate note: a constant-filled harness runs the 27B gate_up 11.0 ms; with
+random data it is 12.3 ms, the in-situ time. Bit toggling costs power and the
+GPU is power-limited, so constant-fill timings overstate hipBLASLt by ~10%.
+In-situ the trunk GEMMs run ~39 TFLOPS, close to halogen's ~41: the 27B gap
+is in the non-GEMM passes.
+
 ## Result so far
 
 | | 2.7K-token prefill, ms |

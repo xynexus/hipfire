@@ -841,6 +841,10 @@ impl Gpu {
     ) -> HipResult<()> {
         self.bind_thread()?;
         let x16 = self.hblt_x16(x_rot_ptr, n, k, act_gen)?;
+        // A bf16-typed `y` takes the product as hipBLASLt writes it.
+        if y.dtype == DType::BF16 && !accumulate {
+            return self.hblt_gemm_bf16(w_blocks, x16, y.buf.as_ptr(), m, k, n, block_stride);
+        }
         let y16 = Self::grow_scratch(
             &mut self.hblt_y_bf16,
             &mut self.hblt_y_bytes,

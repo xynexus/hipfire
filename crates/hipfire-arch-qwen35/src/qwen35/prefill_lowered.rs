@@ -2498,6 +2498,40 @@ impl<'a> Qwen35PrefillDnBindings<'a> {
             && gpu.gdn_chunk_wmma_available()
     }
 
+    /// Whether the compact qkv projection writes `dn_qkv_batch` as bf16 for
+    /// the gfx1151 conv to read as it is (skipping a widen pass, ~0.7 ms per
+    /// 27B layer at 2.7K rows). Only where nothing else reads the f32 rows: no
+    /// tape, no tree, no conv snapshot. Decided identically in `proj_qkvza`
+    /// and `attend_dn_prep`. `HIPFIRE_QWEN35_QKV_BF16=0` keeps f32.
+    fn qkv_bf16(&self, gpu: &mut Gpu) -> bool {
+        matches!(self.layer.wqkv.gpu_dtype, DType::OqCompactG256)
+            && gpu.arch_caps.is_gfx1151()
+            && self.n >= 64
+            && self.gdn_tape.is_none()
+            && self
+                .tree_verify
+                .as_ref()
+                .and_then(|c| c.parent_indices)
+                .is_none()
+            && !(self.n <= self.pbs.max_batch
+                && self
+                    .pbs
+                    .dn_conv_snapshots
+                    .get(self.delta_layer_idx)
+                    .is_some())
+            && gpu.oq_compact_bf16_route(self.n, self.layer.wqkv.k)
+            && std::env::var("HIPFIRE_QWEN35_QKV_BF16").as_deref() != Ok("0")
+    }
+
+    /// `dn_qkv_batch` as the bf16 rows [`Self::qkv_bf16`] writes.
+    fn qkv_bf16_view(&self) -> GpuTensor {
+        GpuTensor {
+            buf: unsafe { self.pbs.dn_qkv_batch.buf.alias() },
+            shape: vec![self.n * self.layer.wqkv.m],
+            dtype: DType::BF16,
+        }
+    }
+
     pub(crate) fn proj_qkvza(&mut self, gpu: &mut Gpu) -> HipResult<()> {
         let layer = self.layer;
         let pbs = self.pbs;
@@ -2991,8 +3025,9 @@ impl<'a> Qwen35PrefillDnBindings<'a> {
                 layer.wqkv.k,
                 n,
             )?;
+            let qkv16 = self.qkv_bf16(gpu).then(|| self.qkv_bf16_view());
             for (w, y) in [
-                (&layer.wqkv, &pbs.dn_qkv_batch),
+                (&layer.wqkv, qkv16.as_ref().unwrap_or(&pbs.dn_qkv_batch)),
                 (&layer.wz, &pbs.dn_z_batch),
                 (&layer.w_beta, &pbs.dn_beta_batch),
                 (&layer.w_alpha, &pbs.dn_alpha_batch),
@@ -3152,11 +3187,12 @@ impl<'a> Qwen35PrefillDnBindings<'a> {
                 n,
             )?;
         } else {
+            let qkv16 = self.qkv_bf16(gpu).then(|| self.qkv_bf16_view());
             gpu.conv1d_silu_split_f32_n_opts(
                 &pbs.dn_q_raw_batch,
                 &pbs.dn_k_raw_batch,
                 &pbs.dn_v_batch,
-                &pbs.dn_qkv_batch,
+                qkv16.as_ref().unwrap_or(&pbs.dn_qkv_batch),
                 &layer.conv_weight,
                 &dn_state.conv_states[delta_layer_idx],
                 k_dim,
