@@ -809,11 +809,11 @@ impl Gpu {
     }
 
     /// [`Self::gemm_moe_tiles_gu_swiglu_f16_wmma`] writing `y16` (`[R][m / 2]`
-    /// f16) as `rotate_x_mq_narrow(.., 256, f16)` would from its f32 output:
-    /// the down projection's FWHT-256 activation, bit-identical, without the
-    /// f32 round trip. `Ok(false)`, nothing launched, where `m / 2` is not a
-    /// multiple of 256 or there is no fused kernel.
-    /// `HIPFIRE_MOE_TILES_GU_ROT=0` = A/B.
+    /// f16) as `rotate_x_mq_narrow(.., group, f16)` would from its f32 output:
+    /// the down projection's FWHT activation (`group` 128 or 256),
+    /// bit-identical, without the f32 round trip. `Ok(false)`, nothing
+    /// launched, where `m / 2` is not a multiple of `group` or there is no
+    /// fused kernel. `HIPFIRE_MOE_TILES_GU_ROT=0` = A/B.
     #[allow(clippy::too_many_arguments)]
     pub fn gemm_moe_tiles_gu_swiglu_rot_f16_wmma(
         &mut self,
@@ -825,34 +825,44 @@ impl Gpu {
         y16: &GpuTensor,
         m: usize,
         k: usize,
+        group: usize,
     ) -> HipResult<bool> {
         self.bind_thread()?;
-        let func = match moe_tiles_q_func(weights, m, k) {
-            Some("gemm_oq4_moe_tiles_f16_wmma_q") => "gemm_oq4_moe_tiles_f16_wmma_qgu_r",
-            Some("gemm_oqc128_moe_tiles_f16_wmma_q_o1") => {
-                "gemm_oqc128_moe_tiles_f16_wmma_qgu_o1_r"
-            }
-            Some("gemm_oqc128_moe_tiles_f16_wmma_q_o3") => {
-                "gemm_oqc128_moe_tiles_f16_wmma_qgu_o3_r"
-            }
+        let base = match moe_tiles_q_func(weights, m, k) {
+            Some("gemm_oq4_moe_tiles_f16_wmma_q") => "gemm_oq4_moe_tiles_f16_wmma_qgu",
+            Some("gemm_oqc128_moe_tiles_f16_wmma_q_o1") => "gemm_oqc128_moe_tiles_f16_wmma_qgu_o1",
+            Some("gemm_oqc128_moe_tiles_f16_wmma_q_o3") => "gemm_oqc128_moe_tiles_f16_wmma_qgu_o3",
             _ => return Ok(false),
         };
-        if (m / 2) % 256 != 0
+        let func = match group {
+            256 => format!("{base}_r"),
+            128 => format!("{base}_r128"),
+            _ => return Ok(false),
+        };
+        if (m / 2) % group != 0
             || std::env::var("HIPFIRE_MOE_TILES_GU_FUSED").as_deref() == Ok("0")
             || std::env::var("HIPFIRE_MOE_TILES_GU_ROT").as_deref() == Ok("0")
         {
             return Ok(false);
         }
-        self.ensure_mq_signs()?;
+        let (s1, s2) = if group == 256 {
+            self.ensure_mq_signs()?;
+            (&self.mq_signs1, &self.mq_signs2)
+        } else {
+            self.ensure_mq_signs_128()?;
+            (&self.mq_signs1_128, &self.mq_signs2_128)
+        };
+        let (s1, s2) = (
+            s1.as_ref().unwrap().buf.as_ptr(),
+            s2.as_ref().unwrap().buf.as_ptr(),
+        );
         self.ensure_kernel(
             "gemm_moe_tiles_f16_wmma",
             kernels::GEMM_MOE_TILES_F16_WMMA_SRC,
-            func,
+            &func,
         )?;
-        let s1 = self.mq_signs1.as_ref().unwrap().buf.as_ptr();
-        let s2 = self.mq_signs2.as_ref().unwrap().buf.as_ptr();
         self.launch_kernargs(
-            func,
+            &func,
             [(m / 2).div_ceil(256) as u32, n_tiles as u32, 1],
             [512, 1, 1],
             0,

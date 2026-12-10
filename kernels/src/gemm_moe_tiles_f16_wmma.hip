@@ -705,10 +705,11 @@ __device__ __forceinline__ float gmt_rown_sum(float v) {
 }
 // YH: Y holds f16, not f32 (half the store, and half the combine's read). A
 // template parameter: as a runtime flag it cost the f32 kernel 25%.
-// RO (gate_up only): Y is the down projection's activation as
-// mq_rotate_x_f16 would write it from the f32 SwiGLU output -- times signs
-// s1, FWHT-256 over the workgroup's 256 columns, times 1/16 and s2, f16 --
-// with the same butterfly order, so bit-identical without the f32 round trip.
+// RO (gate_up only; 128 or 256): Y is the down projection's activation as
+// mq_rotate_x_f16 / mq_rotate_x_128_f16 would write it from the f32 SwiGLU
+// output -- times signs s1, FWHT over each RO-wide group of the workgroup's 256
+// columns, times 1/sqrt(RO) and s2, f16 -- with the same butterfly order, so
+// bit-identical without the f32 round trip.
 template <int NOUT, int NW, int GU, int YH, int RO = 0>
 __device__ __forceinline__ void gmt_q_body(
     const unsigned long long* __restrict__ tiles,
@@ -937,7 +938,9 @@ __device__ __forceinline__ void gmt_q_body(
         }
     }
     if constexpr (RO) {
-        static_assert(GU && 16 * GMT_QW == 256, "RO: one FWHT-256 block a workgroup");
+        static_assert(GU && 16 * GMT_QW == 256 && (RO == 128 || RO == 256),
+                      "RO: FWHT groups of 128 or 256 in a 256-column workgroup");
+        constexpr int RT = RO / 16;  // threads a group
         constexpr int LDR = 256 + 4;
         static_assert(32 * LDR * 4 <= (int)sizeof(xs), "RO: two token tiles of f32 in xs");
         float sc[NW][8];
@@ -975,8 +978,9 @@ __device__ __forceinline__ void gmt_q_body(
             __syncthreads();
             const int r = t0 * 16 + rr;
             float v[16];
+            const int sp = (sub & (RT - 1)) * 16;  // position in the group
             #pragma unroll
-            for (int i = 0; i < 16; ++i) v[i] = lf[rr * LDR + sub * 16 + i] * s1[sub * 16 + i];
+            for (int i = 0; i < 16; ++i) v[i] = lf[rr * LDR + sub * 16 + i] * s1[sp + i];
             #pragma unroll
             for (int h = 1; h < 16; h <<= 1) {
                 #pragma unroll
@@ -989,19 +993,21 @@ __device__ __forceinline__ void gmt_q_body(
                 }
             }
             #pragma unroll
-            for (int str = 1; str < 16; str <<= 1) {
+            for (int str = 1; str < RT; str <<= 1) {
                 #pragma unroll
                 for (int i = 0; i < 16; ++i) {
                     const float p = __shfl_xor(v[i], str);
                     v[i] = (sub & str) ? p - v[i] : v[i] + p;
                 }
             }
-            if (r < nrows) {
+            // mq_fwht_narrow's constants.
+            const float rs_g = RO == 256 ? 0.0625f : 0.0883883476f;
+            if (r < nrows && blockIdx.x * 256 + sub * 16 < out_m) {
                 uint32_t pk[8];
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    const _Float16 a = (_Float16)(v[2 * i] * 0.0625f * s2[sub * 16 + 2 * i]);
-                    const _Float16 b = (_Float16)(v[2 * i + 1] * 0.0625f * s2[sub * 16 + 2 * i + 1]);
+                    const _Float16 a = (_Float16)(v[2 * i] * rs_g * s2[sp + 2 * i]);
+                    const _Float16 b = (_Float16)(v[2 * i + 1] * rs_g * s2[sp + 2 * i + 1]);
                     pk[i] = (uint32_t)__builtin_bit_cast(uint16_t, a) | ((uint32_t)__builtin_bit_cast(uint16_t, b) << 16);
                 }
                 uint4* dst = (uint4*)((_Float16*)Y + (long long)(row0 + r) * out_m + blockIdx.x * 256 + sub * 16);
@@ -1072,19 +1078,22 @@ GMT_QGU(gemm_oqc128_moe_tiles_f16_wmma_qgu_o1, 1)
 GMT_QGU(gemm_oqc128_moe_tiles_f16_wmma_qgu_o3, 3)
 
 // The fused gate_up writing the down projection's FWHT-256-rotated f16
-// activation (RO above): Y = [rows][m / 2] f16; m / 2 a multiple of 256.
-#define GMT_QGU_R(NAME, NOUT) \
+// activation (RO above): Y = [rows][m / 2] f16; m / 2 a multiple of RO.
+#define GMT_QGU_R(NAME, NOUT, RO) \
 __launch_bounds__(32 * GMT_QW) \
 extern "C" __global__ void NAME( \
     const unsigned long long* __restrict__ tiles, const _Float16* __restrict__ X, \
     const int* __restrict__ rows, float* __restrict__ Y, int M, int K, \
     const float* __restrict__ s1, const float* __restrict__ s2 \
 ) { \
-    gmt_q_body<NOUT, 2, 1, 0, 1>(tiles, X, rows, Y, M, K, s1, s2); \
+    gmt_q_body<NOUT, 2, 1, 0, RO>(tiles, X, rows, Y, M, K, s1, s2); \
 }
-GMT_QGU_R(gemm_oq4_moe_tiles_f16_wmma_qgu_r, 0)
-GMT_QGU_R(gemm_oqc128_moe_tiles_f16_wmma_qgu_o1_r, 1)
-GMT_QGU_R(gemm_oqc128_moe_tiles_f16_wmma_qgu_o3_r, 3)
+GMT_QGU_R(gemm_oq4_moe_tiles_f16_wmma_qgu_r, 0, 256)
+GMT_QGU_R(gemm_oqc128_moe_tiles_f16_wmma_qgu_o1_r, 1, 256)
+GMT_QGU_R(gemm_oqc128_moe_tiles_f16_wmma_qgu_o3_r, 3, 256)
+GMT_QGU_R(gemm_oq4_moe_tiles_f16_wmma_qgu_r128, 0, 128)
+GMT_QGU_R(gemm_oqc128_moe_tiles_f16_wmma_qgu_o1_r128, 1, 128)
+GMT_QGU_R(gemm_oqc128_moe_tiles_f16_wmma_qgu_o3_r128, 3, 128)
 
 // out[t] += sum_j w[t*k + j] * eo[inv[t*k + j]]: every routed expert's output
 // for token row t, in slot order. `inv` maps a (token, slot) to its row in the

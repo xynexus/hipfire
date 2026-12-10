@@ -2227,18 +2227,18 @@ fn moe_rows_grouped(
     let inter = rows(&b.m_inter, total, mi);
     let i16 = b.m_x16.sub_offset(0, total * mi / 2);
     // The fused gate_up writes the down projection's rotated f16 input itself
-    // where the down weights are FWHT-256 (bit-identical, no f32 round trip).
-    let rotated = fwht(df) == 256
-        && gpu.gemm_moe_tiles_gu_swiglu_rot_f16_wmma(
-            tw(gf),
-            &m_tiles_gu,
-            n_tiles,
-            &xh,
-            m_rows,
-            &i16,
-            2 * mi,
-            hidden,
-        )?;
+    // in the down weights' FWHT group (bit-identical, no f32 round trip).
+    let rotated = gpu.gemm_moe_tiles_gu_swiglu_rot_f16_wmma(
+        tw(gf),
+        &m_tiles_gu,
+        n_tiles,
+        &xh,
+        m_rows,
+        &i16,
+        2 * mi,
+        hidden,
+        fwht(df),
+    )?;
     // The gate_up kernel that follows `m_rows` itself and applies SwiGLU in its
     // epilogue; else gather, GEMM and SwiGLU as three launches.
     if !rotated

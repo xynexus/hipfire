@@ -710,6 +710,14 @@ chain as for the bf16 seed), so the fallback leaves its ungated f32 product in
 deterministic KLD with it on and off. Flash-Next 2.7K prefill 1792-1793 ->
 1761-1769 ms. `HIPFIRE_QWEN4EXP_COMBINE_F32SEED=0` = A/B.
 
+The gate_up epilogue rotation also takes 128-wide groups (`_qgu*_r128`):
+Flash-Next's down experts are oqc128 (FWHT-128) and its intermediate is 640,
+so the last workgroup is half live (stores guarded by column). Bit-identical:
+Flash-Next wt2 KLD (kvarn4, tuner off) 0.08867508172988892 with and without.
+Traced, gate_up + rotation 6.00 + 0.44 -> 6.25 ms a layer; the prefill change
+(~9 ms) is inside run-to-run noise. Flash-Next is now 35.3 ms a layer traced
+(was 37.9; halogen 28.3).
+
 ## Result so far
 
 | | 2.7K-token prefill, ms |
