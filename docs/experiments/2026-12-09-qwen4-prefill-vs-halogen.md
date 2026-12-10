@@ -971,3 +971,19 @@ hipfire costs sat outside the reported prefill:
 Greedy 256-token outputs byte-identical for all three. Same-box halogen wall
 (2.7K): 27B 4.31 s (0.21, no drafter) / 4.52 s (drafter), FN 1.39-1.43 s.
 
+Negative: the 27B down projection on the routed-expert tile kernel. halogen
+runs its K = 17408 down from 4-bit with its own f16-WMMA kernel (~37 TFLOPS)
+where we expand to bf16 and use hipBLASLt (~32 TFLOPS: the activation is past
+the 32 MB cache). The `_q` tile body as a dense "one expert" GEMM, with the
+OqCompactG256 records (one per 256 columns, the 128-column stages reading each
+twice) and the residual accumulated in the epilogue: 15.4 ms isolated (Oq4G256
+without overlay: 13.7-14.1), 16.1 ms in situ against hipBLASLt's ~15.2 plus
+the 0.97 ms dequant and 0.56 ms widening store. Net -0.4 ms a layer (~26 ms a
+prefill), KLD 0.02432 vs 0.02427 (f16 activation). The overlay byte-permute
+runs on every 128-column stage, and the body was shaped for ~85 rows an
+expert, not 2.7K. Not kept.
+
+Host idle inside one 2.7K prefill (kernel trace, gaps between launches): 27B
+49 ms of 13.8 s, Flash-Next 198 ms of 6.9 s, Qwen4 105 ms of 2.85 s. Launch
+overhead and syncs are not where the gap to halogen is; kernel time is.
+
