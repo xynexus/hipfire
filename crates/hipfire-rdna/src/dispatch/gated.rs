@@ -497,18 +497,96 @@ impl Gpu {
         eps: f32,
         gated_norm: Option<(&GpuTensor, &GpuTensor, f32, &GpuTensor)>,
     ) -> HipResult<bool> {
+        self.gdn_chunk_wmma_impl(
+            q, k, v, gate, beta, state, output, n_tokens, n_heads, qk_heads, normalize, q_scale,
+            eps, gated_norm, None,
+        )
+    }
+
+    /// [`Self::gated_delta_net_f32_chunk_wmma`] with the 4-tap conv + SiLU of
+    /// `conv1d_silu_split_f32_n_opts` folded into its loads: `qkv` is the conv's
+    /// bf16 input `[n][2*k_dim + v_dim]`; `conv_state` is read for the first
+    /// three rows and then committed, as the conv kernel does. Bit-identical
+    /// to the two kernels. q/k are L2-normalized in the kernel.
+    #[cfg(feature = "deltanet")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn gated_delta_net_chunk_wmma_conv_bf16(
+        &mut self,
+        qkv: &GpuTensor,
+        conv_weight: &GpuTensor,
+        conv_state: &GpuTensor,
+        gate: &GpuTensor,
+        beta: &GpuTensor,
+        state: &GpuTensor,
+        output: &GpuTensor,
+        n_tokens: usize,
+        n_heads: usize,
+        qk_heads: usize,
+        q_scale: f32,
+        eps: f32,
+    ) -> HipResult<bool> {
+        if qkv.dtype != crate::DType::BF16 || !self.arch_caps.is_gfx1151() {
+            return Ok(false);
+        }
+        let ran = self.gdn_chunk_wmma_impl(
+            qkv,
+            qkv,
+            qkv,
+            gate,
+            beta,
+            state,
+            output,
+            n_tokens,
+            n_heads,
+            qk_heads,
+            true,
+            q_scale,
+            eps,
+            None,
+            Some((conv_weight, conv_state)),
+        )?;
+        if ran {
+            let n_channels = (2 * qk_heads + n_heads) * 128;
+            self.conv1d_silu_split_update_state_gfx1151(qkv, conv_state, n_channels, n_tokens)?;
+        }
+        Ok(ran)
+    }
+
+    #[cfg(feature = "deltanet")]
+    #[allow(clippy::too_many_arguments)]
+    fn gdn_chunk_wmma_impl(
+        &mut self,
+        q: &GpuTensor,
+        k: &GpuTensor,
+        v: &GpuTensor,
+        gate: &GpuTensor,
+        beta: &GpuTensor,
+        state: &GpuTensor,
+        output: &GpuTensor,
+        n_tokens: usize,
+        n_heads: usize,
+        qk_heads: usize,
+        normalize: bool,
+        q_scale: f32,
+        eps: f32,
+        gated_norm: Option<(&GpuTensor, &GpuTensor, f32, &GpuTensor)>,
+        conv: Option<(&GpuTensor, &GpuTensor)>,
+    ) -> HipResult<bool> {
         if !self.gdn_chunk_wmma_available() || n_tokens == 0 || n_heads % qk_heads != 0 {
             return Ok(false);
         }
         self.bind_thread()?;
         // Debug knob for the tile sweep; the default is the measured best.
         static VARIANT: std::sync::OnceLock<(&'static str, u32)> = std::sync::OnceLock::new();
-        let (func, slices) = *VARIANT.get_or_init(|| {
+        let (mut func, mut slices) = *VARIANT.get_or_init(|| {
             match std::env::var("HIPFIRE_GDN_WMMA_VARIANT").ok().as_deref() {
                 Some("c16_w4") => ("gdn_chunk_wmma_c16_w4", 2),
                 _ => ("gdn_chunk_wmma_c16_w8", 1),
             }
         });
+        if conv.is_some() {
+            (func, slices) = ("gdn_chunk_wmma_c16_w8_cv", 1);
+        }
         self.ensure_kernel(
             "gated_delta_net_chunk_wmma",
             kernels::GATED_DELTA_NET_CHUNK_WMMA_SRC,
@@ -528,6 +606,7 @@ impl Gpu {
             Some((z, w, e, o)) => (z.buf.as_ptr(), w.buf.as_ptr(), e, o.buf.as_ptr()),
             None => (null, null, 0.0f32, null),
         };
+        let (cwp, csp) = conv.map_or((null, null), |(w, s)| (w.buf.as_ptr(), s.buf.as_ptr()));
         let bytes = crate::profile::gated_delta_net_f32_bytes(n_tokens, n_heads, 128);
         let timer = crate::profile::begin_timer(&self.hip, "deltanet", func, bytes);
         let block = 32 * 8 / slices; // 16 value rows per wave
@@ -538,7 +617,7 @@ impl Gpu {
             0,
             &kernargs![ptr qp, ptr kp, ptr vp, ptr gp, ptr bp, ptr sp, ptr op,
                        i32 nt, i32 nh, i32 qh, i32 ratio, i32 norm, f32 qs, f32 ep,
-                       ptr zp, ptr nwp, f32 nep, ptr nop],
+                       ptr zp, ptr nwp, f32 nep, ptr nop, ptr cwp, ptr csp],
         );
         if let Some(t) = timer {
             t.finish(&self.hip);

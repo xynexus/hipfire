@@ -908,103 +908,134 @@ fn gdn_rows(
         && vh % d.key_heads == 0
         && gpu.gdn_chunk_wmma_available()
         && std::env::var("HIPFIRE_QWEN4EXP_GDN_L2_IN_KERNEL").as_deref() != Ok("0");
-    if prep {
-        gpu.gdn_decode_prep_f32(
-            &b.g_q,
-            &b.g_k,
-            &b.g_v,
-            &b.g_qkv,
+    // The conv folded into the recurrence's loads: no f32 q/k/v round trip
+    // (89 MB a layer at 2.7K rows). Bit-identical.
+    // `HIPFIRE_QWEN4EXP_GDN_CONV_FUSED=0` = the separate conv kernel.
+    let conv_fused = narrow
+        && l2_in_kernel
+        && std::env::var("HIPFIRE_QWEN4EXP_GDN_CONV_FUSED").as_deref() != Ok("0");
+    if conv_fused {
+        gpu.fused_sigmoid_alpha_gate_f32_batched(
+            &b.g_beta, &b.g_alpha, &w.dt_bias, &w.a_log, vh, n,
+        )?;
+        if !gpu.gated_delta_net_chunk_wmma_conv_bf16(
+            qkv,
             &w.conv_weight,
             &st.conv,
-            &b.g_beta,
             &b.g_alpha,
-            &w.dt_bias,
-            &w.a_log,
-            d.key_heads,
+            &b.g_beta,
+            &st.recurrent,
+            &b.g_attn,
+            n,
             vh,
-            hd,
+            d.key_heads,
             1.0 / (hd as f32).sqrt(),
             cfg.rms_norm_eps,
-            n,
-            snap.map(|(_, conv, _)| conv),
-        )?;
+        )? {
+            return Err(HipError::new(
+                0,
+                "gdn_rows: conv-fused recurrence unavailable",
+            ));
+        }
     } else {
-        gdn_rows_prep_unfused(gpu, cfg, w, b, st, qkv, n, snap, !l2_in_kernel)?;
-    }
+        if prep {
+            gpu.gdn_decode_prep_f32(
+                &b.g_q,
+                &b.g_k,
+                &b.g_v,
+                &b.g_qkv,
+                &w.conv_weight,
+                &st.conv,
+                &b.g_beta,
+                &b.g_alpha,
+                &w.dt_bias,
+                &w.a_log,
+                d.key_heads,
+                vh,
+                hd,
+                1.0 / (hd as f32).sqrt(),
+                cfg.rms_norm_eps,
+                n,
+                snap.map(|(_, conv, _)| conv),
+            )?;
+        } else {
+            gdn_rows_prep_unfused(gpu, cfg, w, b, st, qkv, n, snap, !l2_in_kernel)?;
+        }
 
-    // The chunked WMMA recurrence (the qwen35 prefill kernel, same 48/16-head
-    // d=128 geometry) reads the normalized key-head q/k directly, so neither the
-    // interleave copy nor the serial per-token kernel runs. Speculative verify
-    // (`snap`) keeps the serial kernel's per-token checkpoints.
-    let ran_wmma = wmma_ok
-        && gpu.gated_delta_net_f32_chunk_wmma(
-            &b.g_q_raw,
-            &b.g_k_raw,
-            &b.g_v,
-            &b.g_alpha,
-            &b.g_beta,
-            &st.recurrent,
-            &b.g_attn,
-            n,
-            vh,
-            d.key_heads,
-            l2_in_kernel,
-            if l2_in_kernel {
-                1.0 / (hd as f32).sqrt()
-            } else {
-                1.0
-            },
-            cfg.rms_norm_eps,
-            None,
-        )?;
-    if l2_in_kernel && !ran_wmma {
-        return Err(HipError::new(0, "gdn_rows: chunked recurrence unavailable"));
-    }
-    if ran_wmma || prep {
-    } else if ratio > 1 {
-        gpu.repeat_interleave_qk_f32_batched(
-            &b.g_q_raw,
-            &b.g_k_raw,
-            &b.g_q,
-            &b.g_k,
-            d.key_heads,
-            ratio,
-            hd,
-            n,
-        )?;
-    } else {
-        let bytes = n * d.key_heads * hd * 4;
-        gpu.memcpy_dtod_auto(&b.g_q.buf, &b.g_q_raw.buf, bytes)?;
-        gpu.memcpy_dtod_auto(&b.g_k.buf, &b.g_k_raw.buf, bytes)?;
-    }
-    match snap {
-        _ if ran_wmma => {}
-        None => gpu.gated_delta_net_f32(
-            &b.g_q,
-            &b.g_k,
-            &b.g_v,
-            &b.g_alpha,
-            &b.g_beta,
-            &st.recurrent,
-            &b.g_attn,
-            n,
-            vh,
-            d.value_head_dim,
-        )?,
-        Some((rec, _, pre)) => gpu.gated_delta_net_f32_batch_seq_opts(
-            &b.g_q,
-            &b.g_k,
-            &b.g_v,
-            &b.g_alpha,
-            &b.g_beta,
-            &st.recurrent,
-            &b.g_attn,
-            n,
-            vh,
-            d.value_head_dim,
-            Some(rec),
-            pre,
-        )?,
+        // The chunked WMMA recurrence (the qwen35 prefill kernel, same 48/16-head
+        // d=128 geometry) reads the normalized key-head q/k directly, so neither the
+        // interleave copy nor the serial per-token kernel runs. Speculative verify
+        // (`snap`) keeps the serial kernel's per-token checkpoints.
+        let ran_wmma = wmma_ok
+            && gpu.gated_delta_net_f32_chunk_wmma(
+                &b.g_q_raw,
+                &b.g_k_raw,
+                &b.g_v,
+                &b.g_alpha,
+                &b.g_beta,
+                &st.recurrent,
+                &b.g_attn,
+                n,
+                vh,
+                d.key_heads,
+                l2_in_kernel,
+                if l2_in_kernel {
+                    1.0 / (hd as f32).sqrt()
+                } else {
+                    1.0
+                },
+                cfg.rms_norm_eps,
+                None,
+            )?;
+        if l2_in_kernel && !ran_wmma {
+            return Err(HipError::new(0, "gdn_rows: chunked recurrence unavailable"));
+        }
+        if ran_wmma || prep {
+        } else if ratio > 1 {
+            gpu.repeat_interleave_qk_f32_batched(
+                &b.g_q_raw,
+                &b.g_k_raw,
+                &b.g_q,
+                &b.g_k,
+                d.key_heads,
+                ratio,
+                hd,
+                n,
+            )?;
+        } else {
+            let bytes = n * d.key_heads * hd * 4;
+            gpu.memcpy_dtod_auto(&b.g_q.buf, &b.g_q_raw.buf, bytes)?;
+            gpu.memcpy_dtod_auto(&b.g_k.buf, &b.g_k_raw.buf, bytes)?;
+        }
+        match snap {
+            _ if ran_wmma => {}
+            None => gpu.gated_delta_net_f32(
+                &b.g_q,
+                &b.g_k,
+                &b.g_v,
+                &b.g_alpha,
+                &b.g_beta,
+                &st.recurrent,
+                &b.g_attn,
+                n,
+                vh,
+                d.value_head_dim,
+            )?,
+            Some((rec, _, pre)) => gpu.gated_delta_net_f32_batch_seq_opts(
+                &b.g_q,
+                &b.g_k,
+                &b.g_v,
+                &b.g_alpha,
+                &b.g_beta,
+                &st.recurrent,
+                &b.g_attn,
+                n,
+                vh,
+                d.value_head_dim,
+                Some(rec),
+                pre,
+            )?,
+        }
     }
     // The gate norm writes out_proj's activation as the GEMM takes it
     // (rotated, bf16): one launch where there were two and an f32 round trip.

@@ -594,6 +594,56 @@ materialises the f32 block with the old two kernels.
 
 2.7K prefill 971/999 -> 947/976 ms; KLD identical.
 
+## Negative: one pass for the MoE input's three conversions
+
+The MoE input is converted three times per layer: plain f16 for the
+router's GEMM (`convert_f32_to_f16`, ~125 us), FWHT-128 bf16 for the shared
+expert (`mq_rotate_x_128_bf16`, ~100 us) and FWHT-128 f16 for the routed
+experts (`mq_rotate_x_128_f16`, ~230 us). One kernel writing all three
+(bit-identical) takes 185 us, so it saves ~270 us of conversion a layer.
+
+End to end it LOSES 4-6 ms (tuner on 955/958 vs 950/953; tuner off 981/983
+vs 975/976, three rounds on an idle machine). In the trace the routed
+gate_up kernel got slower, 4.10 -> 4.35 ms: the separate f16 rotate ran
+directly before it, so its activation (11 MB) was still in cache; written
+up front, it is evicted by the router and shared-expert GEMMs before the
+routed kernel reads it. On gfx1151 a conversion that runs just before its
+consumer is partly paid back by cache warmth -- fuse producers into their
+consumer, not into each other.
+
+## The DeltaNet conv inside the recurrence
+
+Per GDN layer (30 of 40) the 4-tap conv (`conv1d_silu_split_bf16in`, 0.88
+ms) wrote q/k/v as f32 -- 89 MB at 2.7K rows -- for the chunked recurrence
+(1.0 ms) to read back; halogen's single fused kernel is 1.13 ms.
+`gdn_chunk_wmma_c16_w8_cv` takes the conv's bf16 input instead: it loads
+the raw taps a chunk early and convolves them where it used to read the
+conv output, and the conv ring is committed after it with the existing
+state kernel. `parity_gdn_conv_fused` checks output, recurrent state and
+conv state bit-for-bit against the two kernels and times both.
+
+- **Bit-identity took two pinned orders.** Left to contraction, the conv's
+  `w3*x + w2*p1 + w1*p2 + w0*p3` compiled to a different FMA order inside the
+  recurrence (1% of outputs an ulp off); the conv kernel's order (found by
+  matching its output against all 24 orders on the host: `w2*p1` first, then
+  `w3*x`, `w1*p2`, `w0*p3`) is now written out with `fmaf`. Then q/k's L2
+  sum of squares: the compiler contracts `k0^2 + k1^2` in either order at
+  different inlined call sites -- the committed kernel itself used both, so
+  no source order could reproduce it. It is now explicit FMAs in both
+  variants, which moves the plain kernel by an ulp in some normalized values
+  (mostly absorbed by the f16 staging): deterministic wt2 KLD 0.0585317 ->
+  0.0585660, identical with the conv fused and not.
+- **The cost was loads, not math.** First version: 1.74 ms in the model
+  (net -0.15 ms). A fast reciprocal for the SiLU (not bit-identical) only
+  bought 0.13 ms; moving the q/k conv out of the barrier-bound phase B bought
+  nothing. Loading shared tap rows did: a lane's 8 v tokens (2j + hi) need
+  only 18 distinct rows, not 32 scalar loads, and staging adjacent tokens
+  per wave (2w, 2w+1 instead of w, w+8) makes q/k's taps 5 rows, not 8.
+  Standalone: 1.88 ms (conv + recurrence) -> 1.69 -> 1.52 -> 1.48 ms.
+
+2.7K prefill 951/954 -> 939/942 ms. `HIPFIRE_QWEN4EXP_GDN_CONV_FUSED=0` = the
+separate conv.
+
 ## Result so far
 
 | | 2.7K-token prefill, ms |
@@ -623,6 +673,7 @@ materialises the f32 block with the old two kernels.
 | + bf16 block output into the fused read; shared expert chain in bf16 | 971, 999 |
 | + routed combine and shared gate inside the next read | 947, 976 |
 | + selection-score GEMM kept out of the tuner (it re-tuned per prompt length) | 950, 958 |
+| + DeltaNet conv folded into the chunked recurrence | 939, 942 |
 
 Exact wt2 KLD 0.05846 through the rotate-and-narrow row (bit-identical
 steps); 0.0582-0.0590 after (see the noise note above). With the hipBLASLt

@@ -33,6 +33,14 @@
 // With `normed` non-null (and one workgroup per head) the output is fused with
 // gated_norm_f32: normed = rmsnorm(o) * norm_w * silu(z), and `out` is unused.
 //
+// CV (the `_cv` kernels): the 4-tap causal conv + SiLU runs here instead of
+// in conv1d_silu_split_bf16in_gfx1151. `q` is then that kernel's bf16 input
+// [n][2*k_dim + v_dim] (q channels, k channels, v channels), `k`/`v` unused;
+// the raw taps are loaded a chunk early and convolved where the conv output
+// used to be read, in the conv kernel's FMA order, so the values are
+// bit-identical and the f32 q/k/v round trip is gone. The caller commits
+// the conv state afterwards (conv1d_silu_split_update_state_*).
+//
 // Layout: q,k [n][qk_heads][128]; v,out,z,normed [n][n_heads][128]; gate,beta [n][n_heads];
 // state [n_heads][128 (v)][128 (k)]. grid = n_heads * 128/(16*NW), block = 32*NW.
 
@@ -64,6 +72,26 @@ __device__ __forceinline__ uint32_t gdnw_pk(float a, float b) {
     return (uint32_t)ux | ((uint32_t)uy << 16);
 }
 
+__device__ __forceinline__ float gdnw_bf(uint32_t h) { return __uint_as_float(h << 16); }
+
+// conv1d_silu_split's per-cell expression: x[r] is input row t - r
+// (r = 0..3), replaced by the rolling state where t - r < 0.
+__device__ __forceinline__ float gdnw_conv(float x0, float p1, float p2, float p3,
+                                           const float* __restrict__ weight,
+                                           const float* __restrict__ state, int c, int t) {
+    if (t < 3) {
+        if (t < 1) p1 = state[c * 3];
+        if (t < 2) p2 = state[c * 3 + (1 - t)];
+        p3 = state[c * 3 + (2 - t)];
+    }
+    // The FMA order the conv kernel's `w3*x + w2*p1 + w1*p2 + w0*p3`
+    // compiles to on gfx1151 (left to the compiler here it contracts in
+    // another order: 1% of outputs a bit off).
+    const float y = fmaf(weight[c * 4], p3,
+                         fmaf(weight[c * 4 + 1], p2, fmaf(weight[c * 4 + 3], x0, weight[c * 4 + 2] * p1)));
+    return y / (1.0f + expf(-y));
+}
+
 // Accumulator tile M (lane holds column lo, rows 2j+hi) -> B operand of M
 // (lane holds column lo, all 16 rows in order; both half-waves identical).
 __device__ __forceinline__ gdnw_half16 acc_to_b(const gdnw_float8& a, int hi) {
@@ -87,7 +115,7 @@ __device__ __forceinline__ gdnw_half16 acc_to_b(const gdnw_float8& a, int hi) {
     return r;
 }
 
-template <int C, int NW>
+template <int C, int NW, int CV>
 __device__ __forceinline__ void gdn_chunk_wmma_body(
     const float* __restrict__ q, const float* __restrict__ k,
     const float* __restrict__ v, const float* __restrict__ gate,
@@ -95,7 +123,8 @@ __device__ __forceinline__ void gdn_chunk_wmma_body(
     float* __restrict__ out, int n_tokens, int n_heads, int qk_heads,
     int ratio, int normalize, float q_scale, float eps,
     const float* __restrict__ z, const float* __restrict__ norm_w, float norm_eps,
-    float* __restrict__ normed)
+    float* __restrict__ normed, const float* __restrict__ conv_w,
+    const float* __restrict__ conv_st)
 {
     constexpr int HD = GDNW_HD, LDK = GDNW_LDK;
     constexpr int LDC = C + 8, LDA = C + 1;
@@ -122,6 +151,16 @@ __device__ __forceinline__ void gdn_chunk_wmma_body(
     const int kh = h / ratio;
     const long long qk_stride = (long long)qk_heads * HD;
     const long long v_stride = (long long)n_heads * HD;
+    // CV: the conv input's channels and its row stride.
+    const unsigned short* __restrict__ xin = (const unsigned short*)q;
+    const int k_dim = qk_heads * HD;
+    const long long n_ch = 2LL * k_dim + v_stride;
+    // CV: a wave stages TPW adjacent tokens (not every NW-th), so their taps
+    // are TPW + 3 shared rows: row m is token wave*TPW - 3 + m.
+    uint2 kraw[TPW + 3], qraw[TPW + 3];
+    // CV: a lane's tokens are tb*16 + 2j + hi, so their taps are the 18 rows
+    // tb*16 + hi - 3 + m: row m serves (j, r) with m = 2j - r + 3.
+    uint32_t vraw[TB][18];
     const int n_chunks = (n_tokens + C - 1) / C;
     // Fused gated RMSNorm (gated_norm_f32) needs the whole head in this
     // workgroup: NVT == 1. Otherwise `normed` is null and `out` is written.
@@ -134,9 +173,21 @@ __device__ __forceinline__ void gdn_chunk_wmma_body(
         for (int u = 0; u < TPW; ++u) {
             const int t = wave + u * NW, tg = c * C + t;
             k4[u] = q4[u] = make_float4(0.f, 0.f, 0.f, 0.f);
-            if (t < C && tg < n_tokens) {
+            if (!CV && t < C && tg < n_tokens) {
                 k4[u] = *(const float4*)(k + tg * qk_stride + kh * HD + ln * 4);
                 q4[u] = *(const float4*)(q + tg * qk_stride + kh * HD + ln * 4);
+            }
+        }
+        if constexpr (CV) {
+#pragma unroll
+            for (int m = 0; m < TPW + 3; ++m) {
+                const int tg = c * C + wave * TPW - 3 + m;
+                kraw[m] = qraw[m] = make_uint2(0u, 0u);
+                if (tg >= 0 && tg < n_tokens && wave * TPW < C) {
+                    const unsigned short* row = xin + (long long)tg * n_ch + kh * HD + ln * 4;
+                    qraw[m] = *(const uint2*)row;
+                    kraw[m] = *(const uint2*)(row + k_dim);
+                }
             }
         }
         g = b = 0.f;
@@ -148,14 +199,16 @@ __device__ __forceinline__ void gdn_chunk_wmma_body(
     auto stage_write = [&](int p, int ln, const float4* k4, const float4* q4, float g, float b) {
 #pragma unroll
         for (int u = 0; u < TPW; ++u) {
-            const int t = wave + u * NW;
+            const int t = CV ? wave * TPW + u : wave + u * NW;
             if (t >= C) break;
             float kq[4] = {k4[u].x, k4[u].y, k4[u].z, k4[u].w};
             float qq[4] = {q4[u].x, q4[u].y, q4[u].z, q4[u].w};
             if (normalize) {
-                float sk = 0.f, sq = 0.f;
+                // Explicit FMAs: left to contraction, the conv-fused variant's
+                // context compiled these sums differently (one ulp, 1 in 40).
+                float sk = kq[0] * kq[0], sq = qq[0] * qq[0];
 #pragma unroll
-                for (int i = 0; i < 4; ++i) { sk += kq[i] * kq[i]; sq += qq[i] * qq[i]; }
+                for (int i = 1; i < 4; ++i) { sk = fmaf(kq[i], kq[i], sk); sq = fmaf(qq[i], qq[i], sq); }
 #pragma unroll
                 for (int o = 16; o > 0; o >>= 1) {
                     sk += __shfl_xor(sk, o);
@@ -183,6 +236,33 @@ __device__ __forceinline__ void gdn_chunk_wmma_body(
                 bls[p][ln] = b;
                 eLs[p][ln] = expf(L);
                 gams[p][ln] = expf(LC - L);
+            }
+        }
+    };
+    // CV: the raw taps of chunk c -> convolved q/k rows in k4/q4.
+    auto stage_conv = [&](int c, int ln, float4* k4, float4* q4) {
+        if constexpr (CV) {
+#pragma unroll
+            for (int u = 0; u < TPW; ++u) {
+                const int t = wave * TPW + u;
+                if (t >= C) break;
+                const int tg = c * C + t, ch = kh * HD + ln * 4;
+                float kq[4], qq[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    float xq[4], xk[4];
+#pragma unroll
+                    for (int r = 0; r < 4; ++r) {
+                        const uint32_t wq = i < 2 ? qraw[u + 3 - r].x : qraw[u + 3 - r].y;
+                        const uint32_t wk = i < 2 ? kraw[u + 3 - r].x : kraw[u + 3 - r].y;
+                        xq[r] = gdnw_bf(i & 1 ? wq >> 16 : wq & 0xffffu);
+                        xk[r] = gdnw_bf(i & 1 ? wk >> 16 : wk & 0xffffu);
+                    }
+                    qq[i] = tg < n_tokens ? gdnw_conv(xq[0], xq[1], xq[2], xq[3], conv_w, conv_st, ch + i, tg) : 0.f;
+                    kq[i] = tg < n_tokens ? gdnw_conv(xk[0], xk[1], xk[2], xk[3], conv_w, conv_st, k_dim + ch + i, tg) : 0.f;
+                }
+                k4[u] = make_float4(kq[0], kq[1], kq[2], kq[3]);
+                q4[u] = make_float4(qq[0], qq[1], qq[2], qq[3]);
             }
         }
     };
@@ -238,23 +318,37 @@ __device__ __forceinline__ void gdn_chunk_wmma_body(
     float vpre[TB][8];
     auto v_load = [&](int c, int ln) {
         const int lo = ln & 15, hi = ln >> 4;
+        if constexpr (CV) {
+#pragma unroll
+            for (int tb = 0; tb < TB; ++tb)
+#pragma unroll
+                for (int m = 0; m < 18; ++m) {
+                    const int tg = c * C + tb * 16 + hi - 3 + m;
+                    vraw[tb][m] = tg >= 0 && tg < n_tokens
+                        ? xin[(long long)tg * n_ch + 2 * k_dim + h * HD + rw + lo] : 0u;
+                }
+        }
 #pragma unroll
         for (int tb = 0; tb < TB; ++tb)
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 const int tg = c * C + tb * 16 + 2 * j + hi;
-                vpre[tb][j] = tg < n_tokens ? v[tg * v_stride + h * HD + rw + lo] : 0.f;
+                if constexpr (!CV) vpre[tb][j] = tg < n_tokens ? v[tg * v_stride + h * HD + rw + lo] : 0.f;
             }
     };
 
     // prologue: stage chunks 0 and 1, prep chunk 0 fully
     stage_load(0, lane, k4, q4, gq, bq);
+    stage_conv(0, lane, k4, q4);
     stage_write(0, lane, k4, q4, gq, bq);
     __syncthreads();
     if (n_chunks > 1) stage_load(1, lane, k4, q4, gq, bq);
     kkqk(0, lane);
     v_load(0, lane);
-    if (n_chunks > 1) stage_write(1, lane, k4, q4, gq, bq);
+    if (n_chunks > 1) {
+        stage_conv(1, lane, k4, q4);
+        stage_write(1, lane, k4, q4, gq, bq);
+    }
     __syncthreads();
     tsolve(0, lane);
     __syncthreads();
@@ -285,7 +379,18 @@ __device__ __forceinline__ void gdn_chunk_wmma_body(
 #pragma unroll
         for (int tb = 0; tb < TB; ++tb)
 #pragma unroll
-            for (int j = 0; j < 8; ++j) vcur[tb][j] = vpre[tb][j];
+            for (int j = 0; j < 8; ++j) {
+                if constexpr (CV) {
+                    const int tg = c * C + tb * 16 + 2 * j + hi;
+                    vcur[tb][j] = tg < n_tokens
+                        ? gdnw_conv(gdnw_bf(vraw[tb][2 * j + 3]), gdnw_bf(vraw[tb][2 * j + 2]),
+                                    gdnw_bf(vraw[tb][2 * j + 1]), gdnw_bf(vraw[tb][2 * j]), conv_w,
+                                    conv_st, 2 * k_dim + h * HD + rw + lo, tg)
+                        : 0.f;
+                } else {
+                    vcur[tb][j] = vpre[tb][j];
+                }
+            }
         if (more1) v_load(c + 1, ln);
 
         gdnw_float8 X[TB], Y[TB];
@@ -362,6 +467,9 @@ __device__ __forceinline__ void gdn_chunk_wmma_body(
                 s = GDNW_MMA(gdnw_ld16(&Kt[p][(cb * 16 + lo) * LDC + tb * 16]), Gb[tb], s);
             ST[cb] = s;
         }
+        // CV: chunk c+2's conv here, in the latency of the chain above, not
+        // between the barriers below where it would serialize.
+        if (more2) stage_conv(c + 2, ln, k4, q4);
         if (more1) kkqk(p ^ 1, ln);
         __syncthreads();
 
@@ -397,7 +505,7 @@ __device__ __forceinline__ void gdn_chunk_wmma_body(
     }
 }
 
-#define GDNW_KERNEL(NAME, C, NW)                                                    \
+#define GDNW_KERNEL(NAME, C, NW, CV)                                                \
     extern "C" __launch_bounds__(32 * NW) __global__ void NAME(                     \
         const float* __restrict__ q, const float* __restrict__ k,                   \
         const float* __restrict__ v, const float* __restrict__ gate,                \
@@ -405,11 +513,14 @@ __device__ __forceinline__ void gdn_chunk_wmma_body(
         float* __restrict__ out, int n_tokens, int n_heads, int qk_heads,           \
         int ratio, int normalize, float q_scale, float eps,                         \
         const float* __restrict__ z, const float* __restrict__ norm_w,              \
-        float norm_eps, float* __restrict__ normed) {                               \
-        gdn_chunk_wmma_body<C, NW>(q, k, v, gate, beta, state, out, n_tokens,       \
-                                   n_heads, qk_heads, ratio, normalize, q_scale,    \
-                                   eps, z, norm_w, norm_eps, normed);               \
+        float norm_eps, float* __restrict__ normed,                                 \
+        const float* __restrict__ conv_w, const float* __restrict__ conv_st) {      \
+        gdn_chunk_wmma_body<C, NW, CV>(q, k, v, gate, beta, state, out, n_tokens,   \
+                                       n_heads, qk_heads, ratio, normalize,         \
+                                       q_scale, eps, z, norm_w, norm_eps, normed,   \
+                                       conv_w, conv_st);                            \
     }
 
-GDNW_KERNEL(gdn_chunk_wmma_c16_w8, 16, 8)
-GDNW_KERNEL(gdn_chunk_wmma_c16_w4, 16, 4)
+GDNW_KERNEL(gdn_chunk_wmma_c16_w8, 16, 8, 0)
+GDNW_KERNEL(gdn_chunk_wmma_c16_w4, 16, 4, 0)
+GDNW_KERNEL(gdn_chunk_wmma_c16_w8_cv, 16, 8, 1)
