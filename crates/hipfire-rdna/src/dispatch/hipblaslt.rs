@@ -34,6 +34,13 @@ fn route_min_rows() -> usize {
     })
 }
 
+/// Expand a weight BEFORE producing its GEMM's activation (see
+/// `Gpu::hblt_dequant`). `HIPFIRE_HBLT_DEQ_EARLY=0` = the old order, for A/B.
+fn deq_early() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("HIPFIRE_HBLT_DEQ_EARLY").as_deref() != Ok("0"))
+}
+
 /// On unless `HIPFIRE_PREFILL_HIPBLASLT=0`.
 fn route_enabled() -> bool {
     std::env::var("HIPFIRE_PREFILL_HIPBLASLT").ok().as_deref() != Some("0")
@@ -166,6 +173,21 @@ impl Gpu {
         n: usize,
         block_stride: usize,
     ) -> HipResult<()> {
+        let w16 = self.hblt_dequant(w_blocks, m, k, block_stride)?;
+        self.hblt_matmul(m, n, k, w16, x16 as *mut c_void, y16, HipDataType::Bf16)
+    }
+
+    /// The compact weight expanded to bf16 in `hblt_w_bf16`. Issue it BEFORE
+    /// the kernel producing the GEMM's activation where the caller can: the
+    /// GEMM then starts on a cache-warm activation (27B down, 2.7K rows: the
+    /// weight written last costs the matmul ~7% in isolation).
+    fn hblt_dequant(
+        &mut self,
+        w_blocks: &GpuTensor,
+        m: usize,
+        k: usize,
+        block_stride: usize,
+    ) -> HipResult<*mut c_void> {
         self.ensure_kernel(
             HBLT_MODULE,
             kernels::OQ_COMPACT_DEQUANT_BF16_SRC,
@@ -186,7 +208,7 @@ impl Gpu {
             0,
             &kernargs![ptr wp, ptr w16, i32 mi, i32 ki, i32 bsi],
         )?;
-        self.hblt_matmul(m, n, k, w16, x16 as *mut c_void, y16, HipDataType::Bf16)
+        Ok(w16)
     }
 
     /// `y16[N,M] = x16[N,K] . w16[M,K]^T`, all `dt`, packed, on hipBLASLt.
@@ -844,10 +866,22 @@ impl Gpu {
         act_gen: Option<u64>,
     ) -> HipResult<()> {
         self.bind_thread()?;
+        // Weight first, so a converted activation is the cache-warm operand.
+        let early = deq_early();
+        let w16 = if early {
+            self.hblt_dequant(w_blocks, m, k, block_stride)?
+        } else {
+            std::ptr::null_mut()
+        };
         let x16 = self.hblt_x16(x_rot_ptr, n, k, act_gen)?;
+        let w16 = if early {
+            w16
+        } else {
+            self.hblt_dequant(w_blocks, m, k, block_stride)?
+        };
         // A bf16-typed `y` takes the product as hipBLASLt writes it.
         if y.dtype == DType::BF16 && !accumulate {
-            return self.hblt_gemm_bf16(w_blocks, x16, y.buf.as_ptr(), m, k, n, block_stride);
+            return self.hblt_matmul(m, n, k, w16, x16, y.buf.as_ptr(), HipDataType::Bf16);
         }
         let y16 = Self::grow_scratch(
             &mut self.hblt_y_bf16,
@@ -855,7 +889,7 @@ impl Gpu {
             n * m * 2,
             &self.hip,
         )?;
-        self.hblt_gemm_bf16(w_blocks, x16, y16, m, k, n, block_stride)?;
+        self.hblt_matmul(m, n, k, w16, x16, y16, HipDataType::Bf16)?;
         self.hblt_store_f32(y16, y, n * m, accumulate)
     }
 
@@ -881,7 +915,18 @@ impl Gpu {
             return Ok(false);
         }
         self.bind_thread()?;
+        let early = deq_early();
+        let wg16 = if early {
+            self.hblt_dequant(w_gate, m, k, bs_gate)?
+        } else {
+            std::ptr::null_mut()
+        };
         let x16 = self.hblt_x16(x_rot.buf.as_ptr(), n, k, None)?;
+        let wg16 = if early {
+            wg16
+        } else {
+            self.hblt_dequant(w_gate, m, k, bs_gate)?
+        };
         let gu = Self::grow_scratch(
             &mut self.hblt_gu_bf16,
             &mut self.hblt_gu_bytes,
@@ -889,7 +934,7 @@ impl Gpu {
             &self.hip,
         )?;
         let up16 = unsafe { (gu as *mut u8).add(n * m * 2) } as *mut c_void;
-        self.hblt_gemm_bf16(w_gate, x16, gu, m, k, n, bs_gate)?;
+        self.hblt_matmul(m, n, k, wg16, x16, gu, HipDataType::Bf16)?;
         self.hblt_gemm_bf16(w_up, x16, up16, m, k, n, bs_up)?;
         self.hblt_swiglu_pending = Some(n);
         Ok(true)
@@ -920,6 +965,11 @@ impl Gpu {
             kernels::OQ_COMPACT_DEQUANT_BF16_SRC,
             "silu_mul_rotate_bf16",
         )?;
+        let w16_early = if deq_early() {
+            Some(self.hblt_dequant(w_down, m, k, block_stride)?)
+        } else {
+            None
+        };
         let gu = self.hblt_gu_bf16.as_ref().expect("pending pair").as_ptr();
         let up16 = unsafe { (gu as *mut u8).add(n * k * 2) } as *mut c_void;
         let x16 = Self::grow_scratch(
@@ -946,7 +996,10 @@ impl Gpu {
             n * m * 2,
             &self.hip,
         )?;
-        self.hblt_gemm_bf16(w_down, x16, y16, m, k, n, block_stride)?;
+        match w16_early {
+            Some(w16) => self.hblt_matmul(m, n, k, w16, x16, y16, HipDataType::Bf16)?,
+            None => self.hblt_gemm_bf16(w_down, x16, y16, m, k, n, block_stride)?,
+        }
         self.hblt_store_f32(y16, resid, n * m, true)?;
         Ok(true)
     }

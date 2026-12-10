@@ -902,3 +902,22 @@ in our prefill, 2.86 isolated, 2.66 in halogen's. Writing the weights after
 the activation (our order) costs ~3% in isolation; the rest is unexplained.
 Routed down, HC mix GEMMs and attention are at parity or better.
 
+### Weight first, activation last
+
+hipBLASLt bf16 matmuls start faster when their activation is the freshest
+write: in isolation (27B down half, 5120 x 2711 x 8704) 6.43 ms cold-idle,
+6.87 with the activation written and then the weight (our order: convert or
+SwiGLU-rotate, then dequant), 6.47 with the weight first. The compact routes
+now expand the weight before converting / producing the activation (down,
+gate, every `gemm_oq_compact_bf16_hipblaslt`). In-situ trace (last 60 layers
+of a 2.7K 27B prefill): down half 7.09 -> 6.50 ms, qkv 7.46 -> 7.15, gate
+12.39 -> 12.23; pf27 ~-1% (noisy), Flash-Next 2.7K 1714 -> 1690 ms, Qwen4
+level (its qtip4 trunk rotates in the arch code first); KLD identical.
+`HIPFIRE_HBLT_DEQ_EARLY=0` = old order.
+
+Negative: overlapping the dequant with the previous GEMM on a second stream
+(harness, 17408 x 2711 x 5120 + a 178 MB expansion): 13.43 ms overlapped vs
+13.23 sequential -- the GEMM loses what the copy gains. Four-way K-split of
+the 27B down (slab under 32 MiB): down 15.91 -> 15.66 ms/layer, not worth
+two more bf16 roundings.
+
