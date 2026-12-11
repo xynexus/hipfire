@@ -997,3 +997,12 @@ In the model (2.7K): Qwen4 ~931 -> ~925 ms, Flash-Next ~1706 -> ~1684 ms.
 Halving the instructions bought ~4%, so the cost is the 16 lines a load
 touches, not the instruction count: only a tile-major layout addresses that.
 
+Where the routed tile kernel's waves wait (rocprofv3 SQ counters, Qwen4
+gate_up shape, 21.8K rows): 75% of wave cycles waiting -- 39% on vmcnt
+(global loads), 16% on the VALU/WMMA pipe, 10% at barriers, 9% on LDS. The
+vmcnt share is throughput, not latency: prefetching the half-wave loads 2 or
+3 iterations ahead is level or slower (5.33 / 5.38 / 5.52 ms), as the old
+loop's prefetch was. Negative: reading token tile t + 1 from LDS under tile
+t's WMMAs (instead of a wait per tile) -- gate_up level, down 2.40 -> 2.61,
+Flash-Next shape 6.99 -> 9.10 (register pressure).
+
