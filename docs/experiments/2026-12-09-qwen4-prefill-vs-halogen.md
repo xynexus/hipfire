@@ -1021,3 +1021,11 @@ More measured negatives (2.7K prefill):
   the fmaf chain (bit-identical): Flash-Next level, Qwen4 +10 ms; reverted.
   In-situ counters: 66% of wave cycles waiting on vmcnt, 25% at barriers.
 
+DeltaNet chunk kernel counters (`parity_gdn_conv_fused`, Qwen4 shapes, 2723
+tokens; split 1.657 ms, fused 1.488): `c16_w8` waits 81% of wave cycles --
+LDS 25%, barriers 17%, global loads 13%, VALU/WMMA pipe 8%, the rest
+dependency stalls. Nothing is saturated: it is the serial 170-chunk chain a
+head. The structural lever is C = 32 (half the serial steps), which needs the
+double-buffered Ks/Qs/Kt/Ts/Ps (~72 KB at C = 32) cut under the 64 KB
+workgroup limit. Not attempted; estimated ~1% of a Qwen4 prefill.
+
