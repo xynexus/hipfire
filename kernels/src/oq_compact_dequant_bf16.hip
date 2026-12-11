@@ -111,10 +111,28 @@ extern "C" __global__ void bf16_to_f32_store(
     long long n,
     int accumulate
 ) {
-    long long i = (long long)blockIdx.x * 256 + threadIdx.x;
-    if (i >= n) return;
-    const float v = __uint_as_float((uint32_t)x[i] << 16);
-    y[i] = accumulate ? y[i] + v : v;
+    // 8 elements a thread (16-byte bf16 load, two float4); grid = n / 2048.
+    const long long i = ((long long)blockIdx.x * 256 + threadIdx.x) * 8;
+    if (i + 8 <= n && (n & 7) == 0) {
+        const uint4 h = *(const uint4*)(x + i);
+        float4 a = make_float4(__uint_as_float(h.x << 16), __uint_as_float(h.x & 0xffff0000u),
+                               __uint_as_float(h.y << 16), __uint_as_float(h.y & 0xffff0000u));
+        float4 b = make_float4(__uint_as_float(h.z << 16), __uint_as_float(h.z & 0xffff0000u),
+                               __uint_as_float(h.w << 16), __uint_as_float(h.w & 0xffff0000u));
+        float4* yp = (float4*)(y + i);
+        if (accumulate) {
+            const float4 ya = yp[0], yb = yp[1];
+            a = make_float4(ya.x + a.x, ya.y + a.y, ya.z + a.z, ya.w + a.w);
+            b = make_float4(yb.x + b.x, yb.y + b.y, yb.z + b.z, yb.w + b.w);
+        }
+        yp[0] = a;
+        yp[1] = b;
+        return;
+    }
+    for (long long j = i; j < i + 8 && j < n; ++j) {
+        const float v = __uint_as_float((uint32_t)x[j] << 16);
+        y[j] = accumulate ? y[j] + v : v;
+    }
 }
 
 // y[i] = f16 x[i] -> f32 (the f16 route's output).

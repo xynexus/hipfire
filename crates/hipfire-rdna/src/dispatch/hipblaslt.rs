@@ -409,7 +409,7 @@ impl Gpu {
         let (t, acc) = (total as u64, accumulate as i32);
         self.launch_kernargs(
             "bf16_to_f32_store",
-            [total.div_ceil(256) as u32, 1, 1],
+            [total.div_ceil(2048) as u32, 1, 1],
             [256, 1, 1],
             0,
             &kernargs![ptr y16, ptr yp, u64 t, i32 acc],
