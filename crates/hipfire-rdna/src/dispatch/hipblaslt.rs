@@ -146,6 +146,10 @@ impl Gpu {
         }
     }
 
+    /// Room for `need` bytes in `slot`, grown with a quarter to spare: a prompt
+    /// a token longer than any before would otherwise move the buffer, and a
+    /// late allocation finds no 2 MiB pages unless the kernel is made to
+    /// compact (27B: 4.2 -> 4.7 s for every prefill after).
     pub(super) fn grow_scratch(
         slot: &mut Option<DeviceBuffer>,
         have: &mut usize,
@@ -153,9 +157,14 @@ impl Gpu {
         hip: &HipRuntime,
     ) -> HipResult<*mut c_void> {
         if *have < need {
-            *slot = None;
-            *slot = Some(hip.malloc(need)?);
-            *have = need;
+            if let Some(old) = slot.take() {
+                *have = 0;
+                hip.free(old)?;
+            }
+            let bytes = (need + need / 4).next_multiple_of(2 << 20);
+            crate::pool::free_huge_pages(bytes);
+            *slot = Some(hip.malloc(bytes)?);
+            *have = bytes;
         }
         Ok(slot.as_ref().unwrap().as_ptr())
     }
