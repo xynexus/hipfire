@@ -1266,12 +1266,18 @@ kernel waits on: tile-major gate_up in `bench_moe_tm` is 3.70-3.80 ms without
 escapes, 3.88-3.95 with (2-6%, ~5 ms of a prefill). The gap to halogen's 2.6 ms
 a layer is in the kernel, not the format.
 
-### LDS bank conflicts in the tile-major gate_up (137 -> 111 ms)
+### LDS bank conflicts in the tile-major gate_up (131 -> 114 ms)
 
 Ablating one part of the kernel at a time moved nothing by more than ~10%: it
 was near three limits at once. Alone, memory takes ~3.0 ms of its ~3.7, WMMA
 ~2.9, and reading the staged tokens back from LDS ~3.2 -- the last because the
 rows were 128 halves apart, so the 16 rows a wave reads lie in one bank.
 Padded to 144 halves (as the row-major kernels already were): bench 3.60-3.68
--> 3.25 ms, Flash-Next's shape 5.15 -> 4.45, outputs unchanged. Traced in the
-model 137 -> 111 ms (halogen's: 104), the traced prefill 826 -> 790 ms.
+-> 3.25 ms, Flash-Next's shape 5.15 -> 4.45, outputs unchanged. In the model,
+A/B in one session: 131 -> 114 ms traced (halogen's: 104), the traced prefill
+813-835 -> 795-799. (An older trace had 137 -> 111 and 826 -> 790: not paired.)
+
+Rested request wall after it, one model loaded, quiet machine: Qwen4 0.812-0.820
+s (now with its chat template, 2727 tokens as in halogen's 0.730-0.742), 27B
+4.073-4.117 (halogen 4.05-4.06). Flash-Next did not get a clean run: batch jobs
+held 33 GB beside its 78 and the host's memory guard unloaded it.
