@@ -987,3 +987,13 @@ Host idle inside one 2.7K prefill (kernel trace, gaps between launches): 27B
 49 ms of 13.8 s, Flash-Next 198 ms of 6.9 s, Qwen4 105 ms of 2.85 s. Launch
 overhead and syncs are not where the gap to halogen is; kernel time is.
 
+Half-wave weight loads (`GMT_XH`, on). The WMMA needs the weight operand in
+both half-waves, so lanes 16-31 loaded the same 16 bytes as 0-15. Now they
+load the row's next 16-byte step and the halves swap with `v_permlanex16`:
+half the load instructions, 32 bytes of each row's line per instruction.
+Bit-identical (bench hashes equal). bench_moe_tiles at 21.8K rows: Qwen4
+gate_up 5.58 -> 5.36 ms, down 2.46 -> 2.40, Flash-Next shape 7.29 -> 6.99.
+In the model (2.7K): Qwen4 ~931 -> ~925 ms, Flash-Next ~1706 -> ~1684 ms.
+Halving the instructions bought ~4%, so the cost is the 16 lines a load
+touches, not the instruction count: only a tile-major layout addresses that.
+

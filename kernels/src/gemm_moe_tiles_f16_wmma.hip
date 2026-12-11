@@ -682,6 +682,9 @@ __device__ __forceinline__ float gmt_sum8(uint4 v) {
 // Pairs of 16-column steps the nibble loads run ahead of their use (1, 2 and
 // 4 measure the same: the loads cost throughput, not latency).
 #define GMT_PD 1
+#ifndef GMT_XH
+#define GMT_XH 1
+#endif
 // Waves per workgroup.
 #ifndef GMT_QW
 #define GMT_QW 16
@@ -770,13 +773,15 @@ __device__ __forceinline__ void gmt_q_body(
     #pragma unroll
     for (int i = 0; i < GMT_NP; ++i) pre[i] = *(const uint4*)(x_src + 8 * i);
     // Nibbles of the next GMT_PD pairs, and the side record of the next group.
+    const int half = (tid >> 4) & 1;
     uint4 nx[GMT_PD][NW];
     uint32_t nsd[NW][SS / 4 + (SS % 4 != 0)];
     #pragma unroll
     for (int w = 0; w < NW; ++w) {
         #pragma unroll
         for (int d = 0; d < GMT_PD; ++d)
-            nx[d][w] = *(const uint4*)(n_row + w * wrows * stride + (d < n_pairs ? d : n_pairs - 1) * 16);
+            nx[d][w] = *(const uint4*)(n_row + w * wrows * stride
+                + (GMT_XH ? half : (d < n_pairs ? d : n_pairs - 1)) * 16);
         #pragma unroll
         for (int i = 0; i < SS / 4 + (SS % 4 != 0); ++i)
             nsd[w][i] = *(const uint32_t*)(s_row + w * s_tile + 4 * i);
@@ -793,7 +798,6 @@ __device__ __forceinline__ void gmt_q_body(
     #pragma unroll
     for (int w = 0; w < NW; ++w) s_cur[w] = 1.0f;
     const int rs_h = lane & 1, rs_j = lane >> 1;
-    const int half = (tid >> 4) & 1;
     for (int g = 0; g < ng; ++g) {
         _Float16* buf = xs[g % GMT_NB];
         if (GMT_NB == 1) __syncthreads();
@@ -872,6 +876,32 @@ __device__ __forceinline__ void gmt_q_body(
                 }
             }
         }
+#if GMT_XH
+        // The WMMA wants the weight operand in both half-waves. Lanes 16-31
+        // load the NEXT 16-byte step of the same row and the halves swap with
+        // v_permlanex16: half the load instructions, 32 bytes of each row's
+        // line per instruction instead of 16.
+        #pragma unroll 1
+        for (int p2 = 0; p2 < 2; ++p2) {
+            uint4 X[NW], Yx[NW];
+            const int qn = g * 4 + 2 * p2 + 2 + half;
+            #pragma unroll
+            for (int w = 0; w < NW; ++w) {
+                X[w] = nx[0][w];
+                nx[0][w] = *(const uint4*)(n_row + w * wrows * stride
+                                           + (long long)(qn < n_pairs ? qn : n_pairs - 1) * 16);
+                Yx[w].x = __builtin_amdgcn_permlanex16(X[w].x, X[w].x, 0x76543210u, 0xfedcba98u, false, false);
+                Yx[w].y = __builtin_amdgcn_permlanex16(X[w].y, X[w].y, 0x76543210u, 0xfedcba98u, false, false);
+                Yx[w].z = __builtin_amdgcn_permlanex16(X[w].z, X[w].z, 0x76543210u, 0xfedcba98u, false, false);
+                Yx[w].w = __builtin_amdgcn_permlanex16(X[w].w, X[w].w, 0x76543210u, 0xfedcba98u, false, false);
+            }
+        #pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+            const int p = 2 * p2 + sub;
+            uint4 cur[NW];
+            #pragma unroll
+            for (int w = 0; w < NW; ++w) cur[w] = (sub ^ half) ? Yx[w] : X[w];
+#else
         #pragma unroll 1
         for (int p = 0; p < 4; ++p) {
             const int q = g * 4 + p;
@@ -884,6 +914,7 @@ __device__ __forceinline__ void gmt_q_body(
                 for (int d = 0; d + 1 < GMT_PD; ++d) nx[d][w] = nx[d + 1][w];
                 nx[GMT_PD - 1][w] = *(const uint4*)(n_row + w * wrows * stride + (long long)qn * 16);
             }
+#endif
             #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 // Both weight tiles' operands first, then one token tile at a
@@ -936,6 +967,9 @@ __device__ __forceinline__ void gmt_q_body(
                 }
             }
         }
+#if GMT_XH
+        }
+#endif
     }
     if constexpr (RO) {
         static_assert(GU && 16 * GMT_QW == 256 && (RO == 128 || RO == 256),
