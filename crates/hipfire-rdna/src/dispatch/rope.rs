@@ -435,7 +435,7 @@ impl Gpu {
             [n_groups, 1, 1],
             [32, 1, 1],
             0,
-            &kernargs![ptr xp, ptr xrp, ptr awp, ptr s1_ptr, ptr s2_ptr, i32 kv, ptr std::ptr::null_mut::<std::ffi::c_void>()],
+            &kernargs![ptr xp, ptr xrp, ptr awp, ptr s1_ptr, ptr s2_ptr, i32 kv, ptr std::ptr::null_mut::<std::ffi::c_void>(), ptr std::ptr::null_mut::<std::ffi::c_void>()],
         );
         if let Some(t) = timer {
             t.finish(&self.hip);
@@ -572,6 +572,61 @@ impl Gpu {
         k: usize,
         batch_size: usize,
     ) -> HipResult<()> {
+        self.rotate_x_mq_awq_gated_batched(x, awq_scale, x_rot, k, batch_size, None)
+    }
+
+    /// Q and K of a KVarN full-attention layer, `rows` rows: bf16 `[q | gate]`
+    /// head pairs `qg16` (f32 K in place) -> normed, RoPE'd, FWHT-rotated f32.
+    /// Head dim 256, RoPE over 64 dims.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fa_qk_norm_rope_rotate(
+        &mut self,
+        qg16: &GpuTensor,
+        q: &GpuTensor,
+        k: &GpuTensor,
+        q_norm: &GpuTensor,
+        k_norm: &GpuTensor,
+        positions: &GpuTensor,
+        heads_q: usize,
+        heads_k: usize,
+        pos_offset: i32,
+        freq_base: f32,
+        eps: f32,
+        rows: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        self.ensure_mq_signs()?;
+        self.ensure_kernel(
+            "rotate_x_mq_awq",
+            kernels::ROTATE_X_MQ_AWQ_SRC,
+            "fa_qk_norm_rope_rotate",
+        )?;
+        let s1 = self.mq_signs1.as_ref().unwrap().buf.as_ptr();
+        let s2 = self.mq_signs2.as_ref().unwrap().buf.as_ptr();
+        let [qg, qp, kp, qn, kn, pp] =
+            [qg16, q, k, q_norm, k_norm, positions].map(|t| t.buf.as_ptr());
+        let (hq, hk) = (heads_q as i32, heads_k as i32);
+        self.launch_kernargs(
+            "fa_qk_norm_rope_rotate",
+            [(heads_q + heads_k) as u32, rows as u32, 1],
+            [32, 1, 1],
+            0,
+            &kernargs![ptr qg, ptr qp, ptr kp, ptr qn, ptr kn, ptr pp, ptr s1, ptr s2, i32 hq, i32 hk, i32 pos_offset, f32 freq_base, f32 eps],
+        )
+    }
+
+    /// [`Self::rotate_x_mq_awq_batched`], each head row first scaled by the
+    /// sigmoid of its gate half in `qg16` (bf16 `[q | gate]` pairs of 256).
+    pub fn rotate_x_mq_awq_gated_batched(
+        &mut self,
+        x: &GpuTensor,
+        awq_scale: &GpuTensor,
+        x_rot: &GpuTensor,
+        k: usize,
+        batch_size: usize,
+        qg16: Option<&GpuTensor>,
+    ) -> HipResult<()> {
+        let qg = qg16.map_or(std::ptr::null_mut(), |t| t.buf.as_ptr());
         self.bind_thread()?;
         self.ensure_mq_signs()?;
         self.ensure_kernel(
@@ -609,7 +664,7 @@ impl Gpu {
             [n_groups, batch_size as u32, 1],
             [32, 1, 1],
             0,
-            &kernargs![ptr xp, ptr xr_out, ptr awp, ptr s1, ptr s2, i32 kv, ptr x16],
+            &kernargs![ptr xp, ptr xr_out, ptr awp, ptr s1, ptr s2, i32 kv, ptr x16, ptr qg],
         );
         if let Some(t) = timer {
             t.finish(&self.hip);

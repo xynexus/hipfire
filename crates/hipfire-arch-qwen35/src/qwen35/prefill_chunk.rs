@@ -2915,7 +2915,18 @@ pub(crate) fn forward_prefill_chunk(
         && !gpu.capture_mode
         && hidden_rb.is_none_or(|rb| rb.extract_slot(layer_end - 1).is_none());
 
+    // Dense compact layers: each residual add rides in the next norm, unless
+    // something reads the layer's output in between.
+    let compact = |l: usize| match &weights.layers[l] {
+        LayerWeights::DeltaNet(y) => y.wqkv.gpu_dtype == DType::OqCompactG256,
+        LayerWeights::FullAttn(y) => y.wq.gpu_dtype == DType::OqCompactG256,
+        _ => false,
+    };
+    let defer = gdn_tape.is_none() && !hipfire_steer::is_active();
+    gpu.drop_residual();
+
     for layer_idx in layer_start..layer_end {
+        gpu.defer_residual(defer && compact(layer_idx));
         match (&weights.layers[layer_idx], config.layer_types[layer_idx]) {
             (LayerWeights::DeltaNet(layer), LayerType::LinearAttention) => {
                 // §M2a4 — the seven super-ops of `lower_variant(DeltaNet)`,
@@ -2955,6 +2966,13 @@ pub(crate) fn forward_prefill_chunk(
                     }
                 }
 
+                if !(layer_idx + 1 < layer_end
+                    && compact(layer_idx + 1)
+                    && hidden_rb.is_none_or(|rb| rb.extract_slot(layer_idx).is_none())
+                    && std::env::var_os("HIPFIRE_DUMP_HIDDEN").is_none())
+                {
+                    gpu.flush_residual()?;
+                }
                 if let Some(tape) = gdn_tape.as_ref() {
                     let hidden_row_bytes = tape.x_in_dim * 4;
                     let off_hidden = tape_offset * hidden_row_bytes;
@@ -3011,6 +3029,7 @@ pub(crate) fn forward_prefill_chunk(
                         positions_override,
                         band_givens_cos: band.and_then(|b| b.givens_cos),
                         band_givens_sin: band.and_then(|b| b.givens_sin),
+                        q16: false,
                     };
                     if last_row_only && layer_idx + 1 == layer_end {
                         // Every row's K/V is written by the attention; past it
@@ -3022,6 +3041,8 @@ pub(crate) fn forward_prefill_chunk(
                         for (t, bytes) in [
                             (&pbs.x_batch, dim_row_bytes),
                             (&pbs.fa_attn_out_batch, q_row),
+                            // bf16 [q | gate], when the gate is still to apply.
+                            (&pbs.fa_q_full_batch, if bind.q16 { q_row } else { 0 }),
                         ] {
                             gpu.memcpy_dtod_at_auto(&t.buf, 0, &t.buf, (n - 1) * bytes, bytes)?;
                         }
@@ -3029,6 +3050,7 @@ pub(crate) fn forward_prefill_chunk(
                         bind.resid_wo(gpu)?;
                         bind.proj_gate_up(gpu)?;
                         bind.resid_down_swiglu(gpu)?;
+                        gpu.flush_residual()?;
                         gpu.memcpy_dtod_at_auto(
                             &pbs.x_batch.buf,
                             (n - 1) * dim_row_bytes,
@@ -3050,6 +3072,13 @@ pub(crate) fn forward_prefill_chunk(
                         bind.proj_gate_up(gpu)?;
                         bind.resid_down_swiglu(gpu)?;
                     }
+                }
+                if !(layer_idx + 1 < layer_end
+                    && compact(layer_idx + 1)
+                    && hidden_rb.is_none_or(|rb| rb.extract_slot(layer_idx).is_none())
+                    && std::env::var_os("HIPFIRE_DUMP_HIDDEN").is_none())
+                {
+                    gpu.flush_residual()?;
                 }
                 if let Some(tape) = gdn_tape.as_ref() {
                     if delta_layer_idx < tape.fa_bridge_valid.len()
@@ -3300,6 +3329,7 @@ pub(crate) fn forward_prefill_chunk(
                         positions_override,
                         band_givens_cos: band.and_then(|b| b.givens_cos),
                         band_givens_sin: band.and_then(|b| b.givens_sin),
+                        q16: false,
                     };
                     bind.proj_qkv(gpu)?;
                     bind.attend_full(gpu, &ctx)?;
@@ -3343,6 +3373,8 @@ pub(crate) fn forward_prefill_chunk(
         // this chunk (same tensor the DFlash extract sites write).
         hipfire_steer::maybe_steer_block_batched(gpu, &pbs.x_batch, layer_idx, n, dim)?;
     }
+
+    gpu.defer_residual(false);
 
     // ── 3. Final output norm + logits ───────────────────────────────────
     // Multi-GPU band-mode: skip when this is not the last band — the

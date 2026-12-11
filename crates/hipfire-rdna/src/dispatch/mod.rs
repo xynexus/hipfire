@@ -864,6 +864,11 @@ pub struct Gpu {
     hblt_x_fresh: Option<(*const c_void, usize, usize)>,
     /// Set by [`Gpu::want_fresh_x16_only`] for the next producing launch.
     hblt_x16_only: bool,
+    /// Compact bf16 residual GEMMs may leave their add to the next norm.
+    residual_defer: bool,
+    /// `(y16, y, elements)`: the `y += y16` still owed, by the AWQ
+    /// rmsnorm-rotate that reads `y` next or before any other launch.
+    residual_pending: Option<(*const std::ffi::c_void, *const std::ffi::c_void, usize)>,
 
     /// FP16 shadow cache for HFQ4-G256 weights. Populated lazily on first
     /// batched prefill through the rocBLAS path: we dequantize the MQ4
@@ -1242,6 +1247,8 @@ impl Gpu {
             hblt_x_key: None,
             hblt_x_fresh: None,
             hblt_x16_only: false,
+            residual_defer: false,
+            residual_pending: None,
             fp16_shadow_cache: HashMap::new(),
             capture_handler: None,
         }).map(|mut gpu| {
@@ -1787,6 +1794,7 @@ impl Gpu {
         shared_mem: u32,
         args: &[hip_bridge::KernArg],
     ) -> HipResult<()> {
+        self.flush_residual()?;
         let trace = launch_trace_level();
         if trace > 0 {
             eprintln!("[launch] {func_name} grid={grid:?} block={block:?} smem={shared_mem}");

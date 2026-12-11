@@ -79,10 +79,51 @@ pub(crate) struct Qwen35PrefillBindings<'a> {
     /// (tree verify, MTP). Backs the `position_at_row` helper the moved body
     /// calls, which was a closure over this same slice.
     pub(crate) positions_override: Option<&'a [usize]>,
+    /// Set by `proj_qkv`: `fa_q_full_batch` holds bf16 `[q | gate]` rows, to
+    /// be normed, RoPE'd and rotated in one pass, and the gate is applied by
+    /// the rotate in front of wo. See [`Self::q16_route`].
+    pub(crate) q16: bool,
 }
 
 impl<'a> Qwen35PrefillBindings<'a> {
+    /// Whether this layer's Q takes `fa_qk_norm_rope_rotate`: the 27B's KVarN
+    /// shape, with nothing (tape, tree, tap, dump) reading the f32 rows between
+    /// its steps. `HIPFIRE_QWEN35_Q16=0` is the pass-per-step path.
+    fn q16_route(&self, gpu: &mut Gpu) -> bool {
+        let (l, c) = (&self.layer, self.config);
+        [l.wq, l.wk, l.wv, l.wo]
+            .iter()
+            .all(|w| w.gpu_dtype == DType::OqCompactG256)
+            && l.wo.awq_scale.is_some()
+            && c.attn_output_gate
+            && c.head_dim == 256
+            && (c.head_dim as f32 * c.partial_rotary_factor) as usize == 64
+            && self.kv_cache.quant_kvarn
+            && self.n >= 64
+            && self.gdn_tape.is_none()
+            && self.tree_verify.is_none()
+            && !gpu.capture_mode
+            && !gpu.flags.rope_interleaved_legacy
+            && !hipfire_runtime::triattn::tap_enabled()
+            && gpu.arch_caps.is_gfx1151()
+            && gpu.oq_compact_hblt_takes(self.n, l.wq.k)
+            && gpu.oq_compact_hblt_takes(self.n, l.wo.k)
+            && std::env::var_os("HIPFIRE_DUMP_HIDDEN").is_none()
+            && std::env::var("HIPFIRE_KVARN_ROTATE").as_deref() != Ok("0")
+            && std::env::var("HIPFIRE_QWEN35_Q16").as_deref() != Ok("0")
+    }
+
+    /// `fa_q_full_batch` as the bf16 rows [`Self::q16_route`] writes.
+    fn q16_view(&self) -> GpuTensor {
+        GpuTensor {
+            buf: unsafe { self.pbs.fa_q_full_batch.buf.alias() },
+            shape: vec![self.n * self.layer.wq.m],
+            dtype: DType::BF16,
+        }
+    }
+
     pub(crate) fn proj_qkv(&mut self, gpu: &mut Gpu) -> HipResult<()> {
+        self.q16 = self.q16_route(gpu);
         let layer = self.layer;
         let pbs = self.pbs;
         let config = self.config;
@@ -156,6 +197,10 @@ impl<'a> Qwen35PrefillBindings<'a> {
 
         // 1. rmsnorm (+ rotate for MQ) for the attn preamble.
         if qkv_is_mq {
+            // Compact q/k/v all read hipBLASLt's bf16 copy.
+            if self.q16 {
+                gpu.want_fresh_x16_only();
+            }
             // AWQ-aware: next linear is wq (Q/K/V share input → same AWQ scale).
             fused_rmsnorm_rotate_mq_batched_for(
                 gpu,
@@ -167,6 +212,7 @@ impl<'a> Qwen35PrefillBindings<'a> {
                 config.norm_eps,
                 n,
             )?;
+            gpu.clear_fresh_x16_only();
         } else {
             gpu.rmsnorm_batched(
                 &pbs.x_batch,
@@ -273,8 +319,14 @@ impl<'a> Qwen35PrefillBindings<'a> {
             // Compact-resident Opus: one quantize of the shared rotated
             // activation, then one compact GEMM per projection.
             gpu.quantize_act_oq8_batched_interleaved(&pbs.x_rot_batch, layer.wq.m, layer.wq.k, n)?;
+            let q16_view = self.q16_view();
+            let q_full = if self.q16 {
+                &q16_view
+            } else {
+                &pbs.fa_q_full_batch
+            };
             for (w, y) in [
-                (&layer.wq, &pbs.fa_q_full_batch),
+                (&layer.wq, q_full),
                 (&layer.wk, &pbs.fa_k_batch),
                 (&layer.wv, &pbs.fa_v_batch),
             ] {
@@ -598,14 +650,16 @@ impl<'a> Qwen35PrefillBindings<'a> {
             }
         }
 
-        qwen35_materialize_fa_q(
-            gpu,
-            config,
-            &pbs.fa_q_full_batch,
-            &pbs.fa_q_batch,
-            &pbs.fa_gate_batch,
-            n,
-        )?;
+        if !self.q16 {
+            qwen35_materialize_fa_q(
+                gpu,
+                config,
+                &pbs.fa_q_full_batch,
+                &pbs.fa_q_batch,
+                &pbs.fa_gate_batch,
+                n,
+            )?;
+        }
 
         Ok(())
     }
@@ -640,117 +694,136 @@ impl<'a> Qwen35PrefillBindings<'a> {
         let max_ctx_len = self.max_ctx_len;
         let kv_cache = &mut *self.kv_cache;
 
-        // 4. Per-head Q/K rmsnorm. rmsnorm_batched uses batch =
-        // number of "rows" of head_dim. For [N × n_heads × head_dim]
-        // that's batch = N * n_heads.
-        gpu.rmsnorm_batched(
-            &pbs.fa_q_batch,
-            &layer.q_norm,
-            &pbs.fa_q_batch,
-            n * config.n_heads,
-            config.head_dim,
-            config.norm_eps,
-        )?;
-        if let Some(tape) = gdn_tape.as_ref() {
-            if delta_layer_idx < tape.fa_bridge_valid.len() && tape.fa_bridge_valid[delta_layer_idx]
-            {
-                let q_row_bytes = tape.fa_q_dim * 4;
-                gpu.memcpy_dtod_at_auto(
-                    &tape.fa_bridge_q_norm_bufs[delta_layer_idx].buf,
-                    tape_offset * q_row_bytes,
-                    &pbs.fa_q_batch.buf,
-                    0,
-                    n * q_row_bytes,
-                )?;
-            }
-        }
-        gpu.rmsnorm_batched(
-            &pbs.fa_k_batch,
-            &layer.k_norm,
-            &pbs.fa_k_batch,
-            n * config.n_kv_heads,
-            config.head_dim,
-            config.norm_eps,
-        )?;
-
-        if hipfire_runtime::triattn::tap_enabled() {
-            // Try GPU path first: dispatches a reduce kernel on the
-            // device-resident Q tensor, zero PCIe transfer. Only
-            // succeeds when install_tap_gpu() was used. Falls through
-            // to CPU path otherwise.
-            let gpu_handled = hipfire_runtime::triattn::record_prerope_q_batch_gpu_if_applicable(
-                gpu,
-                layer_idx,
-                &pbs.fa_q_batch.buf,
-                n,
+        if self.q16 {
+            gpu.fa_qk_norm_rope_rotate(
+                &pbs.fa_q_full_batch,
+                &pbs.fa_q_batch,
+                &pbs.fa_k_batch,
+                &layer.q_norm,
+                &layer.k_norm,
+                &pbs.positions,
                 config.n_heads,
-                config.head_dim,
+                config.n_kv_heads,
+                kv_cache.compact_offset as i32,
+                config.rope_theta,
+                config.norm_eps,
+                n,
             )?;
-            if !gpu_handled {
-                let n_q = config.n_heads * config.head_dim;
-                let q_cpu = gpu.download_f32(&pbs.fa_q_batch)?;
-                if hipfire_runtime::triattn::tap_needs_k() {
-                    let n_k = config.n_kv_heads * config.head_dim;
-                    let k_cpu = gpu.download_f32(&pbs.fa_k_batch)?;
-                    for b in 0..n {
-                        hipfire_runtime::triattn::record_prerope_qk(
-                            layer_idx,
-                            &q_cpu[b * n_q..(b + 1) * n_q],
-                            Some(&k_cpu[b * n_k..(b + 1) * n_k]),
-                        );
-                    }
-                } else {
-                    for b in 0..n {
-                        hipfire_runtime::triattn::record_prerope_q(
-                            layer_idx,
-                            &q_cpu[b * n_q..(b + 1) * n_q],
-                        );
+        } else {
+            // 4. Per-head Q/K rmsnorm. rmsnorm_batched uses batch =
+            // number of "rows" of head_dim. For [N × n_heads × head_dim]
+            // that's batch = N * n_heads.
+            gpu.rmsnorm_batched(
+                &pbs.fa_q_batch,
+                &layer.q_norm,
+                &pbs.fa_q_batch,
+                n * config.n_heads,
+                config.head_dim,
+                config.norm_eps,
+            )?;
+            if let Some(tape) = gdn_tape.as_ref() {
+                if delta_layer_idx < tape.fa_bridge_valid.len()
+                    && tape.fa_bridge_valid[delta_layer_idx]
+                {
+                    let q_row_bytes = tape.fa_q_dim * 4;
+                    gpu.memcpy_dtod_at_auto(
+                        &tape.fa_bridge_q_norm_bufs[delta_layer_idx].buf,
+                        tape_offset * q_row_bytes,
+                        &pbs.fa_q_batch.buf,
+                        0,
+                        n * q_row_bytes,
+                    )?;
+                }
+            }
+            gpu.rmsnorm_batched(
+                &pbs.fa_k_batch,
+                &layer.k_norm,
+                &pbs.fa_k_batch,
+                n * config.n_kv_heads,
+                config.head_dim,
+                config.norm_eps,
+            )?;
+
+            if hipfire_runtime::triattn::tap_enabled() {
+                // Try GPU path first: dispatches a reduce kernel on the
+                // device-resident Q tensor, zero PCIe transfer. Only
+                // succeeds when install_tap_gpu() was used. Falls through
+                // to CPU path otherwise.
+                let gpu_handled =
+                    hipfire_runtime::triattn::record_prerope_q_batch_gpu_if_applicable(
+                        gpu,
+                        layer_idx,
+                        &pbs.fa_q_batch.buf,
+                        n,
+                        config.n_heads,
+                        config.head_dim,
+                    )?;
+                if !gpu_handled {
+                    let n_q = config.n_heads * config.head_dim;
+                    let q_cpu = gpu.download_f32(&pbs.fa_q_batch)?;
+                    if hipfire_runtime::triattn::tap_needs_k() {
+                        let n_k = config.n_kv_heads * config.head_dim;
+                        let k_cpu = gpu.download_f32(&pbs.fa_k_batch)?;
+                        for b in 0..n {
+                            hipfire_runtime::triattn::record_prerope_qk(
+                                layer_idx,
+                                &q_cpu[b * n_q..(b + 1) * n_q],
+                                Some(&k_cpu[b * n_k..(b + 1) * n_k]),
+                            );
+                        }
+                    } else {
+                        for b in 0..n {
+                            hipfire_runtime::triattn::record_prerope_q(
+                                layer_idx,
+                                &q_cpu[b * n_q..(b + 1) * n_q],
+                            );
+                        }
                     }
                 }
             }
-        }
 
-        // Path B pre-RoPE K capture (slow-path-kill, WIP).
-        // The next line mutates pbs.fa_k_batch in place — capture
-        // BEFORE so the slow path has the unrotated K available
-        // and can apply RoPE for the COMMITTED slot phases instead
-        // of these linearization-slot phases. Capture is None
-        // unless the env gate + the per-FA-layer scratch are both
-        // wired through TreeVerifyCtx.
-        if let Some(slots) = tree_verify.as_ref().and_then(|c| c.pre_rope_k_capture) {
-            if let Some(slot) = slots.get(fa_layer_idx) {
-                let kv_dim = config.n_kv_heads * config.head_dim;
-                let n_bytes = n * kv_dim * 4;
-                // Use _auto so the memcpy is recorded onto the
-                // active stream when one exists (matches the
-                // existing GdnTape capture pattern at line ~3193).
-                // Plain gpu.hip.memcpy_dtod_at runs on the null
-                // stream and sync-blocks pending async kernels,
-                // changing kernel-launch order in ways that
-                // perturb DDTree's ksplit-atomic nondeterminism
-                // — output diverges even though no data is
-                // actually changed.
-                gpu.memcpy_dtod_at_auto(&slot.buf, 0, &pbs.fa_k_batch.buf, 0, n_bytes)?;
+            // Path B pre-RoPE K capture (slow-path-kill, WIP).
+            // The next line mutates pbs.fa_k_batch in place — capture
+            // BEFORE so the slow path has the unrotated K available
+            // and can apply RoPE for the COMMITTED slot phases instead
+            // of these linearization-slot phases. Capture is None
+            // unless the env gate + the per-FA-layer scratch are both
+            // wired through TreeVerifyCtx.
+            if let Some(slots) = tree_verify.as_ref().and_then(|c| c.pre_rope_k_capture) {
+                if let Some(slot) = slots.get(fa_layer_idx) {
+                    let kv_dim = config.n_kv_heads * config.head_dim;
+                    let n_bytes = n * kv_dim * 4;
+                    // Use _auto so the memcpy is recorded onto the
+                    // active stream when one exists (matches the
+                    // existing GdnTape capture pattern at line ~3193).
+                    // Plain gpu.hip.memcpy_dtod_at runs on the null
+                    // stream and sync-blocks pending async kernels,
+                    // changing kernel-launch order in ways that
+                    // perturb DDTree's ksplit-atomic nondeterminism
+                    // — output diverges even though no data is
+                    // actually changed.
+                    gpu.memcpy_dtod_at_auto(&slot.buf, 0, &pbs.fa_k_batch.buf, 0, n_bytes)?;
+                }
             }
-        }
 
-        // 5. Batched partial-interleaved RoPE (per-row positions).
-        // pbs.positions stays physical for the KV write below; the
-        // offset rotates new Q/K at absolute phase after compaction.
-        let n_rot = (config.head_dim as f32 * config.partial_rotary_factor) as usize;
-        gpu.rope_partial_interleaved_f32_batched(
-            &pbs.fa_q_batch,
-            &pbs.fa_k_batch,
-            &pbs.positions,
-            config.n_heads,
-            config.n_kv_heads,
-            config.head_dim,
-            n_rot,
-            n_rot,
-            config.rope_theta,
-            n,
-            kv_cache.compact_offset as i32,
-        )?;
+            // 5. Batched partial-interleaved RoPE (per-row positions).
+            // pbs.positions stays physical for the KV write below; the
+            // offset rotates new Q/K at absolute phase after compaction.
+            let n_rot = (config.head_dim as f32 * config.partial_rotary_factor) as usize;
+            gpu.rope_partial_interleaved_f32_batched(
+                &pbs.fa_q_batch,
+                &pbs.fa_k_batch,
+                &pbs.positions,
+                config.n_heads,
+                config.n_kv_heads,
+                config.head_dim,
+                n_rot,
+                n_rot,
+                config.rope_theta,
+                n,
+                kv_cache.compact_offset as i32,
+            )?;
+        }
         // KV-compression study capture: post-RoPE FA Q/K/V for a target FA
         // layer (HIPFIRE_DUMP_HIDDEN_ALL=1 + HIPFIRE_DUMP_HIDDEN_LAYER).
         dump_hidden_localize(
@@ -837,7 +910,7 @@ impl<'a> Qwen35PrefillBindings<'a> {
             static PREFILL_KVARN_ROTATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let kvarn_rotate = *PREFILL_KVARN_ROTATE
                 .get_or_init(|| std::env::var("HIPFIRE_KVARN_ROTATE").ok().as_deref() != Some("0"));
-            if kvarn_rotate && config.head_dim == 256 {
+            if kvarn_rotate && config.head_dim == 256 && !self.q16 {
                 gpu.rotate_x_mq_batched(
                     &pbs.fa_k_batch,
                     &pbs.fa_k_batch,
@@ -1475,12 +1548,14 @@ impl<'a> Qwen35PrefillBindings<'a> {
         // two gate calls note), so the whole buffer is ~60x the work at verify
         // widths and ~0.6 ms a layer on a short prompt.
         let q_len = n * qwen35_fa_q_dim(config);
-        qwen35_apply_fa_gate(
-            gpu,
-            config,
-            &pbs.fa_attn_out_batch.sub_offset(0, q_len),
-            &pbs.fa_gate_batch.sub_offset(0, q_len),
-        )?;
+        if !self.q16 {
+            qwen35_apply_fa_gate(
+                gpu,
+                config,
+                &pbs.fa_attn_out_batch.sub_offset(0, q_len),
+                &pbs.fa_gate_batch.sub_offset(0, q_len),
+            )?;
+        }
         if let Some(tape) = gdn_tape.as_ref() {
             if delta_layer_idx < tape.fa_bridge_valid.len() && tape.fa_bridge_valid[delta_layer_idx]
             {
@@ -1543,14 +1618,25 @@ impl<'a> Qwen35PrefillBindings<'a> {
             {
                 gpu.want_fresh_x16_only();
             }
-            rotate_x_mq_batched_for(
-                gpu,
-                &layer.wo,
-                &pbs.fa_attn_out_batch,
-                &pbs.fa_attn_out_rot_batch,
-                layer.wo.k,
-                n,
-            )?;
+            if self.q16 {
+                gpu.rotate_x_mq_awq_gated_batched(
+                    &pbs.fa_attn_out_batch,
+                    layer.wo.awq_scale.as_ref().expect("q16_route checked it"),
+                    &pbs.fa_attn_out_rot_batch,
+                    layer.wo.k,
+                    n,
+                    Some(&pbs.fa_q_full_batch),
+                )?;
+            } else {
+                rotate_x_mq_batched_for(
+                    gpu,
+                    &layer.wo,
+                    &pbs.fa_attn_out_batch,
+                    &pbs.fa_attn_out_rot_batch,
+                    layer.wo.k,
+                    n,
+                )?;
+            }
             gpu.clear_fresh_x16_only();
             &pbs.fa_attn_out_rot_batch
         } else {

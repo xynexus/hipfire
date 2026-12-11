@@ -166,7 +166,7 @@ extern "C" __global__ void fused_rmsnorm_mq_rotate_awq(
 #define FRR_MAXG 4
 __launch_bounds__(256)
 extern "C" __global__ void fused_rmsnorm_mq_rotate_awq_rows(
-    const float* __restrict__ x,
+    float* __restrict__ x,
     const float* __restrict__ weight,
     const float* __restrict__ awq_scale,
     const float* __restrict__ signs1,
@@ -174,60 +174,50 @@ extern "C" __global__ void fused_rmsnorm_mq_rotate_awq_rows(
     float* __restrict__ x_rot,        // null: bf16 only
     int K,
     float eps,
-    unsigned short* __restrict__ x16  // optional bf16 copy (hipBLASLt input), RNE as convert_f32_to_bf16
+    unsigned short* __restrict__ x16,  // optional bf16 copy (hipBLASLt input), RNE as convert_f32_to_bf16
+    const unsigned short* __restrict__ add16  // optional bf16 residual: x += add16 first, written back
 ) {
-    __shared__ float red[256];
+    __shared__ float red[8];
     const int lane = threadIdx.x & 31;
     const int w = threadIdx.x >> 5;
     const int G = K >> 8;
     const long long off = (long long)blockIdx.x * K;
     const int d0 = lane * 8;
 
-    // x * gamma and the AWQ scales need no RMS: loaded and formed before the
-    // barrier, so the only memory latency after it is the signs.
-    float v[FRR_MAXG][8], as[FRR_MAXG][8];
+    float v[FRR_MAXG][8], ss[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     #pragma unroll
     for (int gi = 0; gi < FRR_MAXG; ++gi) {
         const int g = w + 8 * gi;
         if (g < G) {
             const int base = g * 256 + d0;
             const float4* p = (const float4*)(x + off + base);
-            const float4* pw = (const float4*)(weight + base);
-            const float4* pa = (const float4*)(awq_scale + base);
-            const float4 a = p[0], b = p[1], wa = pw[0], wb = pw[1], aa = pa[0], ab = pa[1];
+            const float4 a = p[0], b = p[1];
             const float xv[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
-            const float wv[8] = {wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w};
-            const float av[8] = {aa.x, aa.y, aa.z, aa.w, ab.x, ab.y, ab.z, ab.w};
             #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                v[gi][j] = xv[j] * wv[j];
-                as[gi][j] = av[j];
+            for (int j = 0; j < 8; ++j) v[gi][j] = xv[j];
+            if (add16) {
+                const uint4 h = *(const uint4*)(add16 + off + base);
+                const uint32_t hv[4] = {h.x, h.y, h.z, h.w};
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    v[gi][2 * j] += __uint_as_float(hv[j] << 16);
+                    v[gi][2 * j + 1] += __uint_as_float(hv[j] & 0xffff0000u);
+                }
+                float4* q = (float4*)(x + off + base);
+                q[0] = make_float4(v[gi][0], v[gi][1], v[gi][2], v[gi][3]);
+                q[1] = make_float4(v[gi][4], v[gi][5], v[gi][6], v[gi][7]);
             }
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) ss[j] += v[gi][j] * v[gi][j];
         }
     }
-    // The sum of squares in the 256-wide kernel's exact order (thread-strided
-    // partials, then the same pairwise tree), so the output is bit-identical
-    // to it. The row is re-read from cache for this.
-    const int tid = threadIdx.x;
-    float ss = 0.0f;
-    for (int i = tid; i < K; i += 256) {
-        const float t = x[off + i];
-        ss += t * t;
-    }
-    red[tid] = ss;
+    float r = ((ss[0] + ss[1]) + (ss[2] + ss[3])) + ((ss[4] + ss[5]) + (ss[6] + ss[7]));
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) r += __shfl_down(r, o, 32);
+    if (lane == 0) red[w] = r;
     __syncthreads();
-    if (tid < 128) red[tid] += red[tid + 128];
-    __syncthreads();
-    if (tid < 64) red[tid] += red[tid + 64];
-    __syncthreads();
-    if (tid < 32) {
-        float r = red[tid] + red[tid + 32];
-        #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) r += __shfl_down(r, o, 32);
-        if (tid == 0) red[0] = r;
-    }
-    __syncthreads();
-    const float rms = rsqrtf(red[0] / (float)K + eps);
+    const float rms = rsqrtf((((red[0] + red[1]) + (red[2] + red[3])) +
+                              ((red[4] + red[5]) + (red[6] + red[7]))) / (float)K + eps);
 
     float sg1[8], sg2[8];
     #pragma unroll
@@ -238,10 +228,15 @@ extern "C" __global__ void fused_rmsnorm_mq_rotate_awq_rows(
         const int g = w + 8 * gi;
         if (g >= G) break;
         const int base = g * 256 + d0;
+        const float4* pw = (const float4*)(weight + base);
+        const float4* pa = (const float4*)(awq_scale + base);
+        const float4 wa = pw[0], wb = pw[1], aa = pa[0], ab = pa[1];
+        const float wv[8] = {wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w};
+        const float av[8] = {aa.x, aa.y, aa.z, aa.w, ab.x, ab.y, ab.z, ab.w};
         float u[8];
         #pragma unroll
         for (int j = 0; j < 8; ++j)
-            u[j] = v[gi][j] * rms / as[gi][j] * sg1[j];
+            u[j] = v[gi][j] * wv[j] * rms / av[j] * sg1[j];
 
         float t;
         #pragma unroll

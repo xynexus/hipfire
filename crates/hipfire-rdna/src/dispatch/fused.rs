@@ -945,6 +945,14 @@ impl Gpu {
         } else {
             std::ptr::null_mut()
         };
+        // A deferred `x += y16` (see `defer_residual`) rides along.
+        let add16 = match self.residual_pending {
+            Some((y16, y, total)) if rows && y as *mut _ == xp && total == batch_size * k => {
+                self.residual_pending = None;
+                y16
+            }
+            _ => std::ptr::null(),
+        };
         let xr_out = if only { std::ptr::null_mut() } else { xrp };
         let block_size = 256u32;
         let shared_mem = if rows { 0 } else { ((k + 256) * 4) as u32 };
@@ -961,7 +969,7 @@ impl Gpu {
                 [batch_size as u32, 1, 1],
                 [block_size, 1, 1],
                 shared_mem,
-                &kernargs![ptr xp, ptr wp, ptr awp, ptr s1, ptr s2, ptr xr_out, i32 kv, f32 eps_v, ptr x16],
+                &kernargs![ptr xp, ptr wp, ptr awp, ptr s1, ptr s2, ptr xr_out, i32 kv, f32 eps_v, ptr x16, ptr add16],
             )
         } else {
             self.launch_kernargs(

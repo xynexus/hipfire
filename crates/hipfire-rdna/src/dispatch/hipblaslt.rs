@@ -388,6 +388,8 @@ impl Gpu {
         dt: HipDataType,
         out: HipDataType,
     ) -> HipResult<()> {
+        // An add still owed reads the scratch this writes.
+        self.flush_residual()?;
         // Larger problems: the first candidate is the best one measured, and
         // timing sixteen of them costs seconds.
         const TUNE_MAX_FLOP: usize = 24_000_000_000;
@@ -535,6 +537,30 @@ impl Gpu {
         Ok(x16)
     }
 
+    /// While on, a compact bf16 residual GEMM leaves `y += y16` to the AWQ
+    /// rmsnorm-rotate that reads `y` next: one pass over the rows, not two.
+    /// Launches settle it themselves; a caller that copies `y` without one
+    /// calls [`Self::flush_residual`]. Turning it off drops nothing owed.
+    pub fn defer_residual(&mut self, on: bool) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        self.residual_defer = on
+            && !self.capture_mode
+            && self.active_capture.is_none()
+            && *ON.get_or_init(|| std::env::var("HIPFIRE_DEFER_RESIDUAL").as_deref() != Ok("0"));
+    }
+
+    pub fn flush_residual(&mut self) -> HipResult<()> {
+        match self.residual_pending.take() {
+            Some((y16, y, total)) => self.hblt_store_f32_ptr(y16, y, total, true),
+            None => Ok(()),
+        }
+    }
+
+    /// Forget an add an aborted request left owed.
+    pub fn drop_residual(&mut self) {
+        self.residual_pending = None;
+    }
+
     /// `y[i] (+)= y16[i]` widened to f32, `total` elements.
     fn hblt_store_f32(
         &mut self,
@@ -543,12 +569,25 @@ impl Gpu {
         total: usize,
         accumulate: bool,
     ) -> HipResult<()> {
+        if accumulate && self.residual_defer {
+            self.residual_pending = Some((y16, y.buf.as_ptr(), total));
+            return Ok(());
+        }
+        self.hblt_store_f32_ptr(y16, y.buf.as_ptr(), total, accumulate)
+    }
+
+    fn hblt_store_f32_ptr(
+        &mut self,
+        y16: *const c_void,
+        yp: *const c_void,
+        total: usize,
+        accumulate: bool,
+    ) -> HipResult<()> {
         self.ensure_kernel(
             HBLT_MODULE,
             kernels::OQ_COMPACT_DEQUANT_BF16_SRC,
             "bf16_to_f32_store",
         )?;
-        let yp = y.buf.as_ptr();
         let (t, acc) = (total as u64, accumulate as i32);
         self.launch_kernargs(
             "bf16_to_f32_store",
@@ -1041,6 +1080,7 @@ impl Gpu {
         act_gen: Option<u64>,
     ) -> HipResult<()> {
         self.bind_thread()?;
+        self.flush_residual()?;
         // Weight first, so a converted activation is the cache-warm operand.
         let early = deq_early();
         let w16 = if early {
