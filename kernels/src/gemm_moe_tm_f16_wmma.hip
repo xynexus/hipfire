@@ -21,6 +21,9 @@ typedef float __attribute__((ext_vector_type(8))) tm_f8;
 typedef uint32_t __attribute__((ext_vector_type(8))) tm_u8;
 typedef uint32_t __attribute__((ext_vector_type(4))) tm_u4;
 #define TM_T 3
+// Halves between staged token rows. Not 128: 16 lanes read 16 rows at once, and
+// rows a multiple of 32 dwords apart all lie in the same LDS bank.
+#define TM_XS 144
 
 // Eight two's-complement nibbles as four f16 pairs, through a 16-entry byte
 // table: v_perm takes selectors 0-7 from its operands and gives a KNOWN 0x00 /
@@ -120,7 +123,7 @@ __device__ __forceinline__ void tm_body(
     const int* __restrict__ rows, float* __restrict__ Y, int M, int K,
     const float* __restrict__ s1, const float* __restrict__ s2
 ) {
-    __shared__ _Float16 xs[2][48 * 128];
+    __shared__ _Float16 xs[2][48 * TM_XS];
     const int tid = threadIdx.x, wave = tid >> 5, lane32 = tid & 31, lane = tid & 15, half = lane32 >> 4;
     const uint8_t* W = (const uint8_t*)tiles
         + (long long)(tiles[2 * blockIdx.y] - (unsigned long long)tiles);
@@ -143,7 +146,7 @@ __device__ __forceinline__ void tm_body(
         const int u = 3 * tid + i, r = u >> 4, c = (u & 15) * 8;
         const int sr = row0 + (r < nrows ? r : nrows - 1);
         xp[i] = (const tm_u4*)(X + (long long)rows[sr] * K + c);
-        xd[i] = r * 128 + c;
+        xd[i] = r * TM_XS + c;
     }
     tm_u4 pre[3];
     #pragma unroll
@@ -226,7 +229,7 @@ __device__ __forceinline__ void tm_body(
                 #pragma unroll
                 for (int t = 0; t < TM_T; ++t) {
                     if (t < ntt) {
-                        const tm_u8 x = *(const tm_u8*)(buf + (t * 16 + lane) * 128 + (s * 2 + h) * 16);
+                        const tm_u8 x = *(const tm_u8*)(buf + (t * 16 + lane) * TM_XS + (s * 2 + h) * 16);
                         #pragma unroll
                         for (int w = 0; w < 4; ++w)
                             tm_wmma(acc[w][t], wo[w], x);

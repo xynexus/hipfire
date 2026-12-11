@@ -1265,3 +1265,13 @@ input FWHT alone already leaves nothing to spread. Nor is the overlay what the
 kernel waits on: tile-major gate_up in `bench_moe_tm` is 3.70-3.80 ms without
 escapes, 3.88-3.95 with (2-6%, ~5 ms of a prefill). The gap to halogen's 2.6 ms
 a layer is in the kernel, not the format.
+
+### LDS bank conflicts in the tile-major gate_up (137 -> 111 ms)
+
+Ablating one part of the kernel at a time moved nothing by more than ~10%: it
+was near three limits at once. Alone, memory takes ~3.0 ms of its ~3.7, WMMA
+~2.9, and reading the staged tokens back from LDS ~3.2 -- the last because the
+rows were 128 halves apart, so the 16 rows a wave reads lie in one bank.
+Padded to 144 halves (as the row-major kernels already were): bench 3.60-3.68
+-> 3.25 ms, Flash-Next's shape 5.15 -> 4.45, outputs unchanged. Traced in the
+model 137 -> 111 ms (halogen's: 104), the traced prefill 826 -> 790 ms.
