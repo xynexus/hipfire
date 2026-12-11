@@ -1880,6 +1880,18 @@ impl HfqFile {
         ranges: &[(u32, usize)],
         len: usize,
     ) -> Option<Vec<u8>> {
+        self.tensor_byte_ranges_job(names, ranges, len)?()
+    }
+
+    /// [`Self::tensor_byte_ranges`] as a job any thread can run: the ranges
+    /// are resolved here, and the job reads through its own file handle.
+    #[cfg(unix)]
+    pub fn tensor_byte_ranges_job(
+        &self,
+        names: &[String],
+        ranges: &[(u32, usize)],
+        len: usize,
+    ) -> Option<impl FnOnce() -> Option<Vec<u8>> + Send + 'static> {
         use std::os::unix::io::AsRawFd;
         if self.st_source.is_some() || len == 0 {
             return None;
@@ -1901,49 +1913,52 @@ impl HfqFile {
             }
             offs.push((base + o) as libc::off_t);
         }
-        let fd = self._file.as_raw_fd();
-        let mut out = vec![0u8; ranges.len() * len];
-        let per = ranges.len().div_ceil(8).max(1);
-        let ok = std::thread::scope(|sc| {
-            let hs: Vec<_> = out
-                .chunks_mut(per * len)
-                .zip(offs.chunks(per))
-                .map(|(buf, offs)| {
-                    sc.spawn(move || {
-                        for &o in offs {
-                            unsafe {
-                                libc::posix_fadvise(
-                                    fd,
-                                    o,
-                                    len as libc::off_t,
-                                    libc::POSIX_FADV_WILLNEED,
-                                );
-                            }
-                        }
-                        buf.chunks_exact_mut(len).zip(offs).all(|(b, &o)| {
-                            let mut got = 0usize;
-                            while got < len {
-                                let n = unsafe {
-                                    libc::pread(
+        let file = self._file.try_clone().ok()?;
+        Some(move || {
+            let fd = file.as_raw_fd();
+            let mut out = vec![0u8; offs.len() * len];
+            let per = offs.len().div_ceil(8).max(1);
+            let ok = std::thread::scope(|sc| {
+                let hs: Vec<_> = out
+                    .chunks_mut(per * len)
+                    .zip(offs.chunks(per))
+                    .map(|(buf, offs)| {
+                        sc.spawn(move || {
+                            for &o in offs {
+                                unsafe {
+                                    libc::posix_fadvise(
                                         fd,
-                                        b[got..].as_mut_ptr() as *mut libc::c_void,
-                                        len - got,
-                                        o + got as libc::off_t,
-                                    )
-                                };
-                                if n <= 0 {
-                                    return false;
+                                        o,
+                                        len as libc::off_t,
+                                        libc::POSIX_FADV_WILLNEED,
+                                    );
                                 }
-                                got += n as usize;
                             }
-                            true
+                            buf.chunks_exact_mut(len).zip(offs).all(|(b, &o)| {
+                                let mut got = 0usize;
+                                while got < len {
+                                    let n = unsafe {
+                                        libc::pread(
+                                            fd,
+                                            b[got..].as_mut_ptr() as *mut libc::c_void,
+                                            len - got,
+                                            o + got as libc::off_t,
+                                        )
+                                    };
+                                    if n <= 0 {
+                                        return false;
+                                    }
+                                    got += n as usize;
+                                }
+                                true
+                            })
                         })
                     })
-                })
-                .collect();
-            hs.into_iter().all(|h| h.join().unwrap_or(false))
-        });
-        ok.then_some(out)
+                    .collect();
+                hs.into_iter().all(|h| h.join().unwrap_or(false))
+            });
+            ok.then_some(out)
+        })
     }
 
     /// Ask the kernel to start reading `[offset, offset + len)` of `name` into

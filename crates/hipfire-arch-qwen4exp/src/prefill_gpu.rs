@@ -1838,9 +1838,9 @@ fn moe_rows(
                 n,
             );
         }
-        // f32 products: Flash-Next wt2 KLD 0.0887 (A8) -> 0.0872, 2.7K
-        // prefill 1760 -> 1735 ms (bf16 products: 0.0909, 1700 ms).
-        gpu.opus_f32_out = shared_act_bits().is_some();
+        // f16 operands and products (was f32 products: Flash-Next wt2 KLD 0.0887 (A8) -> 0.0872, 2.7K
+        // prefill 1760 -> 1735 ms; bf16 products: 0.0909, 1700 ms).
+        gpu.opus_f16 = shared_act_bits().is_some();
         let r = weight_gemm_rows_shared_x(
             gpu,
             x,
@@ -1849,7 +1849,7 @@ fn moe_rows(
             n,
             shared_act_bits(),
         );
-        gpu.opus_f32_out = false;
+        gpu.opus_f16 = false;
         r?;
         gpu.silu_mul_f32(
             &rows(&b.m_sg, n, smi),
@@ -2331,15 +2331,14 @@ fn moe_rows_grouped(
 /// also land in [`BatchScratch::all_logits`].
 #[allow(clippy::too_many_arguments)]
 /// The chunk's PLE n-gram embedding rows (`n * heads * head_dim` f32).
-fn ple_ngram_emb(
+fn ple_ngram_ids(
     ng: &crate::config::NgramConfig,
     vocab: u64,
     eos: u32,
     history: &[u32],
     pos0: usize,
     n: usize,
-    src: &dyn NgramRows,
-) -> Result<Vec<f32>, String> {
+) -> Vec<u64> {
     let hasher = NgramHasher::from_config(ng, vocab, eos);
     let ctx_len = ng.ngram_size - 1;
     let mut hist: Vec<u32> = vec![eos; ctx_len];
@@ -2352,9 +2351,7 @@ fn ple_ngram_emb(
             hasher.rows(hist[i], &preds)
         })
         .collect();
-    // One gather for the chunk: the paged table reads a batch this size on
-    // several threads.
-    src.gather(&all_rows.concat(), ng.head_dim())
+    all_rows.concat()
 }
 
 pub fn prefill_chunk_into(
@@ -2394,6 +2391,17 @@ pub fn prefill_chunk_into(
     let (hidden, hc) = (cfg.hidden, cfg.gated_residual.count);
     let width = hc * hidden;
 
+    // The PLE layer's n-gram rows come out of a paged ~100 GB table (19 ms of
+    // host time for a 2.7K-token chunk): read on other threads from here on.
+    let ids = cfg
+        .ngram
+        .as_ref()
+        .map(|ng| ple_ngram_ids(ng, cfg.vocab as u64, eos, history, pos0, n));
+    let mut ple_job = match (&ids, ngram_rows, cfg.ngram.as_ref()) {
+        (Some(ids), Some(src), Some(ng)) if n > MOE_SMALL_ROWS => src.start(ids, ng.head_dim()),
+        _ => None,
+    };
+
     // Seed every stream with a COPY of the embedding, as decode does.
     // One row a token goes up; the device repeats it per stream.
     let mut seeded: Vec<f32> = Vec::with_capacity(n * hidden);
@@ -2416,13 +2424,6 @@ pub fn prefill_chunk_into(
     let visible = gpu.upload_f32(&vis, &[vis.len()])?;
 
     let wide = rows(&b.wide, n, width);
-    // The PLE layer's n-gram rows come out of a paged ~100 GB table (19 ms of
-    // host time for a 2.7K-token chunk): gathered in the layer before it, once
-    // that layer's mixer is queued, so the device has work meanwhile. (Not on a
-    // side thread: the artifact reader is not `Sync`, and the expert pager
-    // reads through it.)
-    let ple_at = (0..cfg.layers).find(|&l| w.layers[l].ple.is_some());
-    let mut ple_emb: Option<Vec<f32>> = None;
     let result = (|| -> HipResult<()> {
         // Each block's residual write is left to the next read (hc_read_rows
         // applies it); PLE reads the streams, so it flushes first.
@@ -2448,11 +2449,13 @@ pub fn prefill_chunk_into(
                 cfg.ngram.as_ref(),
                 ngram_rows,
             ) {
-                let emb = match ple_emb.take() {
-                    Some(e) => e,
-                    None => ple_ngram_emb(ng, cfg.vocab as u64, eos, history, pos0, n, src)
-                        .map_err(|e| HipError::new(0, &e))?,
-                };
+                let emb = match ple_job.take() {
+                    Some(job) => job
+                        .join()
+                        .unwrap_or_else(|_| Err("qwen4_exp: n-gram reader panicked".into())),
+                    None => src.gather(ids.as_ref().expect("has an n-gram config"), ng.head_dim()),
+                }
+                .map_err(|e| HipError::new(0, &e))?;
                 let g_emb = gpu.upload_f32(&emb, &[emb.len()])?;
                 let r = (|| -> HipResult<()> {
                     weight_gemm(gpu, &pw.key_proj, &g_emb, &b.ple_key, n)?;
@@ -2578,14 +2581,6 @@ pub fn prefill_chunk_into(
             }
             let after_mixer = if block16 { Owed::Bf16 } else { Owed::F32 };
             hc_read_rows(gpu, cfg, &lw.mlp_hc, b, &b.wide, &b.mixed, n, after_mixer)?;
-            if let (Some(ng), Some(src)) = (cfg.ngram.as_ref(), ngram_rows) {
-                if ple_at == Some(l + 1) && n > MOE_SMALL_ROWS {
-                    ple_emb = Some(
-                        ple_ngram_emb(ng, cfg.vocab as u64, eos, history, pos0, n, src)
-                            .map_err(|e| HipError::new(0, &e))?,
-                    );
-                }
-            }
             let mut deferred = false;
             if n <= MOE_SMALL_ROWS
                 && moe_small_rows_enabled()

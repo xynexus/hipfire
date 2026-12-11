@@ -31,7 +31,14 @@ pub trait NgramRows {
     fn gather(&self, rows: &[u64], head_dim: usize) -> Result<Vec<f32>, String>;
     /// Start fetching `rows` without waiting (a later `gather` reads them).
     fn prefetch(&self, _rows: &[u64], _head_dim: usize) {}
+    /// [`Self::gather`] on another thread, where the source can be read there.
+    fn start(&self, _rows: &[u64], _head_dim: usize) -> Option<RowsJob> {
+        None
+    }
 }
+
+/// A gather in flight ([`NgramRows::start`]).
+pub type RowsJob = std::thread::JoinHandle<Result<Vec<f32>, String>>;
 
 /// The whole table, resident on the host.
 pub struct ResidentRows<'a> {
@@ -103,35 +110,69 @@ impl<'a> HfqShardRows<'a> {
         })
     }
 
+    /// `(shard tensors, (tensor, byte offset) per row)`.
+    #[cfg(unix)]
+    fn ranges(&self, rows: &[u64], row_bytes: usize) -> (Vec<String>, Vec<(u32, usize)>) {
+        let mut names: Vec<String> = Vec::new();
+        let ranges = rows
+            .iter()
+            .map(|&r| {
+                let loc = self.hasher.locate(r);
+                while names.len() <= loc.shard as usize {
+                    names.push(format!("{}{}.weight", self.prefix, names.len()));
+                }
+                (loc.shard as u32, loc.row_in_shard as usize * row_bytes)
+            })
+            .collect();
+        (names, ranges)
+    }
+
     fn elem_bytes(&self) -> usize {
         match self.quant_type {
             2 => 4,
             _ => 2,
         }
     }
+}
 
-    fn decode(&self, bytes: &[u8], out: &mut Vec<f32>) {
-        match self.quant_type {
-            2 => out.extend(
-                bytes
-                    .chunks_exact(4)
-                    .map(|c| f32::from_le_bytes(c.try_into().unwrap())),
-            ),
-            16 => {
-                out.extend(bytes.chunks_exact(2).map(|c| {
-                    f32::from_bits((u16::from_le_bytes(c.try_into().unwrap()) as u32) << 16)
-                }))
-            }
-            _ => {
-                out.extend(bytes.chunks_exact(2).map(|c| {
-                    crate::arch::f16_to_f32_pub(u16::from_le_bytes(c.try_into().unwrap()))
-                }))
-            }
-        }
+/// Append a row's elements, stored as `quant_type`, to `out`.
+fn decode(quant_type: u8, bytes: &[u8], out: &mut Vec<f32>) {
+    match quant_type {
+        2 => out.extend(
+            bytes
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap())),
+        ),
+        16 => out.extend(
+            bytes
+                .chunks_exact(2)
+                .map(|c| f32::from_bits((u16::from_le_bytes(c.try_into().unwrap()) as u32) << 16)),
+        ),
+        _ => out.extend(
+            bytes
+                .chunks_exact(2)
+                .map(|c| crate::arch::f16_to_f32_pub(u16::from_le_bytes(c.try_into().unwrap()))),
+        ),
     }
 }
 
 impl NgramRows for HfqShardRows<'_> {
+    #[cfg(unix)]
+    fn start(&self, rows: &[u64], head_dim: usize) -> Option<RowsJob> {
+        let row_bytes = head_dim * self.elem_bytes();
+        let (names, ranges) = self.ranges(rows, row_bytes);
+        let read = self
+            .hfq
+            .tensor_byte_ranges_job(&names, &ranges, row_bytes)?;
+        let (quant_type, elems) = (self.quant_type, rows.len() * head_dim);
+        Some(std::thread::spawn(move || {
+            let raw = read().ok_or("qwen4_exp: an n-gram row is unreadable")?;
+            let mut out = Vec::with_capacity(elems);
+            decode(quant_type, &raw, &mut out);
+            Ok(out)
+        }))
+    }
+
     fn prefetch(&self, rows: &[u64], head_dim: usize) {
         // The table is ~100 GB of random rows, mostly not in page cache next to
         // a resident model: one blocking pread per row ran at NVMe latency
@@ -156,17 +197,7 @@ impl NgramRows for HfqShardRows<'_> {
         // A prefill chunk's rows: threaded reads when the file allows them.
         #[cfg(unix)]
         if rows.len() >= 1024 {
-            let mut names: Vec<String> = Vec::new();
-            let ranges: Vec<(u32, usize)> = rows
-                .iter()
-                .map(|&r| {
-                    let loc = self.hasher.locate(r);
-                    while names.len() <= loc.shard as usize {
-                        names.push(format!("{}{}.weight", self.prefix, names.len()));
-                    }
-                    (loc.shard as u32, loc.row_in_shard as usize * row_bytes)
-                })
-                .collect();
+            let (names, ranges) = self.ranges(rows, row_bytes);
             if let Some(raw) = self.hfq.tensor_byte_ranges(&names, &ranges, row_bytes) {
                 // The last row once more through the single-row reader: a wrong
                 // offset here is a valid-looking embedding from the wrong row.
@@ -177,7 +208,7 @@ impl NgramRows for HfqShardRows<'_> {
                                 single-row read"
                         .into());
                 }
-                self.decode(&raw, &mut out);
+                decode(self.quant_type, &raw, &mut out);
                 return Ok(out);
             }
             self.prefetch(rows, head_dim);
@@ -196,7 +227,7 @@ impl NgramRows for HfqShardRows<'_> {
                         offset + row_bytes
                     )
                 })?;
-            self.decode(&bytes, &mut out);
+            decode(self.quant_type, &bytes, &mut out);
         }
         Ok(out)
     }

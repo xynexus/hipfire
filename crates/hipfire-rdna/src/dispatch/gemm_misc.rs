@@ -1096,6 +1096,10 @@ impl Gpu {
         // GEMV_ROWS_MAX normally reach the multi-row GEMVs first; the scalar
         // kernel keeps n < 9. HIPFIRE_Q8_WMMA_X64=0 keeps every width on it.
         let mut off = 0usize;
+        // Wide outputs at prefill widths: hipBLASLt f16.
+        if !use_legacy && m >= 1024 && self.gemm_q8_0_f32out_hipblaslt(a_raw, x, y, m, k, n)? {
+            return Ok(());
+        }
         if !use_legacy
             && (self.arch_caps.is_rdna3() || self.arch_caps.is_rdna3p5())
             && k % 32 == 0

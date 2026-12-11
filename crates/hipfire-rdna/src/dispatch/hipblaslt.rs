@@ -205,7 +205,10 @@ impl Gpu {
         if let Some(b) = self.hblt_kept.get(&key) {
             return Ok(b.as_ptr());
         }
-        if self.prefill_weight_copies && !self.hblt_wanted.contains(&key) {
+        // Only what the ~32 MB cache would not still hold for the GEMM: below
+        // that, one fresh from its expansion is faster than one from DRAM.
+        const KEEP_MIN: usize = 24 << 20;
+        if self.prefill_weight_copies && m * k * 2 >= KEEP_MIN && !self.hblt_wanted.contains(&key) {
             self.hblt_wanted.push(key);
         }
         let w16 = Self::grow_scratch(
@@ -226,6 +229,7 @@ impl Gpu {
             OpusBf16::Compact128(_) => "oqc128_dequant_bf16",
             OpusBf16::Qtip4 => "qtip4_dequant_bf16",
             OpusBf16::Oq4 => "oq4_dequant_bf16",
+            OpusBf16::Oq4F16 => "oq4_dequant_f16",
             OpusBf16::Oq8 => "oq8_dequant_bf16",
         };
         self.ensure_kernel(HBLT_MODULE, kernels::OQ_COMPACT_DEQUANT_BF16_SRC, func)?;
@@ -239,7 +243,9 @@ impl Gpu {
                           i32 (stride == 258) as i32]
                 .to_vec()
             }
-            OpusBf16::Qtip4 | OpusBf16::Oq4 => kernargs![ptr wp, ptr w16, i32 mi, i32 ki].to_vec(),
+            OpusBf16::Qtip4 | OpusBf16::Oq4 | OpusBf16::Oq4F16 => {
+                kernargs![ptr wp, ptr w16, i32 mi, i32 ki].to_vec()
+            }
             OpusBf16::Oq8 => {
                 let ws = unsafe { (wp as *mut u8).add(m * k) } as *mut c_void;
                 kernargs![ptr wp, ptr ws, ptr w16, i32 mi, i32 ki].to_vec()
@@ -649,18 +655,45 @@ impl Gpu {
             &self.hip,
         )?;
         self.hblt_matmul(m, n, k, w.buf.as_ptr(), x16, y16, HipDataType::F16)?;
-        self.ensure_kernel(
-            HBLT_MODULE,
-            kernels::OQ_COMPACT_DEQUANT_BF16_SRC,
-            "f16_to_f32_store",
-        )?;
+        self.hblt_store_f16_f32(y16, y, n * m)?;
+        Ok(true)
+    }
+
+    /// `y[..len] = y16[..len]`, f16 to f32.
+    fn hblt_store_f16_f32(&mut self, y16: *mut c_void, y: &GpuTensor, len: usize) -> HipResult<()> {
+        let func = "f16_to_f32_store";
+        self.ensure_kernel(HBLT_MODULE, kernels::OQ_COMPACT_DEQUANT_BF16_SRC, func)?;
         self.launch_kernargs(
-            "f16_to_f32_store",
-            [(n * m).div_ceil(256) as u32, 1, 1],
+            func,
+            [len.div_ceil(256) as u32, 1, 1],
             [256, 1, 1],
             0,
-            &kernargs![ptr y16, ptr y.buf.as_ptr(), u64 (n * m) as u64],
+            &kernargs![ptr y16, ptr y.buf.as_ptr(), u64 len as u64],
+        )
+    }
+
+    /// [`Self::gemm_q8_0_f16out_hipblaslt`] widened into an f32 `y` (whose
+    /// values must fit f16), at prefill widths.
+    pub fn gemm_q8_0_f32out_hipblaslt(
+        &mut self,
+        w: &GpuTensor,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> HipResult<bool> {
+        if n < route_min_rows() / 4 || !self.q8_0_f16out_hipblaslt_ok(m, k, n) {
+            return Ok(false);
+        }
+        let y16 = Self::grow_scratch(
+            &mut self.hblt_y_bf16,
+            &mut self.hblt_y_bytes,
+            n * m * 2,
+            &self.hip,
         )?;
+        self.gemm_q8_0_f16_at(w, x, y16, m, k, n)?;
+        self.hblt_store_f16_f32(y16, y, n * m)?;
         Ok(true)
     }
 
@@ -692,6 +725,19 @@ impl Gpu {
         if !self.q8_0_f16out_hipblaslt_ok(m, k, n) {
             return Ok(false);
         }
+        self.gemm_q8_0_f16_at(w, x, y16.buf.as_ptr(), m, k, n)?;
+        Ok(true)
+    }
+
+    fn gemm_q8_0_f16_at(
+        &mut self,
+        w: &GpuTensor,
+        x: &GpuTensor,
+        y16: *mut c_void,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> HipResult<()> {
         self.bind_thread()?;
         let x16 = Self::grow_scratch(
             &mut self.hblt_x_bf16,
@@ -732,8 +778,7 @@ impl Gpu {
             0,
             &kernargs![ptr w.buf.as_ptr(), ptr w16, u64 (m * k) as u64],
         )?;
-        self.hblt_matmul(m, n, k, w16, x16, y16.buf.as_ptr(), HipDataType::F16)?;
-        Ok(true)
+        self.hblt_matmul(m, n, k, w16, x16, y16, HipDataType::F16)
     }
 
     /// [`Self::gemm_oq4_bf16_hipblaslt`] with the activation already rotated
@@ -785,6 +830,16 @@ impl Gpu {
                 "gemm_opus_bf16_hipblaslt_shared_x: FWHT-128 and FWHT-256 weights share no rotation",
             ));
         }
+        // `opus_f16`: f16 operands and products for Oq4 weights, widened.
+        let f16 = self.opus_f16
+            && x.dtype != DType::BF16
+            && ws.iter().all(|w| {
+                w.1 == DType::Oq4G256
+                    && w.2.dtype == DType::F32
+                    && self.hipblaslt.as_ref().is_some_and(|lt| {
+                        lt.has_algo(true, false, w.3, n, k, HipDataType::F16, HipDataType::F16)
+                    })
+            });
         // A BF16-typed `x` is the activation already in the FWHT-256 frame,
         // narrowed (a kernel that produced it rotated as it wrote).
         let x16 = if x.dtype == DType::BF16 {
@@ -798,9 +853,24 @@ impl Gpu {
             )?;
             self.hblt_x_key = None;
             self.hblt_x_fresh = None;
-            self.rotate_x_mq_narrow(x, x16, k, n, if g128 != 0 { 128 } else { 256 }, false)?;
+            let group = if g128 != 0 { 128 } else { 256 };
+            self.rotate_x_mq_narrow(x, x16, k, n, group, f16)?;
             x16
         };
+        if f16 {
+            for &(w, _, y, m) in ws {
+                let w16 = self.hblt_w16(w.buf.as_ptr(), OpusBf16::Oq4F16, m, k)?;
+                let y16 = Self::grow_scratch(
+                    &mut self.hblt_y_bf16,
+                    &mut self.hblt_y_bytes,
+                    n * m * 2,
+                    &self.hip,
+                )?;
+                self.hblt_matmul(m, n, k, w16, x16, y16, HipDataType::F16)?;
+                self.hblt_store_f16_f32(y16, y, n * m)?;
+            }
+            return Ok(());
+        }
         for &(w, dtype, y, m) in ws {
             let fmt = match dtype {
                 DType::Oq4G256 => OpusBf16::Oq4,
@@ -817,6 +887,31 @@ impl Gpu {
             self.gemm_opus_bf16_hipblaslt_x(w, fmt, Bf16Act::Raw(x16), y, m, k, n)?;
         }
         Ok(())
+    }
+
+    /// `y[n,m] = x[n,k] . w[m,k]^T` for a plain bf16 weight and f32 in and out.
+    /// Callers gate on [`Self::opus_dense_bf16_route`].
+    pub fn gemm_bf16_hipblaslt(
+        &mut self,
+        w: &GpuTensor,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        let x16 = self.hblt_x16(x.buf.as_ptr(), n, k, None)?;
+        let y16 = Self::grow_scratch(
+            &mut self.hblt_y_bf16,
+            &mut self.hblt_y_bytes,
+            n * m * 2,
+            &self.hip,
+        )?;
+        // Not straight to f32: hipBLASLt's solution for that takes 16 ms where
+        // this takes 3 (8192 x 2048, 2.7K rows).
+        self.hblt_matmul(m, n, k, w.buf.as_ptr(), x16, y16, HipDataType::Bf16)?;
+        self.hblt_store_f32(y16, y, n * m, false)
     }
 
     /// DFlash drafter plain Opus blocks (`block_stride` 130 = int4, 258 = int8)
@@ -884,19 +979,6 @@ impl Gpu {
             )?
         };
         let w16 = self.hblt_w16(w.buf.as_ptr(), fmt, m, k)?;
-        // `opus_f32_out`: the product straight to f32 (no bf16 round trip).
-        if !narrow && self.opus_f32_out {
-            return self.hblt_matmul_io(
-                m,
-                n,
-                k,
-                w16,
-                x16,
-                y.buf.as_ptr(),
-                HipDataType::Bf16,
-                HipDataType::F32,
-            );
-        }
         self.hblt_matmul(m, n, k, w16, x16, y16, HipDataType::Bf16)?;
         if narrow {
             return Ok(());
@@ -1072,6 +1154,8 @@ enum Bf16Act<'a> {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum OpusBf16 {
     Oq4,
+    /// Oq4G256, to f16.
+    Oq4F16,
     /// `Qtip4G256` trellis (1MAD), 132 B per 256-group.
     Qtip4,
     Oq8,

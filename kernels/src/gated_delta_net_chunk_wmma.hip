@@ -74,6 +74,28 @@ __device__ __forceinline__ uint32_t gdnw_pk(float a, float b) {
 
 __device__ __forceinline__ float gdnw_bf(uint32_t h) { return __uint_as_float(h << 16); }
 
+// e^x, 1 / x and 1 / sqrt(x) without the library's denormal, range and
+// last-ulp handling (2, 1 and 1 instructions for ~12, ~10 and ~4).
+__device__ __forceinline__ float gdnw_exp(float x) { return __builtin_amdgcn_exp2f(x * 1.44269504f); }
+__device__ __forceinline__ float gdnw_silu(float x) { return x * __builtin_amdgcn_rcpf(1.0f + gdnw_exp(-x)); }
+
+// x of lane (id ^ M): permlanes, where __shfl_xor goes through LDS.
+template <int M>
+__device__ __forceinline__ float gdnw_xor(float x) {
+    const uint32_t u = __float_as_uint(x);
+    if constexpr (M == 16) return __uint_as_float(__builtin_amdgcn_permlanex16(u, u, 0x76543210u, 0xfedcba98u, false, false));
+    constexpr uint32_t lo = M == 8 ? 0xfedcba98u : M == 4 ? 0x32107654u : M == 2 ? 0x54761032u : 0x67452301u;
+    constexpr uint32_t hi = M == 8 ? 0x76543210u : M == 4 ? 0xba98fedcu : M == 2 ? 0xdcfe98bau : 0xefcdab89u;
+    return __uint_as_float(__builtin_amdgcn_permlane16(u, u, lo, hi, false, false));
+}
+
+// The 32-bit zero-extended offset of a lane from a uniform pointer, which a
+// global load takes as it is (no 64-bit lane address).
+template <class T>
+__device__ __forceinline__ T gdnw_at(const void* base, uint32_t bytes) {
+    return *(const T*)((const char*)base + (size_t)bytes);
+}
+
 // conv1d_silu_split's per-cell expression: x[r] is input row t - r
 // (r = 0..3), replaced by the rolling state where t - r < 0.
 __device__ __forceinline__ float gdnw_conv(float x0, float p1, float p2, float p3,
@@ -89,7 +111,7 @@ __device__ __forceinline__ float gdnw_conv(float x0, float p1, float p2, float p
     // another order: 1% of outputs a bit off).
     const float y = fmaf(weight[c * 4], p3,
                          fmaf(weight[c * 4 + 1], p2, fmaf(weight[c * 4 + 3], x0, weight[c * 4 + 2] * p1)));
-    return y / (1.0f + expf(-y));
+    return gdnw_silu(y);
 }
 
 // Accumulator tile M (lane holds column lo, rows 2j+hi) -> B operand of M
@@ -105,10 +127,8 @@ __device__ __forceinline__ gdnw_half16 acc_to_b(const gdnw_float8& a, int hi) {
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         // even rows come from the hi=0 half, odd rows from the hi=1 half
-        const uint32_t ev = hi ? oth[i] : own[i];
-        const uint32_t od = hi ? own[i] : oth[i];
-        o[2 * i] = (ev & 0xffffu) | (od << 16);
-        o[2 * i + 1] = (ev >> 16) | (od & 0xffff0000u);
+        o[2 * i] = __builtin_amdgcn_perm(oth[i], own[i], hi ? 0x01000504u : 0x05040100u);
+        o[2 * i + 1] = __builtin_amdgcn_perm(oth[i], own[i], hi ? 0x03020706u : 0x07060302u);
     }
     gdnw_half16 r;
     __builtin_memcpy(&r, o, 32);
@@ -168,32 +188,34 @@ __device__ __forceinline__ void gdn_chunk_wmma_body(
 
     // ---- shared-prep helpers (all take the lane index opaquely; see below)
     // q/k rows of chunk c -> registers (issued early, consumed by stage_write)
+    // Rows past the prompt's end repeat its last one: their gate and beta are
+    // 0, so they reach neither the state nor a stored output.
     auto stage_load = [&](int c, int ln, float4* k4, float4* q4, float& g, float& b) {
-#pragma unroll
-        for (int u = 0; u < TPW; ++u) {
-            const int t = wave + u * NW, tg = c * C + t;
-            k4[u] = q4[u] = make_float4(0.f, 0.f, 0.f, 0.f);
-            if (!CV && t < C && tg < n_tokens) {
-                k4[u] = *(const float4*)(k + tg * qk_stride + kh * HD + ln * 4);
-                q4[u] = *(const float4*)(q + tg * qk_stride + kh * HD + ln * 4);
-            }
-        }
+        const int t0 = c * C;
         if constexpr (CV) {
 #pragma unroll
             for (int m = 0; m < TPW + 3; ++m) {
-                const int tg = c * C + wave * TPW - 3 + m;
-                kraw[m] = qraw[m] = make_uint2(0u, 0u);
-                if (tg >= 0 && tg < n_tokens && wave * TPW < C) {
-                    const unsigned short* row = xin + (long long)tg * n_ch + kh * HD + ln * 4;
-                    qraw[m] = *(const uint2*)row;
-                    kraw[m] = *(const uint2*)(row + k_dim);
-                }
+                int tg = t0 + wave * TPW - 3 + m;
+                tg = tg < 0 ? 0 : tg < n_tokens ? tg : n_tokens - 1;
+                const unsigned short* row = xin + (long long)tg * n_ch + kh * HD;
+                qraw[m] = gdnw_at<uint2>(row, (uint32_t)ln * 8);
+                kraw[m] = gdnw_at<uint2>(row + k_dim, (uint32_t)ln * 8);
+            }
+        } else {
+#pragma unroll
+            for (int u = 0; u < TPW; ++u) {
+                int tg = t0 + wave + u * NW;
+                tg = tg < n_tokens ? tg : n_tokens - 1;
+                const long long at = tg * qk_stride + kh * HD;
+                k4[u] = gdnw_at<float4>(k + at, (uint32_t)ln * 16);
+                q4[u] = gdnw_at<float4>(q + at, (uint32_t)ln * 16);
             }
         }
         g = b = 0.f;
-        if (wave == 0 && ln < C && c * C + ln < n_tokens) {
-            g = gate[(long long)(c * C + ln) * n_heads + h];
-            b = beta[(long long)(c * C + ln) * n_heads + h];
+        if (wave == 0 && ln < C && t0 + ln < n_tokens) {
+            const long long at = (long long)t0 * n_heads + h;
+            g = gdnw_at<float>(gate + at, (uint32_t)(ln * n_heads) * 4);
+            b = gdnw_at<float>(beta + at, (uint32_t)(ln * n_heads) * 4);
         }
     };
     auto stage_write = [&](int p, int ln, const float4* k4, const float4* q4, float g, float b) {
@@ -209,12 +231,12 @@ __device__ __forceinline__ void gdn_chunk_wmma_body(
                 float sk = kq[0] * kq[0], sq = qq[0] * qq[0];
 #pragma unroll
                 for (int i = 1; i < 4; ++i) { sk = fmaf(kq[i], kq[i], sk); sq = fmaf(qq[i], qq[i], sq); }
-#pragma unroll
-                for (int o = 16; o > 0; o >>= 1) {
-                    sk += __shfl_xor(sk, o);
-                    sq += __shfl_xor(sq, o);
-                }
-                const float ik = rsqrtf(sk + eps), iq = rsqrtf(sq + eps) * q_scale;
+                sk += gdnw_xor<16>(sk); sq += gdnw_xor<16>(sq);
+                sk += gdnw_xor<8>(sk); sq += gdnw_xor<8>(sq);
+                sk += gdnw_xor<4>(sk); sq += gdnw_xor<4>(sq);
+                sk += gdnw_xor<2>(sk); sq += gdnw_xor<2>(sq);
+                sk += gdnw_xor<1>(sk); sq += gdnw_xor<1>(sq);
+                const float ik = __builtin_amdgcn_rsqf(sk + eps), iq = __builtin_amdgcn_rsqf(sq + eps) * q_scale;
 #pragma unroll
                 for (int i = 0; i < 4; ++i) { kq[i] *= ik; qq[i] *= iq; }
             }
@@ -234,19 +256,19 @@ __device__ __forceinline__ void gdn_chunk_wmma_body(
             if (ln < C) {
                 Ls[p][ln] = L;
                 bls[p][ln] = b;
-                eLs[p][ln] = expf(L);
-                gams[p][ln] = expf(LC - L);
+                eLs[p][ln] = gdnw_exp(L);
+                gams[p][ln] = gdnw_exp(LC - L);
             }
         }
     };
     // CV: the raw taps of chunk c -> convolved q/k rows in k4/q4.
-    auto stage_conv = [&](int c, int ln, float4* k4, float4* q4) {
+    auto stage_conv = [&](int c, int ln, float4* k4, float4* q4, bool first) {
         if constexpr (CV) {
 #pragma unroll
             for (int u = 0; u < TPW; ++u) {
                 const int t = wave * TPW + u;
                 if (t >= C) break;
-                const int tg = c * C + t, ch = kh * HD + ln * 4;
+                const int tg = first ? c * C + t : 3, ch = kh * HD + ln * 4;  // >= 3: no conv state
                 float kq[4], qq[4];
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
@@ -258,8 +280,8 @@ __device__ __forceinline__ void gdn_chunk_wmma_body(
                         xq[r] = gdnw_bf(i & 1 ? wq >> 16 : wq & 0xffffu);
                         xk[r] = gdnw_bf(i & 1 ? wk >> 16 : wk & 0xffffu);
                     }
-                    qq[i] = tg < n_tokens ? gdnw_conv(xq[0], xq[1], xq[2], xq[3], conv_w, conv_st, ch + i, tg) : 0.f;
-                    kq[i] = tg < n_tokens ? gdnw_conv(xk[0], xk[1], xk[2], xk[3], conv_w, conv_st, k_dim + ch + i, tg) : 0.f;
+                    qq[i] = gdnw_conv(xq[0], xq[1], xq[2], xq[3], conv_w, conv_st, ch + i, tg);
+                    kq[i] = gdnw_conv(xk[0], xk[1], xk[2], xk[3], conv_w, conv_st, k_dim + ch + i, tg);
                 }
                 k4[u] = make_float4(kq[0], kq[1], kq[2], kq[3]);
                 q4[u] = make_float4(qq[0], qq[1], qq[2], qq[3]);
@@ -282,7 +304,7 @@ __device__ __forceinline__ void gdn_chunk_wmma_body(
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 const int t = tb * 16 + 2 * j + hi, s = sb * 16 + lo;
-                const float d = s <= t ? expf(Ls[p][t] - Ls[p][s]) : 0.f;
+                const float d = s <= t ? gdnw_exp(Ls[p][t] - Ls[p][s]) : 0.f;
                 if (is_q) Ps[p][t * LDC + s] = (_Float16)(d * acc[j]);
                 else Af[t * LDA + s] = s < t ? bls[p][t] * d * acc[j] : 0.f;
             }
@@ -317,36 +339,57 @@ __device__ __forceinline__ void gdn_chunk_wmma_body(
     float gq, bq;
     float vpre[TB][8];
     auto v_load = [&](int c, int ln) {
-        const int lo = ln & 15, hi = ln >> 4;
+        const int lo = ln & 15, hi = ln >> 4, t0 = c * C;
+        const bool in = t0 + C <= n_tokens && t0 >= 3;  // every row exists
         if constexpr (CV) {
+            const unsigned short* at = xin + 2 * k_dim + h * HD + rw;
+            if (in) {
 #pragma unroll
-            for (int tb = 0; tb < TB; ++tb)
+                for (int tb = 0; tb < TB; ++tb)
 #pragma unroll
-                for (int m = 0; m < 18; ++m) {
-                    const int tg = c * C + tb * 16 + hi - 3 + m;
-                    vraw[tb][m] = tg >= 0 && tg < n_tokens
-                        ? xin[(long long)tg * n_ch + 2 * k_dim + h * HD + rw + lo] : 0u;
-                }
-        }
+                    for (int m = 0; m < 18; ++m)
+                        vraw[tb][m] = gdnw_at<unsigned short>(at + (long long)(t0 + tb * 16 - 3 + m) * n_ch,
+                                                              (uint32_t)(hi * (int)n_ch + lo) * 2);
+            } else {
 #pragma unroll
-        for (int tb = 0; tb < TB; ++tb)
+                for (int tb = 0; tb < TB; ++tb)
 #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const int tg = c * C + tb * 16 + 2 * j + hi;
-                if constexpr (!CV) vpre[tb][j] = tg < n_tokens ? v[tg * v_stride + h * HD + rw + lo] : 0.f;
+                    for (int m = 0; m < 18; ++m) {
+                        const int tg = t0 + tb * 16 + hi - 3 + m;
+                        vraw[tb][m] = tg >= 0 && tg < n_tokens ? at[(long long)tg * n_ch + lo] : 0u;
+                    }
             }
+        } else {
+            const float* at = v + h * HD + rw;
+            if (in) {
+#pragma unroll
+                for (int tb = 0; tb < TB; ++tb)
+#pragma unroll
+                    for (int j = 0; j < 8; ++j)
+                        vpre[tb][j] = gdnw_at<float>(at + (t0 + tb * 16 + 2 * j) * v_stride,
+                                                     (uint32_t)(hi * (int)v_stride + lo) * 4);
+            } else {
+#pragma unroll
+                for (int tb = 0; tb < TB; ++tb)
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const int tg = t0 + tb * 16 + 2 * j + hi;
+                        vpre[tb][j] = tg < n_tokens ? at[tg * v_stride + lo] : 0.f;
+                    }
+            }
+        }
     };
 
     // prologue: stage chunks 0 and 1, prep chunk 0 fully
     stage_load(0, lane, k4, q4, gq, bq);
-    stage_conv(0, lane, k4, q4);
+    stage_conv(0, lane, k4, q4, true);
     stage_write(0, lane, k4, q4, gq, bq);
     __syncthreads();
     if (n_chunks > 1) stage_load(1, lane, k4, q4, gq, bq);
     kkqk(0, lane);
     v_load(0, lane);
     if (n_chunks > 1) {
-        stage_conv(1, lane, k4, q4);
+        stage_conv(1, lane, k4, q4, false);
         stage_write(1, lane, k4, q4, gq, bq);
     }
     __syncthreads();
@@ -360,6 +403,7 @@ __device__ __forceinline__ void gdn_chunk_wmma_body(
         asm volatile("" : "+v"(ln));
         const int lo = ln & 15, hi = ln >> 4;
         const int p = c & 1;
+        const bool tail = (c + 1) * C > n_tokens;
         const bool more1 = c + 1 < n_chunks, more2 = c + 2 < n_chunks;
         if (more2) stage_load(c + 2, ln, k4, q4, gq, bq);
 
@@ -381,12 +425,15 @@ __device__ __forceinline__ void gdn_chunk_wmma_body(
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 if constexpr (CV) {
-                    const int tg = c * C + tb * 16 + 2 * j + hi;
-                    vcur[tb][j] = tg < n_tokens
-                        ? gdnw_conv(gdnw_bf(vraw[tb][2 * j + 3]), gdnw_bf(vraw[tb][2 * j + 2]),
-                                    gdnw_bf(vraw[tb][2 * j + 1]), gdnw_bf(vraw[tb][2 * j]), conv_w,
-                                    conv_st, 2 * k_dim + h * HD + rw + lo, tg)
-                        : 0.f;
+                    const int t = tb * 16 + 2 * j + hi;
+                    if (c == 0)
+                        vcur[tb][j] = gdnw_conv(gdnw_bf(vraw[tb][2 * j + 3]), gdnw_bf(vraw[tb][2 * j + 2]),
+                                                gdnw_bf(vraw[tb][2 * j + 1]), gdnw_bf(vraw[tb][2 * j]), conv_w,
+                                                conv_st, 2 * k_dim + h * HD + rw + lo, t);
+                    else
+                        vcur[tb][j] = gdnw_conv(gdnw_bf(vraw[tb][2 * j + 3]), gdnw_bf(vraw[tb][2 * j + 2]),
+                                                gdnw_bf(vraw[tb][2 * j + 1]), gdnw_bf(vraw[tb][2 * j]), conv_w,
+                                                conv_st, 2 * k_dim + h * HD + rw + lo, 3);
                 } else {
                     vcur[tb][j] = vpre[tb][j];
                 }
@@ -445,15 +492,24 @@ __device__ __forceinline__ void gdn_chunk_wmma_body(
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
                     float sq = o[j] * o[j];
-#pragma unroll
-                    for (int m = 1; m < 16; m <<= 1) sq += __shfl_xor(sq, m, 16);
+                    sq += gdnw_xor<8>(sq);
+                    sq += gdnw_xor<4>(sq);
+                    sq += gdnw_xor<2>(sq);
+                    sq += gdnw_xor<1>(sq);
                     if (lo == 0) red[wave][tb * 16 + 2 * j + hi] = sq;
                 }
             } else {
+                if (!tail) {
 #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    const int tg = c * C + tb * 16 + 2 * j + hi;
-                    if (tg < n_tokens) out[tg * v_stride + h * HD + rw + lo] = o[j];
+                    for (int j = 0; j < 8; ++j)
+                        *(float*)((char*)(out + (c * C + tb * 16 + 2 * j) * v_stride + h * HD + rw)
+                                  + (size_t)((uint32_t)(hi * (int)v_stride + lo) * 4)) = o[j];
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const int tg = c * C + tb * 16 + 2 * j + hi;
+                        if (tg < n_tokens) out[tg * v_stride + h * HD + rw + lo] = o[j];
+                    }
                 }
             }
         }
@@ -469,7 +525,7 @@ __device__ __forceinline__ void gdn_chunk_wmma_body(
         }
         // CV: chunk c+2's conv here, in the latency of the chain above, not
         // between the barriers below where it would serialize.
-        if (more2) stage_conv(c + 2, ln, k4, q4);
+        if (more2) stage_conv(c + 2, ln, k4, q4, false);
         if (more1) kkqk(p ^ 1, ln);
         __syncthreads();
 
@@ -485,8 +541,8 @@ __device__ __forceinline__ void gdn_chunk_wmma_body(
 #pragma unroll
                     for (int w2 = 0; w2 < NW; ++w2) ss += red[w2][t];
                     const float zz = zc[tb][j];
-                    const float val = O[tb][j] * rsqrtf(ss / (float)HD + norm_eps) * w
-                                    * (zz / (1.0f + expf(-zz)));
+                    const float val = O[tb][j] * __builtin_amdgcn_rsqf(ss * (1.f / HD) + norm_eps) * w
+                                    * gdnw_silu(zz);
                     if (tg < n_tokens) normed[tg * v_stride + h * HD + rw + lo] = val;
                 }
         }

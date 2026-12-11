@@ -1118,3 +1118,36 @@ Negatives, all gate_up at Qwen4's shape:
   later restarts it was gone (4.3-4.4), cause unknown; free 2 MiB pages were
   scarce at the time, and the copies now ask the kernel for them first
   (`pool::free_huge_pages`), but one slow run already had that.
+
+## 2026-12-11: DeltaNet kernel, matmul routes, n-gram reads
+
+Prefill ms offline at 2.7K, weight copies on (the DeltaNet kernel is shared by
+all three models; 27B timings vary by more than its saving):
+
+| | before | after |
+|---|---|---|
+| Qwen4-35B-A3B | ~905 | 839-846 |
+| Flash-Next | ~1668 | 1606-1618 |
+| 27B | 4203-4355 | 4254-4319 |
+
+- **DeltaNet chunk kernel** (`parity_gdn_conv_fused`): 1.48 -> 0.98 ms a layer.
+  It was called latency-bound before because each wave waits 81% of the time,
+  but with four waves a SIMD was ~76% busy: cutting instructions did help
+  (4431 -> ~3300 in the loop). `exp2`/`rcp`/`rsq` instructions for the library
+  calls, permlanes for `__shfl_xor` (which goes through LDS), uniform bounds
+  checks per chunk instead of per element, uniform base pointers with 32-bit
+  lane offsets. Error against the serial reference is unchanged (out rel_l2
+  4.6e-4); it is no longer bit-identical to the two-kernel form, so that check
+  now takes a tolerance.
+- **bf16 matmuls with an f32 output** take hipBLASLt as a bf16 product plus a
+  widening store: its own bf16 -> f32 solution took 16 ms against 3.
+- **Flash-Next's shared expert** used that bf16 -> f32 solution for gate/up and
+  the one-tile Q8_0 GEMM for down; both now run f16 (GPU span 1645 -> 1614 ms).
+- **Copies under 24 MB are no longer kept**: a weight that small is still in
+  the 32 MB cache when the GEMM reads it fresh from its expansion, which beats
+  a copy in DRAM. Qwen4 keeps 41 (1.4 GB) instead of 396 (3.2 GB), superseding
+  the counts above.
+- **N-gram rows** are read on background threads from the start of the prefill.
+
+wt2 KLD: Flash-Next 0.0870 (0.0872 before), Qwen4 0.0613 with tile-major copies
+(0.0612 before), 27B 0.0243.

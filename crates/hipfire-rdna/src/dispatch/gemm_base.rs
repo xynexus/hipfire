@@ -1074,6 +1074,11 @@ impl Gpu {
         // path's bf16 gemv funnels here via gemm_bf16_x_bf16_wmma). Captures the
         // input activation before the compute. No-op when unarmed.
         self.maybe_capture_activation(a_bf16, x_f32, batch_size, k);
+        // Prefill widths: hipBLASLt (Qwen4's n-gram projections, 2.7K rows:
+        // the kernels below take 11 ms at M = 8192 and 3 at 2048).
+        if y_f32.dtype == DType::F32 && self.opus_dense_bf16_route(batch_size, k) {
+            return self.gemm_bf16_hipblaslt(a_bf16, x_f32, y_f32, m, k, batch_size);
+        }
         // N-heavy first for wide M. The m128 form gives each warp one 16x16
         // output tile, so at a 256-column window its 16 column-blocks each
         // re-read all of A; the N-heavy form keeps 4 accumulators and reuses

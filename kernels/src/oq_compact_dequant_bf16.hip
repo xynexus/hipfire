@@ -229,11 +229,14 @@ extern "C" __global__ void oq8_dequant_bf16(
 }
 
 // Opus Quant W4 (Oq4G256: nibbles [M][K/2], then f32 group scales [M][K/256])
-// to dense bf16 [M][K] for the hipBLASLt route. One thread per 8 weights.
-extern "C" __global__ void oq4_dequant_bf16(
-    const uint8_t* __restrict__ W,
-    unsigned short* __restrict__ out,
-    int M, int K
+// to dense bf16 / f16 [M][K] for the hipBLASLt route. One thread per 8 weights.
+__device__ __forceinline__ uint32_t oqd_f16(float v) {
+    return __builtin_bit_cast(uint16_t, (_Float16)v);
+}
+
+template <bool F16>
+__device__ __forceinline__ void oq4_dequant(
+    const uint8_t* __restrict__ W, unsigned short* __restrict__ out, int M, int K
 ) {
     const long long i8 = ((long long)blockIdx.x * 256 + threadIdx.x) * 8;
     if (i8 >= (long long)M * K) return;
@@ -247,10 +250,16 @@ extern "C" __global__ void oq4_dequant_bf16(
     for (int i = 0; i < 4; ++i) {
         const float lo = (float)((((int)((w >> (8 * i)) & 0xF)) << 28) >> 28) * s;
         const float hi = (float)((((int)((w >> (8 * i + 4)) & 0xF)) << 28) >> 28) * s;
-        o[i] = oqd_bf16(lo) | (oqd_bf16(hi) << 16);
+        o[i] = F16 ? oqd_f16(lo) | (oqd_f16(hi) << 16) : oqd_bf16(lo) | (oqd_bf16(hi) << 16);
     }
     *(uint4*)(out + i8) = make_uint4(o[0], o[1], o[2], o[3]);
 }
+extern "C" __global__ void oq4_dequant_bf16(
+    const uint8_t* __restrict__ W, unsigned short* __restrict__ out, int M, int K
+) { oq4_dequant<false>(W, out, M, K); }
+extern "C" __global__ void oq4_dequant_f16(
+    const uint8_t* __restrict__ W, unsigned short* __restrict__ out, int M, int K
+) { oq4_dequant<true>(W, out, M, K); }
 
 // QTIP-4 trellis (Qtip4G256: per row, K/256 blocks of [f32 scale | 128 B
 // nibble symbols], 132 B) to dense bf16 [M][K] for the hipBLASLt route. One
