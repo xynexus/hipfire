@@ -1282,6 +1282,49 @@ pub fn decode_step_into(
     crate::moe_gpu::moe_flush_trace(gpu, cfg, &mut s.moe)
 }
 
+/// The last layer past its token mixer, the output mixer and the logits, for
+/// one row: `s.wide` holds its streams with the mixer's output written.
+pub(crate) fn last_row_tail(
+    gpu: &mut Gpu,
+    cfg: &Qwen4ExpConfig,
+    w: &TrunkWeights,
+    s: &mut TrunkScratch,
+) -> HipResult<()> {
+    let l = cfg.layers - 1;
+    let lw = &w.layers[l];
+    hc_read_owed(
+        gpu,
+        cfg,
+        &lw.mlp_hc,
+        &mut s.hc,
+        &s.wide,
+        &s.block_out,
+        &s.mixed,
+        false,
+    )?;
+    moe_forward(
+        gpu,
+        cfg,
+        &lw.moe,
+        &mut s.moe,
+        &s.mixed,
+        &s.block_out,
+        Some(l),
+    )?;
+    hc_read_owed(
+        gpu,
+        cfg,
+        &w.mixer,
+        &mut s.hc,
+        &s.wide,
+        &s.block_out,
+        &s.collapsed,
+        true,
+    )?;
+    lm_head_rows(gpu, w, &s.collapsed, &s.logits, 1)?;
+    crate::moe_gpu::moe_flush_trace(gpu, cfg, &mut s.moe)
+}
+
 /// The trunk's `lm_head` over `n` rows of `x` into `y` (`[n][vocab]`). With a
 /// coarse tier and a sampler a shortlist can serve (`lmhead_twostage` set:
 /// greedy, or top-k within the shortlist), the rows read the 2-bit tier once and

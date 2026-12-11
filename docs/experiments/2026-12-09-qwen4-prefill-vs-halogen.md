@@ -1151,3 +1151,29 @@ all three models; 27B timings vary by more than its saving):
 
 wt2 KLD: Flash-Next 0.0870 (0.0872 before), Qwen4 0.0613 with tile-major copies
 (0.0612 before), 27B 0.0243.
+
+Qwen4 against halogen again, with the tile-major gate_up copies in use (the
+earlier comparison predates them): 998 of the same 1,000 positions, top token =
+the bf16 teacher's: halogen 89.0%, hipfire 88.7%. Paired: 56 only halogen, 53
+only hipfire (sign test p = 0.85). Top token = the text's: 55.2% and 54.9%.
+Still level.
+
+### Work the first token does not wait for
+
+Two things ran before the first token and need not have.
+
+- **The MTP head's prompt rows** (26 ms Qwen4, 34 ms Flash-Next) were queued
+  between the logits and the argmax. The last chunk's now run at the first
+  decode step, so this moves the cost rather than removing it, except for a
+  request that stops at one token.
+- **The last layer past its token mixer** ran for every row; only the last
+  row's output is read. On the 27B (no reader of the rest) the other rows'
+  output projection and MLP are gone. On Qwen4 / Flash-Next the last row
+  takes decode's path, and the MTP head, which reads every row's streams,
+  has the rest done with the deferred rows above.
+  `HIPFIRE_QWEN4EXP_LAST_ROW=0` is the debug way back.
+
+Prefill ms offline: Qwen4 839-846 -> 804-812, Flash-Next 1606-1618 ->
+1579-1583, 27B 4254-4319 -> 4083-4241. Greedy text with and without the
+last-row change: 6 of 8 answers identical, two differ late (200 and 60
+tokens; drafted decoding does not repeat exactly); decode tok/s no lower.

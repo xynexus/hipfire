@@ -2904,6 +2904,17 @@ pub(crate) fn forward_prefill_chunk(
     let fa_program = lower_variant(Q35Variant::FullAttn);
     let dn_program = lower_variant(Q35Variant::DeltaNet);
 
+    // Nothing reads the last layer's output but its last row.
+    let last_row_only = do_lm_head
+        && n > 1
+        && band.is_none()
+        && per_token_hidden_out.is_none()
+        && gdn_tape.is_none()
+        && tree_verify.is_none()
+        && gpu.active_capture.is_none()
+        && !gpu.capture_mode
+        && hidden_rb.is_none_or(|rb| rb.extract_slot(layer_end - 1).is_none());
+
     for layer_idx in layer_start..layer_end {
         match (&weights.layers[layer_idx], config.layer_types[layer_idx]) {
             (LayerWeights::DeltaNet(layer), LayerType::LinearAttention) => {
@@ -3001,7 +3012,31 @@ pub(crate) fn forward_prefill_chunk(
                         band_givens_cos: band.and_then(|b| b.givens_cos),
                         band_givens_sin: band.and_then(|b| b.givens_sin),
                     };
-                    if take_prefill_lowered {
+                    if last_row_only && layer_idx + 1 == layer_end {
+                        // Every row's K/V is written by the attention; past it
+                        // only the last row is read (the logits), so that row
+                        // alone goes on, as row 0.
+                        bind.proj_qkv(gpu)?;
+                        bind.attend_full(gpu, &ctx)?;
+                        let q_row = config.n_heads * config.head_dim * 4;
+                        for (t, bytes) in [
+                            (&pbs.x_batch, dim_row_bytes),
+                            (&pbs.fa_attn_out_batch, q_row),
+                        ] {
+                            gpu.memcpy_dtod_at_auto(&t.buf, 0, &t.buf, (n - 1) * bytes, bytes)?;
+                        }
+                        bind.n = 1;
+                        bind.resid_wo(gpu)?;
+                        bind.proj_gate_up(gpu)?;
+                        bind.resid_down_swiglu(gpu)?;
+                        gpu.memcpy_dtod_at_auto(
+                            &pbs.x_batch.buf,
+                            (n - 1) * dim_row_bytes,
+                            &pbs.x_batch.buf,
+                            0,
+                            dim_row_bytes,
+                        )?;
+                    } else if take_prefill_lowered {
                         superop::run_layer_program(gpu, &ctx, &fa_program, &mut bind)
                             .map_err(|e| HipError::new(0, &e.to_string()))?;
                     } else {

@@ -276,6 +276,9 @@ struct MtpState {
     /// one batched `mtp_cache_rows` before anything reads the head cache or
     /// overwrites the verify rows (one per HIT cost a head forward each).
     owed: Option<(usize, usize, Vec<u32>)>,
+    /// `(pos0, rows)` of the prefill's last chunk, whose head rows
+    /// ([`Qwen4ExpBackend::mtp_prefill_rows`]) are still to be written.
+    due: Option<(usize, usize)>,
     /// Test hook: drafts by absolute position instead of the head's.
     script: Option<Vec<u32>>,
     stats: MtpStats,
@@ -297,6 +300,7 @@ impl MtpState {
             draft_tier,
             pending: _,
             owed: _,
+            due: _,
             script: _,
             stats: _,
             tau: _,
@@ -879,6 +883,7 @@ impl Qwen4ExpBackend {
             .flatten(),
             pending: None,
             owed: None,
+            due: None,
             script: None,
             stats: MtpStats::default(),
         };
@@ -916,6 +921,11 @@ impl Qwen4ExpBackend {
         };
         if k == 0 {
             return Ok(());
+        }
+        if let Some(b) = self.batch.as_ref().filter(|_| n > 1) {
+            let _rows = hipfire_runtime::dispatch::moe_telemetry::trace_rows(pos0..pos0 + n);
+            crate::prefill_gpu::finish_last_layer(gpu, &self.cfg, &self.weights, b, n)
+                .map_err(|e| format!("qwen4_exp last layer: {e:?}"))?;
         }
         let width = self.cfg.gated_residual.count * self.cfg.hidden;
         // A one-row chunk took the decode path, which leaves its wide state in
@@ -1254,6 +1264,7 @@ impl Qwen4ExpBackend {
         if let Some(m) = self.mtp.as_mut() {
             m.pending = None;
             m.owed = None;
+            m.due = None;
             m.cache.reset();
         }
         // Every caller starts or swaps a sequence: the drafter's per-position
@@ -1339,7 +1350,13 @@ impl Qwen4ExpBackend {
             self.history.extend(rest);
             r?;
             if !all_logits {
-                self.mtp_prefill_rows(gpu, pos0, part.len())?;
+                // The last chunk's head rows wait for the first decode step
+                // (26-34 ms the first token need not wait for); the next
+                // chunk overwrites an earlier one's.
+                match self.mtp.as_mut() {
+                    Some(m) if end == tokens.len() => m.due = Some((pos0, part.len())),
+                    _ => self.mtp_prefill_rows(gpu, pos0, part.len())?,
+                }
             }
             at_chunk(gpu, pos0, part.len(), self)?;
         }
@@ -1363,6 +1380,9 @@ impl SimpleAr for Qwen4ExpBackend {
 
     fn decode_step(&mut self, gpu: &mut Gpu, token: u32, pos: usize) -> Result<(), String> {
         self.ensure_active(gpu)?;
+        if let Some((pos0, n)) = self.mtp.as_mut().and_then(|m| m.due.take()) {
+            self.mtp_prefill_rows(gpu, pos0, n)?;
+        }
         // Speculate when a head is attached and the verify's second row fits.
         if self.mtp.is_some() && pos >= 1 && pos + 1 < self.max_seq {
             return self.spec_decode_step(gpu, token, pos);

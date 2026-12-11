@@ -85,6 +85,9 @@ pub struct BatchScratch {
     /// `wide_half` says which copy is current; [`wide_as`] converts.
     wide16: GpuTensor,
     wide_half: std::cell::Cell<bool>,
+    /// The last layer's MLP ran for the last row only, so `wide` is owed the
+    /// other rows' ([`finish_last_layer`]).
+    tail_due: std::cell::Cell<bool>,
     /// An [`Owed::Routed`] block's seed is `block_out` f32 (the shared expert
     /// off the bf16 chain), not `m_sh` bf16.
     m_seed_f32: std::cell::Cell<bool>,
@@ -173,6 +176,7 @@ impl BatchScratch {
             wide: z(gpu, width)?,
             wide16: z(gpu, width.div_ceil(2))?,
             wide_half: std::cell::Cell::new(false),
+            tail_due: std::cell::Cell::new(false),
             m_seed_f32: std::cell::Cell::new(false),
             mixed: z(gpu, cfg.hidden)?,
             block_out: z(gpu, cfg.hidden)?,
@@ -271,6 +275,7 @@ impl BatchScratch {
             wide,
             wide16,
             wide_half: _,
+            tail_due: _,
             mixed,
             block_out,
             collapsed,
@@ -2370,6 +2375,7 @@ pub fn prefill_chunk_into(
     mut ckpt: Option<&mut Row0Checkpoint>,
 ) -> HipResult<()> {
     let n = history.len().saturating_sub(pos0);
+    b.tail_due.set(false);
     if let Some(c) = ckpt.as_deref().filter(|c| n > c.rows) {
         return Err(HipError::new(
             0,
@@ -2430,6 +2436,15 @@ pub fn prefill_chunk_into(
         let mut owed = Owed::No;
         for l in 0..cfg.layers {
             let lw = &w.layers[l];
+            // Past the last mixer's state only the last row is read (the
+            // logits): it goes on alone, and the MTP head, which reads every
+            // row's streams, has the rest done later ([`finish_last_layer`]).
+            let tail = l + 1 == cfg.layers
+                && n > MOE_SMALL_ROWS
+                && !all_logits
+                && ckpt.is_none()
+                && gpu.active_capture.is_none()
+                && std::env::var("HIPFIRE_QWEN4EXP_LAST_ROW").as_deref() != Ok("0");
             if lw.ple.is_some() {
                 // The PLE tail reads and writes f32 streams.
                 wide_as(gpu, b, n, width, false)?;
@@ -2522,7 +2537,10 @@ pub fn prefill_chunk_into(
             // it takes that (no widening pass between them).
             let bf16_ok = {
                 let (_, _, of, sh) = hc_read_mode(gpu, cfg, &lw.mlp_hc, b, &b.wide, n, true);
-                of && sh && std::env::var("HIPFIRE_QWEN4EXP_BLOCK_BF16").as_deref() != Ok("0")
+                !tail
+                    && of
+                    && sh
+                    && std::env::var("HIPFIRE_QWEN4EXP_BLOCK_BF16").as_deref() != Ok("0")
             };
             let block16;
             match &lw.mixer {
@@ -2578,6 +2596,28 @@ pub fn prefill_chunk_into(
                         bf16_ok,
                     )?;
                 }
+            }
+            if tail {
+                // The rows' streams, as f32, with the mixer's output: decode's
+                // layer tail from here.
+                let last = n - 1;
+                if b.wide_half.get() {
+                    let h = row(&b.wide16, last, width.div_ceil(2));
+                    gpu.hc_streams_cast(&h, &s.wide, width, false)?;
+                } else {
+                    gpu.memcpy_dtod_auto(&s.wide.buf, &row(&b.wide, last, width).buf, width * 4)?;
+                }
+                gpu.hc_residual_inject_rows(
+                    &s.wide,
+                    &row(&b.block_out, last, hidden),
+                    &row(&b.hc_inject, last, hc),
+                    hidden as i32,
+                    hc as i32,
+                    1,
+                )?;
+                b.tail_due.set(true);
+                let _row = hipfire_runtime::dispatch::moe_telemetry::trace_rows([pos0 + last]);
+                return crate::trunk_gpu::last_row_tail(gpu, cfg, w, s);
             }
             let after_mixer = if block16 { Owed::Bf16 } else { Owed::F32 };
             hc_read_rows(gpu, cfg, &lw.mlp_hc, b, &b.wide, &b.mixed, n, after_mixer)?;
@@ -2644,6 +2684,29 @@ pub fn prefill_chunk_into(
     // it a decode that only ever verifies (MTP) never builds the tables, and
     // every verify row's MoE downloads its top-k ids to the host per layer.
     crate::moe_gpu::moe_flush_trace(gpu, cfg, &mut s.moe)
+}
+
+/// The last layer's MLP for all `n` rows of the chunk just run, when
+/// [`prefill_chunk_into`] ran it for the last row only: leaves `b.wide` f32
+/// and complete. The chunk's scratch must not have been used since.
+pub fn finish_last_layer(
+    gpu: &mut Gpu,
+    cfg: &Qwen4ExpConfig,
+    w: &TrunkWeights,
+    b: &BatchScratch,
+    n: usize,
+) -> HipResult<()> {
+    if !b.tail_due.replace(false) {
+        return Ok(());
+    }
+    let l = cfg.layers - 1;
+    let lw = &w.layers[l];
+    hc_read_rows(gpu, cfg, &lw.mlp_hc, b, &b.wide, &b.mixed, n, Owed::F32)?;
+    if moe_rows(gpu, cfg, &lw.moe, b, &b.mixed, &b.block_out, n, Some(l))? {
+        moe_block_materialize(gpu, cfg, b, n)?;
+    }
+    wide_as(gpu, b, n, cfg.gated_residual.count * cfg.hidden, false)?;
+    hc_write_rows(gpu, cfg, b, &b.wide, &b.block_out, n)
 }
 
 /// The trunk's sequence state as it stood after ROW 0 of a 2-row verify, so a
