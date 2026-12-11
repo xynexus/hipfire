@@ -1255,3 +1255,13 @@ output is cached for the next. 2.7K prefill, ms, 1 / 2 / 4 / 8 blocks: Qwen4
 **Timing trap.** A crashed timing script's sampling thread kept polling the
 GPU's sysfs sensors: Qwen4 0.88-1.01 s with it, 0.82 without. And the 27B takes
 ~4.3 s when another large model is loaded: its copies do not fit beside it.
+
+**Negative: an output-side rotation for routed gate_up.** halogen stores its
+experts as plain 4-bit, rotated on both sides; ours are rotated on the input
+side with outlier overlays. Relative weight SSE of six Qwen4 experts, 4-bit at
+group 128 (`two_sided_expert_study`): no overlay 0.01113, 1 entry 0.00879, 3
+entries 0.00686; rotated on both sides 0.01114, with 3 entries 0.00686. The
+input FWHT alone already leaves nothing to spread. Nor is the overlay what the
+kernel waits on: tile-major gate_up in `bench_moe_tm` is 3.70-3.80 ms without
+escapes, 3.88-3.95 with (2-6%, ~5 ms of a prefill). The gap to halogen's 2.6 ms
+a layer is in the kernel, not the format.
