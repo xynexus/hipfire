@@ -10457,7 +10457,9 @@ pub fn main() {
             .map(|t| !t.trim().is_empty())
             .unwrap_or(false);
         if !has_tpl {
-            if let Some(tpl) = read_sidecar("chat_template.jinja") {
+            if let Some(tpl) = read_sidecar("chat_template.jinja")
+                .or_else(|| read_sidecar("tokenizer-compat/chat_template.jinja"))
+            {
                 let obj = tokenizer_config.get_or_insert_with(|| serde_json::json!({}));
                 if let Some(map) = obj.as_object_mut() {
                     map.insert("chat_template".into(), serde_json::Value::String(tpl));
