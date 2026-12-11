@@ -180,7 +180,7 @@ fn main() {
             .unwrap();
         let gates: Vec<u8> = gh.iter().flat_map(|v| v.to_le_bytes()).collect();
         let xs = gpu.zeros(&[n * width / 2], DType::F32).unwrap();
-        let mut run = |gpu: &mut Gpu, routed: bool| -> [Vec<u8>; 4] {
+        let run = |gpu: &mut Gpu, routed: bool| -> [Vec<u8>; 4] {
             gpu.hc_streams_cast(&x, &xs, n * width, true).unwrap();
             gpu.memcpy_htod_auto(&inj.buf, &gates).unwrap();
             gpu.hc_norm_read_rows(

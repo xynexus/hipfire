@@ -177,10 +177,10 @@ impl Gpu {
         self.hblt_matmul(m, n, k, w16, x16 as *mut c_void, y16, HipDataType::Bf16)
     }
 
-    /// The compact weight expanded to bf16 in `hblt_w_bf16`. Issue it BEFORE
-    /// the kernel producing the GEMM's activation where the caller can: the
-    /// GEMM then starts on a cache-warm activation (27B down, 2.7K rows: the
-    /// weight written last costs the matmul ~7% in isolation).
+    /// The compact weight expanded to bf16 ([`Self::hblt_w16`]). Issue it
+    /// BEFORE the kernel producing the GEMM's activation where the caller can:
+    /// the GEMM then starts on a cache-warm activation (27B down, 2.7K rows:
+    /// the weight written last costs the matmul ~7% in isolation).
     fn hblt_dequant(
         &mut self,
         w_blocks: &GpuTensor,
@@ -188,27 +188,116 @@ impl Gpu {
         k: usize,
         block_stride: usize,
     ) -> HipResult<*mut c_void> {
-        self.ensure_kernel(
-            HBLT_MODULE,
-            kernels::OQ_COMPACT_DEQUANT_BF16_SRC,
-            "oq_compact_dequant_bf16",
-        )?;
+        let wp = w_blocks.buf.as_ptr();
+        self.hblt_w16(wp, OpusBf16::Compact256(block_stride), m, k)
+    }
+
+    /// A weight as bf16 `[m, k]`: its kept copy ([`Self::hblt_keep_next`]), or
+    /// expanded into the shared scratch, noting it as one to keep.
+    fn hblt_w16(
+        &mut self,
+        wp: *mut c_void,
+        fmt: OpusBf16,
+        m: usize,
+        k: usize,
+    ) -> HipResult<*mut c_void> {
+        let key = (wp, fmt, m, k);
+        if let Some(b) = self.hblt_kept.get(&key) {
+            return Ok(b.as_ptr());
+        }
+        if self.prefill_weight_copies && !self.hblt_wanted.contains(&key) {
+            self.hblt_wanted.push(key);
+        }
         let w16 = Self::grow_scratch(
             &mut self.hblt_w_bf16,
             &mut self.hblt_w_bytes,
             m * k * 2,
             &self.hip,
         )?;
-        let (mi, ki, bsi) = (m as i32, k as i32, block_stride as i32);
-        let wp = w_blocks.buf.as_ptr();
-        self.launch_kernargs(
-            "oq_compact_dequant_bf16",
-            [((m * (k / 256)).div_ceil(8)) as u32, 1, 1],
-            [256, 1, 1],
-            0,
-            &kernargs![ptr wp, ptr w16, i32 mi, i32 ki, i32 bsi],
-        )?;
+        self.hblt_expand(key, w16)?;
         Ok(w16)
+    }
+
+    /// Issue the expansion of one weight to bf16 at `w16`.
+    fn hblt_expand(&mut self, (wp, fmt, m, k): HbltWeight, w16: *mut c_void) -> HipResult<()> {
+        let func = match fmt {
+            OpusBf16::Compact256(_) => "oq_compact_dequant_bf16",
+            OpusBf16::DflashPlain(_) => "dflash_oq_plain_dequant_bf16",
+            OpusBf16::Compact128(_) => "oqc128_dequant_bf16",
+            OpusBf16::Qtip4 => "qtip4_dequant_bf16",
+            OpusBf16::Oq4 => "oq4_dequant_bf16",
+            OpusBf16::Oq8 => "oq8_dequant_bf16",
+        };
+        self.ensure_kernel(HBLT_MODULE, kernels::OQ_COMPACT_DEQUANT_BF16_SRC, func)?;
+        let (mi, ki) = (m as i32, k as i32);
+        let args = match fmt {
+            OpusBf16::Compact256(stride) | OpusBf16::Compact128(stride) => {
+                kernargs![ptr wp, ptr w16, i32 mi, i32 ki, i32 stride as i32].to_vec()
+            }
+            OpusBf16::DflashPlain(stride) => {
+                kernargs![ptr wp, ptr w16, u64 (m * k) as u64, i32 stride as i32,
+                          i32 (stride == 258) as i32]
+                .to_vec()
+            }
+            OpusBf16::Qtip4 | OpusBf16::Oq4 => kernargs![ptr wp, ptr w16, i32 mi, i32 ki].to_vec(),
+            OpusBf16::Oq8 => {
+                let ws = unsafe { (wp as *mut u8).add(m * k) } as *mut c_void;
+                kernargs![ptr wp, ptr ws, ptr w16, i32 mi, i32 ki].to_vec()
+            }
+        };
+        let groups = match fmt {
+            OpusBf16::Compact256(_) => (m * (k / 256)).div_ceil(8),
+            _ => (m * k / 8).div_ceil(256),
+        };
+        self.launch_kernargs(func, [groups as u32, 1, 1], [256, 1, 1], 0, &args)
+    }
+
+    /// Prefill weights the route expanded and could keep expanded.
+    pub fn hblt_keep_pending(&self) -> bool {
+        !self.hblt_wanted.is_empty()
+    }
+
+    /// Idle work: keep the bf16 expansion of one weight a prefill used, so the
+    /// next does not redo it (27B: ~260 ms of a 2.7K-token prefill). All of
+    /// the wanted ones, or none where `PREFILL_COPIES_HEADROOM` would not stay.
+    pub fn hblt_keep_next(&mut self) -> HipResult<()> {
+        self.bind_thread()?;
+        let need: usize = self.hblt_wanted.iter().map(|w| w.2 * w.3 * 2).sum();
+        let free = crate::pool::admissible_free(&self.hip, self.integrated).unwrap_or(0);
+        if free < need + crate::pool::PREFILL_COPIES_HEADROOM {
+            self.hblt_wanted.clear();
+        }
+        let Some(key) = self.hblt_wanted.pop() else {
+            return Ok(());
+        };
+        let buf = self.hip.malloc(key.2 * key.3 * 2)?;
+        self.hblt_expand(key, buf.as_ptr())?;
+        self.device_synchronize()?;
+        self.hblt_kept.insert(key, buf);
+        if self.hblt_wanted.is_empty() {
+            let bytes: usize = self.hblt_kept.values().map(|b| b.size()).sum();
+            eprintln!(
+                "[hipblaslt] kept {} bf16 weights ({:.1} GB)",
+                self.hblt_kept.len(),
+                bytes as f64 / 1e9
+            );
+        }
+        Ok(())
+    }
+
+    /// Drop the kept copies of weights in `[at, at + bytes)` (being freed).
+    pub(super) fn hblt_forget(&mut self, at: *mut c_void, bytes: usize) {
+        let gone = |p: *mut c_void| (p as usize).wrapping_sub(at as usize) < bytes;
+        self.hblt_wanted.retain(|w| !gone(w.0));
+        let keys: Vec<_> = self
+            .hblt_kept
+            .keys()
+            .filter(|w| gone(w.0))
+            .copied()
+            .collect();
+        for key in keys {
+            let _ = self.hip.free(self.hblt_kept.remove(&key).expect("listed"));
+        }
     }
 
     /// `y16[N,M] = x16[N,K] . w16[M,K]^T`, all `dt`, packed, on hipBLASLt.
@@ -785,82 +874,7 @@ impl Gpu {
                 &self.hip,
             )?
         };
-        let w16 = Self::grow_scratch(
-            &mut self.hblt_w_bf16,
-            &mut self.hblt_w_bytes,
-            m * k * 2,
-            &self.hip,
-        )?;
-        let grid = [(m * k / 8).div_ceil(256) as u32, 1, 1];
-        if let OpusBf16::DflashPlain(stride) = fmt {
-            self.ensure_kernel(
-                HBLT_MODULE,
-                kernels::OQ_COMPACT_DEQUANT_BF16_SRC,
-                "dflash_oq_plain_dequant_bf16",
-            )?;
-            self.launch_kernargs(
-                "dflash_oq_plain_dequant_bf16",
-                grid,
-                [256, 1, 1],
-                0,
-                &kernargs![ptr w.buf.as_ptr(), ptr w16, u64 (m * k) as u64, i32 stride as i32,
-                           i32 (stride == 258) as i32],
-            )?;
-        } else if let OpusBf16::Compact128(stride) = fmt {
-            self.ensure_kernel(
-                HBLT_MODULE,
-                kernels::OQ_COMPACT_DEQUANT_BF16_SRC,
-                "oqc128_dequant_bf16",
-            )?;
-            self.launch_kernargs(
-                "oqc128_dequant_bf16",
-                grid,
-                [256, 1, 1],
-                0,
-                &kernargs![ptr w.buf.as_ptr(), ptr w16, i32 m as i32, i32 k as i32,
-                           i32 stride as i32],
-            )?;
-        } else if fmt == OpusBf16::Qtip4 {
-            self.ensure_kernel(
-                HBLT_MODULE,
-                kernels::OQ_COMPACT_DEQUANT_BF16_SRC,
-                "qtip4_dequant_bf16",
-            )?;
-            self.launch_kernargs(
-                "qtip4_dequant_bf16",
-                grid,
-                [256, 1, 1],
-                0,
-                &kernargs![ptr w.buf.as_ptr(), ptr w16, i32 m as i32, i32 k as i32],
-            )?;
-        } else if fmt == OpusBf16::Oq4 {
-            self.ensure_kernel(
-                HBLT_MODULE,
-                kernels::OQ_COMPACT_DEQUANT_BF16_SRC,
-                "oq4_dequant_bf16",
-            )?;
-            self.launch_kernargs(
-                "oq4_dequant_bf16",
-                grid,
-                [256, 1, 1],
-                0,
-                &kernargs![ptr w.buf.as_ptr(), ptr w16, i32 m as i32, i32 k as i32],
-            )?;
-        } else {
-            self.ensure_kernel(
-                HBLT_MODULE,
-                kernels::OQ_COMPACT_DEQUANT_BF16_SRC,
-                "oq8_dequant_bf16",
-            )?;
-            let ws = w.sub_offset(m * k, m * (k / 256) * 4);
-            self.launch_kernargs(
-                "oq8_dequant_bf16",
-                grid,
-                [256, 1, 1],
-                0,
-                &kernargs![ptr w.buf.as_ptr(), ptr ws.buf.as_ptr(), ptr w16, i32 m as i32, i32 k as i32],
-            )?;
-        }
+        let w16 = self.hblt_w16(w.buf.as_ptr(), fmt, m, k)?;
         // `opus_f32_out`: the product straight to f32 (no bf16 round trip).
         if !narrow && self.opus_f32_out {
             return self.hblt_matmul_io(
@@ -1046,8 +1060,8 @@ enum Bf16Act<'a> {
 }
 
 /// Weight formats [`Gpu::gemm_opus_bf16_hipblaslt`] expands to bf16.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum OpusBf16 {
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum OpusBf16 {
     Oq4,
     /// `Qtip4G256` trellis (1MAD), 132 B per 256-group.
     Qtip4,
@@ -1056,4 +1070,9 @@ enum OpusBf16 {
     DflashPlain(usize),
     /// `OqCompactG128` with this block stride (64 nibble bytes + side record).
     Compact128(usize),
+    /// `OqCompact` (G256) with this block stride.
+    Compact256(usize),
 }
+
+/// A weight the route expands: pointer, format, rows, columns.
+pub(super) type HbltWeight = (*mut c_void, OpusBf16, usize, usize);

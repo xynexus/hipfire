@@ -2157,13 +2157,14 @@ fn moe_rows_grouped(
         return Ok(None);
     }
     let (gf, df) = (gf.unwrap(), df.unwrap());
-    let tw = |f: GuFmt| match f {
-        GuFmt::Oq4 => hipfire_rdna::MoeTileWeights::Oq4G256,
-        GuFmt::Compact128(block_stride) => {
-            hipfire_rdna::MoeTileWeights::OqCompactG128 { block_stride }
-        }
-        GuFmt::Oq8(_) => unreachable!("rejected by `fits`"),
-    };
+    let tw = |f: GuFmt| f.tile_weights().expect("rejected by `fits`");
+    // The layer's tile-major gate_up copies, and the bytes of each.
+    let tm = w.gate_up_tm.as_ref().and_then(|t| {
+        Some((
+            t,
+            hipfire_rdna::moe_tm_bytes(tw(gf), 2 * mi, hidden, df.fwht())?,
+        ))
+    });
     // Tile tables and the (token, slot) -> sorted-row map.
     let total = n * k;
     let mut t_gu: Vec<u64> = Vec::new();
@@ -2171,13 +2172,20 @@ fn moe_rows_grouped(
     // One entry per run of an expert's rows, as long as the kernel that will
     // run takes (it reads the weight tiles once for all of them).
     let (gu_rows, dn_rows) = (
-        hipfire_rdna::moe_tile_rows(tw(gf), 2 * mi, hidden),
+        match tm {
+            Some(_) => hipfire_rdna::MOE_TM_ROWS,
+            None => hipfire_rdna::moe_tile_rows(tw(gf), 2 * mi, hidden),
+        },
         hipfire_rdna::moe_tile_rows(tw(df), hidden, mi),
     );
-    for (&(_, start, cnt), (gu, dn)) in spans.iter().zip(&pairs) {
+    for (&(e, start, cnt), (gu, dn)) in spans.iter().zip(&pairs) {
+        let gu_at = match tm {
+            Some((t, bytes)) => t.buf.as_ptr() as u64 + (e * bytes) as u64,
+            None => gu.buf.buf.as_ptr() as u64,
+        };
         for r in (0..cnt).step_by(gu_rows) {
             let meta = (start + r) as u64 | (((cnt - r).min(gu_rows) as u64) << 32);
-            t_gu.extend([gu.buf.buf.as_ptr() as u64, meta]);
+            t_gu.extend([gu_at, meta]);
         }
         for r in (0..cnt).step_by(dn_rows) {
             let meta = (start + r) as u64 | (((cnt - r).min(dn_rows) as u64) << 32);
@@ -2233,25 +2241,39 @@ fn moe_rows_grouped(
     // f16 rows into sorted (token, slot) order: per-row ops commute with the
     // gather, and the other order did both k times over. The f32 gather moves
     // f16 rows as 32-bit words of half the width.
-    let fwht = |f: GuFmt| if f == GuFmt::Oq4 { 256 } else { 128 };
     let xh = b.m_x.sub_offset(0, n * hidden / 2);
     let xin = x.sub_offset(0, n * hidden);
-    gpu.rotate_x_mq_narrow(&xin, xh.buf.as_ptr(), hidden, n, fwht(gf), true)?;
+    gpu.rotate_x_mq_narrow(&xin, xh.buf.as_ptr(), hidden, n, gf.fwht(), true)?;
     let inter = rows(&b.m_inter, total, mi);
     let i16 = b.m_x16.sub_offset(0, total * mi / 2);
     // The fused gate_up writes the down projection's rotated f16 input itself
     // in the down weights' FWHT group (bit-identical, no f32 round trip).
-    let rotated = gpu.gemm_moe_tiles_gu_swiglu_rot_f16_wmma(
-        tw(gf),
-        &m_tiles_gu,
-        n_tiles,
-        &xh,
-        m_rows,
-        &i16,
-        2 * mi,
-        hidden,
-        fwht(df),
-    )?;
+    let rotated = if tm.is_some() {
+        gpu.moe_tm_gu_swiglu_rot(
+            tw(gf),
+            &m_tiles_gu,
+            n_tiles,
+            &xh,
+            m_rows,
+            &i16,
+            2 * mi,
+            hidden,
+            df.fwht(),
+        )?;
+        true
+    } else {
+        gpu.gemm_moe_tiles_gu_swiglu_rot_f16_wmma(
+            tw(gf),
+            &m_tiles_gu,
+            n_tiles,
+            &xh,
+            m_rows,
+            &i16,
+            2 * mi,
+            hidden,
+            df.fwht(),
+        )?
+    };
     // The gate_up kernel that follows `m_rows` itself and applies SwiGLU in its
     // epilogue; else gather, GEMM and SwiGLU as three launches.
     if !rotated
@@ -2273,7 +2295,7 @@ fn moe_rows_grouped(
         gpu.zaya_silu_mul_gate_up_f32(&inter, &gu_out, mi, total * mi)?;
     }
     if !rotated {
-        gpu.rotate_x_mq_narrow(&inter, i16.buf.as_ptr(), mi, total, fwht(df), true)?;
+        gpu.rotate_x_mq_narrow(&inter, i16.buf.as_ptr(), mi, total, df.fwht(), true)?;
     }
     let eo = rows(&b.m_eo, total, hidden);
     // f16 expert outputs where the kernel writes them: the combine sums them

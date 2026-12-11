@@ -1058,3 +1058,50 @@ least as faithful as ours, so there is no quality margin to trade for speed
 on this model. A KL estimate from halogen's top-20 is not a bound over a
 truncated distribution and was not used.
 
+### Quality against halogen, Qwen4
+
+Same paired test, 1,000 positions, raw prompts of 1,025-2,047 tokens from the
+bf16 teacher's wt2 reference; halogen 0.22.1 `qwen4-35b-a3b-ht4` against the
+served `--oq4` file (both greedy, one token).
+
+| | top token = bf16 teacher's | top token = the text's |
+|---|---|---|
+| halogen ht4 | 89.0% | 55.3% |
+| hipfire oq4 | 89.7% | 55.4% |
+
+Paired: 49 positions only halogen has right, 56 only hipfire (sign test
+p = 0.56). The two files are level on this measure.
+
+## Second copies of the weights for prefill (`prefill_weight_copies`)
+
+The prefill's layouts differ from decode's, so the daemon now builds a second
+copy of some weights while idle, where 24 GiB would stay free. 2.7K-token
+prompt, ms, same binary, setting off / on:
+
+| model | off | on | copies |
+|---|---|---|---|
+| 27B | ~4,640 | ~4,215 | 49 GB, every Opus projection as bf16 |
+| Flash-Next | ~1,690 | ~1,650 | 6.5 GB, the same; no expert copies (too large) |
+| Qwen4 | ~926 | ~912 | 3.2 GB, the same, plus 11 GB tile-major gate_up |
+
+- **bf16 projections.** hipBLASLt takes bf16, so every prefill unpacked every
+  compact weight into scratch first (27B: ~260 ms a prompt). Same values, so
+  the output does not change: a process repeats its tokens with and without
+  the copies. Across processes the tuner may pick another kernel and a greedy
+  tie can break differently, with or without this.
+- **Tile-major gate_up** (`gemm_moe_tm_f16_wmma.hip`): a wave owns four 16-row
+  weight tiles by three token tiles, so one weight load serves three WMMAs and
+  one token load four. Bench 4.92 -> 3.64 ms; in the model 4.05 -> 3.33 (3.71
+  with a real routing's uneven rows, where half the entries are not full).
+  The shipped kernel keeps up to three overlay outliers per 128 columns; this
+  one holds one per 16 columns in 3 significant bits, so a prefill's KLD goes
+  0.0586 -> 0.0612 (top token as the bf16 teacher's: 90.2% -> 89.7%).
+
+Negatives, all gate_up at Qwen4's shape:
+
+- plain 4-bit gate_up, no outliers: KLD 0.0697, rejected
+- 8-bit tile-major copy: 4.38 ms (bandwidth)
+- two weight tiles by 6 or 8 token tiles, so fewer partial entries: 6.7-7.0 ms
+- scheduler strategies `iterative-minreg` / `topdown` / `iterative-ilp` /
+  `max-ilp`: 3.73-4.06, the default is best
+- weight operands without the `v_bfi` rebuild on the shipped kernel: no gain

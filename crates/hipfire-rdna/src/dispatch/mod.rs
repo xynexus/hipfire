@@ -219,7 +219,7 @@ pub mod lmhead_twostage;
 mod mamba2;
 mod misc;
 mod moe;
-pub use moe::{moe_tile_rows, moe_tile_rows_gu, MoeTileWeights};
+pub use moe::{moe_tile_rows, moe_tile_rows_gu, moe_tm_bytes, MoeTileWeights, MOE_TM_ROWS};
 mod norm;
 mod npu_io;
 pub use npu_io::OpusNpuIoLayout;
@@ -833,6 +833,12 @@ pub struct Gpu {
     hipblaslt_tried: bool,
     hblt_w_bf16: Option<DeviceBuffer>,
     hblt_w_bytes: usize,
+    /// Whether prefills may keep a second copy of their weights in a faster
+    /// layout, in memory left over: the `prefill_weight_copies` setting.
+    pub prefill_weight_copies: bool,
+    /// Weights kept expanded to bf16, and those to keep next (`hblt_keep_next`).
+    hblt_kept: HashMap<hipblaslt::HbltWeight, DeviceBuffer>,
+    hblt_wanted: Vec<hipblaslt::HbltWeight>,
     hblt_x_bf16: Option<DeviceBuffer>,
     hblt_x_bytes: usize,
     hblt_y_bf16: Option<DeviceBuffer>,
@@ -1221,6 +1227,9 @@ impl Gpu {
             hipblaslt_tried: false,
             hblt_w_bf16: None,
             hblt_w_bytes: 0,
+            prefill_weight_copies: false,
+            hblt_kept: HashMap::new(),
+            hblt_wanted: Vec::new(),
             hblt_x_bf16: None,
             hblt_x_bytes: 0,
             hblt_y_bf16: None,
@@ -2571,6 +2580,11 @@ impl Gpu {
     /// tagging the buffer. Infallible: a failing `hipFree` at teardown is worth
     /// a warning, not an unwind through a Drop or a mailbox drain.
     fn dispose(&mut self, buf: DeviceBuffer) {
+        if buf.origin() != BufferOrigin::NonOwning
+            && !(self.hblt_kept.is_empty() && self.hblt_wanted.is_empty())
+        {
+            self.hblt_forget(buf.as_ptr(), buf.size());
+        }
         // The side stream is active (its slot is empty): hold the buffer.
         if matches!(&self.aux, Some((None, _, _))) && buf.origin() != BufferOrigin::NonOwning {
             self.aux_quarantine.push(buf);

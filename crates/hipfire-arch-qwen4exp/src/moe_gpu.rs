@@ -393,6 +393,9 @@ pub struct MoeWeights {
     /// `router_sg` as f16 (exact: bf16 has the shorter mantissa), for the
     /// prefill's f16 hipBLASLt route.
     pub router_sg16: Option<GpuTensor>,
+    /// The layer's gate_up experts repacked tile-major for the prefill
+    /// (`Gpu::moe_tm_pack`, `moe_tm_bytes` each). Set by [`build_moe_tm`].
+    pub gate_up_tm: Option<GpuTensor>,
 }
 
 pub struct MoeScratch {
@@ -1053,6 +1056,93 @@ pub fn build_all_moe_tables(
     Ok(built)
 }
 
+impl GuFmt {
+    /// This storage as the prefill's tile kernels name it.
+    pub(crate) fn tile_weights(self) -> Option<hipfire_rdna::MoeTileWeights> {
+        match self {
+            GuFmt::Oq4 => Some(hipfire_rdna::MoeTileWeights::Oq4G256),
+            GuFmt::Compact128(block_stride) => {
+                Some(hipfire_rdna::MoeTileWeights::OqCompactG128 { block_stride })
+            }
+            GuFmt::Oq8(_) => None,
+        }
+    }
+    /// Columns of this storage's FWHT.
+    pub(crate) fn fwht(self) -> usize {
+        match self {
+            GuFmt::Oq4 => 256,
+            GuFmt::Compact128(_) => 128,
+            GuFmt::Oq8(g) => g,
+        }
+    }
+}
+
+/// Give the first layer without one its tile-major gate_up copy (the prefill's
+/// faster layout; decode keeps the row-major experts). `Ok(false)`: nothing
+/// left to build, the setting is off, or the copies of every layer would not
+/// leave `PREFILL_COPIES_HEADROOM` free.
+pub fn build_moe_tm(
+    gpu: &mut Gpu,
+    cfg: &Qwen4ExpConfig,
+    layers: &mut [crate::trunk_gpu::LayerWeights],
+) -> HipResult<bool> {
+    if !gpu.prefill_weight_copies || !gpu.arch_caps.has_wmma_w32() {
+        return Ok(false);
+    }
+    let left = layers.iter().filter(|l| l.moe.gate_up_tm.is_none()).count();
+    let Some(w) = layers
+        .iter_mut()
+        .map(|l| &mut l.moe)
+        .find(|w| w.gate_up_tm.is_none())
+    else {
+        return Ok(false);
+    };
+    let m = &cfg.moe;
+    let (gm, hidden, n) = (2 * m.intermediate, cfg.hidden, m.num_experts);
+    let all: Vec<usize> = (0..n).collect();
+    if !w.gate_up.all_resident(&all)? {
+        return Ok(false);
+    }
+    let mut experts = Vec::with_capacity(n);
+    let mut fmts = Vec::with_capacity(n);
+    for e in 0..n {
+        let (gu, dn) = ExpertStack::expert_pair(&w.gate_up, &w.down, gpu, e)?;
+        fmts.push((
+            gu_fmt(&gu, m.intermediate, hidden),
+            slot_fmt(&dn, hidden, m.intermediate),
+        ));
+        experts.push(gu.buf);
+    }
+    let (Some(gf), Some(df)) = fmts[0] else {
+        return Ok(false);
+    };
+    let Some(tw) = gf.tile_weights() else {
+        return Ok(false);
+    };
+    let Some(bytes) = hipfire_rdna::moe_tm_bytes(tw, gm, hidden, df.fwht()) else {
+        return Ok(false);
+    };
+    let free = hipfire_rdna::pool::admissible_free(&gpu.hip, gpu.integrated).unwrap_or(0);
+    if fmts.iter().any(|f| *f != fmts[0])
+        || free < left * n * bytes + hipfire_rdna::pool::PREFILL_COPIES_HEADROOM
+    {
+        return Ok(false);
+    }
+    let slab = gpu.alloc_tensor(&[n * bytes / 4], DType::F32)?;
+    for (e, src) in experts.iter().enumerate() {
+        gpu.moe_tm_pack(
+            tw,
+            src,
+            &slab.sub_offset(e * bytes / 4, bytes / 4),
+            gm,
+            hidden,
+        )?;
+    }
+    gpu.device_synchronize()?;
+    w.gate_up_tm = Some(slab);
+    Ok(true)
+}
+
 /// Record the routing the table path staged on the device this token (one
 /// download for every layer). A no-op when nothing is pending.
 pub fn moe_flush_trace(gpu: &mut Gpu, cfg: &Qwen4ExpConfig, s: &mut MoeScratch) -> HipResult<()> {
@@ -1295,10 +1385,11 @@ impl MoeWeights {
             shared_gu,
             router_sg,
             router_sg16,
+            gate_up_tm,
         } = self;
         gate_up.free(gpu);
         down.free(gpu);
-        for t in [shared_gu, router_sg16].into_iter().flatten() {
+        for t in [shared_gu, router_sg16, gate_up_tm].into_iter().flatten() {
             let _ = gpu.free_tensor(t);
         }
         if let Some(t) = router_sg {

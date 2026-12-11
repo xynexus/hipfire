@@ -66,6 +66,9 @@ pub fn admissible_free(hip: &HipRuntime, integrated: bool) -> Option<usize> {
     Some(admissible(gtt, host, integrated))
 }
 
+/// Free memory the `prefill_weight_copies` leave for everything else.
+pub const PREFILL_COPIES_HEADROOM: usize = 24 << 30;
+
 /// Bytes the pool may keep parked on its free lists, `HIPFIRE_POOL_CACHE_MAX_MB`
 /// (default 4096). Past it, a returned buffer goes straight back to HIP.
 ///

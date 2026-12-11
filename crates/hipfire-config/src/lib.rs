@@ -180,6 +180,9 @@ fn default_moe_trace() -> bool {
 fn default_expert_warmup() -> bool {
     true
 }
+fn default_prefill_weight_copies() -> bool {
+    true
+}
 fn default_spec_block() -> u32 {
     0
 }
@@ -466,6 +469,8 @@ pub struct HipfireConfig {
     pub moe_trace: bool,
     #[serde(default = "default_expert_warmup")]
     pub expert_warmup: bool,
+    #[serde(default = "default_prefill_weight_copies")]
+    pub prefill_weight_copies: bool,
     #[serde(default = "default_dflash_no_repeat_ngram")]
     pub dflash_no_repeat_ngram: serde_json::Value,
     /// Opt-in drafter-free n-gram speculative decode. Drafts from token
@@ -727,6 +732,7 @@ impl Default for HipfireConfig {
             spec_block: default_spec_block(),
             moe_trace: default_moe_trace(),
             expert_warmup: default_expert_warmup(),
+            prefill_weight_copies: default_prefill_weight_copies(),
             ngram_spec: default_ngram_spec(),
             ngram_spec_store_root: default_ngram_spec_store_root(),
             ngram_spec_scope: default_ngram_spec_scope(),

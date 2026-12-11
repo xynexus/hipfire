@@ -2841,6 +2841,9 @@ pub struct ModelLoadParams {
     /// Page routed experts in while idle. See `expert_warmup`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expert_warmup: Option<bool>,
+    /// Keep prefill-layout weight copies. See `prefill_weight_copies`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefill_weight_copies: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub draft: Option<String>,
     /// Render prompts through the model's Jinja chat template. `None` is `auto` —
@@ -2972,6 +2975,7 @@ impl ModelLoadParams {
         params.spec_block = Some(config.spec_block);
         params.moe_trace = Some(config.moe_trace);
         params.expert_warmup = Some(config.expert_warmup);
+        params.prefill_weight_copies = Some(config.prefill_weight_copies);
         params.gpu_slab_load = non_auto_value(&config.gpu_slab_load);
         params.mmq_screen = Some(config.mmq_screen != "off");
         params.mmq_screen_threshold = Some(config.mmq_screen_threshold);

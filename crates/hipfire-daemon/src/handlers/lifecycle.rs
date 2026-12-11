@@ -912,6 +912,11 @@ pub(crate) fn load(
                 .and_then(|p| p.get("expert_warmup"))
                 .and_then(|v| v.as_bool())
                 .unwrap_or(ngram_cfg.expert_warmup);
+            daemon_state.gpu.prefill_weight_copies = msg
+                .get("params")
+                .and_then(|p| p.get("prefill_weight_copies"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(ngram_cfg.prefill_weight_copies);
             daemon_state
                 .resource_reservations
                 .set_worker_usage(requested_worker_id.clone(), planned_resource_usage);

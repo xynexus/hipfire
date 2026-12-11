@@ -849,6 +849,20 @@ pub static CONFIG_FIELDS: &[ConfigField] = &[
          for at most one 64-module step."
     ),
     field!(
+        "prefill_weight_copies",
+        ConfigType::Bool,
+        Requirement::Optional,
+        Some("true"),
+        GLOBAL_MODEL_RUNTIME,
+        ConfigMutability::LoadTime,
+        "Keep a second copy of weights in the layout the batched prefill wants, \
+         built while the daemon is idle, so a prefill does not unpack them each \
+         time. Opus and trellis projections are kept as bf16; qwen4_exp's routed \
+         experts as tile-major 4-bit, which needs `expert_warmup`. Costs memory \
+         (Qwen3.8-27B: 49 GB), so a model's copies are only made where 24 GiB \
+         would stay free. Saves ~5% of a 2.7K-token prefill on Qwen3.8-27B."
+    ),
+    field!(
         "moe_trace",
         ConfigType::Bool,
         Requirement::Optional,

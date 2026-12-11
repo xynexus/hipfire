@@ -132,6 +132,9 @@ pub struct Qwen4ExpBackend {
     pager: Option<crate::moe_gpu::ExpertPager>,
     /// Expert warm-up is backing off memory pressure until then (`idle_work`).
     warm_resume: Option<std::time::Instant>,
+    /// Every expert was resident and the decode tables built: what is left of
+    /// the idle work is the prefill's weight copies.
+    warmed: bool,
     /// Chunk-wide scratch for the batched prefill, allocated on first use so a
     /// backend that only ever decodes never pays for it.
     batch: Option<BatchScratch>,
@@ -633,6 +636,7 @@ impl Qwen4ExpBackend {
             eos,
             pager,
             warm_resume: None,
+            warmed: false,
             batch: None,
             chunk_rows: prefill_chunk().min(max_seq),
             max_seq,
@@ -740,6 +744,7 @@ impl Qwen4ExpBackend {
             // Reached through the expert stacks, not from here.
             pager: _,
             warm_resume: _,
+            warmed: _,
             batch,
             chunk_rows,
             max_seq: _,
@@ -1446,13 +1451,36 @@ impl ServingBackend for Qwen4ExpBackend {
         if self.warm_resume.is_some_and(|t| Instant::now() < t) {
             return true;
         }
+        let (t0, stall0) = (Instant::now(), memory_stall_us());
+        if self.warmed {
+            // One layer a step, paced as below.
+            let more = match crate::moe_gpu::build_moe_tm(gpu, &self.cfg, &mut self.weights.layers)
+            {
+                Ok(more) => more,
+                Err(e) => {
+                    eprintln!("qwen4_exp: prefill expert copies: {e:?}");
+                    false
+                }
+            };
+            if !more {
+                self.warmed = false;
+                let n = &self.weights.layers;
+                let n = n.iter().filter(|l| l.moe.gate_up_tm.is_some()).count();
+                eprintln!("qwen4_exp: prefill expert copies for {n} layers");
+            } else if let (Some(a), Some(b)) = (stall0, memory_stall_us()) {
+                let wall = t0.elapsed().as_micros().max(1) as u64;
+                if b.saturating_sub(a) * 50 > wall {
+                    self.warm_resume = Some(Instant::now() + Duration::from_secs(2));
+                }
+            }
+            return more;
+        }
         let Some(pager) = self.pager.as_ref() else {
             return false;
         };
         let Ok(mut p) = pager.lock() else {
             return false;
         };
-        let (t0, stall0) = (Instant::now(), memory_stall_us());
         match p.warm_step(gpu, 64) {
             Ok(0) => {
                 eprintln!(
@@ -1470,7 +1498,8 @@ impl ServingBackend for Qwen4ExpBackend {
                     Ok(n) => eprintln!("qwen4_exp: expert tables built for {n} layers"),
                     Err(e) => eprintln!("qwen4_exp: expert tables: {e:?}"),
                 }
-                false
+                self.warmed = true;
+                true
             }
             Ok(_) => {
                 if let (Some(a), Some(b)) = (stall0, memory_stall_us()) {

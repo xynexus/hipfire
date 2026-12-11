@@ -5485,6 +5485,9 @@ pub const GEMV_MOE_SLOTS_SRC: &str = include_str!("../../../kernels/src/gemv_moe
 /// (`Gpu::gemm_moe_tiles_f16_wmma`) and the sorted-row combine.
 pub const GEMM_MOE_TILES_F16_WMMA_SRC: &str =
     include_str!("../../../kernels/src/gemm_moe_tiles_f16_wmma.hip");
+/// Routed-expert gate_up over a tile-major copy of the weights.
+pub const GEMM_MOE_TM_F16_WMMA_SRC: &str =
+    include_str!("../../../kernels/src/gemm_moe_tm_f16_wmma.hip");
 
 /// Row-batched PLE tail (stream gate, dilated conv, ring update) for the
 /// qwen4_exp batched prefill (`Gpu::ple_*_rows`).

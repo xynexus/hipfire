@@ -872,6 +872,91 @@ impl Gpu {
         Ok(true)
     }
 
+    /// Repack one row-major gate_up expert into the tile-major layout of
+    /// `gemm_moe_tm_f16_wmma.hip` ([`moe_tm_bytes`] bytes at `dst`).
+    pub fn moe_tm_pack(
+        &mut self,
+        weights: MoeTileWeights,
+        src: &GpuTensor,
+        dst: &GpuTensor,
+        m: usize,
+        k: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        let (func, sg) = match weights {
+            MoeTileWeights::Oq4G256 => ("moe_tm_pack_oq4", 256),
+            MoeTileWeights::OqCompactG128 { block_stride: 68 } => ("moe_tm_pack_o1", 128),
+            MoeTileWeights::OqCompactG128 { block_stride: 72 } => ("moe_tm_pack_o3", 128),
+            _ => {
+                return Err(hip_bridge::HipError::new(
+                    0,
+                    &format!("moe_tm_pack: no kernel for {weights:?}"),
+                ))
+            }
+        };
+        self.ensure_kernel(
+            "gemm_moe_tm_f16_wmma",
+            kernels::GEMM_MOE_TM_F16_WMMA_SRC,
+            func,
+        )?;
+        self.launch_kernargs(
+            func,
+            [(m / 64) as u32, (k / 32 + k / sg + 1) as u32, 1],
+            [32, 1, 1],
+            0,
+            &kernargs![ptr src.buf.as_ptr(), ptr dst.buf.as_ptr(), i32 m as i32, i32 k as i32],
+        )
+    }
+
+    /// [`Self::gemm_moe_tiles_gu_swiglu_rot_f16_wmma`] over tile-major copies:
+    /// `tiles` points at [`Self::moe_tm_pack`] output, entries of up to
+    /// [`MOE_TM_ROWS`] rows. Only where [`moe_tm_bytes`] is `Some`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_tm_gu_swiglu_rot(
+        &mut self,
+        weights: MoeTileWeights,
+        tiles: &GpuTensor,
+        n_tiles: usize,
+        x16: &GpuTensor,
+        rows: &GpuTensor,
+        y16: &GpuTensor,
+        m: usize,
+        k: usize,
+        group: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        let func = match (weights, group) {
+            (MoeTileWeights::Oq4G256, 256) => "gemm_moe_tm_gu_r",
+            (MoeTileWeights::Oq4G256, _) => "gemm_moe_tm_gu_r128",
+            (_, 256) => "gemm_moe_tm_gu_esc_r",
+            _ => "gemm_moe_tm_gu_esc_r128",
+        };
+        let (s1, s2) = if group == 256 {
+            self.ensure_mq_signs()?;
+            (&self.mq_signs1, &self.mq_signs2)
+        } else {
+            self.ensure_mq_signs_128()?;
+            (&self.mq_signs1_128, &self.mq_signs2_128)
+        };
+        let (s1, s2) = (
+            s1.as_ref().unwrap().buf.as_ptr(),
+            s2.as_ref().unwrap().buf.as_ptr(),
+        );
+        self.ensure_kernel(
+            "gemm_moe_tm_f16_wmma",
+            kernels::GEMM_MOE_TM_F16_WMMA_SRC,
+            func,
+        )?;
+        self.launch_kernargs(
+            func,
+            [m.div_ceil(512) as u32, n_tiles as u32, 1],
+            [256, 1, 1],
+            0,
+            &kernargs![ptr tiles.buf.as_ptr(), ptr x16.buf.as_ptr(), ptr rows.buf.as_ptr(),
+                       ptr y16.buf.as_ptr(), i32 m as i32, i32 k as i32, ptr s1, ptr s2],
+        )
+    }
+
     /// [`Self::gemm_moe_tiles_f16_wmma`] writing `y` as f16 (`[rows, m]`
     /// halves), for [`Self::moe_combine_sorted`] with `eo_f16`: the store and
     /// the combine's gather move half the bytes. Only the `_q` kernels do it;
@@ -1062,6 +1147,25 @@ fn moe_tiles_q(m: usize) -> bool {
 /// tiles of 16 (`GMT_QW` in the kernel).
 fn moe_tiles_q_rows() -> usize {
     512
+}
+
+/// Token rows a tile-table entry covers for [`Gpu::moe_tm_gu_swiglu_rot`].
+pub const MOE_TM_ROWS: usize = 48;
+
+/// Bytes of one expert's tile-major gate_up copy ([`Gpu::moe_tm_pack`]), or
+/// `None` where there is no kernel for it. `group`: the down projection's FWHT.
+pub fn moe_tm_bytes(weights: MoeTileWeights, m: usize, k: usize, group: usize) -> Option<usize> {
+    if m % 64 != 0 || k % 256 != 0 || !matches!(group, 128 | 256) || (m / 2) % group != 0 {
+        return None;
+    }
+    let (step, sg) = match weights {
+        MoeTileWeights::Oq4G256 => (1024, 256),
+        MoeTileWeights::OqCompactG128 {
+            block_stride: 68 | 72,
+        } => (1152, 128),
+        _ => return None,
+    };
+    Some(m / 64 * (k / 32 * step + (k / sg + 1) * 256))
 }
 
 /// The `_q` kernel [`Gpu::gemm_moe_tiles_f16_wmma`] runs for these weights, if
