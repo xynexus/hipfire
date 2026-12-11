@@ -1006,3 +1006,18 @@ loop's prefetch was. Negative: reading token tile t + 1 from LDS under tile
 t's WMMAs (instead of a wait per tile) -- gate_up level, down 2.40 -> 2.61,
 Flash-Next shape 6.99 -> 9.10 (register pressure).
 
+More measured negatives (2.7K prefill):
+
+- 27B DeltaNet `c16_w4` (two workgroups a head): 4.54-4.64 s vs `c16_w8`
+  4.48-4.61. The w8 kernel is not round-limited: 232 VGPRs and 34.9 KB LDS
+  fit 3 workgroups a WGP (60 slots, 48 heads); its time is the serial
+  170-chunk recurrence a head.
+- 27B `kvarn8` instead of `kvarn4`: 4.54-4.59 s vs 4.50-4.67. Attention
+  cost does not depend on the KV width.
+- Flash-Next `hc_norm_read_rows_sh_rcf` (MoE combine + HC norm, after the
+  routed down): steady state 1.72 ms a layer against halogen's 1.13. The
+  2.77 ms average in a 3-request trace is first-request cold outliers (3.8
+  ms mean on request 1). Issuing all k = 10 gathered expert-row loads before
+  the fmaf chain (bit-identical): Flash-Next level, Qwen4 +10 ms; reverted.
+  In-situ counters: 66% of wave cycles waiting on vmcnt, 25% at barriers.
+
