@@ -164,7 +164,7 @@ __global__ void gdn_gate_norm_rotate_bf16(
 // written as its down projection's operand. Bit-identical to widening both,
 // silu_mul_f32 and the rotate-and-narrow. Grid: [K / 256, rows]. Block: [32].
 extern "C" __launch_bounds__(32, 16)
-__global__ void silu_mul_rotate_bf16(
+__global__ void silu_mul_rotate_narrow(
     const uint16_t* __restrict__ gate, const uint16_t* __restrict__ up,
     uint16_t* __restrict__ out,
     const float* __restrict__ signs1, const float* __restrict__ signs2, int K

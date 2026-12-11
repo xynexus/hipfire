@@ -277,7 +277,7 @@ impl Gpu {
         }
         self.bind_thread()?;
         self.ensure_mq_signs()?;
-        let func = "silu_mul_rotate_bf16";
+        let func = "silu_mul_rotate_narrow";
         self.ensure_kernel("mq_rotate_x_narrow", kernels::MQ_ROTATE_X_NARROW_SRC, func)?;
         let s1 = self.mq_signs1.as_ref().unwrap().buf.as_ptr();
         let s2 = self.mq_signs2.as_ref().unwrap().buf.as_ptr();
