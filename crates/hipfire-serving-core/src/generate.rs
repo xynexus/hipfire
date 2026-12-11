@@ -2233,6 +2233,9 @@ struct Qwen35DecodeState {
     /// `<think>` block, and re-arms if the model opens another one.
     think_count: usize,
     prev_in_think: bool,
+    /// The turn ended on `next_token`, whose K/V is not written yet: `finish`
+    /// writes it after the `done` frame, so the client does not wait for it.
+    owes_last_kv: bool,
 }
 
 /// Per-request decode settings that do not change between tokens.
@@ -2932,6 +2935,18 @@ fn qwen35_decode_one(
         PreForward::Ready { filter_stop } => filter_stop,
     };
 
+    // The last token: nothing below would continue the turn, and its K/V is
+    // for the next one. `finish` writes it once `done` is out.
+    if filter_stop
+        || st.generated >= cfg.max_tokens
+        || st.next_token == config.eos_token
+        || cfg.im_end_token == Some(st.next_token)
+        || tokenizer.is_terminator(st.next_token)
+    {
+        st.owes_last_kv = true;
+        return Qwen35Step::Stop;
+    }
+
     // Write this token's K/V to the cache FIRST so the next turn
     // always starts from a fully-written context. Stopping before
     // forward_scratch used to leave a hole at the im_end/eos
@@ -3031,6 +3046,8 @@ fn qwen35_finish_generation(
     id: &str,
     mut session: Qwen35RequestSessionState,
     generated: usize,
+    // The turn's last token, when its K/V is still to be written.
+    owed: Option<u32>,
     nl: &[u32],
     im_end_token: Option<u32>,
     t0: Instant,
@@ -3042,66 +3059,6 @@ fn qwen35_finish_generation(
     pflash_bypass_reason: Option<String>,
     pflash_alpha: Option<f32>,
 ) {
-    let config = m.q35_config.as_ref().unwrap();
-    let weights = m.q35_weights.as_ref().unwrap();
-    let scratch = m.q35_scratch.as_ref().unwrap();
-    // Same disjoint field-path borrow the decode phase uses: kv and dn are
-    // distinct fields of session.sequence_state, so both &mut live at once.
-    let kv = session
-        .sequence_state
-        .kv
-        .as_mut()
-        .expect("qwen35 session always has KV");
-    let dn = session
-        .sequence_state
-        .recurrent
-        .as_mut()
-        .expect("qwen35 session has DeltaNet state")
-        .as_any_mut()
-        .downcast_mut::<qwen35::DeltaNetState>()
-        .expect("qwen35 session recurrent state is DeltaNetState");
-    // session.cursor.seq_pos is already the "next physical write slot" — advanced
-    // per-token in the decode loop above, and evicted back down to
-    // `budget` whenever maybe_evict fired. No post-loop fix-up needed.
-
-    // ChatML requires \n after <|im_end|>. Run it through forward so KV cache
-    // and DeltaNet state stay in sync with seq_pos.
-    if im_end_token == Some(*session.cursor.conversation_tokens.last().unwrap_or(&0))
-        && !nl.is_empty()
-    {
-        for &t in nl {
-            if let Err(e) = qwen35::forward_scratch(
-                gpu,
-                weights,
-                config,
-                t,
-                session.cursor.seq_pos,
-                kv,
-                dn,
-                scratch,
-            ) {
-                write_error(
-                    stdout,
-                    id,
-                    &format!("qwen35 ChatML newline forward_scratch failed: {e:?}"),
-                );
-                qwen35_restore_or_error(stdout, id, m, gpu, session);
-                return;
-            }
-            session.cursor.seq_pos += 1;
-            if let Some(ref ev) = m.eviction {
-                if let Some(hipfire_runtime::triattn::EvictionResult {
-                    new_physical: new_phys,
-                    ..
-                }) = ev.maybe_evict(gpu, kv, session.cursor.seq_pos).unwrap()
-                {
-                    session.cursor.seq_pos = new_phys;
-                }
-            }
-            session.cursor.conversation_tokens.push(t);
-        }
-    }
-
     let t_end = Instant::now();
     let total_s = t_end.duration_since(t0).as_secs_f64();
     let prefill_s = t_prefill.duration_since(t0).as_secs_f64();
@@ -3160,6 +3117,68 @@ fn qwen35_finish_generation(
         pflash_done_fragment(&pflash_summary, &pflash_bypass_reason, pflash_alpha),
     );
     let _ = stdout.flush();
+
+    let config = m.q35_config.as_ref().unwrap();
+    let weights = m.q35_weights.as_ref().unwrap();
+    let scratch = m.q35_scratch.as_ref().unwrap();
+    // Same disjoint field-path borrow the decode phase uses: kv and dn are
+    // distinct fields of session.sequence_state, so both &mut live at once.
+    let kv = session
+        .sequence_state
+        .kv
+        .as_mut()
+        .expect("qwen35 session always has KV");
+    let dn = session
+        .sequence_state
+        .recurrent
+        .as_mut()
+        .expect("qwen35 session has DeltaNet state")
+        .as_any_mut()
+        .downcast_mut::<qwen35::DeltaNetState>()
+        .expect("qwen35 session recurrent state is DeltaNetState");
+    // session.cursor.seq_pos is already the "next physical write slot" — advanced
+    // per-token in the decode loop above, and evicted back down to
+    // `budget` whenever maybe_evict fired. No post-loop fix-up needed.
+
+    // The last token's K/V, then the \n ChatML requires after <|im_end|>, so the
+    // KV cache and DeltaNet state stay in sync with seq_pos for the next turn.
+    let mut tail: Vec<u32> = owed.into_iter().collect();
+    if im_end_token == Some(*session.cursor.conversation_tokens.last().unwrap_or(&0))
+        && !nl.is_empty()
+    {
+        tail.extend_from_slice(nl);
+        session.cursor.conversation_tokens.extend_from_slice(nl);
+    }
+    for t in tail {
+        if let Err(e) = qwen35::forward_scratch(
+            gpu,
+            weights,
+            config,
+            t,
+            session.cursor.seq_pos,
+            kv,
+            dn,
+            scratch,
+        ) {
+            write_error(
+                stdout,
+                id,
+                &format!("qwen35 end-of-turn forward_scratch failed: {e:?}"),
+            );
+            qwen35_restore_or_error(stdout, id, m, gpu, session);
+            return;
+        }
+        session.cursor.seq_pos += 1;
+        if let Some(ref ev) = m.eviction {
+            if let Some(hipfire_runtime::triattn::EvictionResult {
+                new_physical: new_phys,
+                ..
+            }) = ev.maybe_evict(gpu, kv, session.cursor.seq_pos).unwrap()
+            {
+                session.cursor.seq_pos = new_phys;
+            }
+        }
+    }
     qwen35_restore_or_error(stdout, id, m, gpu, session);
 }
 
@@ -3648,6 +3667,7 @@ impl Qwen35Generation {
             id,
             session.expect("finish requires a resumed stream"),
             st.generated,
+            st.owes_last_kv.then_some(st.next_token),
             &nl,
             cfg.im_end_token,
             t0,
@@ -4967,6 +4987,7 @@ pub fn generate_start(
                 alert_fired: false,
                 think_count: 0,
                 prev_in_think: false,
+                owes_last_kv: false,
             },
             cfg: Qwen35DecodeCfg {
                 max_tokens,
