@@ -1075,7 +1075,7 @@ p = 0.56). The two files are level on this measure.
 ## Second copies of the weights for prefill (`prefill_weight_copies`)
 
 The prefill's layouts differ from decode's, so the daemon now builds a second
-copy of some weights while idle, where 24 GiB would stay free. 2.7K-token
+copy of some weights while idle, where 20 GiB would stay free. 2.7K-token
 prompt, ms, same binary, setting off / on:
 
 | model | off | on | copies |
@@ -1105,3 +1105,16 @@ Negatives, all gate_up at Qwen4's shape:
 - scheduler strategies `iterative-minreg` / `topdown` / `iterative-ilp` /
   `max-ilp`: 3.73-4.06, the default is best
 - weight operands without the `v_bfi` rebuild on the shipped kernel: no gain
+
+### On the service
+
+- The service set no `LD_LIBRARY_PATH`, so it ran on the distro's HIP 7.1
+  instead of `/opt/rocm` 10.1 (which hipBLASLt and hipcc came from). 27B
+  request wall: 7.1 ~4.44 s, 10.1 ~4.34 s. `hip-bridge` now looks in
+  `/opt/rocm` before the distro's versioned library.
+- For a while the copies made service requests slower (4.75-5.1 s against
+  ~4.6 without), while the same load offline took 4.2. Offline ruled out the
+  context size, drafter, fragment allocator, binary and environment. After
+  later restarts it was gone (4.3-4.4), cause unknown; free 2 MiB pages were
+  scarce at the time, and the copies now ask the kernel for them first
+  (`pool::free_huge_pages`), but one slow run already had that.

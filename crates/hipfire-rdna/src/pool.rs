@@ -66,8 +66,38 @@ pub fn admissible_free(hip: &HipRuntime, integrated: bool) -> Option<usize> {
     Some(admissible(gtt, host, integrated))
 }
 
+/// Get the kernel to have `bytes` of free 2 MiB pages, for a GPU allocation
+/// about to be made from host memory (an APU's GTT). amdgpu takes smaller pages
+/// where huge ones are not free, without compacting, and the GPU's TLB misses
+/// then slow a large GEMM (27B prefill 4.2 -> 5.0 s). A huge-page mapping does
+/// make the kernel compact; unmapping it leaves the pages free.
+pub fn free_huge_pages(bytes: usize) {
+    const HUGE: usize = 2 << 20;
+    let len = bytes.next_multiple_of(HUGE) + HUGE;
+    unsafe {
+        let at = libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+            -1,
+            0,
+        );
+        if at == libc::MAP_FAILED {
+            return;
+        }
+        if libc::madvise(at, len, libc::MADV_HUGEPAGE) == 0 {
+            let base = (at as usize).next_multiple_of(HUGE);
+            for i in 0..len / HUGE - 1 {
+                std::ptr::write_volatile((base + i * HUGE) as *mut u8, 1);
+            }
+        }
+        libc::munmap(at, len);
+    }
+}
+
 /// Free memory the `prefill_weight_copies` leave for everything else.
-pub const PREFILL_COPIES_HEADROOM: usize = 24 << 30;
+pub const PREFILL_COPIES_HEADROOM: usize = 20 << 30;
 
 /// Bytes the pool may keep parked on its free lists, `HIPFIRE_POOL_CACHE_MAX_MB`
 /// (default 4096). Past it, a returned buffer goes straight back to HIP.

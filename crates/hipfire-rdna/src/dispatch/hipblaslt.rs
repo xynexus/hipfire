@@ -265,11 +265,20 @@ impl Gpu {
         let need: usize = self.hblt_wanted.iter().map(|w| w.2 * w.3 * 2).sum();
         let free = crate::pool::admissible_free(&self.hip, self.integrated).unwrap_or(0);
         if free < need + crate::pool::PREFILL_COPIES_HEADROOM {
+            eprintln!(
+                "[hipblaslt] not keeping {} bf16 weights: {:.1} GB, {:.1} GB free",
+                self.hblt_wanted.len(),
+                need as f64 / 1e9,
+                free as f64 / 1e9
+            );
             self.hblt_wanted.clear();
         }
         let Some(key) = self.hblt_wanted.pop() else {
             return Ok(());
         };
+        if self.integrated {
+            crate::pool::free_huge_pages(key.2 * key.3 * 2);
+        }
         let buf = self.hip.malloc(key.2 * key.3 * 2)?;
         self.hblt_expand(key, buf.as_ptr())?;
         self.device_synchronize()?;

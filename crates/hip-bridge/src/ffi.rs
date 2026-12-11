@@ -420,12 +420,16 @@ impl HipRuntime {
             // then versioned SONAMEs. Fedora's `rocm-hip` package ships only
             // `libamdhip64.so.6` — the unversioned `.so` symlink is in the
             // `-devel` package which most users don't have. Reported in #64.
+            //
+            // /opt/rocm before the versioned SONAMEs: a service without
+            // LD_LIBRARY_PATH would otherwise take a distro's older libamdhip64-7
+            // over the ROCm whose hipcc and hipBLASLt it uses.
             Library::new("libamdhip64.so")
+                .or_else(|_| Library::new("/opt/rocm/lib/libamdhip64.so"))
+                .or_else(|_| Library::new("/opt/rocm/lib/libamdhip64.so.7"))
                 .or_else(|_| Library::new("libamdhip64.so.7"))
                 .or_else(|_| Library::new("libamdhip64.so.6"))
                 .or_else(|_| Library::new("libamdhip64.so.5"))
-                .or_else(|_| Library::new("/opt/rocm/lib/libamdhip64.so"))
-                .or_else(|_| Library::new("/opt/rocm/lib/libamdhip64.so.7"))
                 .or_else(|_| Library::new("/opt/rocm/lib/libamdhip64.so.6"))
                 .or_else(|_| Library::new("/opt/rocm/lib/libamdhip64.so.5"))
                 .map_err(|e| {
