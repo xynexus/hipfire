@@ -67,7 +67,8 @@ __device__ __forceinline__ void mq_rotate_narrow(
     uint16_t* __restrict__ x_out,
     const float* __restrict__ signs1,
     const float* __restrict__ signs2,
-    int K
+    int K,
+    int pad // spare elements after each row of x_out
 ) {
     const int group = blockIdx.x;
     const int tid = threadIdx.x;
@@ -78,7 +79,7 @@ __device__ __forceinline__ void mq_rotate_narrow(
     float v[E];
     #pragma unroll
     for (int i = 0; i < E; ++i) v[i] = x_in[base + i] * signs1[d0 + i];
-    mq_fwht_narrow<E, F16>(v, x_out + base, signs2, d0);
+    mq_fwht_narrow<E, F16>(v, x_out + base + (long long)blockIdx.y * pad, signs2, d0);
 }
 
 __device__ __forceinline__ float mqn_bf16(const uint16_t* p, long long i) {
@@ -95,7 +96,7 @@ __global__ void qsa_gate_rotate_bf16(
     const float* __restrict__ ctx,       // [rows, n_heads, 256]
     const uint16_t* __restrict__ qg,     // [rows, n_heads, 512] bf16: query | gate
     uint16_t* __restrict__ out,          // [rows, n_heads, 256] bf16
-    const float* __restrict__ signs1, const float* __restrict__ signs2, int n_heads
+    const float* __restrict__ signs1, const float* __restrict__ signs2, int n_heads, int pad
 ) {
     const int d0 = threadIdx.x * 8;
     const long long head = (long long)blockIdx.y * n_heads + blockIdx.x;
@@ -106,7 +107,7 @@ __global__ void qsa_gate_rotate_bf16(
         const float g = mqn_bf16(qg, head * 512 + 256 + d0 + i);
         v[i] = (ctx[base + i] / (1.0f + __expf(-g))) * signs1[d0 + i];
     }
-    mq_fwht_narrow<8, 0>(v, out + base, signs2, d0);
+    mq_fwht_narrow<8, 0>(v, out + base + (long long)blockIdx.y * pad, signs2, d0);
 }
 
 // `gated_norm_sigmoid_f32` (over a bf16 z) then `mq_rotate_x_bf16` in one
@@ -121,7 +122,7 @@ __global__ void gdn_gate_norm_rotate_bf16(
     const float* __restrict__ weight,    // [128]
     uint16_t* __restrict__ out,          // [rows, n_heads, 128] bf16
     const float* __restrict__ signs1, const float* __restrict__ signs2,
-    int n_heads, float eps
+    int n_heads, float eps, int pad
 ) {
     const int tid = threadIdx.x;
     const int d0 = tid * 8, dh = (tid & 15) * 8;
@@ -156,7 +157,7 @@ __global__ void gdn_gate_norm_rotate_bf16(
         const float gate = 1.0f / (1.0f + __expf(-mqn_bf16(z, base + i)));
         v[i] = (normed * gate) * signs1[d0 + i];
     }
-    mq_fwht_narrow<8, 0>(v, out + base, signs2, d0);
+    mq_fwht_narrow<8, 0>(v, out + base + (long long)blockIdx.y * pad, signs2, d0);
 }
 
 // `silu_mul_f32` over a bf16 gate and up (two GEMM products as hipBLASLt left
@@ -167,7 +168,7 @@ extern "C" __launch_bounds__(32, 16)
 __global__ void silu_mul_rotate_narrow(
     const uint16_t* __restrict__ gate, const uint16_t* __restrict__ up,
     uint16_t* __restrict__ out,
-    const float* __restrict__ signs1, const float* __restrict__ signs2, int K
+    const float* __restrict__ signs1, const float* __restrict__ signs2, int K, int pad
 ) {
     const int d0 = threadIdx.x * 8;
     const long long base = (long long)blockIdx.y * K + blockIdx.x * 256 + d0;
@@ -177,16 +178,16 @@ __global__ void silu_mul_rotate_narrow(
         const float g = mqn_bf16(gate, base + i);
         v[i] = ((g / (1.0f + expf(-g))) * mqn_bf16(up, base + i)) * signs1[d0 + i];
     }
-    mq_fwht_narrow<8, 0>(v, out + base, signs2, d0);
+    mq_fwht_narrow<8, 0>(v, out + base + (long long)blockIdx.y * pad, signs2, d0);
 }
 
 #define MQ_ROTATE_NARROW(NAME, E, F16) \
 extern "C" __launch_bounds__(32, 16) \
 __global__ void NAME( \
     const float* __restrict__ x_in, uint16_t* __restrict__ x_out, \
-    const float* __restrict__ signs1, const float* __restrict__ signs2, int K \
+    const float* __restrict__ signs1, const float* __restrict__ signs2, int K, int pad \
 ) { \
-    mq_rotate_narrow<E, F16>(x_in, x_out, signs1, signs2, K); \
+    mq_rotate_narrow<E, F16>(x_in, x_out, signs1, signs2, K, pad); \
 }
 MQ_ROTATE_NARROW(mq_rotate_x_bf16, 8, 0)
 MQ_ROTATE_NARROW(mq_rotate_x_f16, 8, 1)

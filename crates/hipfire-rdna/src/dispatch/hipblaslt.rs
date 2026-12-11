@@ -175,7 +175,7 @@ impl Gpu {
     fn hblt_gemm_bf16(
         &mut self,
         w_blocks: &GpuTensor,
-        x16: *const c_void,
+        x16: (*const c_void, usize),
         y16: *mut c_void,
         m: usize,
         k: usize,
@@ -183,7 +183,7 @@ impl Gpu {
         block_stride: usize,
     ) -> HipResult<()> {
         let w16 = self.hblt_dequant(w_blocks, m, k, block_stride)?;
-        self.hblt_matmul(m, n, k, w16, x16 as *mut c_void, y16, HipDataType::Bf16)
+        self.hblt_matmul(m, n, k, w16, x16, y16, HipDataType::Bf16)
     }
 
     /// The compact weight expanded to bf16 ([`Self::hblt_w16`]). Issue it
@@ -196,12 +196,12 @@ impl Gpu {
         m: usize,
         k: usize,
         block_stride: usize,
-    ) -> HipResult<*mut c_void> {
+    ) -> HipResult<(*const c_void, usize)> {
         let wp = w_blocks.buf.as_ptr();
         self.hblt_w16(wp, OpusBf16::Compact256(block_stride), m, k)
     }
 
-    /// A weight as bf16 `[m, k]`: its kept copy ([`Self::hblt_keep_next`]), or
+    /// A weight as bf16 `[m, w_stride]`: its kept copy ([`Self::hblt_keep_next`]), or
     /// expanded into the shared scratch, noting it as one to keep.
     fn hblt_w16(
         &mut self,
@@ -209,10 +209,11 @@ impl Gpu {
         fmt: OpusBf16,
         m: usize,
         k: usize,
-    ) -> HipResult<*mut c_void> {
+    ) -> HipResult<(*const c_void, usize)> {
+        let wl = w_stride(fmt, k);
         let key = (wp, fmt, m, k);
         if let Some(b) = self.hblt_kept.get(&key) {
-            return Ok(b.as_ptr());
+            return Ok((b.as_ptr(), wl));
         }
         // Only what the ~32 MB cache would not still hold for the GEMM: below
         // that, one fresh from its expansion is faster than one from DRAM.
@@ -223,11 +224,11 @@ impl Gpu {
         let w16 = Self::grow_scratch(
             &mut self.hblt_w_bf16,
             &mut self.hblt_w_bytes,
-            m * k * 2,
+            m * w_stride(fmt, k) * 2,
             &self.hip,
         )?;
         self.hblt_expand(key, w16)?;
-        Ok(w16)
+        Ok((w16, wl))
     }
 
     /// Issue the expansion of one weight to bf16 at `w16`.
@@ -243,9 +244,10 @@ impl Gpu {
         };
         self.ensure_kernel(HBLT_MODULE, kernels::OQ_COMPACT_DEQUANT_BF16_SRC, func)?;
         let (mi, ki) = (m as i32, k as i32);
+        let pad = (w_stride(fmt, k) - k) as i32;
         let args = match fmt {
             OpusBf16::Compact256(stride) | OpusBf16::Compact128(stride) => {
-                kernargs![ptr wp, ptr w16, i32 mi, i32 ki, i32 stride as i32].to_vec()
+                kernargs![ptr wp, ptr w16, i32 mi, i32 ki, i32 stride as i32, i32 pad].to_vec()
             }
             OpusBf16::DflashPlain(stride) => {
                 kernargs![ptr wp, ptr w16, u64 (m * k) as u64, i32 stride as i32,
@@ -253,11 +255,11 @@ impl Gpu {
                 .to_vec()
             }
             OpusBf16::Qtip4 | OpusBf16::Oq4 | OpusBf16::Oq4F16 => {
-                kernargs![ptr wp, ptr w16, i32 mi, i32 ki].to_vec()
+                kernargs![ptr wp, ptr w16, i32 mi, i32 ki, i32 pad].to_vec()
             }
             OpusBf16::Oq8 => {
                 let ws = unsafe { (wp as *mut u8).add(m * k) } as *mut c_void;
-                kernargs![ptr wp, ptr ws, ptr w16, i32 mi, i32 ki].to_vec()
+                kernargs![ptr wp, ptr ws, ptr w16, i32 mi, i32 ki, i32 pad].to_vec()
             }
         };
         let groups = match fmt {
@@ -277,7 +279,7 @@ impl Gpu {
     /// the wanted ones, or none where `PREFILL_COPIES_HEADROOM` would not stay.
     pub fn hblt_keep_next(&mut self) -> HipResult<()> {
         self.bind_thread()?;
-        let need: usize = self.hblt_wanted.iter().map(|w| w.2 * w.3 * 2).sum();
+        let need: usize = self.hblt_wanted.iter().map(w_bytes).sum();
         let free = crate::pool::admissible_free(&self.hip, self.integrated).unwrap_or(0);
         if free < need + crate::pool::PREFILL_COPIES_HEADROOM {
             eprintln!(
@@ -297,9 +299,9 @@ impl Gpu {
             return Ok(());
         };
         if self.integrated {
-            crate::pool::free_huge_pages(key.2 * key.3 * 2);
+            crate::pool::free_huge_pages(w_bytes(&key));
         }
-        let buf = self.hip.malloc(key.2 * key.3 * 2)?;
+        let buf = self.hip.malloc(w_bytes(&key))?;
         self.hblt_expand(key, buf.as_ptr())?;
         self.device_synchronize()?;
         self.hblt_kept.insert(key, buf);
@@ -344,7 +346,8 @@ impl Gpu {
         }
     }
 
-    /// `y16[N,M] = x16[N,K] . w16[M,K]^T`, all `dt`, packed, on hipBLASLt.
+    /// `y16[N,M] = x16[N,K] . w16[M,K]^T`, all `dt`, each operand with its
+    /// rows' stride, on hipBLASLt.
     ///
     /// The first wide call of a small (m, k) times the heuristic's candidates
     /// in place (`HipblasLt::tune_class`: ~16 x 6 runs, once a process) and
@@ -356,12 +359,12 @@ impl Gpu {
         m: usize,
         n: usize,
         k: usize,
-        w16: *const c_void,
-        x16: *const c_void,
+        (w16, wl): (*const c_void, usize),
+        x16: (*const c_void, usize),
         y16: *mut c_void,
         dt: HipDataType,
     ) -> HipResult<()> {
-        self.hblt_matmul_io(m, n, k, w16, x16, y16, dt, dt)
+        self.hblt_matmul_io(m, n, k, (w16, wl), x16, y16, dt, dt)
     }
 
     /// [`Self::hblt_matmul`] with the operands' type `dt` and the product's
@@ -372,8 +375,8 @@ impl Gpu {
         m: usize,
         n: usize,
         k: usize,
-        w16: *const c_void,
-        x16: *const c_void,
+        (w16, wl): (*const c_void, usize),
+        (x16, xl): (*const c_void, usize),
         y16: *mut c_void,
         dt: HipDataType,
         out: HipDataType,
@@ -410,7 +413,7 @@ impl Gpu {
             let h = k / 2;
             unsafe {
                 lt.matmul(
-                    true, false, m, n, h, w16, k, x16, k, dt, y16, m, out, false, stream,
+                    true, false, m, n, h, w16, wl, x16, xl, dt, y16, m, out, false, stream,
                 )
                 .map_err(e)?;
                 return lt
@@ -421,9 +424,9 @@ impl Gpu {
                         n,
                         h,
                         (w16 as *const u16).add(h) as *const c_void,
-                        k,
+                        wl,
                         (x16 as *const u16).add(h) as *const c_void,
-                        k,
+                        xl,
                         dt,
                         y16,
                         m,
@@ -448,7 +451,7 @@ impl Gpu {
         {
             let hip = &self.hip;
             unsafe {
-                lt.tune_class(m, n, k, w16, x16, dt, y16, out, stream, || {
+                lt.tune_class(m, n, k, w16, wl, x16, xl, dt, y16, out, stream, || {
                     let _ = hip.device_synchronize();
                 })
                 .map_err(e)?;
@@ -456,7 +459,7 @@ impl Gpu {
         }
         unsafe {
             lt.matmul(
-                true, false, m, n, k, w16, k, x16, k, dt, y16, m, out, false, stream,
+                true, false, m, n, k, w16, wl, x16, xl, dt, y16, m, out, false, stream,
             )
             .map_err(e)
         }
@@ -496,7 +499,7 @@ impl Gpu {
         n: usize,
         k: usize,
         act_gen: Option<u64>,
-    ) -> HipResult<*mut c_void> {
+    ) -> HipResult<(*const c_void, usize)> {
         self.ensure_kernel(
             "convert_f32_to_bf16",
             kernels::CONVERT_F32_TO_BF16_SRC,
@@ -505,7 +508,7 @@ impl Gpu {
         let x16 = Self::grow_scratch(
             &mut self.hblt_x_bf16,
             &mut self.hblt_x_bytes,
-            n * k * 2,
+            n * (k + x_pad(k) as usize) * 2,
             &self.hip,
         )?;
         let key = (x_ptr, n, k, act_gen);
@@ -523,8 +526,9 @@ impl Gpu {
             )?;
             self.hblt_x_key = act_gen.map(|_| key);
             self.hblt_x_fresh = None;
+            self.hblt_x_wl = k;
         }
-        Ok(x16)
+        Ok((x16, self.hblt_x_wl))
     }
 
     /// While on, a compact bf16 residual GEMM leaves `y += y16` to the AWQ
@@ -707,8 +711,8 @@ impl Gpu {
             m,
             n,
             k,
-            w.buf.as_ptr(),
-            x.buf.as_ptr(),
+            (w.buf.as_ptr(), k),
+            (x.buf.as_ptr(), k),
             y.buf.as_ptr(),
             HipDataType::F32,
         )?;
@@ -772,7 +776,15 @@ impl Gpu {
             n * m * 2,
             &self.hip,
         )?;
-        self.hblt_matmul(m, n, k, w.buf.as_ptr(), x16, y16, HipDataType::F16)?;
+        self.hblt_matmul(
+            m,
+            n,
+            k,
+            (w.buf.as_ptr(), k),
+            (x16, k),
+            y16,
+            HipDataType::F16,
+        )?;
         self.hblt_store_f16_f32(y16, y, n * m)?;
         Ok(true)
     }
@@ -896,7 +908,7 @@ impl Gpu {
             0,
             &kernargs![ptr w.buf.as_ptr(), ptr w16, u64 (m * k) as u64],
         )?;
-        self.hblt_matmul(m, n, k, w16, x16, y16, HipDataType::F16)
+        self.hblt_matmul(m, n, k, (w16, k), (x16, k), y16, HipDataType::F16)
     }
 
     /// [`Self::gemm_oq4_bf16_hipblaslt`] with the activation already rotated
@@ -960,21 +972,23 @@ impl Gpu {
             });
         // A BF16-typed `x` is the activation already in the FWHT-256 frame,
         // narrowed (a kernel that produced it rotated as it wrote).
+        let pad = x_pad(k) as usize;
         let x16 = if x.dtype == DType::BF16 {
             x.buf.as_ptr()
         } else {
             let x16 = Self::grow_scratch(
                 &mut self.hblt_x_bf16,
                 &mut self.hblt_x_bytes,
-                n * k * 2,
+                n * (k + pad) * 2,
                 &self.hip,
             )?;
             self.hblt_x_key = None;
             self.hblt_x_fresh = None;
             let group = if g128 != 0 { 128 } else { 256 };
-            self.rotate_x_mq_narrow(x, x16, k, n, group, f16)?;
+            self.rotate_x_mq_narrow_pad(x, x16, k, n, group, f16, pad)?;
             x16
         };
+        let x16 = (x16 as *const c_void, k + pad);
         if f16 {
             for &(w, _, y, m) in ws {
                 let w16 = self.hblt_w16(w.buf.as_ptr(), OpusBf16::Oq4F16, m, k)?;
@@ -1028,7 +1042,7 @@ impl Gpu {
         )?;
         // Not straight to f32: hipBLASLt's solution for that takes 16 ms where
         // this takes 3 (8192 x 2048, 2.7K rows).
-        self.hblt_matmul(m, n, k, w.buf.as_ptr(), x16, y16, HipDataType::Bf16)?;
+        self.hblt_matmul(m, n, k, (w.buf.as_ptr(), k), x16, y16, HipDataType::Bf16)?;
         self.hblt_store_f32(y16, y, n * m, false)
     }
 
@@ -1080,8 +1094,8 @@ impl Gpu {
             Bf16Act::Convert(x_rot) => {
                 self.hblt_x16(x_rot.buf.as_ptr() as *const c_void, n, k, None)?
             }
-            Bf16Act::Ready(x16) => x16.buf.as_ptr(),
-            Bf16Act::Raw(p) => p,
+            Bf16Act::Ready(x16) => (x16.buf.as_ptr() as *const c_void, k + x_pad(k) as usize),
+            Bf16Act::Raw(x16) => x16,
         };
         // A bf16-typed `y` takes the product as hipBLASLt writes it; f32 gets
         // the widening pass.
@@ -1126,7 +1140,7 @@ impl Gpu {
         let w16 = if early {
             self.hblt_dequant(w_blocks, m, k, block_stride)?
         } else {
-            std::ptr::null_mut()
+            (std::ptr::null(), 0)
         };
         let x16 = self.hblt_x16(x_rot_ptr, n, k, act_gen)?;
         let w16 = if early {
@@ -1174,7 +1188,7 @@ impl Gpu {
         let wg16 = if early {
             self.hblt_dequant(w_gate, m, k, bs_gate)?
         } else {
-            std::ptr::null_mut()
+            (std::ptr::null(), 0)
         };
         let x16 = self.hblt_x16(x_rot.buf.as_ptr(), n, k, None)?;
         let wg16 = if early {
@@ -1227,10 +1241,11 @@ impl Gpu {
         };
         let gu = self.hblt_gu_bf16.as_ref().expect("pending pair").as_ptr();
         let up16 = unsafe { (gu as *mut u8).add(n * k * 2) } as *mut c_void;
+        let pad = x_pad(k) as usize;
         let x16 = Self::grow_scratch(
             &mut self.hblt_x_bf16,
             &mut self.hblt_x_bytes,
-            n * k * 2,
+            n * (k + pad) * 2,
             &self.hip,
         )?;
         self.hblt_x_key = None;
@@ -1244,7 +1259,7 @@ impl Gpu {
             [super::fwht_groups(k)?, n as u32, 1],
             [32, 1, 1],
             0,
-            &kernargs![ptr gu, ptr up16, ptr awq, ptr s1, ptr s2, ptr x16, i32 ki],
+            &kernargs![ptr gu, ptr up16, ptr awq, ptr s1, ptr s2, ptr x16, i32 ki, i32 pad as i32],
         )?;
         let y16 = Self::grow_scratch(
             &mut self.hblt_y_bf16,
@@ -1252,6 +1267,7 @@ impl Gpu {
             n * m * 2,
             &self.hip,
         )?;
+        let x16 = (x16 as *const c_void, k + pad);
         match w16_early {
             Some(w16) => self.hblt_matmul(m, n, k, w16, x16, y16, HipDataType::Bf16)?,
             None => self.hblt_gemm_bf16(w_down, x16, y16, m, k, n, block_stride)?,
@@ -1265,8 +1281,8 @@ impl Gpu {
 enum Bf16Act<'a> {
     Convert(&'a GpuTensor),
     Ready(&'a GpuTensor),
-    /// bf16 in the route's own activation scratch.
-    Raw(*mut c_void),
+    /// bf16 rows and their stride.
+    Raw((*const c_void, usize)),
 }
 
 /// Weight formats [`Gpu::gemm_opus_bf16_hipblaslt`] expands to bf16.
@@ -1288,3 +1304,45 @@ pub(super) enum OpusBf16 {
 
 /// A weight the route expands: pointer, format, rows, columns.
 pub(super) type HbltWeight = (*mut c_void, OpusBf16, usize, usize);
+
+/// Elements between the starts of an expanded weight's rows. At the packed
+/// `k` the rows a tile reads start a multiple of 4 KiB apart and collide in
+/// the caches: 8192 x 2048 at 2.7K rows, 2.9 -> 2.5 ms.
+fn w_stride(fmt: OpusBf16, k: usize) -> usize {
+    match fmt {
+        OpusBf16::DflashPlain(_) => k,
+        _ if k < 1024 => k,
+        _ => k + w_pad(),
+    }
+}
+
+/// `HIPFIRE_HBLT_WPAD` (default 64): [`w_stride`]'s spare elements.
+fn w_pad() -> usize {
+    static PAD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PAD.get_or_init(|| {
+        std::env::var("HIPFIRE_HBLT_WPAD")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(64)
+    })
+}
+
+/// Bytes of a weight expanded.
+fn w_bytes(&(_, fmt, m, k): &HbltWeight) -> usize {
+    m * w_stride(fmt, k) * 2
+}
+
+/// Spare elements after each row of a bf16 activation `k` wide, as [`w_stride`]
+/// has for a weight. `HIPFIRE_HBLT_XPAD` (default 64).
+pub(super) fn x_pad(k: usize) -> i32 {
+    static PAD: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    if k < 1024 {
+        return 0;
+    }
+    *PAD.get_or_init(|| {
+        std::env::var("HIPFIRE_HBLT_XPAD")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(64)
+    })
+}

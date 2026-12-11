@@ -2,6 +2,8 @@
 //! One hipBLASLt GEMM shape, f16 or bf16 inputs, f32 or 16-bit output.
 //!
 //!     bench_hblt_shape <m> <k> <n> [f16|bf16] [f32|half]
+//!
+//! `WPAD` / `XPAD` / `YPAD`: elements added to a row's stride.
 use hip_bridge::{HipDataType, HipblasLt};
 use hipfire_rdna::Gpu;
 use std::time::Instant;
@@ -20,13 +22,15 @@ fn main() {
     } else {
         HipDataType::F32
     };
+    let pad = |v: &str| std::env::var(v).map_or(0, |s| s.parse::<usize>().unwrap());
+    let (wl, xl, yl) = (k + pad("WPAD"), k + pad("XPAD"), m + pad("YPAD"));
     let gpu = Gpu::init().unwrap();
     let lt = HipblasLt::load().expect("hipblaslt");
-    let w = gpu.hip.malloc(m * k * 2).unwrap();
-    let x = gpu.hip.malloc(n * k * 2).unwrap();
-    let y = gpu.hip.malloc(n * m * 4).unwrap();
-    gpu.hip.memcpy_htod(&w, &vec![0x3cu8; m * k * 2]).unwrap();
-    gpu.hip.memcpy_htod(&x, &vec![0x3cu8; n * k * 2]).unwrap();
+    let w = gpu.hip.malloc(m * wl * 2).unwrap();
+    let x = gpu.hip.malloc(n * xl * 2).unwrap();
+    let y = gpu.hip.malloc(n * yl * 4).unwrap();
+    gpu.hip.memcpy_htod(&w, &vec![0x3cu8; m * wl * 2]).unwrap();
+    gpu.hip.memcpy_htod(&x, &vec![0x3cu8; n * xl * 2]).unwrap();
     for n in [n, n - 100, n - 37] {
         let run = || unsafe {
             lt.matmul(
@@ -36,12 +40,12 @@ fn main() {
                 n,
                 k,
                 w.as_ptr(),
-                k,
+                wl,
                 x.as_ptr(),
-                k,
+                xl,
                 ab,
                 y.as_ptr(),
-                m,
+                yl,
                 d,
                 false,
                 std::ptr::null_mut(),

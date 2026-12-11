@@ -1308,3 +1308,23 @@ prompt is 2,715 tokens here and 2,757 there.
 hipfire is 2.7% faster on the text, ~1.2% per token, at a lower KLD (0.0243
 against 0.0279). Both run slower than in earlier sessions (3.97 and 4.05 s at
 best), and both have runs other work on the machine disturbed. Prefill only.
+
+### Rows a power of two apart: pad the GEMM operands
+
+hipBLASLt ran Qwen4's 8192 x 2048 matmul at 31 TFLOPS where it reaches 45 on
+other shapes. The packed bf16 rows of W and x start 4 KiB apart, so the rows a
+tile reads collide in the caches. 64 spare elements a row (`bench_hblt_shape`,
+`WPAD` / `XPAD` / `YPAD`), N = 2726:
+
+| M x K | packed | W padded | W, x, y padded |
+|---|---|---|---|
+| 8192 x 2048 | 2.88-3.14 ms | 2.53-2.67 | 2.40-2.45 |
+| 4096 x 2048 | 1.29-1.32 | 1.31 | 1.18-1.19 |
+| 2048 x 4096 | 1.28-1.29 | 1.26 | 1.17-1.20 |
+| 256 x 8192 | 0.53-0.55 | 0.54 | 0.41-0.43 |
+
+5120 x 8704 read out of 17408-wide rows (the 27B's split down): 7.4-7.5 ms, 6.4
+with x padded. Shipped for expanded weights and for the 16-bit activations of K
+>= 1024 their producers write (`w_stride`, `x_pad`): Qwen4 2.7K prefill 795 ->
+757 ms in three pairs, wt2 KLD bit-identical (0.0587904). 27B 4.16 -> 4.06 s.
+`HIPFIRE_HBLT_WPAD` / `_XPAD` = 0 packs them. The products (y) are still packed.

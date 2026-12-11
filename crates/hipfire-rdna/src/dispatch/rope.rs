@@ -4,6 +4,7 @@
 
 //! RoPE + MQ/FWHT rotation dispatch (the rotate_x_mq scratch-prep bridge used by gemv/gemm/fused). Pure move (Phase 1 M2).
 
+use super::hipblaslt::x_pad;
 use super::{Gpu, GpuTensor};
 use crate::kernels;
 use hip_bridge::{DeviceBuffer, HipResult};
@@ -177,6 +178,21 @@ impl Gpu {
         group: usize,
         f16: bool,
     ) -> HipResult<()> {
+        self.rotate_x_mq_narrow_pad(x, out, k, batch_size, group, f16, 0)
+    }
+
+    /// [`Self::rotate_x_mq_narrow`] with `pad` spare elements after each row.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn rotate_x_mq_narrow_pad(
+        &mut self,
+        x: &GpuTensor,
+        out: *mut c_void,
+        k: usize,
+        batch_size: usize,
+        group: usize,
+        f16: bool,
+        pad: usize,
+    ) -> HipResult<()> {
         self.bind_thread()?;
         let (func, s1, s2) = match (group, f16) {
             (256, _) => {
@@ -222,7 +238,7 @@ impl Gpu {
             [(k / group) as u32, batch_size as u32, 1],
             [32, 1, 1],
             0,
-            &kernargs![ptr x.buf.as_ptr(), ptr out, ptr s1, ptr s2, i32 k as i32],
+            &kernargs![ptr x.buf.as_ptr(), ptr out, ptr s1, ptr s2, i32 k as i32, i32 pad as i32],
         );
         self.invalidate_x_caches_for(out);
         r
@@ -231,6 +247,7 @@ impl Gpu {
     /// launch: `out` (bf16, `rows * n_heads * 256`) = rotate(ctx * sigmoid(gate)),
     /// the gate read from each head's second half of the bf16 `qg` rows.
     /// Bit-identical to `qsa_apply_output_gate_qg` + [`Self::rotate_x_mq_narrow`].
+    /// `out`'s rows are [`x_pad`] apart, as the GEMM route reads them.
     pub fn qsa_gate_rotate_bf16(
         &mut self,
         ctx: &GpuTensor,
@@ -251,7 +268,7 @@ impl Gpu {
             [32, 1, 1],
             0,
             &kernargs![ptr ctx.buf.as_ptr(), ptr qg.buf.as_ptr(), ptr out.buf.as_ptr(),
-                       ptr s1, ptr s2, i32 n_heads as i32],
+                       ptr s1, ptr s2, i32 n_heads as i32, i32 x_pad(n_heads * 256)],
         );
         self.invalidate_x_caches_for(out.buf.as_ptr());
         r
@@ -261,6 +278,7 @@ impl Gpu {
     /// frame and stored bf16 (`rows * k` each; `k` a multiple of 256), in one
     /// launch. Bit-identical to widening both, `silu_mul_f32` and
     /// [`Self::rotate_x_mq_narrow`].
+    /// `out`'s rows are [`x_pad`] apart, as the GEMM route reads them.
     pub fn silu_mul_rotate_bf16(
         &mut self,
         gate: &GpuTensor,
@@ -287,7 +305,7 @@ impl Gpu {
             [32, 1, 1],
             0,
             &kernargs![ptr gate.buf.as_ptr(), ptr up.buf.as_ptr(), ptr out.buf.as_ptr(),
-                       ptr s1, ptr s2, i32 k as i32],
+                       ptr s1, ptr s2, i32 k as i32, i32 x_pad(k)],
         );
         self.invalidate_x_caches_for(out.buf.as_ptr());
         r
@@ -296,6 +314,7 @@ impl Gpu {
     /// `gated_norm_sigmoid_f32` over a bf16 `z` and the FWHT-256
     /// rotate-and-narrow in one launch, for 128-wide heads (`n_heads` even):
     /// `out` (bf16, `rows * n_heads * 128`). Bit-identical to the pair.
+    /// `out`'s rows are [`x_pad`] apart, as the GEMM route reads them.
     #[allow(clippy::too_many_arguments)]
     pub fn gdn_gate_norm_rotate_bf16(
         &mut self,
@@ -325,7 +344,7 @@ impl Gpu {
             [32, 1, 1],
             0,
             &kernargs![ptr x.buf.as_ptr(), ptr z.buf.as_ptr(), ptr weight.buf.as_ptr(),
-                       ptr out.buf.as_ptr(), ptr s1, ptr s2, i32 n_heads as i32, f32 eps],
+                       ptr out.buf.as_ptr(), ptr s1, ptr s2, i32 n_heads as i32, f32 eps, i32 x_pad(n_heads * 128)],
         );
         self.invalidate_x_caches_for(out.buf.as_ptr());
         r
@@ -672,6 +691,7 @@ impl Gpu {
         self.invalidate_x_caches_for(xrp);
         if only {
             self.hblt_x_key = None;
+            self.hblt_x_wl = k;
             self.hblt_x_fresh = Some((xrp as *const std::ffi::c_void, batch_size, k));
         }
         result

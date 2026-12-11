@@ -861,6 +861,8 @@ pub struct Gpu {
     /// `hblt_x_bf16` holds the bf16 of this activation `(ptr, n, k)`, written
     /// by the kernel that produced it (with or without the f32 at `ptr`); the
     /// next `hblt_x16` for it uses it instead of converting.
+    /// Elements between the starts of `hblt_x_bf16`'s rows.
+    hblt_x_wl: usize,
     hblt_x_fresh: Option<(*const c_void, usize, usize)>,
     /// Set by [`Gpu::want_fresh_x16_only`] for the next producing launch.
     hblt_x16_only: bool,
@@ -1247,6 +1249,7 @@ impl Gpu {
             oq_last_x_rot: None,
             oq_act_pending: None,
             hblt_x_key: None,
+            hblt_x_wl: 0,
             hblt_x_fresh: None,
             hblt_x16_only: false,
             residual_defer: false,

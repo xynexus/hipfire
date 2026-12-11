@@ -218,6 +218,7 @@ extern "C" __global__ void fused_rmsnorm_mq_rotate_awq_rows(
     float eps,
     unsigned short* __restrict__ x16,  // optional bf16 copy (hipBLASLt input), RNE as convert_f32_to_bf16
     const unsigned short* __restrict__ add16,  // optional bf16 residual: x += add16 first, written back
+    int pad,  // spare elements after each row of x16
     int pk  // x's rows are f16 packed at each row's start, its stride still f32's: 1 as read, 2 as written back
 ) {
     __shared__ float red[8];
@@ -328,7 +329,7 @@ extern "C" __global__ void fused_rmsnorm_mq_rotate_awq_rows(
                 b = (b + 0x7fffu + ((b >> 16) & 1u)) >> 16;
                 h[j] = a | (b << 16);
             }
-            *(uint4*)(x16 + off + base) = make_uint4(h[0], h[1], h[2], h[3]);
+            *(uint4*)(x16 + off + (long long)blockIdx.x * pad + base) = make_uint4(h[0], h[1], h[2], h[3]);
         }
     }
 }

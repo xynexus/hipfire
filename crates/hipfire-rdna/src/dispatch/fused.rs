@@ -935,11 +935,12 @@ impl Gpu {
         // bf16 (`want_fresh_x16_only`): the f32 write and the later convert
         // pass both go. `HIPFIRE_NORM_X16_ONLY=0` = A/B.
         let only = std::mem::take(&mut self.hblt_x16_only) && rows && norm_x16_only_enabled();
+        let pad = super::hipblaslt::x_pad(k);
         let x16 = if only {
             Self::grow_scratch(
                 &mut self.hblt_x_bf16,
                 &mut self.hblt_x_bytes,
-                batch_size * k * 2,
+                batch_size * (k + pad as usize) * 2,
                 &self.hip,
             )?
         } else {
@@ -979,7 +980,7 @@ impl Gpu {
                 [batch_size as u32, 1, 1],
                 [block_size, 1, 1],
                 shared_mem,
-                &kernargs![ptr xp, ptr wp, ptr awp, ptr s1, ptr s2, ptr xr_out, i32 kv, f32 eps_v, ptr x16, ptr add16, i32 pk],
+                &kernargs![ptr xp, ptr wp, ptr awp, ptr s1, ptr s2, ptr xr_out, i32 kv, f32 eps_v, ptr x16, ptr add16, i32 pad, i32 pk],
             )
         } else {
             self.launch_kernargs(
@@ -996,6 +997,7 @@ impl Gpu {
         self.invalidate_x_caches_for(xrp);
         if only {
             self.hblt_x_key = None;
+            self.hblt_x_wl = k + pad as usize;
             self.hblt_x_fresh = Some((xrp as *const c_void, batch_size, k));
         }
         result

@@ -151,7 +151,8 @@ __device__ __forceinline__ void hnr_rows_body(
     const _Float16* __restrict__ eo = nullptr,     // OB 2: [rows * k, group] sorted expert rows
     const int*      __restrict__ inv = nullptr,    // OB 2: [rows, k] (token, slot) -> eo row
     const float*    __restrict__ rw = nullptr,     // OB 2: [rows, k] routing weights
-    int   k = 0
+    int   k = 0,
+    int   pad = 0     // spare elements after each row of xrot16
 ) {
     const int width = group * hc;
     const int tid = threadIdx.x;
@@ -358,7 +359,7 @@ __device__ __forceinline__ void hnr_rows_body(
             }
             packed[i >> 1] = b[0] | (b[1] << 16);
         }
-        *(uint4*)(xrot16 + row * width + g * group + HNR_BLK(it) * 256 + d0) =
+        *(uint4*)(xrot16 + row * (width + pad) + g * group + HNR_BLK(it) * 256 + d0) =
             make_uint4(packed[0], packed[1], packed[2], packed[3]);
     }
     #undef HNR_BFLY
@@ -373,11 +374,11 @@ extern "C" __global__ void NAME( \
     const float* __restrict__ signs1, const float* __restrict__ signs2, \
     const _Float16* __restrict__ inject_w, float* __restrict__ scale_out, \
     unsigned short* __restrict__ xrot16, float* __restrict__ inject_out, \
-    const float* __restrict__ block_out, int group, int hc, float eps \
+    const float* __restrict__ block_out, int group, int hc, float eps, int pad \
 ) { \
     extern __shared__ float red[]; \
     hnr_rows_body<SH, OB>(red, x, weight, signs1, signs2, inject_w, scale_out, xrot16, \
-                      inject_out, block_out, group, hc, eps); \
+                      inject_out, block_out, group, hc, eps, nullptr, nullptr, nullptr, nullptr, 0, pad); \
 }
 HNR_ROWS(hc_norm_read_rows, 0, 0)
 HNR_ROWS(hc_norm_read_rows_sh, 1, 0)
@@ -391,11 +392,11 @@ extern "C" __global__ void hc_norm_read_rows_sh_rc(
     unsigned short* __restrict__ xrot16, float* __restrict__ inject_out,
     const float* __restrict__ block_out, int group, int hc, float eps,
     const float* __restrict__ sgate, const _Float16* __restrict__ eo,
-    const int* __restrict__ inv, const float* __restrict__ rw, int k
+    const int* __restrict__ inv, const float* __restrict__ rw, int k, int pad
 ) {
     extern __shared__ float red[];
     hnr_rows_body<1, 2>(red, x, weight, signs1, signs2, inject_w, scale_out, xrot16,
-                        inject_out, block_out, group, hc, eps, sgate, eo, inv, rw, k);
+                        inject_out, block_out, group, hc, eps, sgate, eo, inv, rw, k, pad);
 }
 __launch_bounds__(BLOCK)
 extern "C" __global__ void hc_norm_read_rows_sh_rcf(
@@ -405,11 +406,11 @@ extern "C" __global__ void hc_norm_read_rows_sh_rcf(
     unsigned short* __restrict__ xrot16, float* __restrict__ inject_out,
     const float* __restrict__ block_out, int group, int hc, float eps,
     const float* __restrict__ sgate, const _Float16* __restrict__ eo,
-    const int* __restrict__ inv, const float* __restrict__ rw, int k
+    const int* __restrict__ inv, const float* __restrict__ rw, int k, int pad
 ) {
     extern __shared__ float red[];
     hnr_rows_body<1, 3>(red, x, weight, signs1, signs2, inject_w, scale_out, xrot16,
-                        inject_out, block_out, group, hc, eps, sgate, eo, inv, rw, k);
+                        inject_out, block_out, group, hc, eps, sgate, eo, inv, rw, k, pad);
 }
 
 // The streams between f32 and the f16 the `_sh` read keeps (saturating).

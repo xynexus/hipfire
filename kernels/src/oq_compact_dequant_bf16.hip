@@ -27,7 +27,7 @@ __device__ __forceinline__ uint32_t oqd_bf16(float f) {
 __launch_bounds__(256) extern "C" __global__ void oq_compact_dequant_bf16(
     const uint8_t* __restrict__ W,
     unsigned short* __restrict__ out,
-    int M, int K, int block_stride
+    int M, int K, int block_stride, int pad  // pad: spare elements after each row of out
 ) {
     __shared__ float vals[8][256];
     const int ng   = K / 256;
@@ -59,7 +59,7 @@ __launch_bounds__(256) extern "C" __global__ void oq_compact_dequant_bf16(
     o.y = oqd_bf16(v[lane * 8 + 2] * sw) | (oqd_bf16(v[lane * 8 + 3] * sw) << 16);
     o.z = oqd_bf16(v[lane * 8 + 4] * sw) | (oqd_bf16(v[lane * 8 + 5] * sw) << 16);
     o.w = oqd_bf16(v[lane * 8 + 6] * sw) | (oqd_bf16(v[lane * 8 + 7] * sw) << 16);
-    *(uint4*)(out + blk * 256 + lane * 8) = o;
+    *(uint4*)(out + blk * 256 + blk / ng * pad + lane * 8) = o;
 }
 
 // Compact Opus G128 ([M][K/2] nibbles, then [M][K/128] side records of
@@ -69,7 +69,7 @@ __launch_bounds__(256) extern "C" __global__ void oq_compact_dequant_bf16(
 extern "C" __global__ void oqc128_dequant_bf16(
     const uint8_t* __restrict__ W,
     unsigned short* __restrict__ out,
-    int M, int K, int block_stride
+    int M, int K, int block_stride, int pad  // pad: spare elements after each row of out
 ) {
     const long long i8 = (long long)blockIdx.x * 256 + threadIdx.x;
     if (i8 >= (long long)M * K / 8) return;
@@ -100,7 +100,7 @@ extern "C" __global__ void oqc128_dequant_bf16(
     o.y = oqd_bf16(v[2] * sw) | (oqd_bf16(v[3] * sw) << 16);
     o.z = oqd_bf16(v[4] * sw) | (oqd_bf16(v[5] * sw) << 16);
     o.w = oqd_bf16(v[6] * sw) | (oqd_bf16(v[7] * sw) << 16);
-    *(uint4*)(out + i8 * 8) = o;
+    *(uint4*)(out + i8 * 8 + i8 * 8 / K * pad) = o;
 }
 
 // y[i] (+)= bf16 x[i] -> f32. The GEMM writes bf16 (the only output type
@@ -160,7 +160,7 @@ extern "C" __launch_bounds__(32, 16) __global__ void silu_mul_rotate_bf16(
     const float* __restrict__ signs1,
     const float* __restrict__ signs2,
     unsigned short* __restrict__ out,
-    int K
+    int K, int pad
 ) {
     const int tid = threadIdx.x;
     const int d0 = tid * 8;
@@ -203,7 +203,7 @@ extern "C" __launch_bounds__(32, 16) __global__ void silu_mul_rotate_bf16(
     for (int i = 0; i < 4; ++i)
         o[i] = oqd_bf16(v[2 * i] * 0.0625f * signs2[d0 + 2 * i])
              | (oqd_bf16(v[2 * i + 1] * 0.0625f * signs2[d0 + 2 * i + 1]) << 16);
-    *(uint4*)(out + base) = make_uint4(o[0], o[1], o[2], o[3]);
+    *(uint4*)(out + base + (long long)blockIdx.y * pad) = make_uint4(o[0], o[1], o[2], o[3]);
 }
 
 // Opus Quant W8 (Oq8G256: int8 [M][K], then f32 group scales [M][K/256]) to
@@ -212,7 +212,7 @@ extern "C" __global__ void oq8_dequant_bf16(
     const int8_t* __restrict__ W,
     const float* __restrict__ Ws,
     unsigned short* __restrict__ out,
-    int M, int K
+    int M, int K, int pad
 ) {
     const long long i8 = ((long long)blockIdx.x * 256 + threadIdx.x) * 8;
     if (i8 >= (long long)M * K) return;
@@ -225,7 +225,7 @@ extern "C" __global__ void oq8_dequant_bf16(
     o.y = oqd_bf16((float)(int8_t)(w.x >> 16) * s) | (oqd_bf16((float)(int8_t)(w.x >> 24) * s) << 16);
     o.z = oqd_bf16((float)(int8_t)(w.y) * s) | (oqd_bf16((float)(int8_t)(w.y >> 8) * s) << 16);
     o.w = oqd_bf16((float)(int8_t)(w.y >> 16) * s) | (oqd_bf16((float)(int8_t)(w.y >> 24) * s) << 16);
-    *(uint4*)(out + i8) = o;
+    *(uint4*)(out + i8 + row * pad) = o;
 }
 
 // Opus Quant W4 (Oq4G256: nibbles [M][K/2], then f32 group scales [M][K/256])
@@ -236,7 +236,7 @@ __device__ __forceinline__ uint32_t oqd_f16(float v) {
 
 template <bool F16>
 __device__ __forceinline__ void oq4_dequant(
-    const uint8_t* __restrict__ W, unsigned short* __restrict__ out, int M, int K
+    const uint8_t* __restrict__ W, unsigned short* __restrict__ out, int M, int K, int pad
 ) {
     const long long i8 = ((long long)blockIdx.x * 256 + threadIdx.x) * 8;
     if (i8 >= (long long)M * K) return;
@@ -252,14 +252,14 @@ __device__ __forceinline__ void oq4_dequant(
         const float hi = (float)((((int)((w >> (8 * i + 4)) & 0xF)) << 28) >> 28) * s;
         o[i] = F16 ? oqd_f16(lo) | (oqd_f16(hi) << 16) : oqd_bf16(lo) | (oqd_bf16(hi) << 16);
     }
-    *(uint4*)(out + i8) = make_uint4(o[0], o[1], o[2], o[3]);
+    *(uint4*)(out + i8 + row * pad) = make_uint4(o[0], o[1], o[2], o[3]);
 }
 extern "C" __global__ void oq4_dequant_bf16(
-    const uint8_t* __restrict__ W, unsigned short* __restrict__ out, int M, int K
-) { oq4_dequant<false>(W, out, M, K); }
+    const uint8_t* __restrict__ W, unsigned short* __restrict__ out, int M, int K, int pad
+) { oq4_dequant<false>(W, out, M, K, pad); }
 extern "C" __global__ void oq4_dequant_f16(
-    const uint8_t* __restrict__ W, unsigned short* __restrict__ out, int M, int K
-) { oq4_dequant<true>(W, out, M, K); }
+    const uint8_t* __restrict__ W, unsigned short* __restrict__ out, int M, int K, int pad
+) { oq4_dequant<true>(W, out, M, K, pad); }
 
 // QTIP-4 trellis (Qtip4G256: per row, K/256 blocks of [f32 scale | 128 B
 // nibble symbols], 132 B) to dense bf16 [M][K] for the hipBLASLt route. One
@@ -276,7 +276,7 @@ __device__ __forceinline__ float qtip4d_1mad(unsigned int state) {
 extern "C" __global__ void qtip4_dequant_bf16(
     const uint8_t* __restrict__ W,
     unsigned short* __restrict__ out,
-    int M, int K
+    int M, int K, int pad
 ) {
     const long long i8 = ((long long)blockIdx.x * 256 + threadIdx.x) * 8;
     if (i8 >= (long long)M * K) return;
@@ -299,7 +299,7 @@ extern "C" __global__ void qtip4_dequant_bf16(
         a = q0;
         b = q1;
     }
-    *(uint4*)(out + i8) = make_uint4(o[0], o[1], o[2], o[3]);
+    *(uint4*)(out + i8 + row * pad) = make_uint4(o[0], o[1], o[2], o[3]);
 }
 
 // DFlash drafter "plain" Opus blocks (arch-20: 256 consecutive weights per

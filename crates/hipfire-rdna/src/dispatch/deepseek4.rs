@@ -4317,7 +4317,8 @@ impl Gpu {
                            ptr scale.buf.as_ptr(), ptr xrot16.buf.as_ptr(),
                            ptr inject.buf.as_ptr(), ptr bo, i32 group as i32, i32 hc as i32,
                            f32 eps, ptr sgate.buf.as_ptr(), ptr eo.buf.as_ptr(),
-                           ptr inv.buf.as_ptr(), ptr rw.buf.as_ptr(), i32 k as i32],
+                           ptr inv.buf.as_ptr(), ptr rw.buf.as_ptr(), i32 k as i32,
+                           i32 super::hipblaslt::x_pad(group * hc)],
             );
         }
         self.launch_kernargs(
@@ -4327,7 +4328,8 @@ impl Gpu {
             lds,
             &kernargs![ptr x.buf.as_ptr(), ptr weight.buf.as_ptr(), ptr s1, ptr s2, ptr iw,
                        ptr scale.buf.as_ptr(), ptr xrot16.buf.as_ptr(), ptr inject.buf.as_ptr(),
-                       ptr bo, i32 group as i32, i32 hc as i32, f32 eps],
+                       ptr bo, i32 group as i32, i32 hc as i32, f32 eps,
+                       i32 super::hipblaslt::x_pad(group * hc)],
         )
     }
 

@@ -421,7 +421,9 @@ impl HipblasLt {
         n: usize,
         k: usize,
         a: *const c_void,
+        lda: usize,
         b: *const c_void,
+        ldb: usize,
         ab_type: HipDataType,
         d: *mut c_void,
         d_type: HipDataType,
@@ -433,7 +435,7 @@ impl HipblasLt {
         self.tuned.lock().unwrap().insert(class, -1);
         let (ta, tb, acc) = (true, false, false);
         let times = self.tune(
-            ta, tb, m, n, k, a, k, b, k, ab_type, d, m, d_type, acc, stream, 3, sync,
+            ta, tb, m, n, k, a, lda, b, ldb, ab_type, d, m, d_type, acc, stream, 3, sync,
         )?;
         // The first candidate stays unless another is clearly faster: three
         // runs of a sub-millisecond GEMM do not rank the rest.
@@ -446,6 +448,7 @@ impl HipblasLt {
         let mut plans = self.plans.lock().unwrap();
         let plan = plans.iter_mut().find(|(key, _)| {
             (key.m, key.n, key.k, key.ab, key.d) == (class.0, n as u64, class.1, ab_type, d_type)
+                && (key.lda, key.ldb) == (lda as i64, ldb as i64)
                 && key.trans_a
                 && !key.trans_b
                 && !key.accumulate
