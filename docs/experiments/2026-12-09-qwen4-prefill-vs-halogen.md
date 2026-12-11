@@ -1219,3 +1219,22 @@ earlier offline "drafter" test passed a key the loader ignores (`draft`, not
 Superseded guess: fb97b798e blamed the memory of the weights and copies and
 compacts before a load. Right after that deploy the 27B still took 4.6 s with
 85 GB free in large blocks, so by itself that fixes nothing measured here.
+
+### Fused query rows, request overheads (27B level with halogen)
+
+- The residual add of a compact GEMM now happens in the norm that reads it
+  next, and a full-attention layer's Q goes GEMM -> normed, RoPE'd, rotated in
+  one pass. Kernels other than GEMMs, 2.7K: ~630 -> ~560 ms.
+- A reply waited for the last token's K/V write, a whole forward (67 ms on the
+  27B), before `done`. It is now written after.
+- Every request waited 10 ms for others to batch with: now 2 ms.
+- Flash-Next's 5.3 GB of weight copies missed the 20 GiB memory reserve by
+  0.3 GB on the service; the reserve is 18 GiB now.
+
+27B request wall after the first: 4.054 / 4.056 / 4.056 s undisturbed (4.43 to
+4.84 in three runs that other work on the machine disturbed), 0.22.1 halogen
+4.05-4.06 on the same text. The other changes are not timed yet.
+
+Notes: `freq1_input` is a slow running average (it reads ~1400 MHz in a 0.8 s
+request whatever the clock does), so the MHz comparisons above mean nothing for
+short requests. `k27`'s KLD runs a Q8 KV, so it does not cover the KVarN path.

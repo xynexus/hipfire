@@ -1472,11 +1472,12 @@ pub fn batch_max() -> usize {
 /// Gather window: after the first request appears, wait this long for more to
 /// arrive before forming the batch. This is what makes concurrent requests
 /// actually coalesce into one fused call instead of running one-at-a-time.
+/// Every lone request pays it too (10 ms was over 1% of a 2.7K-token prefill).
 fn batch_wait_ms() -> u64 {
     std::env::var("HIPFIRE_SERVER_PREFILL_BATCH_WAIT_MS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(10)
+        .unwrap_or(2)
 }
 
 pub(crate) fn now_ms() -> u64 {

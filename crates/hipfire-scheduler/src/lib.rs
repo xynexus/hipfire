@@ -1454,8 +1454,8 @@ pub fn scheduler_policy_for_priority(
     let realtime_wait =
         parse_integer(env.get("HIPFIRE_SCHED_PREFILL_WAIT_MS_REALTIME"), 0).max(0) as u64;
     let interactive_default = legacy_interactive_wait
-        .map(|_| parse_integer(legacy_interactive_wait, 5))
-        .unwrap_or(5);
+        .map(|_| parse_integer(legacy_interactive_wait, 2))
+        .unwrap_or(2);
     let interactive_wait = parse_integer(
         env.get("HIPFIRE_SCHED_PREFILL_WAIT_MS_INTERACTIVE"),
         interactive_default,

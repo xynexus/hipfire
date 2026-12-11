@@ -97,7 +97,7 @@ pub fn free_huge_pages(bytes: usize) {
 }
 
 /// Free memory the `prefill_weight_copies` leave for everything else.
-pub const PREFILL_COPIES_HEADROOM: usize = 20 << 30;
+pub const PREFILL_COPIES_HEADROOM: usize = 18 << 30;
 
 /// Bytes the pool may keep parked on its free lists, `HIPFIRE_POOL_CACHE_MAX_MB`
 /// (default 4096). Past it, a returned buffer goes straight back to HIP.
