@@ -859,7 +859,7 @@ pub static CONFIG_FIELDS: &[ConfigField] = &[
          built while the daemon is idle, so a prefill does not unpack them each \
          time. Opus and trellis projections are kept as bf16; qwen4_exp's routed \
          experts as tile-major 4-bit, which needs `expert_warmup`. Costs memory \
-         (Qwen3.8-27B: 49 GB), so a model's copies are only made where 20 GiB \
+         (Qwen3.8-27B: 49 GB), so a model's copies are only made where 18 GiB \
          would stay free. Saves ~5% of a 2.7K-token prefill on Qwen3.8-27B."
     ),
     field!(

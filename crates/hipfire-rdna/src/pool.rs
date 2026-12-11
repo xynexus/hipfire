@@ -96,6 +96,18 @@ pub fn free_huge_pages(bytes: usize) {
     }
 }
 
+/// Percent of the last 10 s every task on the host was stalled on memory; 0
+/// where the kernel does not say.
+pub fn memory_stall_pct() -> f32 {
+    std::fs::read_to_string("/proc/pressure/memory")
+        .ok()
+        .and_then(|s| {
+            let full = s.lines().find_map(|l| l.strip_prefix("full avg10="))?;
+            full.split(' ').next()?.parse().ok()
+        })
+        .unwrap_or(0.0)
+}
+
 /// Free memory the `prefill_weight_copies` leave for everything else.
 pub const PREFILL_COPIES_HEADROOM: usize = 18 << 30;
 

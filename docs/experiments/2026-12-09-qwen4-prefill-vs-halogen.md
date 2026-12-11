@@ -1238,3 +1238,10 @@ compacts before a load. Right after that deploy the 27B still took 4.6 s with
 Notes: `freq1_input` is a slow running average (it reads ~1400 MHz in a 0.8 s
 request whatever the clock does), so the MHz comparisons above mean nothing for
 short requests. `k27`'s KLD runs a Q8 KV, so it does not cover the KVarN path.
+
+**Removed: compacting before a load (fb97b798e).** With host memory fragmented,
+its tens of GB of huge-page mapping stalled the host long enough for the host
+guard (memory-pressure stalls, not free memory: 48-54 GB was available) to
+unload the 27B while its copies were being built, twice, and then refuse it
+(503). The copies now compact one weight at a time and pause while the host is
+stalled over 3% (peak over a whole build: 5%, the guard acts at 10%).
