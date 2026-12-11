@@ -300,6 +300,21 @@ impl Gpu {
         Ok(())
     }
 
+    /// Drop every kept copy: another model is loading, and budgets what it
+    /// keeps resident from the memory left. Prefills ask for them again.
+    pub fn hblt_drop_kept(&mut self) -> HipResult<()> {
+        self.hblt_wanted.clear();
+        if self.hblt_kept.is_empty() {
+            return Ok(());
+        }
+        self.bind_thread()?;
+        self.device_synchronize()?;
+        for (_, buf) in std::mem::take(&mut self.hblt_kept) {
+            self.hip.free(buf)?;
+        }
+        Ok(())
+    }
+
     /// Drop the kept copies of weights in `[at, at + bytes)` (being freed).
     pub(super) fn hblt_forget(&mut self, at: *mut c_void, bytes: usize) {
         let gone = |p: *mut c_void| (p as usize).wrapping_sub(at as usize) < bytes;

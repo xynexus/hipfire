@@ -682,6 +682,11 @@ pub(crate) fn load(
         },
     ));
     let _qwen_residency_env = model_load_env_guards(protocol_load.as_ref().map(|req| &req.params));
+    // The optional weight copies of the models already here make room first:
+    // a 27B's 48 GB of them left the next model half its expert cache.
+    if let Err(err) = daemon_state.gpu.hblt_drop_kept() {
+        tracing::warn!("dropping prefill weight copies: {err:?}");
+    }
     let planned_resource_usage = daemon_state
         .resource_reservations
         .planned_usage_for_load(path, protocol_load.as_ref().map(|req| &req.params));

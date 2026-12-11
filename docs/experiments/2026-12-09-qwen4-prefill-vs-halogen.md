@@ -1177,3 +1177,23 @@ Prefill ms offline: Qwen4 839-846 -> 804-812, Flash-Next 1606-1618 ->
 1579-1583, 27B 4254-4319 -> 4083-4241. Greedy text with and without the
 last-row change: 6 of 8 answers identical, two differ late (200 and 60
 tokens; drafted decoding does not repeat exactly); decode tok/s no lower.
+
+### Paired request wall, both servers rested (supersedes earlier scoreboards)
+
+The GPU runs into its ~134 W limit on the 27B, so back-to-back requests drift
+slower (4.2 -> 4.7 s) and runs taken under different loads do not compare.
+Same prompts, 25-30 s of rest before each, `max_tokens` 1, halogen 0.22.1,
+one model loaded at a time (hipfire at ebed8af2c; Qwen4 and Flash-Next timed
+in one service session):
+
+| | hipfire | halogen | hipfire behind |
+|---|---|---|---|
+| Qwen4-35B-A3B | 0.817-0.830 s (2705 tok) | 0.730-0.742 s (2727 tok) | 12% |
+| Qwen3.8-27B | 4.18-4.24 s (2715 tok) | 4.05-4.06 s (2757 tok) | 4% |
+| Flash-Next oq4 | 1.62-1.63 s (2757 tok) | 1.44 s (2757 tok) | 13% |
+
+So the 27B was never level: the 4.31 s held against it came from unrested runs.
+
+The weight copies of a loaded 27B (48 GB) also left the next model half its
+expert cache (Qwen4 0.82 -> 1.2 s) and led to the 27B's eviction. A load now
+drops all of them first.
