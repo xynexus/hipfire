@@ -1245,3 +1245,13 @@ guard (memory-pressure stalls, not free memory: 48-54 GB was available) to
 unload the 27B while its copies were being built, twice, and then refuse it
 (503). The copies now compact one weight at a time and pause while the host is
 stalled over 3% (peak over a whole build: 5%, the guard acts at 10%).
+
+**Negative: the hyper-connection read by row blocks.** norm/rotate -> mix_down
+-> mix_up -> input_map over blocks that fit the 32 MB cache, so each step's
+output is cached for the next. 2.7K prefill, ms, 1 / 2 / 4 / 8 blocks: Qwen4
+803-813 / 813-821 / 820-827 / 833-838; Flash-Next 1567-1630 / 1595-1604 /
+1630-1635 (1 / 2 / 4). Smaller GEMMs lose more than the cache returns.
+
+**Timing trap.** A crashed timing script's sampling thread kept polling the
+GPU's sysfs sensors: Qwen4 0.88-1.01 s with it, 0.82 without. And the 27B takes
+~4.3 s when another large model is loaded: its copies do not fit beside it.
