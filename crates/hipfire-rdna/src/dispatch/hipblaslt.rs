@@ -258,6 +258,18 @@ impl Gpu {
         self.launch_kernargs(func, [groups as u32, 1, 1], [256, 1, 1], 0, &args)
     }
 
+    /// [`crate::pool::free_huge_pages`] for GPU memory about to be allocated
+    /// on an APU, as far as the host has memory well to spare.
+    pub fn free_huge_pages(&self, bytes: usize) {
+        // Over the headroom the copies leave: the mapping is real memory while
+        // it lasts, and a host guard unloads models when little is left.
+        const SPARE: usize = crate::pool::PREFILL_COPIES_HEADROOM + (8 << 30);
+        if self.integrated {
+            let free = crate::pool::admissible_free(&self.hip, true).unwrap_or(0);
+            crate::pool::free_huge_pages(bytes.min(free.saturating_sub(SPARE)));
+        }
+    }
+
     /// Prefill weights the route expanded and could keep expanded.
     pub fn hblt_keep_pending(&self) -> bool {
         !self.hblt_wanted.is_empty()
@@ -282,9 +294,12 @@ impl Gpu {
         let Some(key) = self.hblt_wanted.pop() else {
             return Ok(());
         };
-        if self.integrated {
-            crate::pool::free_huge_pages(key.2 * key.3 * 2);
-        }
+        // Once for the set, then whatever it left for each.
+        self.free_huge_pages(if self.hblt_kept.is_empty() {
+            need
+        } else {
+            key.2 * key.3 * 2
+        });
         let buf = self.hip.malloc(key.2 * key.3 * 2)?;
         self.hblt_expand(key, buf.as_ptr())?;
         self.device_synchronize()?;

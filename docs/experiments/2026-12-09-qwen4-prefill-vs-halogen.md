@@ -1197,3 +1197,14 @@ So the 27B was never level: the 4.31 s held against it came from unrested runs.
 The weight copies of a loaded 27B (48 GB) also left the next model half its
 expert cache (Qwen4 0.82 -> 1.2 s) and led to the 27B's eviction. A load now
 drops all of them first.
+
+### The slow 27B after a rebuild: no free 2 MiB pages
+
+The unexplained slow spells above (4.6-5.1 s against 4.2) are physical memory
+fragmentation: with ~13 GB of free memory in 2 MiB or larger blocks, 4.78 s
+at 2385 MHz; after a huge-page mapping made the kernel compact 80 GB (3.7 s),
+back to 4.15-4.22 offline. Clock and power were no lower in the slow state.
+Asking per weight copy was not enough, since the weights and scratch are
+allocated before any copy: the daemon now asks before a load (the file's size
+plus 8 GiB) and once for the whole set of copies, staying 28 GiB short of the
+free memory. Qwen4 and Flash-Next time the same either way.

@@ -67,6 +67,10 @@ fn vram_admission_check(
     ))
 }
 
+/// What a model's scratch and caches take past its file, for
+/// `Gpu::free_huge_pages`: a guess that only has to be about right.
+const LOAD_SCRATCH: usize = 8 << 30;
+
 pub(crate) fn load(
     daemon_state: &mut DaemonState,
     msg: &serde_json::Value,
@@ -715,6 +719,9 @@ pub(crate) fn load(
         .get_vram_info()
         .ok()
         .map(|(free, _)| free);
+    daemon_state
+        .gpu
+        .free_huge_pages(std::fs::metadata(path).map_or(0, |m| m.len() as usize) + LOAD_SCRATCH);
     let load_result = load_model(
         path,
         max_seq,
