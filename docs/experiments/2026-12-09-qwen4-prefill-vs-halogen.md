@@ -1293,3 +1293,18 @@ wt2 KLD 0.02438 -> 0.02435. `HIPFIRE_RESIDUAL_F16=0` keeps f32.
 
 Negative: spreading `attention_prefill_kvarn_wmma`'s LDS rows over banks. 7.8
 -> 7.8-9.4 ms for the variants that ran correctly.
+
+### 27B against halogen, alternating in one session
+
+hipfire (e3ae25062), halogen 0.22.1, hipfire, halogen; same text, one token,
+30 s rests, first request of each start dropped. The template differs, so the
+prompt is 2,715 tokens here and 2,757 there.
+
+| | best | median | median per prompt token | n |
+|---|---|---|---|---|
+| hipfire | 4.091 s | 4.129 s | 1.521 ms | 12 |
+| halogen | 4.185 s | 4.243 s | 1.539 ms | 10 |
+
+hipfire is 2.7% faster on the text, ~1.2% per token, at a lower KLD (0.0243
+against 0.0279). Both run slower than in earlier sessions (3.97 and 4.05 s at
+best), and both have runs other work on the machine disturbed. Prefill only.
