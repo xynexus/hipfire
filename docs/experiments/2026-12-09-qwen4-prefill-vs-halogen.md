@@ -1029,3 +1029,10 @@ head. The structural lever is C = 32 (half the serial steps), which needs the
 double-buffered Ks/Qs/Kt/Ts/Ps (~72 KB at C = 32) cut under the 64 KB
 workgroup limit. Not attempted; estimated ~1% of a Qwen4 prefill.
 
+Tile-major expert nibbles re-measured with the half-wave loads (probe: the
+kernel's nibble address only, synthetic weights; bench_moe_tiles, 21.8K
+rows): Qwen4 gate_up 5.30 -> 4.47 ms, but Qwen4 down (K = 512) 2.42 -> 2.67
+and the Flash-Next shape 7.05 -> 7.33. Only one projection of one model gains
+(~25 ms of a Qwen4 2.7K prefill) for a second expert format and rewritten
+decode kernels; not pursued.
+
