@@ -164,6 +164,48 @@ extern "C" __global__ void fused_rmsnorm_mq_rotate_awq(
 // Same per-element expression and the same sum-of-squares order: bit-identical.
 // K <= 8 * 256 * FRR_MAXG.
 #define FRR_MAXG 4
+__device__ __forceinline__ uint32_t frr_h(float v) {
+    return __builtin_bit_cast(uint16_t, (_Float16)fminf(fmaxf(v, -65504.0f), 65504.0f));
+}
+__device__ __forceinline__ void frr_load16(const float* row, int base, float* v) {
+    const uint4 h = *(const uint4*)((const unsigned short*)row + base);
+    const uint32_t hv[4] = {h.x, h.y, h.z, h.w};
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        v[2 * j] = (float)__builtin_bit_cast(_Float16, (uint16_t)hv[j]);
+        v[2 * j + 1] = (float)__builtin_bit_cast(_Float16, (uint16_t)(hv[j] >> 16));
+    }
+}
+
+// Rows packed as f16 (see `pk` below) back to f32, plus an optional bf16 add.
+__launch_bounds__(256)
+extern "C" __global__ void residual_unpack_rows(float* x, const unsigned short* add16, int K) {
+    const int d0 = (threadIdx.x & 31) * 8, w = threadIdx.x >> 5, G = K >> 8;
+    const long long off = (long long)blockIdx.x * K;
+    float v[FRR_MAXG][8];
+    #pragma unroll
+    for (int gi = 0; gi < FRR_MAXG; ++gi) {
+        const int g = w + 8 * gi;
+        if (g >= G) break;
+        const int base = g * 256 + d0;
+        frr_load16(x + off, base, v[gi]);
+        if (add16) {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j)
+                v[gi][j] += __uint_as_float((uint32_t)add16[off + base + j] << 16);
+        }
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int gi = 0; gi < FRR_MAXG; ++gi) {
+        const int g = w + 8 * gi;
+        if (g >= G) break;
+        float4* q = (float4*)(x + off + g * 256 + d0);
+        q[0] = make_float4(v[gi][0], v[gi][1], v[gi][2], v[gi][3]);
+        q[1] = make_float4(v[gi][4], v[gi][5], v[gi][6], v[gi][7]);
+    }
+}
+
 __launch_bounds__(256)
 extern "C" __global__ void fused_rmsnorm_mq_rotate_awq_rows(
     float* __restrict__ x,
@@ -175,7 +217,8 @@ extern "C" __global__ void fused_rmsnorm_mq_rotate_awq_rows(
     int K,
     float eps,
     unsigned short* __restrict__ x16,  // optional bf16 copy (hipBLASLt input), RNE as convert_f32_to_bf16
-    const unsigned short* __restrict__ add16  // optional bf16 residual: x += add16 first, written back
+    const unsigned short* __restrict__ add16,  // optional bf16 residual: x += add16 first, written back
+    int pk  // x's rows are f16 packed at each row's start, its stride still f32's: 1 as read, 2 as written back
 ) {
     __shared__ float red[8];
     const int lane = threadIdx.x & 31;
@@ -190,11 +233,15 @@ extern "C" __global__ void fused_rmsnorm_mq_rotate_awq_rows(
         const int g = w + 8 * gi;
         if (g < G) {
             const int base = g * 256 + d0;
-            const float4* p = (const float4*)(x + off + base);
-            const float4 a = p[0], b = p[1];
-            const float xv[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) v[gi][j] = xv[j];
+            if (pk & 1) {
+                frr_load16(x + off, base, v[gi]);
+            } else {
+                const float4* p = (const float4*)(x + off + base);
+                const float4 a = p[0], b = p[1];
+                const float xv[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) v[gi][j] = xv[j];
+            }
             if (add16) {
                 const uint4 h = *(const uint4*)(add16 + off + base);
                 const uint32_t hv[4] = {h.x, h.y, h.z, h.w};
@@ -203,9 +250,11 @@ extern "C" __global__ void fused_rmsnorm_mq_rotate_awq_rows(
                     v[gi][2 * j] += __uint_as_float(hv[j] << 16);
                     v[gi][2 * j + 1] += __uint_as_float(hv[j] & 0xffff0000u);
                 }
-                float4* q = (float4*)(x + off + base);
-                q[0] = make_float4(v[gi][0], v[gi][1], v[gi][2], v[gi][3]);
-                q[1] = make_float4(v[gi][4], v[gi][5], v[gi][6], v[gi][7]);
+                if (!(pk & 2)) {
+                    float4* q = (float4*)(x + off + base);
+                    q[0] = make_float4(v[gi][0], v[gi][1], v[gi][2], v[gi][3]);
+                    q[1] = make_float4(v[gi][4], v[gi][5], v[gi][6], v[gi][7]);
+                }
             }
             #pragma unroll
             for (int j = 0; j < 8; ++j) ss[j] += v[gi][j] * v[gi][j];
@@ -228,6 +277,14 @@ extern "C" __global__ void fused_rmsnorm_mq_rotate_awq_rows(
         const int g = w + 8 * gi;
         if (g >= G) break;
         const int base = g * 256 + d0;
+        // Past the barrier: packed, it lands where other waves read f32.
+        if (add16 && (pk & 2)) {
+            uint32_t h[4];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j)
+                h[j] = frr_h(v[gi][2 * j]) | (frr_h(v[gi][2 * j + 1]) << 16);
+            *(uint4*)((unsigned short*)(x + off) + base) = make_uint4(h[0], h[1], h[2], h[3]);
+        }
         const float4* pw = (const float4*)(weight + base);
         const float4* pa = (const float4*)(awq_scale + base);
         const float4 wa = pw[0], wb = pw[1], aa = pa[0], ab = pa[1];

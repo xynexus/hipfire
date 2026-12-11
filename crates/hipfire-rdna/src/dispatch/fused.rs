@@ -945,6 +945,9 @@ impl Gpu {
         } else {
             std::ptr::null_mut()
         };
+        if !rows {
+            self.unpack_residual(xp)?;
+        }
         // A deferred `x += y16` (see `defer_residual`) rides along.
         let add16 = match self.residual_pending {
             Some((y16, y, total)) if rows && y as *mut _ == xp && total == batch_size * k => {
@@ -953,6 +956,13 @@ impl Gpu {
             }
             _ => std::ptr::null(),
         };
+        // ... and the sum goes back as f16, half the bytes of both passes.
+        let key = Some((xp as *const c_void, batch_size, k));
+        let pk = (self.residual_f16 == key) as i32
+            + 2 * (!add16.is_null() && self.residual_defer && residual_f16_enabled()) as i32;
+        if !add16.is_null() {
+            self.residual_f16 = key.filter(|_| pk & 2 != 0);
+        }
         let xr_out = if only { std::ptr::null_mut() } else { xrp };
         let block_size = 256u32;
         let shared_mem = if rows { 0 } else { ((k + 256) * 4) as u32 };
@@ -969,7 +979,7 @@ impl Gpu {
                 [batch_size as u32, 1, 1],
                 [block_size, 1, 1],
                 shared_mem,
-                &kernargs![ptr xp, ptr wp, ptr awp, ptr s1, ptr s2, ptr xr_out, i32 kv, f32 eps_v, ptr x16, ptr add16],
+                &kernargs![ptr xp, ptr wp, ptr awp, ptr s1, ptr s2, ptr xr_out, i32 kv, f32 eps_v, ptr x16, ptr add16, i32 pk],
             )
         } else {
             self.launch_kernargs(
@@ -3305,4 +3315,10 @@ impl Gpu {
 pub(super) fn norm_x16_only_enabled() -> bool {
     static X16: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *X16.get_or_init(|| std::env::var("HIPFIRE_NORM_X16_ONLY").as_deref() != Ok("0"))
+}
+
+/// `HIPFIRE_RESIDUAL_F16=0`: a deferred residual add writes f32 rows back.
+fn residual_f16_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("HIPFIRE_RESIDUAL_F16").as_deref() != Ok("0"))
 }

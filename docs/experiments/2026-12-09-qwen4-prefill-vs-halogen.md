@@ -1281,3 +1281,15 @@ Rested request wall after it, one model loaded, quiet machine: Qwen4 0.812-0.820
 s (now with its chat template, 2727 tokens as in halogen's 0.730-0.742), 27B
 4.073-4.117 (halogen 4.05-4.06). Flash-Next did not get a clean run: batch jobs
 held 33 GB beside its 78 and the host's memory guard unloaded it.
+
+### 27B: f16 residual rows
+
+Between flush points the residual stream now stays f16, packed at the start of
+each row of `x_batch`: the AWQ norm that applies a deferred add reads and
+writes half the bytes. `residual_unpack_rows` brings it back to f32 where
+something else reads it (launches are checked for a pointer into it). Norm
+0.69 -> 0.49 ms, ~26 ms a 2.7K prefill traced, 25-50 ms on matched prompts;
+wt2 KLD 0.02438 -> 0.02435. `HIPFIRE_RESIDUAL_F16=0` keeps f32.
+
+Negative: spreading `attention_prefill_kvarn_wmma`'s LDS rows over banks. 7.8
+-> 7.8-9.4 ms for the variants that ran correctly.

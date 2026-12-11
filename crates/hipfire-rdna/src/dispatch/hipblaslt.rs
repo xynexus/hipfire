@@ -379,7 +379,7 @@ impl Gpu {
         out: HipDataType,
     ) -> HipResult<()> {
         // An add still owed reads the scratch this writes.
-        self.flush_residual()?;
+        self.settle_residual("", &[])?;
         // Larger problems: the first candidate is the best one measured, and
         // timing sixteen of them costs seconds.
         const TUNE_MAX_FLOP: usize = 24_000_000_000;
@@ -539,7 +539,56 @@ impl Gpu {
             && *ON.get_or_init(|| std::env::var("HIPFIRE_DEFER_RESIDUAL").as_deref() != Ok("0"));
     }
 
+    /// Before a launch: whatever it may read of the residual is settled.
+    pub(super) fn settle_residual(
+        &mut self,
+        func: &str,
+        args: &[hip_bridge::KernArg],
+    ) -> HipResult<()> {
+        let reads = |x: *const c_void, n: usize| {
+            let at = x as usize..x as usize + n * 4;
+            args.iter()
+                .any(|a| matches!(a, hip_bridge::KernArg::Ptr(p) if at.contains(&(*p as usize))))
+        };
+        let packed = self.residual_f16.is_some_and(|(x, rows, k)| {
+            func != "fused_rmsnorm_mq_rotate_awq_rows" && reads(x, rows * k)
+        });
+        if packed || self.residual_pending.is_some() {
+            self.flush_residual()?;
+        }
+        Ok(())
+    }
+
+    /// `x`'s rows back to f32 if they are packed as f16.
+    pub(super) fn unpack_residual(&mut self, x: *mut c_void) -> HipResult<()> {
+        match self.residual_f16 {
+            Some((p, ..)) if std::ptr::eq(p, x) => self.flush_residual(),
+            _ => Ok(()),
+        }
+    }
+
+    /// Settle the residual: its rows f32, nothing owed.
     pub fn flush_residual(&mut self) -> HipResult<()> {
+        if let Some((x, rows, k)) = self.residual_f16 {
+            let add16 = match self.residual_pending {
+                Some((y16, y, total)) if std::ptr::eq(y, x) && total == rows * k => {
+                    self.residual_pending = None;
+                    y16
+                }
+                _ => std::ptr::null(),
+            };
+            self.residual_f16 = None;
+            let func = "residual_unpack_rows";
+            let src = kernels::FUSED_RMSNORM_MQ_ROTATE_AWQ_SRC;
+            self.ensure_kernel("fused_rmsnorm_mq_rotate_awq", src, func)?;
+            self.launch_kernargs(
+                func,
+                [rows as u32, 1, 1],
+                [256, 1, 1],
+                0,
+                &kernargs![ptr x, ptr add16, i32 k as i32],
+            )?;
+        }
         match self.residual_pending.take() {
             Some((y16, y, total)) => self.hblt_store_f32_ptr(y16, y, total, true),
             None => Ok(()),
@@ -549,6 +598,7 @@ impl Gpu {
     /// Forget an add an aborted request left owed.
     pub fn drop_residual(&mut self) {
         self.residual_pending = None;
+        self.residual_f16 = None;
     }
 
     /// `y[i] (+)= y16[i]` widened to f32, `total` elements.
@@ -1070,7 +1120,7 @@ impl Gpu {
         act_gen: Option<u64>,
     ) -> HipResult<()> {
         self.bind_thread()?;
-        self.flush_residual()?;
+        self.settle_residual("", &[])?;
         // Weight first, so a converted activation is the cache-warm operand.
         let early = deq_early();
         let w16 = if early {

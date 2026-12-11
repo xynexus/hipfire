@@ -3037,6 +3037,7 @@ pub(crate) fn forward_prefill_chunk(
                         // alone goes on, as row 0.
                         bind.proj_qkv(gpu)?;
                         bind.attend_full(gpu, &ctx)?;
+                        gpu.flush_residual()?;
                         let q_row = config.n_heads * config.head_dim * 4;
                         for (t, bytes) in [
                             (&pbs.x_batch, dim_row_bytes),

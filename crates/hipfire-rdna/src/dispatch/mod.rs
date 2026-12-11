@@ -866,6 +866,8 @@ pub struct Gpu {
     hblt_x16_only: bool,
     /// Compact bf16 residual GEMMs may leave their add to the next norm.
     residual_defer: bool,
+    /// `(x, rows, width)` while x's rows are f16, packed at each row's start.
+    residual_f16: Option<(*const std::ffi::c_void, usize, usize)>,
     /// `(y16, y, elements)`: the `y += y16` still owed, by the AWQ
     /// rmsnorm-rotate that reads `y` next or before any other launch.
     residual_pending: Option<(*const std::ffi::c_void, *const std::ffi::c_void, usize)>,
@@ -1248,6 +1250,7 @@ impl Gpu {
             hblt_x_fresh: None,
             hblt_x16_only: false,
             residual_defer: false,
+            residual_f16: None,
             residual_pending: None,
             fp16_shadow_cache: HashMap::new(),
             capture_handler: None,
@@ -1794,7 +1797,7 @@ impl Gpu {
         shared_mem: u32,
         args: &[hip_bridge::KernArg],
     ) -> HipResult<()> {
-        self.flush_residual()?;
+        self.settle_residual(func_name, args)?;
         let trace = launch_trace_level();
         if trace > 0 {
             eprintln!("[launch] {func_name} grid={grid:?} block={block:?} smem={shared_mem}");
