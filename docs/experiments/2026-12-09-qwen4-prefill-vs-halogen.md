@@ -1036,3 +1036,25 @@ and the Flash-Next shape 7.05 -> 7.33. Only one projection of one model gains
 (~25 ms of a Qwen4 2.7K prefill) for a second expert format and rewritten
 decode kernels; not pursued.
 
+### Quality against halogen, 27B (the "same quality" half)
+
+300 random scored positions of the 27B bf16-teacher reference (wikitext-2,
+24 x 2048, scored region: prompts of 1025-2047 tokens), sent as raw text to
+both engines (tokenizer round-trip exact for all 300; prompt lengths equal).
+halogen 0.21.0 `qwen38-27b-ht4` via `/v1/completions` `max_tokens: 1`
+`top_logprobs: 20`; hipfire `Qwen3.8-27B--oq4.25++` kvarn4 via the stdin
+daemon, `raw: true`, greedy. Agreement of the engine's top token with the
+teacher's (leading spaces stripped: hipfire's server drops the first token's
+leading space):
+
+| | top-1 = teacher |
+|---|---|
+| halogen ht4 | 93.7% |
+| hipfire oq4.25++ | 90.7% (its full-corpus `kld_eval` rate: 92.15%) |
+
+Paired: hipfire right where halogen is wrong at 11 positions, the reverse at
+20 (two-sided sign test p = 0.15). halogen's 4-bit Hadamard checkpoint is at
+least as faithful as ours, so there is no quality margin to trade for speed
+on this model. A KL estimate from halogen's top-20 is not a bound over a
+truncated distribution and was not used.
+
