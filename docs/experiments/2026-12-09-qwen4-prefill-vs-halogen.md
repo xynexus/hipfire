@@ -1423,3 +1423,25 @@ service, each engine's default speculative decoding. Decode tok/s:
   client sets none); it now truncates the budget like the AR path.
 - Flash-Next's gap is the known drafter-acceptance one (the stock MTP head
   collapses past draft 1; halogen ships trained heads).
+
+### DFlash-path prefill A/B (Qwen3.8-27B, bare daemon, 2995-token prompt)
+
+Hypothesis: the DFlash hidden-ring staging rows are sized before the wide
+prefill route is known, capping DFlash prefill chunks at 512 rows and missing
+the hipBLASLt route. Rejected:
+
+| path | prefill_ms (3 requests) |
+|---|---|
+| AR, no draft | 4681 / 4689 / 4710 |
+| DFlash (oq8+ draft) | 4625 / 4505 / 4619 |
+| DFlash, `HIPFIRE_PREFILL_MAX_BATCH=3072` | 4933 / 4744 / 4741 |
+
+The drafter costs nothing in prefill. The served pg2048 TTFT of 5.7 s
+measured right after deploying the thinking-bypass fix is therefore not a
+DFlash prefill cost; it is being re-timed under the GPU lock.
+
+Re-timed under the lock (served, pg2048,512, 2 runs): TTFT 3058 / 3010 ms,
+decode 512 tokens in 13.2 / 17.7 s (38.9 / 28.8 tok/s, prompt-dependent
+acceptance). The 5.7 s was contention; the 27B keeps its prefill lead with
+DFlash on (halogen 0.22.1 ~3.1 s at this size, to be re-timed with the
+nonce fix).
