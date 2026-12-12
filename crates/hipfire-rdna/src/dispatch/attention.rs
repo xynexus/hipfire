@@ -4990,9 +4990,34 @@ impl Gpu {
             "attention_qsa_prefill_wmma",
         )?;
         let scale = 1.0f32 / 16.0; // 1 / sqrt(256)
+                                   // 8 heads a KV head under a ratio-4 mask: the row-sparse kernel walks
+                                   // only the blocks a row selects (the 16-row kernel goes nearly dense
+                                   // past a few thousand tokens). HIPFIRE_QSA_PREFILL_DENSE=1 keeps the
+                                   // 16-row kernel, for A/B and parity checks.
+        let sparse = n_heads == 8 * n_kv_heads
+            && sel.is_some_and(|(_, _, r)| r == 4)
+            && std::env::var("HIPFIRE_QSA_PREFILL_DENSE").as_deref() != Ok("1");
+        let (name, grid) = if sparse {
+            (
+                "attention_qsa_prefill_sparse",
+                [n_kv_heads as u32, b.div_ceil(8) as u32, 1],
+            )
+        } else {
+            (
+                "attention_qsa_prefill_wmma",
+                [n_heads as u32, b.div_ceil(64) as u32, 1],
+            )
+        };
+        if sparse {
+            self.ensure_kernel(
+                "attention_qsa_prefill_wmma",
+                kernels::ATTENTION_QSA_PREFILL_WMMA_SRC,
+                name,
+            )?;
+        }
         self.launch_kernargs(
-            "attention_qsa_prefill_wmma",
-            [n_heads as u32, b.div_ceil(64) as u32, 1],
+            name,
+            grid,
             [128, 1, 1],
             0,
             &kernargs![

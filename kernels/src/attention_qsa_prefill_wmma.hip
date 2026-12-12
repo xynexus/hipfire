@@ -245,3 +245,223 @@ extern "C" __launch_bounds__(128, 1) __global__ void attention_qsa_prefill_wmma(
         for (int dc = 0; dc < AQ_HD / 16; ++dc) orow[dc * 16 + half] = O[dc][j] * inv_l;
     }
 }
+
+// Row-sparse variant for 8 query heads a KV head and indexer blocks of 4 keys
+// (Qwen4-35B-A3B: 16/2 heads, ratio 4, budget 2048). One wave owns 2 query
+// rows x the 8 heads of one KV head (the 16 WMMA rows) and walks only the
+// blocks one of its 2 rows selects, plus the open tail: a key tile is 4
+// gathered blocks. The kernel above gives a wave 16 rows of one head and
+// skips a 16-key tile only when none of the 16 rows admits any of its keys,
+// so past a few thousand tokens it attends nearly densely (18 ms a layer for
+// 2428 rows at a 10.6K prefix, where the budget is 2048 keys a row).
+//
+// K is read per lane (a lane is a key), so gathering it is free; V comes from
+// the same qsa_v_tiles_f16 tiles, a block's 4 keys one 8-byte load per dim
+// (one 32-byte load when the tile's 4 blocks are one aligned run).
+//
+// Grid: [n_kv_heads, ceil(B / 8)]. Block: [128].
+#define AS_G 8
+#define AS_R 2
+__device__ __forceinline__ uint32_t as_word(
+    const unsigned int* __restrict__ sel, int words, int row, int ok, int wi
+) {
+    return ok ? (sel ? sel[(long long)row * words + wi] : 0xffffffffu) : 0u;
+}
+extern "C" __launch_bounds__(128, 1) __global__ void attention_qsa_prefill_sparse(
+    const float* __restrict__ q,          // [B][n_heads][256]
+    const _Float16* __restrict__ k,       // [n_kv][L][256]
+    const _Float16* __restrict__ v,       // qsa_v_tiles_f16: [n_kv][ceil(L/16)][256][16]
+    float* __restrict__ out,              // [B][n_heads][256]
+    int B, int L, int n_heads, int n_kv_heads, float scale, int q_off,
+    const unsigned int* __restrict__ sel, int words, int ratio
+) {
+    const int kv_h = blockIdx.x;
+    const int tid = threadIdx.x, lane = tid & 31;
+    const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+    const int half = lane & 15, half_id = lane >> 4;
+    // Heaviest (longest-prefix) rows first.
+    const int r0 = ((gridDim.y - 1 - blockIdx.y) * 4 + wave) * AS_R;
+    const int q_dim = n_heads * AQ_HD;
+    const _Float16* kh = k + (long long)kv_h * L * AQ_HD;
+    const _Float16* vh = v + (long long)kv_h * ((L + AQ_NT - 1) / AQ_NT) * (AQ_HD * AQ_NT);
+
+    __shared__ _Float16 Q_lds[4 * 16 * AQ_QS];
+    __shared__ _Float16 P_lds[4 * 16 * AQ_PS];
+    _Float16* Qw = Q_lds + wave * 16 * AQ_QS;
+
+    // WMMA row m = query row r0 + m / 8, head kv_h * 8 + m % 8: 8 contiguous
+    // heads of one row are 2048 contiguous floats.
+    const float qscale = scale * 1.4426950408889634f;
+    for (int i = lane; i < 16 * AQ_HD; i += 32) {
+        const int m = i / AQ_HD, d = i - m * AQ_HD, gq = r0 + m / AS_G;
+        const float x = gq < B
+            ? q[(long long)gq * q_dim + (kv_h * AS_G + m % AS_G) * AQ_HD + d] * qscale : 0.0f;
+        Qw[m * AQ_QS + d] = (_Float16)x;
+    }
+    // Wave-private LDS from here on: written and read by this wave only.
+    __builtin_amdgcn_wave_barrier();
+    if (r0 >= B) return;
+
+    const int ok1 = r0 + 1 < B;
+    const int pos0 = q_off + r0, pos1 = pos0 + ok1;
+    const int tail0 = (pos0 + 1) / 4, tail1 = (pos1 + 1) / 4;
+    const int kv_hi = min(pos1 + 1, L);
+    const int end_blk = (kv_hi + 3) / 4;
+    // Phase A: blocks below row 0's tail that either row selects (the union of
+    // their masks). Phase B: every block from there to the last visible key.
+    const int a_words = (tail0 + 31) >> 5;
+    int wi = 0;
+    uint32_t w0 = 0, w1 = 0, bits = 0;
+    if (a_words > 0) {
+        w0 = as_word(sel, words, r0, 1, 0);
+        w1 = as_word(sel, words, r0 + 1, ok1, 0);
+        bits = w0 | w1;
+        if (a_words == 1 && (tail0 & 31)) bits &= (1u << (tail0 & 31)) - 1u;
+    }
+    int next_b = tail0;
+
+    float m_row[8], l_row[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        m_row[j] = -INFINITY;
+        l_row[j] = 0.0f;
+    }
+    aq_float8 O[AQ_HD / 16];
+    #pragma unroll
+    for (int dc = 0; dc < AQ_HD / 16; ++dc) O[dc] = (aq_float8){0, 0, 0, 0, 0, 0, 0, 0};
+
+    for (;;) {
+        // The tile's 4 blocks and, per block, which of the 2 rows it admits
+        // (bit 0: row 0, bit 1: row 1) before the causal limit. Wave-uniform.
+        int blk[4], adm[4], cnt = 0;
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            while (bits == 0 && wi + 1 < a_words) {
+                ++wi;
+                w0 = as_word(sel, words, r0, 1, wi);
+                w1 = as_word(sel, words, r0 + 1, ok1, wi);
+                bits = w0 | w1;
+                if (wi == a_words - 1 && (tail0 & 31)) bits &= (1u << (tail0 & 31)) - 1u;
+            }
+            if (bits) {
+                const int t = __builtin_ctz(bits);
+                bits &= bits - 1u;
+                blk[s] = wi * 32 + t;
+                adm[s] = (int)((w0 >> t) & 1u) | (int)(((w1 >> t) & 1u) << 1);
+                ++cnt;
+            } else if (next_b < end_blk) {
+                const int b = next_b++;
+                const int s1 = !ok1 ? 0
+                    : (b >= tail1 || !sel) ? 1
+                    : (int)((sel[(long long)(r0 + 1) * words + (b >> 5)] >> (b & 31)) & 1u);
+                blk[s] = b;
+                adm[s] = 1 | (s1 << 1);
+                ++cnt;
+            } else {
+                blk[s] = -1;
+                adm[s] = 0;
+            }
+        }
+        if (cnt == 0) break;
+
+        // This lane's key (`half`): slot half / 4, key half % 4 of its block.
+        const int sl = half >> 2;
+        const int my_blk = sl == 0 ? blk[0] : sl == 1 ? blk[1] : sl == 2 ? blk[2] : blk[3];
+        const int my_adm = sl == 0 ? adm[0] : sl == 1 ? adm[1] : sl == 2 ? adm[2] : adm[3];
+        const int key = my_blk * 4 + (half & 3);
+        const bool in = my_blk >= 0 && key < L;
+        const bool a0 = in && (my_adm & 1) && key <= pos0;
+        const bool a1 = in && (my_adm & 2) && key <= pos1;
+
+        aq_float8 s = (aq_float8){0, 0, 0, 0, 0, 0, 0, 0};
+        const _Float16* qrow = Qw + half * AQ_QS;
+        const _Float16* krow = kh + (long long)min(max(key, 0), L - 1) * AQ_HD;
+        aq_half16 kb[2][AQ_G];
+        #pragma unroll
+        for (int i = 0; i < AQ_G; ++i) kb[0][i] = *(const aq_half16*)(krow + i * 16);
+        AQ_FENCE();
+        #pragma unroll
+        for (int g = 0; g < AQ_HD / 16 / AQ_G; ++g) {
+            if (g + 1 < AQ_HD / 16 / AQ_G) {
+                #pragma unroll
+                for (int i = 0; i < AQ_G; ++i)
+                    kb[(g + 1) & 1][i] = *(const aq_half16*)(krow + ((g + 1) * AQ_G + i) * 16);
+                AQ_FENCE();
+            }
+            #pragma unroll
+            for (int i = 0; i < AQ_G; ++i) {
+                const aq_half16 a = *(const aq_half16*)(qrow + (g * AQ_G + i) * 16);
+                s = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, kb[g & 1][i], s);
+            }
+        }
+        // This lane's 8 WMMA rows 2j + half_id: row 0 for j < 4, row 1 after.
+        float alpha[8];
+        _Float16* prow = P_lds + wave * 16 * AQ_PS;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const bool okj = j < 4 ? a0 : a1;
+            const float x = okj ? s[j] : -INFINITY;
+            const float m_new = fmaxf(m_row[j], aq_row16_max(x));
+            const float a_ = exp2f(m_new == -INFINITY ? 0.0f : m_row[j] - m_new);
+            const float p = exp2f(x - (okj ? m_new : 0.0f));
+            l_row[j] = l_row[j] * a_ + aq_row16_sum(p);
+            m_row[j] = m_new;
+            alpha[j] = a_;
+            prow[(2 * j + half_id) * AQ_PS + half] = (_Float16)p;
+        }
+        bool rescale = false;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) rescale |= alpha[j] != 1.0f;
+        if (rescale) {
+            #pragma unroll
+            for (int dc = 0; dc < AQ_HD / 16; ++dc)
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) O[dc][j] *= alpha[j];
+        }
+
+        // V: this lane is dim `half` of each 16-dim group; its 16 keys are the
+        // 4 blocks' 4 keys each (an invalid block reads block 0, its P is 0).
+        const bool run = blk[1] == blk[0] + 1 && blk[2] == blk[0] + 2 && blk[3] == blk[0] + 3
+            && (blk[0] & 3) == 0;
+        long long vo[4];
+        #pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            const int b = max(blk[t], 0);
+            vo[t] = (long long)(b >> 2) * (AQ_HD * AQ_NT) + half * AQ_NT + (b & 3) * 4;
+        }
+        aq_half16 vb[2][AQ_G];
+        auto vload = [&](int dg) -> aq_half16 {
+            if (run) return *(const aq_half16*)(vh + vo[0] + dg * 16 * AQ_NT);
+            union { aq_half16 h; uint2 u[4]; } r;
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) r.u[t] = *(const uint2*)(vh + vo[t] + dg * 16 * AQ_NT);
+            return r.h;
+        };
+        #pragma unroll
+        for (int i = 0; i < AQ_G; ++i) vb[0][i] = vload(i);
+        AQ_FENCE();
+        #pragma unroll
+        for (int g = 0; g < AQ_HD / 16 / AQ_G; ++g) {
+            if (g + 1 < AQ_HD / 16 / AQ_G) {
+                #pragma unroll
+                for (int i = 0; i < AQ_G; ++i) vb[(g + 1) & 1][i] = vload((g + 1) * AQ_G + i);
+                AQ_FENCE();
+            }
+            const aq_half16 pa = *(const aq_half16*)(prow + half * AQ_PS);
+            #pragma unroll
+            for (int i = 0; i < AQ_G; ++i)
+                O[g * AQ_G + i] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+                    pa, vb[g & 1][i], O[g * AQ_G + i]);
+        }
+    }
+
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int m = 2 * j + half_id, gq = r0 + m / AS_G;
+        if (gq >= B) continue;
+        const float inv_l = l_row[j] > 0.0f ? 1.0f / l_row[j] : 0.0f;
+        float* orow = out + (long long)gq * q_dim + (kv_h * AS_G + m % AS_G) * AQ_HD;
+        #pragma unroll
+        for (int dc = 0; dc < AQ_HD / 16; ++dc) orow[dc * 16 + half] = O[dc][j] * inv_l;
+    }
+}

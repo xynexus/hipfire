@@ -1467,3 +1467,37 @@ With the prefix cache defeated, halogen is ahead on prefill everywhere except
 the 27B at 2K: Qwen4 by 10-18 %, FN by 25-36 %, and the 27B by 15 % at 8K and
 17 % at 512. The gap grows with context on Qwen4 and the 27B, which points
 at attention / long-context work rather than the GEMMs.
+
+## Row-sparse QSA prefill attention
+
+Kernel trace of a 10.6K-token Qwen4 prefill: `attention_qsa_prefill_wmma`
+took 458 ms (13 % of the device time), and 18.3 ms a layer for the last 2428
+rows against 4.85 ms for 2604 rows at a 2.6K prefix -- linear in the prefix
+per row, although the indexer budget caps each row at 2048 keys (512 blocks
+of 4). The kernel gives a wave 16 rows of one head and skips a 16-key tile
+only when no row of the 16 admits a key of it; the union of 16 rows' 512-block
+selections, at 4-key granularity, is nearly every tile.
+
+`attention_qsa_prefill_sparse` gives a wave 2 rows x the 8 query heads of one
+KV head (still 16 WMMA rows, the same K reuse) and walks only the blocks one
+of its 2 rows selects, 4 gathered blocks a 16-key tile: K is read per lane, so
+gathering costs nothing; V comes from the same 16-key dim-major tiles, one
+8-byte load per block and dim (one 32-byte load when the 4 blocks are one
+aligned run). Routed for 8 heads a KV head under a ratio-4 mask;
+`HIPFIRE_QSA_PREFILL_DENSE=1` keeps the 16-row kernel.
+
+`bench_attn_splitk_rows` `SPARSE=<prefix>,<rows>` (16/2 heads, top-512 blocks
+of a smooth random score a row), gfx1151:
+
+| prefix, rows | 16-row | row-sparse | max abs diff |
+|---|---|---|---|
+| 2604, 2604 | 3.17 ms | 3.22 ms | 3.7e-6 |
+| 10620, 2428 | 15.05 | 6.35 | 4.2e-6 |
+| 32768, 4096 | 72.4 | 18.9 | 3.5e-6 |
+| 131072, 4096 | 187.3 | 24.9 | 4.0e-6 |
+
+In the model (stdin daemon, kvarn4, two loads each): 2.6K 732 -> 735 ms
+(noise), 10.6K 3473 -> 3309 ms (-4.7 %). The 16-row kernel's cost grows with
+the square of the context, so the gain grows with it: this is what the
+max-context test needs. Flash-Next (24/2 heads, 12 a KV head) does not fit
+16 WMMA rows by whole rows and keeps the 16-row kernel for now.

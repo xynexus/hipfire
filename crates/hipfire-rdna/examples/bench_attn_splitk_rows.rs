@@ -19,6 +19,76 @@ fn main() {
         (st % 2001) as f32 / 1000.0 - 1.0
     };
     let (nh, nkv, hd) = (24usize, 4usize, 256usize);
+    // SPARSE=<prefix>,<rows>: the last <rows> query rows of a <prefix>-key causal
+    // prompt (16/2 heads) under a ratio-4 indexer mask selecting 512 blocks a
+    // row (budget 2048), the row-sparse kernel against the 16-row kernel.
+    if let Ok(p) = std::env::var("SPARSE") {
+        let a: Vec<usize> = p.split(',').map(|v| v.parse().unwrap()).collect();
+        let (l, n, nh, nkv) = (a[0], a[1], 16usize, 2usize);
+        let kv: Vec<f32> = (0..nkv * l * hd).map(|_| rnd()).collect();
+        let vv: Vec<f32> = (0..nkv * l * hd).map(|_| rnd()).collect();
+        let qv: Vec<f32> = (0..n * nh * hd).map(|_| 2.0 * rnd()).collect();
+        let k = gpu.upload_f32(&kv, &[kv.len()]).unwrap();
+        let v = gpu.upload_f32(&vv, &[vv.len()]).unwrap();
+        let q = gpu.upload_f32(&qv, &[qv.len()]).unwrap();
+        let k16 = gpu.alloc_tensor(&[nkv * l * hd / 2], DType::F32).unwrap();
+        let v16 = gpu
+            .alloc_tensor(&[nkv * l.div_ceil(16) * 16 * hd / 2], DType::F32)
+            .unwrap();
+        gpu.convert_f32_to_f16_into(&k, &k16, nkv * l * hd).unwrap();
+        gpu.qsa_v_tiles_f16(&v, &v16, nkv, l).unwrap();
+        let (ratio, topk) = (4usize, 512usize);
+        let words = (l / ratio).div_ceil(32).max(1);
+        // Per row: the top-k of a smooth random score over its full blocks
+        // (neighbouring rows pick similar blocks, as the indexer does).
+        let mut mbits = vec![0u32; n * words];
+        let base: Vec<f32> = (0..l / ratio).map(|_| rnd()).collect();
+        for r in 0..n {
+            let full = (l - n + r + 1) / ratio;
+            let mut sc: Vec<(f32, usize)> = (0..full).map(|b| (base[b] + 0.3 * rnd(), b)).collect();
+            sc.sort_by(|x, y| y.0.partial_cmp(&x.0).unwrap());
+            for &(_, b) in sc.iter().take(topk) {
+                mbits[r * words + b / 32] |= 1 << (b % 32);
+            }
+        }
+        let mf: Vec<f32> = mbits.iter().map(|&u| f32::from_bits(u)).collect();
+        let mask = gpu.upload_f32(&mf, &[mf.len()]).unwrap();
+        let sel = Some((&mask, words, ratio));
+        let o_d = gpu.alloc_tensor(&[n * nh * hd], DType::F32).unwrap();
+        let o_s = gpu.alloc_tensor(&[n * nh * hd], DType::F32).unwrap();
+        let mut time = |g: &mut Gpu, o: &hipfire_rdna::GpuTensor, dense: bool| {
+            if dense {
+                std::env::set_var("HIPFIRE_QSA_PREFILL_DENSE", "1");
+            } else {
+                std::env::remove_var("HIPFIRE_QSA_PREFILL_DENSE");
+            }
+            g.attention_qsa_prefill_wmma(&q, &k16, &v16, o, n, l, nh, nkv, l - n, sel)
+                .unwrap();
+            g.device_synchronize().unwrap();
+            let t0 = Instant::now();
+            for _ in 0..10 {
+                g.attention_qsa_prefill_wmma(&q, &k16, &v16, o, n, l, nh, nkv, l - n, sel)
+                    .unwrap();
+            }
+            g.device_synchronize().unwrap();
+            t0.elapsed().as_secs_f64() * 1e3 / 10.0
+        };
+        let td = time(&mut gpu, &o_d, true);
+        let ts = time(&mut gpu, &o_s, false);
+        let a = gpu.download_f32(&o_d).unwrap();
+        let b = gpu.download_f32(&o_s).unwrap();
+        let md = a
+            .iter()
+            .zip(&b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        let mx = a.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
+        let nan = b.iter().filter(|x| !x.is_finite()).count();
+        println!(
+            "sparse l={l} rows={n}: 16-row {td:.3} ms, row-sparse {ts:.3} ms, max |diff| {md:.2e} (max |out| {mx:.2}), non-finite {nan}"
+        );
+        return;
+    }
     // PREFILL=<rows>[,<heads>,<kv heads>]: the 64-row WMMA tile kernel alone on
     // a whole causal prompt (Qwen4-35B-A3B: 32 heads over 2 KV heads).
     if let Ok(p) = std::env::var("PREFILL") {
