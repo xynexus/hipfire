@@ -72,6 +72,11 @@ pub struct ChatRequest {
 #[derive(Debug, Deserialize, Serialize)]
 pub struct StreamOptions {
     pub include_usage: Option<bool>,
+    /// hipfire extension: live `timings` while streaming -- prefill progress
+    /// chunks (empty `choices`) before the first token, then the running
+    /// decode rate on every content chunk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_timings: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize, Clone)]
@@ -1190,6 +1195,89 @@ fn preserve_thinking(body: &ChatRequest) -> bool {
         .and_then(|v| v.get("preserve_thinking"))
         .and_then(Value::as_bool)
         .unwrap_or(false)
+}
+
+fn include_stream_timings(body: &ChatRequest) -> bool {
+    body.stream_options
+        .as_ref()
+        .and_then(|options| options.include_timings)
+        .unwrap_or(false)
+}
+
+/// Live `timings` for an `include_timings` stream. Prefill numbers are the
+/// daemon's (`prefill_progress`); without them (a one-chunk prompt) only
+/// `ttft_ms` as this server saw it. The decode rate counts daemon token
+/// events from the first one, as `DoneEvent::decode_tok_s` counts tokens.
+#[derive(Default)]
+struct LiveTimings {
+    t0: Option<std::time::Instant>,
+    prefill: Option<(u32, u32, f64)>,
+    first: Option<std::time::Instant>,
+    tokens: u32,
+}
+
+impl LiveTimings {
+    fn start() -> Self {
+        Self {
+            t0: Some(std::time::Instant::now()),
+            ..Self::default()
+        }
+    }
+
+    fn prefill_json(&self) -> serde_json::Map<String, Value> {
+        let mut m = serde_json::Map::new();
+        if let Some((done, total, ms)) = self.prefill {
+            m.insert("prefill_done".into(), json!(done));
+            m.insert("prefill_total".into(), json!(total));
+            m.insert("prefill_ms".into(), json!(ms));
+            if ms > 0.0 {
+                m.insert("prefill_tok_s".into(), json!(done as f64 * 1e3 / ms));
+            }
+        }
+        m
+    }
+
+    /// A prefill progress chunk.
+    fn progress_chunk(
+        &mut self,
+        req_id: &str,
+        created: u64,
+        model: &str,
+        p: (u32, u32, f64),
+    ) -> Value {
+        self.prefill = Some(p);
+        json!({
+            "id": format!("chatcmpl-{req_id}"),
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model,
+            "choices": [],
+            "timings": Value::Object(self.prefill_json()),
+        })
+    }
+
+    /// Count one daemon token event.
+    fn token(&mut self) {
+        self.first.get_or_insert_with(std::time::Instant::now);
+        self.tokens += 1;
+    }
+
+    /// The `timings` a content chunk carries.
+    fn chunk_json(&self) -> Value {
+        let mut m = self.prefill_json();
+        m.insert("tokens".into(), json!(self.tokens));
+        if let (Some(t0), Some(first)) = (self.t0, self.first) {
+            m.insert("ttft_ms".into(), json!((first - t0).as_secs_f64() * 1e3));
+            let secs = first.elapsed().as_secs_f64();
+            if self.tokens > 1 && secs > 0.0 {
+                m.insert(
+                    "decode_tok_s".into(),
+                    json!((self.tokens - 1) as f64 / secs),
+                );
+            }
+        }
+        Value::Object(m)
+    }
 }
 
 fn include_stream_usage(body: &ChatRequest) -> bool {
@@ -2753,6 +2841,7 @@ where
             match event {
                 GenerateStreamEvent::Token(token) => raw_text.push_str(&token),
                 GenerateStreamEvent::ToolCalls(calls) => raw_tool_calls.extend(calls),
+                GenerateStreamEvent::PrefillProgress { .. } => {}
             }
             GenerateStreamControl::Continue
         })
@@ -3037,6 +3126,8 @@ async fn stream_chat(
         maybe_log_debug_chat_request(&req_id, &model_arg, true, &body);
         let preserve_thinking = preserve_thinking(&body);
         let include_usage = include_stream_usage(&body);
+        let include_timings = include_stream_timings(&body);
+        let mut live = LiveTimings::start();
         let has_tools = tools_present(body.tools.as_ref());
         let stop = match normalize_stop_sequences(body.stop.as_ref()) {
             Ok(stop) => stop,
@@ -3156,17 +3247,34 @@ async fn stream_chat(
         let gen_req_id = gen_req.id.clone();
         let result = engine
             .generate_streaming_events_controlled(gen_req, |event| match event {
+                GenerateStreamEvent::PrefillProgress { done, total, ms } => {
+                    if include_timings {
+                        let chunk = live.progress_chunk(
+                            &req_id_cb,
+                            created_cb,
+                            &model_cb,
+                            (done, total, ms),
+                        );
+                        if let Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) =
+                            tx_cb.try_send(Ok(Event::default().data(chunk.to_string())))
+                        {
+                            return GenerateStreamControl::Cancel;
+                        }
+                    }
+                    GenerateStreamControl::Continue
+                }
                 GenerateStreamEvent::Token(token) => {
                     if tx_cb.is_closed() {
                         return GenerateStreamControl::Cancel;
                     }
+                    live.token();
                     debug_raw_text.push_str(&token);
                     if has_tools {
                         accumulated_tool_text.push_str(&token);
                         return GenerateStreamControl::Continue;
                     }
                     for delta in think_filter.observe(&token, preserve_thinking) {
-                        let chunk = match delta {
+                        let mut chunk = match delta {
                             AssistantDelta::Content(text) => {
                                 openai_chat_completion_delta_chunk_json(
                                     &req_id_cb, created_cb, &model_cb, "content", &text,
@@ -3182,6 +3290,9 @@ async fn stream_chat(
                                 )
                             }
                         };
+                        if include_timings {
+                            chunk["timings"] = live.chunk_json();
+                        }
                         match tx_cb.try_send(Ok(
                             Event::default().data(serde_json::to_string(&chunk).unwrap())
                         )) {
@@ -3645,6 +3756,25 @@ mod tests {
             .observe("<doctag>", false);
         assert!(matches!(no_think.as_slice(), [AssistantDelta::Content(s)] if s == "<doctag>"));
         assert!(matches!(open.as_slice(), [AssistantDelta::Reasoning(s)] if s == "hmm"));
+    }
+
+    #[test]
+    fn live_timings_progress_then_decode_rate() {
+        let mut live = LiveTimings::start();
+        let c = live.progress_chunk("r", 1, "m", (4096, 8192, 2000.0));
+        assert_eq!(c["choices"], json!([]));
+        assert_eq!(c["timings"]["prefill_done"], json!(4096));
+        assert_eq!(c["timings"]["prefill_tok_s"], json!(2048.0));
+        live.token();
+        let t = live.chunk_json();
+        assert_eq!(t["tokens"], json!(1));
+        assert!(t.get("decode_tok_s").is_none(), "one token is no rate");
+        assert!(t["ttft_ms"].as_f64().is_some());
+        live.token();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(live.chunk_json()["decode_tok_s"]
+            .as_f64()
+            .is_some_and(|r| r > 0.0));
     }
 
     #[test]

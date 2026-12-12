@@ -48,6 +48,35 @@ struct Usage {
     completion: u32,
 }
 
+/// Live speed from the stream's `timings` (`include_timings`): prefill
+/// progress before the first token, then the running decode rate; the final
+/// chunk's daemon-measured numbers replace them.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+struct Speed {
+    prefill_done: Option<u32>,
+    prefill_total: Option<u32>,
+    prefill_tok_s: Option<f64>,
+    decode_tok_s: Option<f64>,
+    ttft_ms: Option<f64>,
+}
+
+impl Speed {
+    /// Fold one chunk's `timings` in; fields it lacks keep their value.
+    fn merge(&mut self, t: &Value) {
+        let u = |k: &str| t[k].as_u64().map(|v| v as u32);
+        let f = |k: &str| t[k].as_f64();
+        self.prefill_done = u("prefill_done")
+            .or(u("prefill_tokens"))
+            .or(self.prefill_done);
+        self.prefill_total = u("prefill_total")
+            .or(u("prefill_tokens"))
+            .or(self.prefill_total);
+        self.prefill_tok_s = f("prefill_tok_s").or(self.prefill_tok_s);
+        self.decode_tok_s = f("decode_tok_s").or(self.decode_tok_s);
+        self.ttft_ms = f("ttft_ms").or(self.ttft_ms);
+    }
+}
+
 /// Which server API the UI drives. Both are OpenAI-compatible and stream
 /// `data:` JSON, but differ in request body and response shape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,6 +179,9 @@ fn App() -> impl IntoView {
     let (status, set_status) = signal("Ready".to_string());
     let (settings_open, set_settings_open) = signal(false);
     let (usage, set_usage) = signal(None::<Usage>);
+    let (speed, set_speed) = signal(None::<Speed>);
+    // The last engine comparison (`/bench/compare`), or null.
+    let (compare, set_compare) = signal(Value::Null);
     // Model-load progress (current_layer, total_layers, phase) polled from
     // /load-progress while awaiting the first token; drives the determinate
     // loading bar. `phase` names the current pass ("weights", "experts", …) so
@@ -170,6 +202,12 @@ fn App() -> impl IntoView {
                 set_settings.update(|s| s.model = items[0].id.clone());
             }
             set_models.set(items);
+        }
+    });
+
+    leptos::task::spawn_local(async move {
+        if let Ok(v) = get_json::<Value>("/bench/compare").await {
+            set_compare.set(v);
         }
     });
 
@@ -293,6 +331,7 @@ fn App() -> impl IntoView {
                     assistant_index,
                     set_status,
                     set_usage,
+                    set_speed,
                     set_last_response_id,
                 )
                 .await
@@ -392,6 +431,11 @@ fn App() -> impl IntoView {
                     }>"Clear"</button>
                 </div>
             </header>
+
+            <div class="speed">
+                {move || speed_view(speed.get())}
+                {move || compare_view(&compare.get(), &settings.get().model, speed.get())}
+            </div>
 
             <SettingsDrawer settings=settings set_settings=set_settings models=models
                 open=settings_open set_open=set_settings_open version=server_version/>
@@ -728,7 +772,7 @@ fn chat_request_body(messages: &[UiMessage], cfg: &Settings) -> Value {
         body["reasoning_effort"] = json!(cfg.reasoning_effort);
     }
     if cfg.stream {
-        body["stream_options"] = json!({"include_usage": true});
+        body["stream_options"] = json!({"include_usage": true, "include_timings": true});
     }
     body
 }
@@ -914,9 +958,11 @@ async fn stream_completion(
     assistant_index: usize,
     set_status: WriteSignal<String>,
     set_usage: WriteSignal<Option<Usage>>,
+    set_speed: WriteSignal<Option<Speed>>,
     set_response_id: WriteSignal<Option<String>>,
 ) -> Result<(), String> {
     let signal = controller.as_ref().map(|c| c.signal());
+    set_speed.set(None);
     sse_post(url, &body, signal.as_ref(), |data| {
         handle_sse_data(
             data,
@@ -924,10 +970,89 @@ async fn stream_completion(
             assistant_index,
             set_status,
             set_usage,
+            set_speed,
             set_response_id,
         )
     })
     .await
+}
+
+/// The live speed line: a prefill bar until the first token, then rates.
+fn speed_view(s: Option<Speed>) -> Option<impl IntoView> {
+    let s = s?;
+    let rate = |v: Option<f64>| v.map_or("–".to_string(), |v| format!("{v:.0}"));
+    let bar = match (
+        s.prefill_done,
+        s.prefill_total,
+        s.decode_tok_s.or(s.ttft_ms),
+    ) {
+        (Some(d), Some(t), None) if t > 0 => Some(view! {
+            <progress max=t value=d></progress>
+            <span>{format!("prefill {d} / {t}")}</span>
+        }),
+        _ => None,
+    };
+    Some(view! {
+        <div class="speed-live">
+            {bar}
+            <span>{format!("prefill {} tok/s", rate(s.prefill_tok_s))}</span>
+            <span>{format!("decode {} tok/s", rate(s.decode_tok_s))}</span>
+            {s.ttft_ms.map(|t| view! { <span>{format!("TTFT {t:.0} ms")}</span> })}
+        </div>
+    })
+}
+
+/// The engine comparison for `model` from `/bench/compare`:
+/// `{"date","system","models":{"<id>":[{"test","hipfire":{"prefill_tok_s",
+/// "decode_tok_s"},"halogen":{...}}]}}`. Hidden until a benchmark has run.
+fn compare_view(c: &Value, model: &str, live: Option<Speed>) -> Option<impl IntoView> {
+    let models = c["models"].as_object()?;
+    let rows = models
+        .get(model)
+        .or_else(|| {
+            (models.len() == 1)
+                .then(|| models.values().next())
+                .flatten()
+        })?
+        .as_array()?
+        .clone();
+    let cell = |e: &Value, k: &str| e[k].as_f64().map_or("–".to_string(), |v| format!("{v:.0}"));
+    let caption = format!(
+        "hipfire vs halogen, tok/s ({}{})",
+        c["system"].as_str().unwrap_or(""),
+        c["date"]
+            .as_str()
+            .map(|d| format!(", {d}"))
+            .unwrap_or_default()
+    );
+    let live = live.map(|s| {
+        format!(
+            "this request: prefill {} / decode {} tok/s",
+            s.prefill_tok_s.map_or("–".into(), |v| format!("{v:.0}")),
+            s.decode_tok_s.map_or("–".into(), |v| format!("{v:.0}"))
+        )
+    });
+    Some(view! {
+        <details class="compare">
+            <summary>{caption}</summary>
+            <table>
+                <thead><tr><th>"test"</th><th>"prefill hipfire"</th><th>"prefill halogen"</th>
+                    <th>"decode hipfire"</th><th>"decode halogen"</th></tr></thead>
+                <tbody>
+                    {rows.into_iter().map(|r| view! {
+                        <tr>
+                            <td>{r["test"].as_str().unwrap_or("").to_string()}</td>
+                            <td>{cell(&r["hipfire"], "prefill_tok_s")}</td>
+                            <td>{cell(&r["halogen"], "prefill_tok_s")}</td>
+                            <td>{cell(&r["hipfire"], "decode_tok_s")}</td>
+                            <td>{cell(&r["halogen"], "decode_tok_s")}</td>
+                        </tr>
+                    }).collect_view()}
+                </tbody>
+            </table>
+            {live.map(|l| view! { <p>{l}</p> })}
+        </details>
+    })
 }
 
 /// Interpret one SSE `data:` payload — handles both the Chat Completions and
@@ -938,11 +1063,15 @@ fn handle_sse_data(
     assistant_index: usize,
     set_status: WriteSignal<String>,
     set_usage: WriteSignal<Option<Usage>>,
+    set_speed: WriteSignal<Option<Speed>>,
     set_response_id: WriteSignal<Option<String>>,
 ) -> Result<(), String> {
     let payload: Value = serde_json::from_str(data).map_err(|e| e.to_string())?;
     if payload.get("error").is_some() {
         return Err(error_message(&payload).unwrap_or_else(|| "request failed".to_string()));
+    }
+    if let Some(t) = payload.get("timings").filter(|t| t.is_object()) {
+        set_speed.update(|s| s.get_or_insert_with(Speed::default).merge(t));
     }
     if let Some(u) = parse_usage(&payload) {
         set_usage.set(Some(u));

@@ -26,7 +26,15 @@
     body { margin: 0; background: var(--bg); color: var(--text); font-size: 15px; line-height: 1.45; }
     button, input, textarea, select { font: inherit; }
 
-    .shell { position: relative; height: 100vh; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; overflow: hidden; }
+    .shell { position: relative; height: 100vh; display: grid; grid-template-rows: auto auto minmax(0, 1fr) auto; overflow: hidden; }
+    .speed { padding: 0 18px; font-size: 13px; color: var(--muted); }
+    .speed-live { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; padding: 6px 0; font-variant-numeric: tabular-nums; }
+    .speed-live progress { width: 180px; }
+    .compare { padding-bottom: 6px; }
+    .compare summary { cursor: pointer; }
+    .compare table { border-collapse: collapse; margin-top: 4px; font-variant-numeric: tabular-nums; }
+    .compare th, .compare td { padding: 2px 10px; text-align: right; border-bottom: 1px solid var(--line); }
+    .compare th:first-child, .compare td:first-child { text-align: left; }
     .drop-target { pointer-events: none; position: absolute; inset: 8px; z-index: 10; border: 2px dashed transparent; border-radius: 8px; transition: border-color 120ms ease, background 120ms ease; }
     .shell.dragging .drop-target { border-color: var(--accent); background: color-mix(in srgb, var(--accent), transparent 88%); }
 

@@ -57,6 +57,7 @@ pub mod multi_gpu;
 pub mod oq4_arch;
 pub mod oq8_arch;
 pub mod oq_moe;
+pub mod prefill_progress;
 pub mod quant;
 pub mod safetensors_source;
 pub mod sampler;

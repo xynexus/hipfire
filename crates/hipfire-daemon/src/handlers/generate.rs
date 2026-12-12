@@ -202,6 +202,32 @@ pub(crate) fn text(
         .map(|req| req.id.as_str())
         .or_else(|| msg.get("id").and_then(|v| v.as_str()))
         .unwrap_or("0");
+    // Prefill chunks report to this request's client as `prefill_progress`
+    // frames, with the milliseconds since the request reached the handler.
+    let _prefill_progress = {
+        use std::io::Write as _;
+        let (sink, id, t0) = (
+            daemon_state.out.sink.clone(),
+            id.to_string(),
+            std::time::Instant::now(),
+        );
+        // At most one frame per 100 ms, and always the last: a per-token
+        // prefill reports every row.
+        let last = std::cell::Cell::new(None::<std::time::Instant>);
+        hipfire_runtime::prefill_progress::ThreadSinkGuard::install(Box::new(move |done, total| {
+            if done < total && last.get().is_some_and(|t| t.elapsed().as_millis() < 100) {
+                return;
+            }
+            last.set(Some(std::time::Instant::now()));
+            let frame = serde_json::json!({
+                "type": "prefill_progress", "id": id, "done": done, "total": total,
+                "ms": t0.elapsed().as_secs_f64() * 1e3,
+            });
+            let mut sink = sink.clone();
+            let _ = writeln!(sink, "{frame}");
+            let _ = sink.flush();
+        }))
+    };
     let target_worker_id = message_worker_id(&msg);
     if daemon_state.dummy_model.is_none() {
         match activate_model_worker(
