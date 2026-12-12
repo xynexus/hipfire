@@ -1328,3 +1328,34 @@ with x padded. Shipped for expanded weights and for the 16-bit activations of K
 >= 1024 their producers write (`w_stride`, `x_pad`): Qwen4 2.7K prefill 795 ->
 757 ms in three pairs, wt2 KLD bit-identical (0.0587904). 27B 4.16 -> 4.06 s.
 `HIPFIRE_HBLT_WPAD` / `_XPAD` = 0 packs them. The products (y) are still packed.
+
+Negative: the same 64 spare elements on the token rows Qwen4's tile-major
+expert gate_up kernel reads. Prefill 757.8 -> 755.3 ms over three alternating
+pairs (0.3%), KLD bit-identical. Not kept.
+
+### Rested walls with the padding (2.7K tokens, one token, 30 s rests)
+
+27B 3.80 s (halogen best 4.05), Qwen4 0.768-0.775 (halogen 0.730-0.742),
+Flash-Next 1.55-1.56 once its n-gram rows are in the page cache. A Flash-Next
+request that reads them from disk (17-377 MiB) takes 1.65-2.37 s whatever the
+prompt; the spread in earlier Flash-Next walls is that, not the text.
+
+### Flash-Next against halogen per stage, after the padding
+
+Traced on the same 2.7K prompts, ms a layer (hipfire / halogen 0.22.1): routed
+gate_up 6.02 / 5.23, routed down 3.51 / 3.04, trunk GEMMs with our rotate and
+convert passes ~13.3 / ~12.45, sparse attention (averaged over all layers)
+~1.9 / ~1.2, DeltaNet 1.97 / 1.23, hyper-connection kernels 3.91 / 3.71.
+Busy 1511 / 1360 ms.
+
+- The fused gate_up leaves the last of its three 256-column workgroups half
+  idle at Flash-Next's 640 columns, but that costs nothing: bench time goes
+  6.41 / 8.08 / 9.44 ms at widths 1024 / 1280 / 1536, flat 22-23 TFLOPS.
+- The DeltaNet kernel rewrite made the conv-fused kernel fit Flash-Next's 48
+  heads in one round, so it runs fused again. Fused and separate measure the
+  same after warm-up (1485-1489 ms against 1485-1489, one pair 1490 / 1525).
+- `attention_qsa_prefill_wmma` takes its 64-row query blocks heaviest (longest
+  prefix) first: bench at 2757 rows 7.79 -> 7.47 ms (32 heads), 3.99 -> 3.76
+  (16), outputs bit-identical.
+- Partial tile-major gate_up copies for Flash-Next were left out: with the model
+  loaded about 8 GB is free past the 18 GiB reserve, ~9 of 48 layers.

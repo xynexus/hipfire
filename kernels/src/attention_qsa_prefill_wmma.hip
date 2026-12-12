@@ -109,7 +109,9 @@ extern "C" __launch_bounds__(128, 1) __global__ void attention_qsa_prefill_wmma(
     const unsigned int* __restrict__ sel, int words, int ratio
 ) {
     const int h = blockIdx.x;
-    const int q_start = blockIdx.y * AQ_MQ;
+    // Heaviest (last, longest-prefix) row blocks first: a causal launch
+    // otherwise ends on its biggest workgroups.
+    const int q_start = (gridDim.y - 1 - blockIdx.y) * AQ_MQ;
     if (q_start >= B) return;
     const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
     const int half = lane & 15, half_id = lane >> 4;
