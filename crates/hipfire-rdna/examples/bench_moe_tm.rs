@@ -157,7 +157,9 @@ fn main() {
     let shipped = |g: &mut Gpu| {
         if gu {
             assert!(g
-                .gemm_moe_tiles_gu_swiglu_rot_f16_wmma(wt, &t_rm, n_rm, &x16, &map, &y, m, k, group)
+                .gemm_moe_tiles_gu_swiglu_rot_f16_wmma(
+                    wt, &t_rm, n_rm, &x16, &map, &y, m, k, group, 0
+                )
                 .unwrap());
         } else {
             g.gemm_moe_tiles_f16_wmma(wt, &t_rm, n_rm, &x16, &y, m, k)

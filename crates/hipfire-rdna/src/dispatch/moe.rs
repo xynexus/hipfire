@@ -813,7 +813,8 @@ impl Gpu {
     /// the down projection's FWHT activation (`group` 128 or 256),
     /// bit-identical, without the f32 round trip. `Ok(false)`, nothing
     /// launched, where `m / 2` is not a multiple of `group` or there is no
-    /// fused kernel. `HIPFIRE_MOE_TILES_GU_ROT=0` = A/B.
+    /// fused kernel. `HIPFIRE_MOE_TILES_GU_ROT=0` = A/B. `x16`'s rows are
+    /// `k + x_pad` halves apart.
     #[allow(clippy::too_many_arguments)]
     pub fn gemm_moe_tiles_gu_swiglu_rot_f16_wmma(
         &mut self,
@@ -826,6 +827,7 @@ impl Gpu {
         m: usize,
         k: usize,
         group: usize,
+        x_pad: usize,
     ) -> HipResult<bool> {
         self.bind_thread()?;
         let base = match moe_tiles_q_func(weights, m, k) {
@@ -867,7 +869,8 @@ impl Gpu {
             [512, 1, 1],
             0,
             &kernargs![ptr tiles.buf.as_ptr(), ptr x16.buf.as_ptr(), ptr rows.buf.as_ptr(),
-                       ptr y16.buf.as_ptr(), i32 m as i32, i32 k as i32, ptr s1, ptr s2],
+                       ptr y16.buf.as_ptr(), i32 m as i32, i32 k as i32, ptr s1, ptr s2,
+                       i32 x_pad as i32],
         )?;
         Ok(true)
     }

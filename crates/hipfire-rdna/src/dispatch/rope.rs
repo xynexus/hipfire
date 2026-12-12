@@ -183,7 +183,7 @@ impl Gpu {
 
     /// [`Self::rotate_x_mq_narrow`] with `pad` spare elements after each row.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn rotate_x_mq_narrow_pad(
+    pub fn rotate_x_mq_narrow_pad(
         &mut self,
         x: &GpuTensor,
         out: *mut c_void,

@@ -1901,6 +1901,18 @@ fn opus_bf16_shared_x(
     Ok(true)
 }
 
+/// Whether [`weight_gemm_rows_shared_x`] takes the one-rotation hipBLASLt
+/// route for `outs` at `n` rows -- the route that also accepts an `x` its
+/// producer already rotated and narrowed.
+pub fn weight_gemm_rows_shared_x_routed(
+    gpu: &mut Gpu,
+    outs: &[(&WeightTensor, &GpuTensor)],
+    n: usize,
+    oq4_act_bits: Option<u8>,
+) -> bool {
+    opus_bf16_route_fits(gpu, outs, n, oq4_act_bits, true)
+}
+
 fn opus_bf16_route_fits(
     gpu: &mut Gpu,
     outs: &[(&WeightTensor, &GpuTensor)],

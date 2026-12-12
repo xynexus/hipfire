@@ -720,7 +720,8 @@ __device__ __forceinline__ void gmt_q_body(
     const int* __restrict__ rows,
     float* __restrict__ Y,
     int M, int K,
-    const float* __restrict__ s1 = nullptr, const float* __restrict__ s2 = nullptr
+    const float* __restrict__ s1 = nullptr, const float* __restrict__ s2 = nullptr,
+    int xpad = 0  // spare halves after each row of X (a padded producer's)
 ) {
     __shared__ _Float16 xs[GMT_NB][16 * GMT_QT * GMT_CS];
     // The WMMA's weight operand is BIAS + value, unscaled (an exact f16, no
@@ -768,7 +769,7 @@ __device__ __forceinline__ void gmt_q_body(
     const int st_r = tid / GMT_TPR;
     const int st_c = (tid % GMT_TPR) * (8 * GMT_NP);
     const int st_row = row0 + (st_r < nrows ? st_r : nrows - 1);
-    const _Float16* x_src = X + (long long)(GU ? rows[st_row] : st_row) * K + st_c;
+    const _Float16* x_src = X + (long long)(GU ? rows[st_row] : st_row) * (K + xpad) + st_c;
     uint4 pre[GMT_NP];
     #pragma unroll
     for (int i = 0; i < GMT_NP; ++i) pre[i] = *(const uint4*)(x_src + 8 * i);
@@ -1118,9 +1119,9 @@ __launch_bounds__(32 * GMT_QW) \
 extern "C" __global__ void NAME( \
     const unsigned long long* __restrict__ tiles, const _Float16* __restrict__ X, \
     const int* __restrict__ rows, float* __restrict__ Y, int M, int K, \
-    const float* __restrict__ s1, const float* __restrict__ s2 \
+    const float* __restrict__ s1, const float* __restrict__ s2, int xpad \
 ) { \
-    gmt_q_body<NOUT, 2, 1, 0, RO>(tiles, X, rows, Y, M, K, s1, s2); \
+    gmt_q_body<NOUT, 2, 1, 0, RO>(tiles, X, rows, Y, M, K, s1, s2, xpad); \
 }
 GMT_QGU_R(gemm_oq4_moe_tiles_f16_wmma_qgu_r, 0, 256)
 GMT_QGU_R(gemm_oqc128_moe_tiles_f16_wmma_qgu_o1_r, 1, 256)

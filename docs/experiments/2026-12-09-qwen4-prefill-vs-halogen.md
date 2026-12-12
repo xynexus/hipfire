@@ -1359,3 +1359,34 @@ Busy 1511 / 1360 ms.
   (16), outputs bit-identical.
 - Partial tile-major gate_up copies for Flash-Next were left out: with the model
   loaded about 8 GB is free past the 18 GiB reserve, ~9 of 48 layers.
+
+Negative: the tile-major gate_up kernel reading Flash-Next's row-major experts
+directly (no copy), each lane loading its four rows' 8-byte pieces and forming
+the copy's scale ratios itself. Bit-identical to the copy's kernel, but 15.0-15.5
+ms against 6.4-6.9 for the copy and 7.7 for the shipped `_qgu` kernel
+(`bench_moe_tm`, 27.6K rows at Flash-Next's shape), with no spills and 31.7 KB of
+LDS. The layout is what makes the tile-major kernel fast, as the earlier probe
+found. (A probe here first said otherwise: `bench_moe_tm` reads the kernel source
+at run time, and the script restored the file before timing, so it timed the
+unchanged kernel twice.)
+
+One rotation for the shared and routed experts (Flash-Next). The shared
+expert's gate/up and the routed gate_up both rotated the same normed rows
+with FWHT-256 and narrowed them to f16, once each (0.16 + 0.25 ms a layer).
+The shared expert now writes that rotation into `m_x` with the hipBLASLt row
+padding, hands it to the shared-x route as a pre-rotated `F16` operand, and the
+routed tile kernel reads the same rows through a new `xpad` stride argument.
+Paths that read packed rows (tile-major copies, other groups, the unfused
+fallback) still rotate for themselves. Flash-Next 2.7K prefill, stdin daemon
+after warm-up: 1509 / 1510 ms -> 1470 / 1474 ms; wt2 KLD bit-identical
+(0.08700091 both). `HIPFIRE_QWEN4EXP_ROT_ONCE=0` = A/B.
+Qwen4 (which takes the tile-major copies, so only its shared expert reuses
+nothing new) is neutral on time (752 / 745 / 752 vs 752 / 756 / 756 ms) and its
+wt2 KLD is bit-identical with the hipBLASLt tuner pinned off (0.05879037 both;
+with the tuner on, runs differ by the tuner's picks, not by this change).
+
+Negative: the shared expert's chain kept in f16 (gate/up products left f16,
+an f16 SwiGLU, the Q8_0 down reading that f16 directly) to skip two widening
+passes and a narrowing pass. Flash-Next 1465 / 1473 / 1464 / 1474 ms against
+1477 / 1481 / 1470 / 1480: about 5 ms. But wt2 KLD went 0.08700 -> 0.08772,
+not bit-identical as the arithmetic suggested, so the f32 chain stays.

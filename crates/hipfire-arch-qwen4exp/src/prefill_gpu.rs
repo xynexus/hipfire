@@ -37,7 +37,7 @@ use hipfire_rdna::{DType, Gpu, GpuTensor, HipError, HipResult};
 use hipfire_runtime::weight_pager::page_timing;
 use hipfire_runtime::weights::{
     weight_gemm_oq4_act, weight_gemm_rows_bf16_route, weight_gemm_rows_shared_x,
-    weight_gemm_takes_rotated_bf16, weight_gemv, WeightTensor,
+    weight_gemm_rows_shared_x_routed, weight_gemm_takes_rotated_bf16, weight_gemv, WeightTensor,
 };
 
 /// Every batched linear in this module. Oq4G256 runs at f16 ACTIVATIONS rather
@@ -1796,6 +1796,9 @@ fn moe_rows(
         && std::ptr::eq(out, &b.block_out)
         && std::env::var("HIPFIRE_QWEN4EXP_COMBINE_FUSED").as_deref() != Ok("0");
     let seed_deferred = std::cell::Cell::new(false);
+    // `m_x` holds x rotated (FWHT-256) and narrowed to f16, rows padded for
+    // hipBLASLt: the shared gate/up read it, and the routed gate_up after.
+    let prerot = std::cell::Cell::new(false);
 
     // ── shared expert: its output SEEDS `out`, so the routed scatter can
     // accumulate without a separate zero-fill.
@@ -1846,14 +1849,25 @@ fn moe_rows(
         // f16 operands and products (was f32 products: Flash-Next wt2 KLD 0.0887 (A8) -> 0.0872, 2.7K
         // prefill 1760 -> 1735 ms; bf16 products: 0.0909, 1700 ms).
         gpu.opus_f16 = shared_act_bits().is_some();
-        let r = weight_gemm_rows_shared_x(
-            gpu,
-            x,
-            &[(&w.shared_gate, &b.m_sg), (&w.shared_up, &b.m_su)],
-            &[],
-            n,
-            shared_act_bits(),
-        );
+        let outs = [(&w.shared_gate, &b.m_sg), (&w.shared_up, &b.m_su)];
+        // One rotation for these and the routed gate_up (Flash-Next: 0.25 ms a
+        // layer). `HIPFIRE_QWEN4EXP_ROT_ONCE=0` = each its own.
+        let once = gpu.opus_f16
+            && std::env::var("HIPFIRE_QWEN4EXP_ROT_ONCE").as_deref() != Ok("0")
+            && weight_gemm_rows_shared_x_routed(gpu, &outs, n, shared_act_bits())
+            && outs.iter().all(|(w, _)| {
+                w.gpu_dtype == DType::Oq4G256 && gpu.hblt_opus_f16_takes(w.m, hidden, n)
+            });
+        let r = if once {
+            let pad = Gpu::hblt_x_pad(hidden);
+            gpu.rotate_x_mq_narrow_pad(x, b.m_x.buf.as_ptr(), hidden, n, 256, true, pad)?;
+            let mut x16 = b.m_x.sub_offset(0, (n * (hidden + pad)).div_ceil(2));
+            (x16.dtype, x16.shape) = (DType::F16, vec![n * (hidden + pad)]);
+            prerot.set(true);
+            weight_gemm_rows_shared_x(gpu, &x16, &outs, &[], n, shared_act_bits())
+        } else {
+            weight_gemm_rows_shared_x(gpu, x, &outs, &[], n, shared_act_bits())
+        };
         gpu.opus_f16 = false;
         r?;
         gpu.silu_mul_f32(
@@ -2020,6 +2034,7 @@ fn moe_rows(
         &spans,
         layer,
         seed_deferred.get(),
+        prerot.get(),
     )? {
         page_timing::admission(n * k);
         return Ok(d);
@@ -2124,6 +2139,7 @@ fn moe_rows_grouped(
     spans: &[(usize, usize, usize)],
     layer: Option<usize>,
     defer: bool,
+    prerot: bool,
 ) -> HipResult<Option<bool>> {
     let m = &cfg.moe;
     let (hidden, mi, k) = (cfg.hidden, m.intermediate, m.experts_per_tok);
@@ -2246,9 +2262,17 @@ fn moe_rows_grouped(
     // f16 rows into sorted (token, slot) order: per-row ops commute with the
     // gather, and the other order did both k times over. The f32 gather moves
     // f16 rows as 32-bit words of half the width.
-    let xh = b.m_x.sub_offset(0, n * hidden / 2);
     let xin = x.sub_offset(0, n * hidden);
-    gpu.rotate_x_mq_narrow(&xin, xh.buf.as_ptr(), hidden, n, gf.fwht(), true)?;
+    // The shared expert's rotation (FWHT-256, padded rows) where the fused
+    // tile kernel takes it.
+    let pad = Gpu::hblt_x_pad(hidden);
+    let reuse = prerot && tm.is_none() && gf.fwht() == 256;
+    let xh = b
+        .m_x
+        .sub_offset(0, n * (hidden + if reuse { pad } else { 0 }) / 2);
+    if !reuse {
+        gpu.rotate_x_mq_narrow(&xin, xh.buf.as_ptr(), hidden, n, gf.fwht(), true)?;
+    }
     let inter = rows(&b.m_inter, total, mi);
     let i16 = b.m_x16.sub_offset(0, total * mi / 2);
     // The fused gate_up writes the down projection's rotated f16 input itself
@@ -2277,8 +2301,13 @@ fn moe_rows_grouped(
             2 * mi,
             hidden,
             df.fwht(),
+            if reuse { pad } else { 0 },
         )?
     };
+    // The paths below read packed rows.
+    if reuse && !rotated {
+        gpu.rotate_x_mq_narrow(&xin, xh.buf.as_ptr(), hidden, n, gf.fwht(), true)?;
+    }
     // The gate_up kernel that follows `m_rows` itself and applies SwiGLU in its
     // epilogue; else gather, GEMM and SwiGLU as three launches.
     if !rotated

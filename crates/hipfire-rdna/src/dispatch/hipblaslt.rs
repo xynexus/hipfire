@@ -269,6 +269,12 @@ impl Gpu {
         self.launch_kernargs(func, [groups as u32, 1, 1], [256, 1, 1], 0, &args)
     }
 
+    /// Spare halves after each row of a 16-bit activation `k` wide that the
+    /// route reads ([`x_pad`]), for a producer writing it ahead.
+    pub fn hblt_x_pad(k: usize) -> usize {
+        x_pad(k) as usize
+    }
+
     /// Prefill weights the route expanded and could keep expanded.
     pub fn hblt_keep_pending(&self) -> bool {
         !self.hblt_wanted.is_empty()
@@ -827,6 +833,15 @@ impl Gpu {
         Ok(true)
     }
 
+    /// Whether [`Self::gemm_opus_bf16_hipblaslt_shared_x`] runs Oq4 weights
+    /// `[m, k]` at `n` rows on f16 operands under `opus_f16` -- the form that
+    /// takes an `x` typed `DType::F16`.
+    pub fn hblt_opus_f16_takes(&mut self, m: usize, k: usize, n: usize) -> bool {
+        self.hipblaslt
+            .as_ref()
+            .is_some_and(|lt| lt.has_algo(true, false, m, n, k, HipDataType::F16, HipDataType::F16))
+    }
+
     /// Whether [`Self::gemm_q8_0_f16out_hipblaslt`] takes this shape.
     pub fn q8_0_f16out_hipblaslt_ok(&mut self, m: usize, k: usize, n: usize) -> bool {
         k % 32 == 0
@@ -944,7 +959,9 @@ impl Gpu {
     /// FWHT-128 frame; those had no bf16 form, only W4A8). Callers gate on the
     /// routes. A `y` typed `DType::BF16` receives the bf16 product itself (no
     /// widening pass), for a reader that takes bf16. An `x` typed `DType::BF16`
-    /// is taken as already rotated (FWHT-256 only) and narrowed.
+    /// is taken as already rotated (FWHT-256 only) and narrowed; one typed
+    /// `DType::F16` likewise, for the `opus_f16` operands. Either has rows
+    /// `k + x_pad(k)` apart.
     pub fn gemm_opus_bf16_hipblaslt_shared_x(
         &mut self,
         x: &GpuTensor,
@@ -954,13 +971,14 @@ impl Gpu {
     ) -> HipResult<()> {
         self.bind_thread()?;
         let g128 = ws.iter().filter(|w| w.1 == DType::OqCompactG128).count();
-        if g128 != 0 && (g128 != ws.len() || x.dtype == DType::BF16) {
+        if g128 != 0 && (g128 != ws.len() || matches!(x.dtype, DType::BF16 | DType::F16)) {
             return Err(hip_bridge::HipError::new(
                 0,
                 "gemm_opus_bf16_hipblaslt_shared_x: FWHT-128 and FWHT-256 weights share no rotation",
             ));
         }
         // `opus_f16`: f16 operands and products for Oq4 weights, widened.
+        let pre = matches!(x.dtype, DType::BF16 | DType::F16);
         let f16 = self.opus_f16
             && x.dtype != DType::BF16
             && ws.iter().all(|w| {
@@ -973,7 +991,13 @@ impl Gpu {
         // A BF16-typed `x` is the activation already in the FWHT-256 frame,
         // narrowed (a kernel that produced it rotated as it wrote).
         let pad = x_pad(k) as usize;
-        let x16 = if x.dtype == DType::BF16 {
+        if x.dtype == DType::F16 && !f16 {
+            return Err(hip_bridge::HipError::new(
+                0,
+                "gemm_opus_bf16_hipblaslt_shared_x: an f16 x needs the opus_f16 route",
+            ));
+        }
+        let x16 = if pre {
             x.buf.as_ptr()
         } else {
             let x16 = Self::grow_scratch(
