@@ -14,7 +14,8 @@ into the comparison file the hipfire chat page shows (`/bench/compare`):
   decode tok/s  = (completion tokens - 1) / (last token - first token)
 
 Each test runs once to warm up, then `--runs` times after `--rest` seconds;
-the median run is reported. Prompts are built deterministically (byte-identical
+the median run is reported. Every request starts with its own serial, so
+prefix caches never hit. Prompts are built deterministically (byte-identical
 across engines and runs; their md5 is recorded), then padded or cut to the
 engine-reported prompt token count. The GPU should be otherwise idle; run one
 engine at a time.
@@ -53,11 +54,18 @@ def post(url, body, stream):
     return urllib.request.urlopen(req, timeout=3600)
 
 
+SEQ = [0]
+
+
 def run(url, model, prompt, gen):
-    """One streamed request: (ttft s, decode s, prompt tokens, completion tokens)."""
+    """One streamed request: (ttft s, decode s, prompt tokens, completion tokens).
+
+    Each request leads with its own fixed-width serial so no engine can answer
+    from a cached prefix of an earlier request (halogen does: 12 ms at 8K)."""
+    SEQ[0] += 1
     body = {
         "model": model,
-        "messages": [{"role": "user", "content": prompt}],
+        "messages": [{"role": "user", "content": f"Session {SEQ[0]:04d}.\n" + prompt}],
         "max_tokens": gen,
         "temperature": 0,
         "stream": True,

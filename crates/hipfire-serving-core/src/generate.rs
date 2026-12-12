@@ -715,19 +715,13 @@ pub fn generate_dflash(
         m.slot_hfq = Some(target.hfq);
         return;
     }
-    if m.eviction.is_none() && prompt_tokens.len() + max_tokens + df.block_size > ctx_capacity {
-        let _ = writeln!(
-            stdout,
-            r#"{{"type":"error","id":"{}","message":"prompt+max_tokens exceeds ctx_capacity {} (enable cask_sidecar for long decode)"}}"#,
-            id, ctx_capacity,
-        );
-        let _ = stdout.flush();
-        m.q35_weights = Some(target.weights);
-        put_qwen35_state_into_model(m, target.kv_cache, target.dn_state);
-        m.q35_scratch = Some(target.scratch);
-        m.slot_hfq = Some(target.hfq);
-        return;
-    }
+    // A budget past the context is truncated, as on the AR path: the server
+    // sends its default (131072) whenever the client leaves max_tokens unset.
+    let max_tokens = if m.eviction.is_none() {
+        max_tokens.min(ctx_capacity - prompt_tokens.len() - df.block_size)
+    } else {
+        max_tokens
+    };
 
     // Seed target_hidden via the demo's helper — runs a per-token prefill
     // with hidden extraction into hidden_rb, then downloads prompt-length
@@ -4157,7 +4151,12 @@ pub fn generate_start(
     // continue into visible answer text after the forced close. AR already
     // splices </think> through KV and continues generation, so route budgeted
     // thinking requests there until DFlash continuation is implemented.
+    // Only when the cap can bite: think tokens are bounded by both max_tokens and
+    // the context window, so a budget at or above either never fires. The served
+    // 27B (32K budget, 32K context) lost DFlash entirely to this guard: 15 tok/s
+    // instead of 35-65.
     let budgeted_thinking_needs_ar = max_think_tokens > 0
+        && max_think_tokens < max_tokens.min(m.max_seq)
         && !matches!(assistant_prefix, prompt_frame::AssistantPrefix::ClosedThink);
     if prefill_already_done && m.dflash.is_some() {
         write_error(

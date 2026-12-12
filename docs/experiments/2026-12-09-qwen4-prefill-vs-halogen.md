@@ -1390,3 +1390,36 @@ an f16 SwiGLU, the Q8_0 down reading that f16 directly) to skip two widening
 passes and a narrowing pass. Flash-Next 1465 / 1473 / 1464 / 1474 ms against
 1477 / 1481 / 1470 / 1480: about 5 ms. But wt2 KLD went 0.08700 -> 0.08772,
 not bit-identical as the arithmetic suggested, so the f32 chain stays.
+
+## First generation comparison (preview, one run each)
+
+`benchmarks/engine_compare.py`, tests pg512,1 / pg512,128 / pg2048,512 /
+pg8192,512, one run after a warm-up, halogen 0.22.1 in podman then the hipfire
+service, each engine's default speculative decoding. Decode tok/s:
+
+| model | engine | pg512,128 | pg2048,512 | pg8192,512 |
+|---|---|---|---|---|
+| Qwen4-35B-A3B | halogen | 81.7 | 93.4 | 93.5 |
+| Qwen4-35B-A3B | hipfire (MTP k=7) | 81.0 | 101.8 | 91.8 |
+| Qwen3.8-27B | halogen | 29.3 | 44.6 | 43.3 |
+| Qwen3.8-27B | hipfire (DFlash2) | 15.0 | 14.9 | 14.6 |
+| Flash-Next | halogen | 80.6 | 91.5 | 93.4 |
+| Flash-Next | hipfire (MTP k=3) | 31.9 | 46.8 | 41.7 |
+
+- The halogen prefill column of this run is void: halogen served every timed
+  request from its prefix cache (time to first token 12-27 ms at 8K), because
+  calibration, warm-up and timed runs sent the same prompt. The script now
+  leads every request with its own serial, so no prefix cache can hit.
+- hipfire's 27B decodes at plain-AR speed when served (15 tok/s), while the
+  same binary in the bare stdin daemon runs the Dec 2 DFlash2 task mix at
+  33-65 tok/s (tau 2.0-5.5, a little above the Dec 2 figures). Cause: the
+  served config has `thinking: on` with `max_think_tokens` 32768, and any
+  thinking request with a think budget was routed to AR because DFlash cannot
+  continue past a forced `</think>`. With a 32K context that budget can never
+  be reached. Now only a reachable budget (below both max_tokens and max_seq)
+  forces AR: the same thinking request goes 15.2 -> 56.8 tok/s (tau 4.36), and
+  a 64-token budget still takes AR. DFlash also used to refuse any request
+  whose max_tokens ran past the context (the server sends 131072 when the
+  client sets none); it now truncates the budget like the AR path.
+- Flash-Next's gap is the known drafter-acceptance one (the stock MTP head
+  collapses past draft 1; halogen ships trained heads).
