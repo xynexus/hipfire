@@ -1514,3 +1514,26 @@ past a 4096-key prefix only.
 
 Flash-Next prefill (stdin daemon, kvarn4, two loads each): 2.6K 1502 ->
 1475 ms (noise; same kernel below 4096), 10.6K 6889 -> 6241 ms (-9.4 %).
+
+### Qwen4 MTP head: upstream retrain (Dec 7-8 revision)
+
+The upstream Qwen4-35B-A3B repo replaced its MTP weights (two "Update MTP
+weights" commits, final revision c93e56b8). All 31 `mtp.*` tensors changed
+(relative L2 difference 0.5-69 % against the original head). Quantized the same
+way as our fine-tuned head (31 tensors, `--include-prefix mtp. --format oq8`)
+and A/B'd through the stdin daemon (six chat prompts, mtp_k 7, kvarn8, greedy):
+
+| head | threshold | tok/verify | rows/verify | hmean tok/s |
+|---|---|---|---|---|
+| our fine-tune (deployed) | 0.6 | 2.54-2.60 | 3.05-3.20 | 89.0 / 91.2 / 92.9 / 93.2 |
+| upstream retrain | 0.6 | 3.01-3.06 | 4.34-4.39 | 89.5 / 91.0 |
+| upstream retrain | 0.45 | 3.22 | 5.60 | 82.6 |
+| upstream retrain | 0.75 | 2.91-2.97 | 3.64-3.74 | 96.2 / 95.6 / 96.4 |
+| upstream retrain | 0.85 | 2.77 | 3.25 | 94.0 |
+
+The retrained head chains deeper than our fine-tune (later-depth acceptance
+0.83-0.91 at 0.75) with a slightly lower first draft (0.72-0.77 vs 0.75-0.78).
+At our head's 0.6 cutoff it drafts too many rows and the gain is spent; at 0.75
+it is +3-4 % against the deployed head in a paired run. Deployed with
+`mtp_draft_min_prob` 0.75 in the sidecar metadata. Greedy verification keeps
+the output unchanged.
