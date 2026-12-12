@@ -561,8 +561,9 @@ __device__ __forceinline__ void gdn_chunk_wmma_body(
     }
 }
 
-#define GDNW_KERNEL(NAME, C, NW, CV)                                                \
-    extern "C" __launch_bounds__(32 * NW) __global__ void NAME(                     \
+#define GDNW_KERNEL(NAME, C, NW, CV) GDNW_KERNEL_A(NAME, C, NW, CV, )
+#define GDNW_KERNEL_A(NAME, C, NW, CV, ATTR)                                        \
+    extern "C" __launch_bounds__(32 * NW) ATTR __global__ void NAME(                \
         const float* __restrict__ q, const float* __restrict__ k,                   \
         const float* __restrict__ v, const float* __restrict__ gate,                \
         const float* __restrict__ beta, float* __restrict__ state,                  \
@@ -580,3 +581,4 @@ __device__ __forceinline__ void gdn_chunk_wmma_body(
 GDNW_KERNEL(gdn_chunk_wmma_c16_w8, 16, 8, 0)
 GDNW_KERNEL(gdn_chunk_wmma_c16_w4, 16, 4, 0)
 GDNW_KERNEL(gdn_chunk_wmma_c16_w8_cv, 16, 8, 1)
+GDNW_KERNEL_A(gdn_chunk_wmma_c16_w8_cv6, 16, 8, 1, __attribute__((amdgpu_waves_per_eu(6))))

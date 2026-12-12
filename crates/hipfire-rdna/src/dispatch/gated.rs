@@ -517,17 +517,32 @@ impl Gpu {
         if !self.gdn_chunk_wmma_available() || !self.arch_caps.is_gfx1151() {
             return Ok(false);
         }
-        let func = "gdn_chunk_wmma_c16_w8_cv";
-        self.ensure_kernel(
-            "gated_delta_net_chunk_wmma",
-            kernels::GATED_DELTA_NET_CHUNK_WMMA_SRC,
-            func,
-        )?;
-        let per_mp = self
-            .hip
-            .occupancy_max_active_blocks_per_mp(&self.functions[func], 256, 0)?;
-        let mp = self.hip.multiprocessor_count(self.device_id)?;
-        Ok(n_heads <= (per_mp.max(1) as usize) * (mp.max(1) as usize))
+        let (_, fits) = self.gdn_cv_kernel(n_heads)?;
+        Ok(fits)
+    }
+
+    /// The conv-fused DeltaNet build for `n_heads` (one 8-wave workgroup a
+    /// head) and whether all of them are resident in one round. `_cv` takes
+    /// 256 VGPRs (5 waves a SIMD: two workgroups a WGP); `_cv6` is capped at
+    /// 240 (6 waves: three a WGP). The occupancy API reports three a WGP for
+    /// both, so the counts are the compiler's, written down here. On gfx1151
+    /// 48 heads (Flash-Next, Qwen3.8-27B) then run in one round instead of
+    /// two, 1.82 -> 1.22 ms at 2.6K tokens; where `_cv` already fits, or
+    /// neither does, `_cv` is faster (32 heads 0.94 vs 1.04 ms).
+    #[cfg(feature = "deltanet")]
+    fn gdn_cv_kernel(&mut self, n_heads: usize) -> HipResult<(&'static str, bool)> {
+        const CV5: &str = "gdn_chunk_wmma_c16_w8_cv";
+        const CV6: &str = "gdn_chunk_wmma_c16_w8_cv6";
+        let wgp = self.hip.multiprocessor_count(self.device_id)?.max(1) as usize;
+        let (cap5, cap6) = (2 * wgp, 3 * wgp);
+        Ok(
+            match std::env::var("HIPFIRE_GDN_WMMA_VARIANT").ok().as_deref() {
+                Some("cv5") => (CV5, n_heads <= cap5),
+                Some("cv6") => (CV6, n_heads <= cap6),
+                _ if n_heads > cap5 && n_heads <= cap6 => (CV6, true),
+                _ => (CV5, n_heads <= cap5),
+            },
+        )
     }
 
     #[cfg(feature = "deltanet")]
@@ -607,7 +622,7 @@ impl Gpu {
             }
         });
         if conv.is_some() {
-            (func, slices) = ("gdn_chunk_wmma_c16_w8_cv", 1);
+            (func, slices) = (self.gdn_cv_kernel(n_heads)?.0, 1);
         }
         self.ensure_kernel(
             "gated_delta_net_chunk_wmma",

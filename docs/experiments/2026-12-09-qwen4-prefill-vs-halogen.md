@@ -1537,3 +1537,34 @@ At our head's 0.6 cutoff it drafts too many rows and the gain is spent; at 0.75
 it is +3-4 % against the deployed head in a paired run. Deployed with
 `mtp_draft_min_prob` 0.75 in the sidecar metadata. Greedy verification keeps
 the output unchanged.
+
+### DeltaNet at 48 heads: one round instead of two
+
+Flash-Next's DeltaNet ran 60 % slower than halogen's per layer. Head sweep of the
+conv-fused chunk kernel (`parity_gdn_conv_fused`, now `GDN_HEADS`/`GDN_KHEADS`,
+2600 tokens): 8 / 16 / 32 heads 0.69 / 0.74 / 0.96 ms, 48 heads 1.83, 64 1.94,
+96 2.90. Time steps with the number of rounds, not the work: one 8-wave
+workgroup a head, and the kernel took 256 VGPRs, so a SIMD held 5 waves and a
+WGP two workgroups — 40 on gfx1151's 20 WGPs, so 48 heads ran 40 + 8.
+
+- Splitting a head over two 4-wave workgroups (slices 2) is slower everywhere
+  (32 heads 0.94 -> 1.98 ms): residency is per workgroup, and the shared
+  per-chunk prep runs twice.
+- `amdgpu_waves_per_eu(6)` on the conv-fused build (`_cv6`): 240 VGPRs, no
+  scratch, three workgroups a WGP. 48 heads 1.82 -> 1.22 ms (2.6K), 3.6 -> 2.41
+  (5.2K), 0.87 -> 0.62 (1.3K); bit-identical. 32 heads 0.94 -> 1.04 and 64 heads
+  1.95 -> 2.15, so it is picked only where the 256-register build needs two
+  rounds and it needs one. The occupancy API reports three a WGP for both, so
+  the capacities are written down from the compiler's register counts.
+- Flash-Next prefill, stdin daemon, three requests each per load, two loads:
+  2.6K 1475 / 1480 / 1521 and 1469 / 1473 / 1514 -> 1436 / 1443 / 1483 and
+  1435 / 1443 / 1488 ms; 10.6K 6288 / 6405 / 6434 and 6200 / 6368 / 6395 ->
+  6083 / 6264 / 6284 and 6087 / 6264 / 6282. Qwen4 (32 heads, unchanged path)
+  737 / 3354 -> 733 / 3304 (noise). The 27B's plain chunk kernel (231 VGPRs)
+  already held three a WGP.
+
+### Upstream Qwen4 MTP head, served
+
+Served engine_compare after deploying it (one load, two runs): decode pg512,128
+100.0, pg2048,512 102.9 (was 96.1), pg8192,512 88.1 tok/s (was 71.6); halogen
+83.8 / 109.2 / 90.8.

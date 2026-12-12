@@ -33,7 +33,7 @@ fn env(k: &str, d: usize) -> usize {
 
 fn main() {
     let mut gpu = Gpu::init().expect("gpu");
-    let (nh, kh, hd) = (32usize, 16usize, 128usize);
+    let (nh, kh, hd) = (env("GDN_HEADS", 32), env("GDN_KHEADS", 16), 128usize);
     let (n, iters) = (env("GDN_TOKENS", 2723), env("GDN_ITERS", 20));
     let (kd, vd) = (kh * hd, nh * hd);
     let nc = 2 * kd + vd;
