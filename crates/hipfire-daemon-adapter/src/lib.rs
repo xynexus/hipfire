@@ -422,6 +422,12 @@ pub struct GenerateCollected {
 pub enum GenerateStreamEvent {
     Token(String),
     ToolCalls(Vec<ToolCall>),
+    /// `done` of `total` prompt tokens prefilled, `ms` into the request.
+    PrefillProgress {
+        done: u32,
+        total: u32,
+        ms: f64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1520,6 +1526,17 @@ impl DaemonEngine {
                     if t.id == request_id
                         && on_event(GenerateStreamEvent::ToolCalls(t.calls))
                             == GenerateStreamControl::Cancel
+                    {
+                        return Ok(None);
+                    }
+                }
+                DaemonResponse::PrefillProgress(p) => {
+                    if p.id == request_id
+                        && on_event(GenerateStreamEvent::PrefillProgress {
+                            done: p.done,
+                            total: p.total,
+                            ms: p.ms,
+                        }) == GenerateStreamControl::Cancel
                     {
                         return Ok(None);
                     }

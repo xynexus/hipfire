@@ -148,6 +148,17 @@ pub struct LoadProgressEvent {
     pub phase: String,
 }
 
+/// `prefill_progress`: `done` of `total` prompt tokens prefilled, `ms` after the
+/// daemon took the request. Sent per prefill chunk (at most every 100 ms) on
+/// multi-chunk prompts, so a client can draw a progress bar.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct PrefillProgressEvent {
+    pub id: String,
+    pub done: u32,
+    pub total: u32,
+    pub ms: f64,
+}
+
 /// Begin a steering CAPTURE session: the in-forward `maybe_steer_block` hook
 /// accumulates per-block residuals until `SteerFinishCapture`. `num_layers` /
 /// `hidden` size the per-block means.
@@ -480,6 +491,7 @@ pub enum DaemonResponse {
         registry: LlmModelRegistry,
     },
     LoadProgress(LoadProgressEvent),
+    PrefillProgress(PrefillProgressEvent),
     Token(TokenEvent),
     ToolCalls(ToolCallsEvent),
     /// Result of an [`DaemonRequest::Embed`] — one vector per input text, in order.

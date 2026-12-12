@@ -1358,6 +1358,7 @@ impl Qwen4ExpBackend {
                     _ => self.mtp_prefill_rows(gpu, pos0, part.len())?,
                 }
             }
+            hipfire_runtime::prefill_progress::report(end, tokens.len());
             at_chunk(gpu, pos0, part.len(), self)?;
         }
         Ok(())

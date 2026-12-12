@@ -7297,6 +7297,11 @@ pub fn forward_prefill_batch_with_pbs_opts(
                 // into a captured graph node).
                 rb.commit_staging_to_ring(gpu, chunk_n)?;
             }
+            // Multi-chunk prompts only: verify batches and short prompts are
+            // one chunk and need no progress bar.
+            if n > chunk_batch {
+                hipfire_runtime::prefill_progress::report(chunk_end, n);
+            }
             chunk_start = chunk_end;
         }
         Ok(())

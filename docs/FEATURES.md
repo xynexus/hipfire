@@ -200,6 +200,15 @@ attention families included. Layer composition is described by `hipfire-mixer`
 
 - **OpenAI Chat Completions** — `POST /v1/chat/completions`, SSE streaming, usage
   with cached-token detail. `routes/chat.rs`.
+- **Live timings** — `stream_options.include_timings: true` (hipfire extension)
+  streams `timings` while generating: `prefill_done`/`prefill_total`/
+  `prefill_tok_s` progress chunks (empty `choices`) during a multi-chunk prefill,
+  then `tokens`/`decode_tok_s`/`ttft_ms` on every content chunk. The final chunk
+  keeps its daemon-measured `timings`. Progress comes from the daemon's
+  `prefill_progress` frames (qwen3.5/3.8 and qwen4exp prefill so far).
+- **Engine comparison** — `GET /bench/compare` serves the last
+  `benchmarks/engine_compare.py` result (`~/.hipfire/bench/compare.json`); the
+  chat page shows it beside the live speed.
 - **OpenAI Responses API** — `POST /v1/responses` (newer shape) with streaming SSE
   events. `routes/responses.rs`.
 - **Tool / function calling** — OpenAI-native + inline-XML parsers, streamed tool-
@@ -232,7 +241,7 @@ attention families included. Layer composition is described by `hipfire-mixer`
   and Usage workflows. User/token lifecycle, workload limits, hourly rollups,
   and live bucket state are bearer/session gated; legacy controls remain linked
   at `/admin`. `hipfire-admin-ui`.
-- **Chat WebUI** — Leptos/WASM chat at `/` and `/chat`, image attachments.
+- **Chat WebUI** — Leptos/WASM chat at `/` and `/chat`, image attachments, a live prefill bar and prefill/decode tok/s, and the engine comparison panel.
   `hipfire-chat-ui`.
 - **TUI** — ratatui app: chat, model picker, config tabs (GPU/scheduler/training),
   status pane (health, logs, resource locks, kernel cache), registry browser,

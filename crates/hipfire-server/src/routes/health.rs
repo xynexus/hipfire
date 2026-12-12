@@ -16,6 +16,19 @@ use crate::state::SharedState;
 /// `loading` is true only while actively loading (`current < total`); once
 /// weights are in (`current == total`) prefill follows, for which no per-step
 /// progress exists (the UI falls back to an indeterminate bar).
+/// `GET /bench/compare`: the last engine comparison the benchmark script wrote
+/// (`~/.hipfire/bench/compare.json`), for the chat page's comparison panel.
+/// `null` when none has been run.
+pub async fn get_bench_compare() -> Json<Value> {
+    let path = hipfire_config::hipfire_dir().join("bench/compare.json");
+    Json(
+        std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or(Value::Null),
+    )
+}
+
 pub async fn get_load_progress() -> Json<Value> {
     let (current, total, phase) = hipfire_daemon_adapter::model_load_progress();
     let loading = total > 0 && current < total;
