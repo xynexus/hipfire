@@ -1445,3 +1445,25 @@ decode 512 tokens in 13.2 / 17.7 s (38.9 / 28.8 tok/s, prompt-dependent
 acceptance). The 5.7 s was contention; the 27B keeps its prefill lead with
 DFlash on (halogen 0.22.1 ~3.1 s at this size, to be re-timed with the
 nonce fix).
+
+### True halogen prefill (0.22.1, per-request nonce, one run each)
+
+TTFT in ms, halogen vs hipfire (hipfire from the served preview; 27B pg2048
+re-timed with DFlash on, pg8192 still from the AR-path preview):
+
+| model | pg512 | pg2048 | pg8192 |
+|---|---|---|---|
+| Qwen4 halogen | 190 | 531 | 2100 |
+| Qwen4 hipfire | 225 | 582 | 2476 |
+| 27B halogen | 967 | 3147 | 11649 |
+| 27B hipfire | 1132 | 3010 | 13403 |
+| FN halogen | 406 | 1118 | 3941 |
+| FN hipfire | — | 1521 | 4922 |
+
+Halogen decode (tok/s, pg512,128 / pg2048,512 / pg8192,512): Qwen4 83.8 /
+109.2 / 90.8; 27B 33.6 / 46.3 / 44.4; FN 67.9 / 84.1 / 78.6.
+
+With the prefix cache defeated, halogen is ahead on prefill everywhere except
+the 27B at 2K: Qwen4 by 10-18 %, FN by 25-36 %, and the 27B by 15 % at 8K and
+17 % at 512. The gap grows with context on Qwen4 and the 27B, which points
+at attention / long-context work rather than the GEMMs.
