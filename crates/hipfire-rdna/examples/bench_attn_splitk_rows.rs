@@ -24,7 +24,7 @@ fn main() {
     // row (budget 2048), the row-sparse kernel against the 16-row kernel.
     if let Ok(p) = std::env::var("SPARSE") {
         let a: Vec<usize> = p.split(',').map(|v| v.parse().unwrap()).collect();
-        let (l, n, nh, nkv) = (a[0], a[1], 16usize, 2usize);
+        let (l, n, nh, nkv) = (a[0], a[1], *a.get(2).unwrap_or(&16), 2usize);
         let kv: Vec<f32> = (0..nkv * l * hd).map(|_| rnd()).collect();
         let vv: Vec<f32> = (0..nkv * l * hd).map(|_| rnd()).collect();
         let qv: Vec<f32> = (0..n * nh * hd).map(|_| 2.0 * rnd()).collect();

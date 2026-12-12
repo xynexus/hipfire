@@ -259,21 +259,20 @@ extern "C" __launch_bounds__(128, 1) __global__ void attention_qsa_prefill_wmma(
 // the same qsa_v_tiles_f16 tiles, a block's 4 keys one 8-byte load per dim
 // (one 32-byte load when the tile's 4 blocks are one aligned run).
 //
-// Grid: [n_kv_heads, ceil(B / 8)]. Block: [128].
-#define AS_G 8
-#define AS_R 2
+// Block: [128].
 __device__ __forceinline__ uint32_t as_word(
     const unsigned int* __restrict__ sel, int words, int row, int ok, int wi
 ) {
     return ok ? (sel ? sel[(long long)row * words + wi] : 0xffffffffu) : 0u;
 }
-extern "C" __launch_bounds__(128, 1) __global__ void attention_qsa_prefill_sparse(
-    const float* __restrict__ q,          // [B][n_heads][256]
-    const _Float16* __restrict__ k,       // [n_kv][L][256]
-    const _Float16* __restrict__ v,       // qsa_v_tiles_f16: [n_kv][ceil(L/16)][256][16]
-    float* __restrict__ out,              // [B][n_heads][256]
-    int B, int L, int n_heads, int n_kv_heads, float scale, int q_off,
-    const unsigned int* __restrict__ sel, int words, int ratio
+// AS_G query heads a KV head, AS_R rows a wave (AS_G * AS_R <= 16; WMMA rows
+// past it are padding: zero Q, no output).
+template <int AS_G, int AS_R>
+__device__ __forceinline__ void as_body(
+    const float* __restrict__ q, const _Float16* __restrict__ k,
+    const _Float16* __restrict__ v, float* __restrict__ out,
+    int B, int L, int n_heads, float scale, int q_off,
+    const unsigned int* __restrict__ sel, int words
 ) {
     const int kv_h = blockIdx.x;
     const int tid = threadIdx.x, lane = tid & 31;
@@ -294,7 +293,7 @@ extern "C" __launch_bounds__(128, 1) __global__ void attention_qsa_prefill_spars
     const float qscale = scale * 1.4426950408889634f;
     for (int i = lane; i < 16 * AQ_HD; i += 32) {
         const int m = i / AQ_HD, d = i - m * AQ_HD, gq = r0 + m / AS_G;
-        const float x = gq < B
+        const float x = gq < B && m < AS_G * AS_R
             ? q[(long long)gq * q_dim + (kv_h * AS_G + m % AS_G) * AQ_HD + d] * qscale : 0.0f;
         Qw[m * AQ_QS + d] = (_Float16)x;
     }
@@ -302,7 +301,7 @@ extern "C" __launch_bounds__(128, 1) __global__ void attention_qsa_prefill_spars
     __builtin_amdgcn_wave_barrier();
     if (r0 >= B) return;
 
-    const int ok1 = r0 + 1 < B;
+    const int ok1 = AS_R > 1 && r0 + 1 < B;
     const int pos0 = q_off + r0, pos1 = pos0 + ok1;
     const int tail0 = (pos0 + 1) / 4, tail1 = (pos1 + 1) / 4;
     const int kv_hi = min(pos1 + 1, L);
@@ -399,7 +398,8 @@ extern "C" __launch_bounds__(128, 1) __global__ void attention_qsa_prefill_spars
         _Float16* prow = P_lds + wave * 16 * AQ_PS;
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            const bool okj = j < 4 ? a0 : a1;
+            const int mj = 2 * j + half_id;
+            const bool okj = mj < AS_G * AS_R && (mj / AS_G == 0 ? a0 : a1);
             const float x = okj ? s[j] : -INFINITY;
             const float m_new = fmaxf(m_row[j], aq_row16_max(x));
             const float a_ = exp2f(m_new == -INFINITY ? 0.0f : m_row[j] - m_new);
@@ -458,10 +458,23 @@ extern "C" __launch_bounds__(128, 1) __global__ void attention_qsa_prefill_spars
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
         const int m = 2 * j + half_id, gq = r0 + m / AS_G;
-        if (gq >= B) continue;
+        if (m >= AS_G * AS_R || gq >= B) continue;
         const float inv_l = l_row[j] > 0.0f ? 1.0f / l_row[j] : 0.0f;
         float* orow = out + (long long)gq * q_dim + (kv_h * AS_G + m % AS_G) * AQ_HD;
         #pragma unroll
         for (int dc = 0; dc < AQ_HD / 16; ++dc) orow[dc * 16 + half] = O[dc][j] * inv_l;
     }
 }
+
+#define AS_KERNEL(NAME, G, R) \
+extern "C" __launch_bounds__(128, 1) __global__ void NAME( \
+    const float* __restrict__ q, const _Float16* __restrict__ k, \
+    const _Float16* __restrict__ v, float* __restrict__ out, \
+    int B, int L, int n_heads, int n_kv_heads, float scale, int q_off, \
+    const unsigned int* __restrict__ sel, int words, int ratio \
+) { as_body<G, R>(q, k, v, out, B, L, n_heads, scale, q_off, sel, words); }
+// Qwen4-35B-A3B (16/2 heads): 2 rows x 8 heads. Grid [n_kv, ceil(B / 8)].
+AS_KERNEL(attention_qsa_prefill_sparse, 8, 2)
+// Flash-Next (24/2 heads): 1 row x 12 heads, 4 WMMA rows idle.
+// Grid [n_kv, ceil(B / 4)].
+AS_KERNEL(attention_qsa_prefill_sparse12, 12, 1)

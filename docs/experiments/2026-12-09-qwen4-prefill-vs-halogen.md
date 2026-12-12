@@ -1501,3 +1501,16 @@ In the model (stdin daemon, kvarn4, two loads each): 2.6K 732 -> 735 ms
 the square of the context, so the gain grows with it: this is what the
 max-context test needs. Flash-Next (24/2 heads, 12 a KV head) does not fit
 16 WMMA rows by whole rows and keeps the 16-row kernel for now.
+
+### Flash-Next: 1 row x 12 heads
+
+The same kernel as a template over (heads a KV head, rows a wave):
+`attention_qsa_prefill_sparse12` gives a wave 1 row x the 12 heads of a KV
+head, 4 of its 16 WMMA rows idle. Bench at 24/2 heads (prefix, rows: 16-row
+vs row-sparse, ms): 2048 3.13 / 4.49; 2714 5.24 / 6.68; 4096 11.06 / 11.86;
+6144, 2048 rows 12.23 / 8.12; 10620, 2428 23.2 / 11.1; 32768, 4096 105.6 /
+27.0; 131072, 4096 294.3 / 33.3. Max abs diff <= 5.2e-6 everywhere. Routed
+past a 4096-key prefix only.
+
+Flash-Next prefill (stdin daemon, kvarn4, two loads each): 2.6K 1502 ->
+1475 ms (noise; same kernel below 4096), 10.6K 6889 -> 6241 ms (-9.4 %).

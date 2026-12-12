@@ -4994,13 +4994,22 @@ impl Gpu {
                                    // only the blocks a row selects (the 16-row kernel goes nearly dense
                                    // past a few thousand tokens). HIPFIRE_QSA_PREFILL_DENSE=1 keeps the
                                    // 16-row kernel, for A/B and parity checks.
-        let sparse = n_heads == 8 * n_kv_heads
+        let group = n_heads / n_kv_heads;
+        // At 12 heads a KV head, 4 of the 16 WMMA rows idle: the 16-row
+        // kernel stays faster up to a ~4K prefix (2714 keys: 5.2 vs 6.7 ms;
+        // 4096: 11.1 vs 11.9; 6144: 12.2 vs 8.1, gfx1151).
+        let sparse = (group == 8 || (group == 12 && l > 4096))
             && sel.is_some_and(|(_, _, r)| r == 4)
             && std::env::var("HIPFIRE_QSA_PREFILL_DENSE").as_deref() != Ok("1");
-        let (name, grid) = if sparse {
+        let (name, grid) = if sparse && group == 8 {
             (
                 "attention_qsa_prefill_sparse",
                 [n_kv_heads as u32, b.div_ceil(8) as u32, 1],
+            )
+        } else if sparse {
+            (
+                "attention_qsa_prefill_sparse12",
+                [n_kv_heads as u32, b.div_ceil(4) as u32, 1],
             )
         } else {
             (
