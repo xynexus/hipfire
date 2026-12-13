@@ -1855,3 +1855,20 @@ Flash-Next decode varies 61–93 tok/s run to run, so the FN result rests on the
 pair count, not the spread. The draft two-stage loses on every pair: the coarse
 pass plus per-row top-K/gather costs more than the exact draft head it replaces
 at 16 rows.
+
+### 4-token-tile gate_up build for small entries (2026-12-14): rejected
+
+The parked `GMT_QT` 4 idea, done properly: the gate_up tile table puts entries of
+up to 64 rows last and a second build of the fused `_qgu_*_r*` kernels
+(`GMT_QT 4`, renamed `_t4`) runs them, so no entry is cut. Served paired A/B,
+TTFT ms (pg8192 / pg2048), 3 pairs:
+
+| model | on | off |
+|---|---|---|
+| Flash-Next | 4788 4800 4791 / 1269 1274 1271 | 4760 4744 4756 / 1252 1254 1255 |
+| Qwen4 | 2341 2340 2347 / 577 572 576 | 2343 2338 2343 / 574 571 575 |
+
+Flash-Next is slower on every pair (~0.7%): the second launch and the cold
+entries' lost overlap with the hot ones cost more than the 4-tile kernel saves
+on them (the bench's 0.13 ms a layer was on the cold set ALONE). Qwen4 takes
+its tile-major copies and barely touches this kernel. Not landed.
