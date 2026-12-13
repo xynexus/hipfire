@@ -1929,3 +1929,29 @@ About 2x slower everywhere: per tile it does 24 WMMAs a wave against 32, so
 the union of 4 rows' 512-block selections must be ~2.5x one row's tiles. The
 selections of neighbouring rows overlap too little for a shared walk to pay;
 reading K/V once a row is not this kernel's bound.
+
+### 27B prefill at 10.6K: where the time goes, and a GQA-shared attention tile (2026-12-14), rejected
+
+rocprofv3, stdin daemon, 27B oq4.25++ kvarn4 + DFlash draft, bf16 copies kept
+(492, 48.6 GB). Busy ms, 2589-token / 10605-token request:
+
+| kernel | 2.6K | 10.6K | beyond linear |
+|---|---|---|---|
+| hipBLASLt MT96x128x64 (projections) | 3099 | 12791 | +99 |
+| attention_qsa_prefill_wmma (dense, 24/4 heads) | 75 | 1407 | +1102 |
+| gdn_chunk_wmma_c16_w8 | 79 | 328 | +3 |
+| everything else | ~333 | ~1444 | ~0 |
+
+The GEMMs are 80% and linear; the only superlinear term is attention, ~17
+TFLOPS in `bench_attn_splitk_rows` PREFILL (24/4 heads: 2589 4.8-5.1 ms, 8192
+47.2-47.4, 10605 83.5-84.0).
+
+Variant `attention_qsa_prefill_gqa6`: a workgroup owns 8 rows x the 6 heads
+of one KV head (48 WMMA rows), each wave 64 of the 256 dims, partial scores
+summed through LDS, so a K/V tile is read once for 48 rows instead of 16.
+Correct (max |diff| <= 1.0e-4) but 1.5-1.7x slower: 2589 8.4-8.5 ms, 4096
+19.9-20.3 (vs 11.7-11.8), 8192 75.4-76.6, 10605 128.5-129.3. Cutting K/V
+traffic 3x did not help; the softmax every wave now repeats for all 48 rows
+did hurt. The dense kernel is bound by its per-tile softmax and rescale (VALU
+and DPP), not by K/V reads; the levers there are fewer softmax steps per key
+(32-key steps, lazy rescale), not sharing loads.
