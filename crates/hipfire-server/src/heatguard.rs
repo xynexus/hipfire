@@ -773,6 +773,7 @@ mod tests {
             policy: crate::batch_runner::GenerationPolicy {
                 max_tokens: 1,
                 max_think_tokens: 0,
+                ignore_eos: false,
             },
             solo: false,
             tools: None,

@@ -67,6 +67,10 @@ pub struct ChatRequest {
     pub reasoning: Option<Value>,
     pub stream_options: Option<StreamOptions>,
     pub chat_template_kwargs: Option<Value>,
+    /// OpenAI-compat (vLLM) `ignore_eos`: generate exactly `max_tokens`, decoding
+    /// EOS / end-of-turn tokens as text. Request `stop` sequences still apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ignore_eos: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -2615,6 +2619,7 @@ where
             policy: crate::batch_runner::GenerationPolicy {
                 max_tokens: request_max_tokens as usize,
                 max_think_tokens,
+                ignore_eos: body.ignore_eos.unwrap_or(false),
             },
             tools: body.tools.clone(),
             solo: body.deterministic.unwrap_or(false),
@@ -2780,7 +2785,7 @@ where
             body.frequency_penalty,
         );
         let opened_think = opens_think(&controls, loaded.thinks);
-        let req = generate_request_from_chat(
+        let mut req = generate_request_from_chat(
             req_id.clone(),
             &body.messages,
             GenerationSamplingPolicy::from_defaults(
@@ -2801,6 +2806,7 @@ where
             image_base64,
             controls,
         );
+        req.ignore_eos = body.ignore_eos.unwrap_or(false);
         (req, opened_think)
     };
 
@@ -3210,6 +3216,10 @@ async fn stream_chat(
                 ),
                 think_filter,
             )
+        };
+        let gen_req = GenerateTextRequest {
+            ignore_eos: body.ignore_eos.unwrap_or(false),
+            ..gen_req
         };
 
         let req_id_cb = req_id.clone();

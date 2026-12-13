@@ -983,6 +983,7 @@ pub fn qwen35_decode_token_outcome(
     im_end_token: Option<u32>,
     history: &[u32],
     max_think_tokens: u32,
+    ignore_eos: bool,
 ) -> Result<Qwen35DecodeTokenOutcome, String> {
     let config = m
         .q35_config
@@ -996,9 +997,10 @@ pub fn qwen35_decode_token_outcome(
         .argmax_f32(logits, config.vocab_size)
         .map_err(|e| format!("qwen35 decode argmax: {e:?}"))?;
     let token = tokenizer.close_think_at_budget(history.iter().copied(), max_think_tokens, token);
-    let is_terminator = (token == config.eos_token
-        || im_end_token == Some(token)
-        || tokenizer.is_terminator(token))
+    let is_terminator = !ignore_eos
+        && (token == config.eos_token
+            || im_end_token == Some(token)
+            || tokenizer.is_terminator(token))
         && !tokenizer.tool_call_open(history.iter().copied());
     let stop = is_terminator || max_tokens_remaining <= 1;
     let text = if is_terminator {
@@ -1055,6 +1057,7 @@ pub fn qwen35_decode_step_serial_reference(
             im_end_token,
             &state.cursor.conversation_tokens,
             session.max_think_tokens,
+            session.ignore_eos,
         )?;
         state.cursor.conversation_tokens.push(outcome.token);
         {
@@ -1268,6 +1271,7 @@ pub fn qwen35_decode_step_fused_grouped_moe_native_chunk(
                 im_end_token,
                 &state.cursor.conversation_tokens,
                 session.max_think_tokens,
+                session.ignore_eos,
             )?);
         }
         let mut oracle_states = if qwen35_decode_internal_parity_enabled() {
@@ -1371,6 +1375,7 @@ pub fn qwen35_decode_step_fused_grouped_moe_native_chunk(
                     im_end_token,
                     &fused_state.cursor.conversation_tokens,
                     session.max_think_tokens,
+                    session.ignore_eos,
                 )?;
                 if oracle_outcome.token != outcome.token {
                     return Err(format!(
@@ -1551,6 +1556,7 @@ pub fn qwen35_decode_step_fused_dense_native_chunk(
                 im_end_token,
                 &state.cursor.conversation_tokens,
                 session.max_think_tokens,
+                session.ignore_eos,
             )?);
         }
         let mut oracle_states = if qwen35_decode_internal_parity_enabled() {
@@ -1652,6 +1658,7 @@ pub fn qwen35_decode_step_fused_dense_native_chunk(
                     im_end_token,
                     &fused_state.cursor.conversation_tokens,
                     session.max_think_tokens,
+                    session.ignore_eos,
                 )?;
                 if oracle_outcome.token != outcome.token {
                     return Err(format!(
@@ -1751,6 +1758,7 @@ pub fn qwen35_decode_step_fused_dense_native_singleton(
             im_end_token,
             &state.cursor.conversation_tokens,
             session.max_think_tokens,
+            session.ignore_eos,
         )?;
         state.cursor.conversation_tokens.push(outcome.token);
         {

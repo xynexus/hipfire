@@ -410,6 +410,10 @@ pub struct GenerateCtx<'a> {
     pub max_think_tokens: usize,
     /// Visible-stream stop sequences (in addition to EOS).
     pub stop_sequences: &'a [String],
+    /// OpenAI `ignore_eos`: EOS / terminator tokens are decoded and emitted as
+    /// text instead of stopping, and the single-token attractor stop is off, so
+    /// the reply runs to `max_tokens` (or a `stop_sequences` match).
+    pub ignore_eos: bool,
     /// Prefixes held by the shared EOS filter until a possible stop marker is
     /// disambiguated across token/UTF-8 boundaries.
     pub output_holdback_prefixes: &'a [Vec<u8>],
@@ -1298,6 +1302,7 @@ fn decode_loop_inner(
         // decoded terminator only to the native state machine so a structural
         // close token can complete a tool call; it is never emitted as text.
         let frag = match decode_next(tok, next, terminators) {
+            DecodedNext::Terminator(marker) if ctx.ignore_eos => marker,
             DecodedNext::Terminator(marker) => {
                 if matches!(ctx.output_protocol, OutputProtocol::Gemma4Native) {
                     if let Some(state) = native_output.as_mut() {
@@ -1313,7 +1318,10 @@ fn decode_loop_inner(
         // Safety net for a single-token attractor that slips past the penalty
         // (or when penalty is off): if the same token would extend a run of 12,
         // stop rather than emit a wall of garbage.
-        if committed.len() >= 11 && committed[committed.len() - 11..].iter().all(|&t| t == next) {
+        if !ctx.ignore_eos
+            && committed.len() >= 11
+            && committed[committed.len() - 11..].iter().all(|&t| t == next)
+        {
             break;
         }
         // Feed the filter the REAL bytes this token contributes, taken as a delta

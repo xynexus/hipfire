@@ -64,6 +64,9 @@ pub fn generate_registered_backend(
     // Encoded image bytes, one per `<image>` placeholder in `prompt`; only a
     // backend whose `caps().vision` is set is routed here with any.
     images: &[&[u8]],
+    // OpenAI `ignore_eos`: run to `max_tokens`; profile/template stop strings
+    // are not added, only the request's own.
+    ignore_eos: bool,
 ) {
     let Some(tokenizer) = m.tokenizer.as_ref() else {
         emit_error_with_id(stdout, id, "tokenizer not loaded".to_string());
@@ -169,14 +172,20 @@ pub fn generate_registered_backend(
     );
 
     let mut stop_sequences = request_stop_sequences.to_vec();
-    for stop in &loaded.profile.eos_filter.stop_at {
+    for stop in loaded
+        .profile
+        .eos_filter
+        .stop_at
+        .iter()
+        .filter(|_| !ignore_eos)
+    {
         if let Ok(stop) = std::str::from_utf8(stop) {
             if !stop_sequences.iter().any(|existing| existing == stop) {
                 stop_sequences.push(stop.to_string());
             }
         }
     }
-    if let Some(profile) = &m.chat_template_profile {
+    if let Some(profile) = m.chat_template_profile.as_ref().filter(|_| !ignore_eos) {
         for stop in &profile.stop_at {
             if !stop_sequences.contains(stop) {
                 stop_sequences.push(stop.clone());
@@ -202,6 +211,7 @@ pub fn generate_registered_backend(
         frequency_penalty,
         max_think_tokens,
         stop_sequences: &stop_sequences,
+        ignore_eos,
         output_holdback_prefixes: &output_holdback_prefixes,
         strip_think,
         output_protocol,
@@ -1453,6 +1463,7 @@ pub fn generate_nemotron(
         frequency_penalty: 0.0,
         max_think_tokens,
         stop_sequences: &[],
+        ignore_eos: false,
         output_holdback_prefixes: &[],
         strip_think: false,
         output_protocol: hipfire_runtime::arch::OutputProtocol::Plain,
@@ -1633,6 +1644,7 @@ pub fn generate_zaya(
         frequency_penalty: 0.0,
         max_think_tokens,
         stop_sequences: &[],
+        ignore_eos: false,
         output_holdback_prefixes: &[],
         strip_think: false,
         output_protocol: hipfire_runtime::arch::OutputProtocol::Plain,
@@ -2050,6 +2062,7 @@ pub fn generate_llama(
         frequency_penalty: 0.0,
         max_think_tokens,
         stop_sequences: &[],
+        ignore_eos: false,
         output_holdback_prefixes: &[],
         strip_think: false,
         output_protocol: hipfire_runtime::arch::OutputProtocol::Plain,
@@ -3372,6 +3385,7 @@ pub fn generate_gemma3(
         frequency_penalty: 0.0,
         max_think_tokens: 0,
         stop_sequences: &[],
+        ignore_eos: false,
         output_holdback_prefixes: &[],
         strip_think: false,
         output_protocol: hipfire_runtime::arch::OutputProtocol::Plain,
@@ -3466,6 +3480,7 @@ pub fn generate_gemma3_vl_text(
         frequency_penalty: 0.0,
         max_think_tokens: 0,
         stop_sequences: &[],
+        ignore_eos: false,
         output_holdback_prefixes: &[],
         strip_think: false,
         output_protocol: hipfire_runtime::arch::OutputProtocol::Plain,

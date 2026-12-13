@@ -1783,3 +1783,39 @@ all-or-nothing: none kept. Now the largest that fit are kept (110 of 514,
 468 / 1248 / 4793 ms. Decode on this file (pg512,128 / pg2048,512): 56.3 /
 63.1 tok/s (the `--oq4` file without overrides: 46.5 / 49.5; halogen 67.9 /
 84.1).
+
+## Decode comparison was not same-text (FN)
+
+The pg decode tests (`benchmarks/engine_compare.py`, max_tokens 128/512,
+`ignore_eos`) did not produce the same kind of text on the two engines:
+
+- halogen closes the think block when `max(1024, 15 % of max_tokens)` tokens
+  remain (`HALOGEN_THINKING_ANSWER_ROOM`), so at max_tokens <= 1024 it never
+  reasons: 26 reasoning tokens ("...give the solution based on the thinking
+  directly now"), then the word list. `usage.completion_tokens_details.reasoning_closed_by
+  = "answer_room"`.
+- hipfire reasons at length (terse "Need ..." prose) for all 512 tokens.
+- hipfire had no `ignore_eos`: with thinking off it writes one line and
+  stops (20-21 tokens).
+- halogen's own usage put its pg2048,512 replies at 306-371 tokens despite
+  `ignore_eos` (on a 3037-token prompt the same request ran the full 512), so
+  its decode figure there covers a shorter reply than ours.
+
+Same prompt, FN, streamed, measured from usage: halogen (list text) 86.5 /
+90.8 / 92.5 tok/s; hipfire `--oq4.5` thinking on (reasoning text) 46.1 / 50.3 /
+55.3; hipfire thinking off, one request that ran 425 tokens of list text:
+68.4 tok/s. The FN decode gap on equal text is therefore ~25 %, not ~45 %.
+
+FN MTP round anatomy on this prompt (`HIPFIRE_QWEN4EXP_MTP_LOG`, tau 0.85):
+2.1-2.2 tokens per round, 88 % of rounds draft one token, 85-90 % of drafts
+accepted; a round costs ~39 ms for one to four drafts and ~69 ms at seven.
+Tau sweep (0.25 / 0.4 / 0.6 / 0.85): tokens/round 3.0 / 2.5 / 2.3 / 2.2,
+median round 73 / 45 / 39 / 39 ms -> 0.85 stays. Decode on this file varies
+47-63 tok/s run to run (the 102 GB n-gram table is read through the page
+cache per token); copies on/off made no difference.
+
+With `ignore_eos` now honoured (this commit), FN `--oq4.5` thinking off, same
+3037-token prompt, 512 tokens of list text: 69.1 / 84.0 / 62.6 tok/s (the
+greedy text differs per serial; 62.6 is a run that wrote end tokens and turned
+repetitive) vs halogen 86.5 / 90.8 / 92.5 on its own list text. Equal-mode
+decode gap ~10-25 %.

@@ -160,6 +160,11 @@ pub struct GenerateTextRequest {
     pub request_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub evidence_dir: Option<String>,
+    /// OpenAI-compat `ignore_eos`: decode exactly `max_tokens`, treating EOS,
+    /// tokenizer terminators and profile/template stop strings as ordinary
+    /// tokens. Request `stop` sequences still apply.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ignore_eos: bool,
 }
 
 impl GenerateTextRequest {
@@ -210,6 +215,7 @@ impl GenerateTextRequest {
             frequency_penalty: None,
             request_id: None,
             evidence_dir: None,
+            ignore_eos: false,
         }
     }
 
@@ -660,6 +666,8 @@ pub struct GenerateBatchDecodeSession {
     /// The think budget: past it the decode closes the think block. 0 is
     /// unbounded, 1 is thinking off. Absent means 0.
     pub max_think_tokens: u32,
+    /// Decode through EOS / terminators (OpenAI `ignore_eos`). Absent means false.
+    pub ignore_eos: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1118,12 +1126,17 @@ pub fn validate_generate_batch_decode(
                 .and_then(|n| u32::try_from(n).ok())
                 .ok_or_else(|| format!("{prefix}.max_think_tokens must be an integer >= 0"))?,
         };
+        let ignore_eos = session
+            .get("ignore_eos")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         parsed.push(GenerateBatchDecodeSession {
             id: id.to_string(),
             session_id: session_id.to_string(),
             max_tokens_remaining,
             logical_position,
             max_think_tokens,
+            ignore_eos,
         });
     }
     Ok(GenerateBatchDecodeEnvelope {
@@ -2067,7 +2080,15 @@ mod tests {
             frequency_penalty: Some(0.2),
             request_id: Some("req-1".to_string()),
             evidence_dir: Some("/tmp/hipfire-evidence".to_string()),
+            ignore_eos: false,
         };
+        // `ignore_eos` round-trips, and false stays off the wire for old peers.
+        let mut on = req.clone();
+        on.ignore_eos = true;
+        let on_json = serde_json::to_value(&on).unwrap();
+        assert_eq!(on_json["ignore_eos"], serde_json::json!(true));
+        let back: GenerateTextRequest = serde_json::from_value(on_json).unwrap();
+        assert!(back.ignore_eos);
         assert_eq!(
             serde_json::to_value(req).unwrap(),
             serde_json::json!({

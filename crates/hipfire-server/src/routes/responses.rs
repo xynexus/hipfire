@@ -354,6 +354,7 @@ async fn execute_responses_owned(
         reasoning: body.reasoning.clone(),
         stream_options: None,
         chat_template_kwargs: body.chat_template_kwargs.clone(),
+        ignore_eos: None,
     };
     // Forward the current turn's image (if any) so the chat vision path and its
     // embedding cache pick it up; non-stream extraction happens inside

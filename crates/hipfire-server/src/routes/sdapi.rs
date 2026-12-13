@@ -3379,6 +3379,7 @@ fn sd_request_to_chat_request(
         reasoning: None,
         stream_options: None,
         chat_template_kwargs: None,
+        ignore_eos: None,
     }
 }
 

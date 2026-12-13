@@ -1207,6 +1207,7 @@ pub fn generate_vl_gemma3(
         frequency_penalty: 0.0,
         max_think_tokens: params.max_think_tokens,
         stop_sequences: &[],
+        ignore_eos: false,
         output_holdback_prefixes: &[],
         strip_think: false,
         output_protocol: hipfire_runtime::arch::OutputProtocol::Plain,

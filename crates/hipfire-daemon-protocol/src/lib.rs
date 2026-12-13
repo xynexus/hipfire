@@ -662,6 +662,7 @@ mod tests {
             frequency_penalty: None,
             request_id: None,
             evidence_dir: None,
+            ignore_eos: false,
         });
 
         let value = serde_json::to_value(req).unwrap();

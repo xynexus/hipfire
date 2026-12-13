@@ -211,8 +211,12 @@ fn is_terminator(
     tokenizer: &hipfire_model::tokenizer::Tokenizer,
     im_end_token: Option<u32>,
     token: u32,
+    ignore_eos: bool,
 ) -> bool {
-    token == config.eos_token || im_end_token == Some(token) || tokenizer.is_terminator(token)
+    !ignore_eos
+        && (token == config.eos_token
+            || im_end_token == Some(token)
+            || tokenizer.is_terminator(token))
 }
 
 /// One speculative fused decode step over `chunk`: 1+ resident sessions on a
@@ -334,8 +338,9 @@ fn step(
                 session.max_think_tokens,
                 token,
             );
-            let term_stop = is_terminator(config, tokenizer, im_end_token, token)
-                && !tokenizer.tool_call_open(state.cursor.conversation_tokens.iter().copied());
+            let term_stop =
+                is_terminator(config, tokenizer, im_end_token, token, session.ignore_eos)
+                    && !tokenizer.tool_call_open(state.cursor.conversation_tokens.iter().copied());
             SessionPlan {
                 feed: vec![token],
                 drafts: Vec::new(),
@@ -617,7 +622,8 @@ fn step(
                 .copied(),
         );
         for (i, &t) in fresh.iter().enumerate() {
-            let term_stop = !open && is_terminator(config, tokenizer, im_end_token, t);
+            let term_stop =
+                !open && is_terminator(config, tokenizer, im_end_token, t, session.ignore_eos);
             if plan.emitted.len() + i + 1 >= plan.remaining || term_stop {
                 fresh.truncate(i + 1);
                 plan.stop = true;

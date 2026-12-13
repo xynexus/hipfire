@@ -526,6 +526,8 @@ pub fn generate_dflash(
     raw_override: Option<bool>,
     // Per-request identity for n-gram table scoping; see NgramRequestScope.
     ngram_scope: Option<crate::model::NgramRequestScope<'_>>,
+    // OpenAI `ignore_eos`: terminators are content, profile stops are off.
+    ignore_eos: bool,
 ) {
     use hipfire_arch_qwen35::speculative::{
         spec_step_ddtree_batched, spec_step_ddtree_path_c, spec_step_dflash, ModelSlot,
@@ -897,7 +899,7 @@ pub fn generate_dflash(
     // see crates/engine/src/eos_filter.rs.
     let mut bytes_fed_to_filter = 0usize;
     let mut filter = chat_output_filter_from_profile(
-        chat_template_profile.as_ref(),
+        chat_template_profile.as_ref().filter(|_| !ignore_eos),
         request_stop_sequences,
         m.tokenizer.as_ref(),
     );
@@ -1003,9 +1005,10 @@ pub fn generate_dflash(
     // it is itself a terminator, do not seed another drafted/verified block.
     // The committed-tail check inside the loop applies the same terminator
     // test to every subsequent token.
-    let first_token_is_eos = first_token == target.config.eos_token
-        || im_end_token == Some(first_token)
-        || tokenizer.is_terminator(first_token);
+    let first_token_is_eos = !ignore_eos
+        && (first_token == target.config.eos_token
+            || im_end_token == Some(first_token)
+            || tokenizer.is_terminator(first_token));
 
     // NOT routed through `sampler::initial_rng_state()`, deliberately: this is the
     // u64 spec-decode state, and its only consumer below passes a hardcoded
@@ -1253,9 +1256,10 @@ pub fn generate_dflash(
                 break;
             }
             generated += 1;
-            if tok == target.config.eos_token
-                || im_end_token == Some(tok)
-                || tokenizer.is_terminator(tok)
+            if !ignore_eos
+                && (tok == target.config.eos_token
+                    || im_end_token == Some(tok)
+                    || tokenizer.is_terminator(tok))
             {
                 hit_eos = true;
                 break;
@@ -2264,6 +2268,8 @@ struct Qwen35DecodeCfg {
     repeat_penalty: f32,
     presence_penalty: f32,
     frequency_penalty: f32,
+    /// OpenAI `ignore_eos`: EOS/terminators don't stop, nor does the loop guard.
+    ignore_eos: bool,
 }
 
 /// What one step of the qwen35 decode loop decided.
@@ -2602,13 +2608,11 @@ fn qwen35_decode_after_forward(
         return Qwen35Step::Stop;
     }
 
-    if st.next_token == config.eos_token {
-        return Qwen35Step::Stop;
-    }
-    if cfg.im_end_token == Some(st.next_token) {
-        return Qwen35Step::Stop;
-    }
-    if tokenizer.is_terminator(st.next_token) {
+    if !cfg.ignore_eos
+        && (st.next_token == config.eos_token
+            || cfg.im_end_token == Some(st.next_token)
+            || tokenizer.is_terminator(st.next_token))
+    {
         return Qwen35Step::Stop;
     }
 
@@ -2691,7 +2695,11 @@ fn qwen35_decode_after_forward(
     // repeats excessively. When detected, emit an info message and
     // force EOS to prevent wasting the remaining token budget on
     // repetitive output. Logic lives in `hipfire-generate` loop_guard.
-    if let Some(StopReason::NgramRepeat { count, .. }) = cfg.loop_guard.check(&st.streamed_tokens) {
+    if let Some(StopReason::NgramRepeat { count, .. }) = cfg
+        .loop_guard
+        .check(&st.streamed_tokens)
+        .filter(|_| !cfg.ignore_eos)
+    {
         let window_len = cfg.loop_guard.window_len(st.streamed_tokens.len());
         let _ = writeln!(
             stdout,
@@ -2933,9 +2941,10 @@ fn qwen35_decode_one(
     // for the next one. `finish` writes it once `done` is out.
     if filter_stop
         || st.generated >= cfg.max_tokens
-        || st.next_token == config.eos_token
-        || cfg.im_end_token == Some(st.next_token)
-        || tokenizer.is_terminator(st.next_token)
+        || (!cfg.ignore_eos
+            && (st.next_token == config.eos_token
+                || cfg.im_end_token == Some(st.next_token)
+                || tokenizer.is_terminator(st.next_token)))
     {
         st.owes_last_kv = true;
         return Qwen35Step::Stop;
@@ -3793,6 +3802,10 @@ pub fn generate_start(
     // reason as `sampler_seed`, and more urgently: picking the wrong table
     // would cross-contaminate users' stored text.
     ngram_scope: Option<crate::model::NgramRequestScope<'_>>,
+    // OpenAI `ignore_eos`: decode to `max_tokens` through EOS/terminators.
+    // Honoured by the registered-backend, qwen35 AR and DFlash routes; MTP
+    // steps aside for AR. Other arch routes ignore it.
+    ignore_eos: bool,
 ) -> Qwen35Start {
     // No RNG reset here any more. This used to seed a process-global CPU sampler
     // state so a request would not inherit RNG from its predecessor; the global
@@ -3838,6 +3851,7 @@ pub fn generate_start(
             request_stop_sequences,
             raw_override,
             &[],
+            ignore_eos,
         );
         return Qwen35Start::Handled;
     }
@@ -4249,6 +4263,7 @@ pub fn generate_start(
             request_stop_sequences,
             raw_override,
             ngram_scope,
+            ignore_eos,
         );
         // Silence unused-variable warnings for the params DFlash doesn't
         // consume (top_p / repeat penalties are AR-only sampling knobs;
@@ -4312,6 +4327,8 @@ pub fn generate_start(
         && is_qwen35_family_arch_id(m.arch_id)
         && !prefill_already_done
         && !budgeted_thinking_needs_ar
+        // MTP does not carry `ignore_eos`; AR below does.
+        && !ignore_eos
     {
         generate_mtp(
             m,
@@ -4982,7 +4999,15 @@ pub fn generate_start(
                 generated: 0,
                 streamed_tokens: Vec::new(),
                 bytes_fed_to_filter: 0,
-                filter: chat_output_filter(m, request_stop_sequences),
+                filter: if ignore_eos {
+                    chat_output_filter_from_profile(
+                        None,
+                        request_stop_sequences,
+                        m.tokenizer.as_ref(),
+                    )
+                } else {
+                    chat_output_filter(m, request_stop_sequences)
+                },
                 alert_fired: false,
                 think_count: 0,
                 prev_in_think: false,
@@ -5006,6 +5031,7 @@ pub fn generate_start(
                 repeat_penalty,
                 presence_penalty,
                 frequency_penalty,
+                ignore_eos,
             },
             nl,
             t0,
@@ -5300,6 +5326,7 @@ pub fn generate(
         None,
         // Same — no request identity here, so n-gram tables stay daemon-local.
         None,
+        false,
     ) {
         Qwen35Start::Handled => {}
         Qwen35Start::Ready(mut generation) => {

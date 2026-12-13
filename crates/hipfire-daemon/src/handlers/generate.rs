@@ -460,6 +460,10 @@ pub(crate) fn text(
         .as_ref()
         .and_then(|req| req.stop.clone())
         .unwrap_or_else(|| normalize_request_stop_sequences(msg.get("stop")));
+    let ignore_eos = protocol_generate
+        .as_ref()
+        .map(|req| req.ignore_eos)
+        .unwrap_or_else(|| msg.get("ignore_eos").and_then(|v| v.as_bool()) == Some(true));
     // Sampling defaults differ by arch: qwen35 family was tuned
     // at `temp=0.3, top_p=0.8` (DFlash-friendly, instruct-stable);
     // DeepSeek V4 Flash's HF card recommends `temp=1.0, top_p=1.0`
@@ -783,6 +787,7 @@ pub(crate) fn text(
                     &request_stop_sequences,
                     raw_override,
                     &frame_refs,
+                    ignore_eos,
                 );
             }
             Err(e) => write_error(&mut daemon_state.out.sink, id, &e),
@@ -997,6 +1002,7 @@ pub(crate) fn text(
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.is_empty()),
             }),
+            ignore_eos,
         );
         let Qwen35Start::Ready(mut generation) = started else {
             // Served by another route (spec-decode, VL, llama) or already

@@ -377,6 +377,8 @@ pub struct GenerationPolicy {
     /// leaves it unbounded, and n > 1 is a budget the decode enforces by
     /// closing the block after n tokens (`Tokenizer::close_think_at_budget`).
     pub max_think_tokens: u32,
+    /// OpenAI `ignore_eos`: the decode runs through EOS/terminators to `max_tokens`.
+    pub ignore_eos: bool,
 }
 
 /// Minimal per-session inputs the runner needs to build the daemon batch
@@ -421,6 +423,7 @@ pub struct DecodeCursor {
     pub logical_position: usize,
     pub max_tokens_remaining: usize,
     pub max_think_tokens: u32,
+    pub ignore_eos: bool,
 }
 
 /// How one session of a prefill uses the prefix cache.
@@ -1330,13 +1333,18 @@ pub fn build_batch_decode_request(
     let sessions: Vec<serde_json::Value> = cursors
         .iter()
         .map(|c| {
-            serde_json::json!({
+            let mut session = serde_json::json!({
                 "id": c.id,
                 "session_id": c.id,
                 "max_tokens_remaining": c.max_tokens_remaining,
                 "logical_position": c.logical_position,
                 "max_think_tokens": c.max_think_tokens,
-            })
+            });
+            // Only when set, so the default request is byte-identical to before.
+            if c.ignore_eos {
+                session["ignore_eos"] = serde_json::json!(true);
+            }
+            session
         })
         .collect();
     serde_json::json!({
@@ -2465,6 +2473,7 @@ async fn run_batch_cycle(
                 logical_position: positions[id],
                 max_tokens_remaining: remaining[id],
                 max_think_tokens: specs_by_id[id].policy.max_think_tokens,
+                ignore_eos: specs_by_id[id].policy.ignore_eos,
             })
             .collect();
         let decode_req = build_batch_decode_request(&batch_id, &worker, &cursors);
@@ -2867,6 +2876,7 @@ mod tests {
             policy: GenerationPolicy {
                 max_tokens: 16,
                 max_think_tokens: 0,
+                ignore_eos: false,
             },
             tools: None,
             solo: false,
@@ -3244,12 +3254,14 @@ mod tests {
                 logical_position: 7,
                 max_tokens_remaining: 15,
                 max_think_tokens: 1024,
+                ignore_eos: true,
             },
             DecodeCursor {
                 id: "req-b".to_string(),
                 logical_position: 9,
                 max_tokens_remaining: 15,
                 max_think_tokens: 0,
+                ignore_eos: false,
             },
         ];
         let req = build_batch_decode_request("batch-1", "worker-xyz", &cursors);
@@ -3263,6 +3275,10 @@ mod tests {
         // The think budget reaches the daemon's decode, which enforces it.
         assert_eq!(env.sessions[0].max_think_tokens, 1024);
         assert_eq!(env.sessions[1].max_think_tokens, 0);
+        // `ignore_eos` reaches the decode when set, and is absent otherwise.
+        assert!(env.sessions[0].ignore_eos);
+        assert!(!env.sessions[1].ignore_eos);
+        assert!(req["sessions"][1].get("ignore_eos").is_none());
     }
 
     // Dummy impl exercises the generic seam without a GPU or a real arch:

@@ -433,6 +433,7 @@ fn main() {
             frequency_penalty: 0.0,
             max_think_tokens: 0,
             stop_sequences: &[],
+            ignore_eos: false,
             output_holdback_prefixes: &[],
             strip_think: false,
             output_protocol: hipfire_runtime::arch::OutputProtocol::Plain,
