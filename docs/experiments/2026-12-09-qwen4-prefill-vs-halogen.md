@@ -1872,3 +1872,18 @@ Flash-Next is slower on every pair (~0.7%): the second launch and the cold
 entries' lost overlap with the hot ones cost more than the 4-tile kernel saves
 on them (the bench's 0.13 ms a layer was on the cold set ALONE). Qwen4 takes
 its tile-major copies and barely touches this kernel. Not landed.
+
+### Prefill chunk 6144 / 8192 (2026-12-14), rejected
+
+`PREFILL_CHUNK` is 4096. Served paired A/B, TTFT ms (pg8192 / pg2048), 3 reps:
+
+| model | 4096 | 6144 | 8192 |
+|---|---|---|---|
+| Flash-Next | 4750 4737 4738 / 1253 1252 1249 | 4854 4857 — / 1278 1281 — | 5031 5004 5029 / 1284 1280 1280 |
+| Qwen4 | 2341 2344 2350 / 576 572 573 | 2430 2434 2437 / 576 576 576 | 2325 2320 2323 / 575 576 575 |
+
+Flash-Next loses on every pair at both sizes (8192: +5.8% at 8K; even 2K, which
+fits one chunk either way, is +2.3%, so the larger scratch itself costs —
+allocation without 2 MiB pages, see the late-alloc note). Qwen4 gains ~0.9% at
+8K with 8192 and loses 3.8% with 6144 (an uneven 6144+2048 split). A per-model
+default for a 22 ms Qwen4-only win is not worth the special case. Not landed.
