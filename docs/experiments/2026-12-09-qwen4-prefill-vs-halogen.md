@@ -1752,3 +1752,12 @@ gather and conversion each chunk). Greedy 48-token outputs identical on the
 nonsense-word continuation). The wt2 KLD harness does not run this path
 (0.0244971 both ways, bit-identical), so there is no KLD number for it.
 `HIPFIRE_KVARN_PREFILL_QSA=0` keeps the old kernel.
+
+**Reverted.** Served (warm, fresh service), the same build with the route
+on / off: pg2048 2865-2870 / 2812 ms, pg8192 12655-13123 / 12232. Slower
+served, though faster in the stdin daemon. The likely difference is the
+late-allocation trap: in the stdin A/B the gather scratch grew during the
+warm-up (an 8K prompt among the first requests), before the bf16 copies were
+built; served, it first grows at the first long prompt, after them, and
+GEMMs on a late-grown heap run slower. Taken out rather than left opt-in. A
+second try would need the scratch sized before the copies are kept.

@@ -1867,120 +1867,6 @@ impl Gpu {
         Ok(())
     }
 
-    /// The whole-chunk attention on the 16-row f16 kernel the QSA models use
-    /// (`attention_qsa_prefill_wmma`, K and V read as WMMA operands from
-    /// memory) instead of `attention_prefill_kvarn_wmma`, which dequantizes
-    /// every K/V sub-tile into LDS once per query head (6 times per KV head on
-    /// the 27B) between barriers. The prefix is gathered to f32 (`qsa_gather_kvarn`:
-    /// records for full blocks, V from Q8_0), then the chunk's keys and the
-    /// pre-chunk part of its first block are written over it in f32 from
-    /// `fa_k` / the window -- no row reads a key at lower precision than the
-    /// whole-chunk kernel gave it (that one reads the chunk's earlier blocks
-    /// as records). Call after the chunk's blocks are quantized, before the
-    /// window refill. `HIPFIRE_KVARN_PREFILL_QSA=0` keeps the old kernel.
-    #[allow(clippy::too_many_arguments)]
-    fn kvarn_attend_qsa(
-        &mut self,
-        records: &GpuTensor,
-        window: &GpuTensor,
-        v_cache: &GpuTensor,
-        fa_q: &GpuTensor,
-        fa_k: &GpuTensor,
-        out: &GpuTensor,
-        n: usize,
-        start_pos: usize,
-        n_heads: usize,
-        n_kv_heads: usize,
-        rec_bytes: usize,
-        bits: usize,
-    ) -> HipResult<()> {
-        const GROUP: usize = 128;
-        const HD: usize = 256;
-        let end = start_pos + n;
-        let kv_dim = n_kv_heads * HD;
-        let e = n_kv_heads * end * HD; // f32 elements of K (and of V)
-        let v16_elems = n_kv_heads * end.div_ceil(16) * 16 * HD / 2;
-        let need = 2 * e + e / 2 + v16_elems;
-        if self.kvarn_qsa_scratch.as_ref().map_or(0, |t| t.numel()) < need {
-            if let Some(old) = self.kvarn_qsa_scratch.take() {
-                self.free_tensor(old)?;
-            }
-            self.kvarn_qsa_scratch = Some(self.alloc_tensor(&[need], crate::DType::F32)?);
-        }
-        if self
-            .kvarn_qsa_iota
-            .as_ref()
-            .map_or(0, |t| t.byte_size() / 4)
-            < end
-        {
-            if let Some(old) = self.kvarn_qsa_iota.take() {
-                self.free_tensor(old)?;
-            }
-            let cap = end.next_power_of_two();
-            let iota: Vec<u8> = (0..cap as i32).flat_map(i32::to_le_bytes).collect();
-            self.kvarn_qsa_iota = Some(self.upload_raw(&iota, &[cap])?);
-        }
-        let sc = self.kvarn_qsa_scratch.take().unwrap();
-        let iota = self.kvarn_qsa_iota.take().unwrap();
-        let r = (|| -> HipResult<()> {
-            let (k32, v32) = (sc.sub_offset(0, e), sc.sub_offset(e, e));
-            let k16 = sc.sub_offset(2 * e, e / 2);
-            let v16 = sc.sub_offset(2 * e + e / 2, v16_elems);
-            // Every slot as a record (in bounds: the records span max_seq); the
-            // slots past the pre-chunk blocks are overwritten below.
-            self.qsa_gather_kvarn(
-                records,
-                window,
-                v_cache,
-                &iota,
-                &k32,
-                &v32,
-                n_kv_heads,
-                end,
-                HD,
-                GROUP,
-                rec_bytes,
-                bits,
-                end.div_ceil(GROUP),
-            )?;
-            let blk0 = start_pos / GROUP * GROUP;
-            for h in 0..n_kv_heads {
-                if start_pos > blk0 {
-                    self.strided_copy_2d(
-                        window,
-                        h * HD,
-                        kv_dim,
-                        &k32,
-                        (h * end + blk0) * HD,
-                        HD,
-                        start_pos - blk0,
-                        HD,
-                        false,
-                    )?;
-                }
-                self.strided_copy_2d(
-                    fa_k,
-                    h * HD,
-                    kv_dim,
-                    &k32,
-                    (h * end + start_pos) * HD,
-                    HD,
-                    n,
-                    HD,
-                    false,
-                )?;
-            }
-            self.convert_f32_to_f16_into(&k32, &k16, e)?;
-            self.qsa_v_tiles_f16(&v32, &v16, n_kv_heads, end)?;
-            self.attention_qsa_prefill_wmma(
-                fa_q, &k16, &v16, out, n, end, n_heads, n_kv_heads, start_pos, None,
-            )
-        })();
-        self.kvarn_qsa_scratch = Some(sc);
-        self.kvarn_qsa_iota = Some(iota);
-        r
-    }
-
     /// `kvarn_attend` for a whole prefill chunk in one attention launch.
     ///
     /// The segment loop above attends each 128-row block between writing it to
@@ -2072,35 +1958,21 @@ impl Gpu {
             self.kvarn_chunk_tiles = Some(tiles);
             r?;
         }
-        if window.dtype == crate::DType::F32
-            && fa_k.dtype == crate::DType::F32
-            && head_dim == 256
-            // The prefix gather is ~16 KB a key, the attention ~75 MFLOP a key
-            // per 3072 rows: at a few dozen rows the gather would dominate.
-            && n >= 256
-            && std::env::var("HIPFIRE_KVARN_PREFILL_QSA").as_deref() != Ok("0")
-        {
-            self.kvarn_attend_qsa(
-                records, window, v_cache, fa_q, fa_k, out, n, start_pos, n_heads, n_kv_heads,
-                rec_bytes, bits,
-            )?;
-        } else {
-            self.attention_prefill_kvarn_wmma(
-                fa_q,
-                records,
-                window,
-                v_cache,
-                out,
-                positions,
-                n_heads,
-                n_kv_heads,
-                n,
-                0,
-                rec_bytes,
-                bits,
-                Some((fa_k, start_pos)),
-            )?;
-        }
+        self.attention_prefill_kvarn_wmma(
+            fa_q,
+            records,
+            window,
+            v_cache,
+            out,
+            positions,
+            n_heads,
+            n_kv_heads,
+            n,
+            0,
+            rec_bytes,
+            bits,
+            Some((fa_k, start_pos)),
+        )?;
         // Leave the window exactly as the segment loop would: the last block
         // this chunk completed (its chunk rows; earlier rows are already
         // there), then the trailing partial block over its leading slots.
