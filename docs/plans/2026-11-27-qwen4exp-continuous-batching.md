@@ -364,3 +364,45 @@ valuable on its own (single-stream memory) whether or not batching lands.
   - Not run: Flash-Next (too large for a short window), a served end-to-end
     A/B through the HTTP router, and a measurement of where MTP's single-stream
     rate crosses the B=2 aggregate. The threshold of 2 is a guess until then.
+
+- 2026-12-14 **Served: three bugs kept concurrent requests serialized.**
+  The first served test (the branch merged with the deploy branch, real
+  server, streamed requests) batched nothing. Concurrent requests serialized,
+  and requests 5..8 of 8 got HTTP 429.
+  - `stream_chat` never routed to the batch runner. Only non-streamed chat did,
+    on master as well. Streamed requests now share the route decision and
+    submission (`batch_route`, `submit_batch_job`), and they count in
+    `text_inflight`.
+  - The 429s came from the network-bind base rate policy: 4 text requests in
+    flight per principal. Raised to 8, the runner's session limit.
+  - Memory: a boundary checkpoint is a fork with no reservation, and it fell
+    back to `max_seq`. At a 256K context each one held GBs of KVarN cache;
+    8 sessions took available memory from 59 to 20 GB and heatguard to
+    level 2. A fork now inherits its source's capacity. The minimum available
+    in the same test is now 68 GB, with no heatguard drops.
+
+  Served sweep, halo gfx1151, 128-token streamed replies to ~800-token prompts.
+  Threshold 2 is the committed setting; the debug env knob overrode it for 3
+  and 4.
+
+  | model | threshold | N=1 | 4 sync, aggregate | 4 staggered 3 s | 8 sync, aggregate | 8 sync, worst TTFT |
+  |---|---|---|---|---|---|---|
+  | Qwen4-35B oq4 | 2 | 86 tok/s | 70.7 | ~100 each (no overlap) | 86.4 | 4.2 s |
+  | Qwen4-35B oq4 | 3 | 97 | 69.3 | ~100 | 84.5 | 5.3 s |
+  | Qwen4-35B oq4 | 4 | 108 | 70.7 | ~100 | 77.0 | 7.2 s |
+  | Flash-Next oq4.5 | 2 | 50 | 41.4 | ~57 | 48.0 | 8.5 s |
+
+  - A batched session decodes at 16–20 tok/s on Qwen4 (B=3..7, 33–60 ms a
+    step, matching the daemon-level numbers) and 10–12 tok/s on Flash-Next
+    (B=7, 98 ms a step). A lone MTP request runs at ~95 and ~57 respectively.
+  - Batching wins on aggregate only from about 5 batched sessions, and only
+    modestly: +13% at N=8 on Qwen4, about +9% on Flash-Next. Each batched
+    request is slower than a lone MTP request.
+  - Under a burst the early requests run MTP serially and interleave with the
+    batch. A higher threshold only delays the batch, so the threshold stays
+    at 2.
+  - Text is coherent in every batched reply checked, on both models.
+
+  Next lever: batch the QSA projections (still read once per session) and
+  speculate inside the batch. The per-row forward is the floor now, not
+  routing.
