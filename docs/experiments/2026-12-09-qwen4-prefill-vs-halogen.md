@@ -1955,3 +1955,33 @@ traffic 3x did not help; the softmax every wave now repeats for all 48 rows
 did hurt. The dense kernel is bound by its per-tile softmax and rescale (VALU
 and DPP), not by K/V reads; the levers there are fewer softmax steps per key
 (32-key steps, lazy rescale), not sharing loads.
+
+### Lazy softmax rescale in prefill attention (2026-12-14), rejected
+
+Two changes in `attention_qsa_prefill_wmma.hip`, behind a compile-time switch:
+keep the running row max unless a new tile raises it by more than 8 (in log2
+units), so most tiles skip the O and l rescale; and skip the causal mask build
+for tiles that lie wholly below the diagonal. Applied to the dense kernel and
+to the sparse `as_body` kernels.
+
+Kernel bench (`bench_attn_splitk_rows`, two separately built binaries, since
+the kernel source is embedded at build): dense PREFILL 24/4 heads won 12 of 12
+pairs, 2589 ~4.98 -> ~4.52 ms, 8192 ~45.7 -> ~42.1, 10605 82.7 -> 76.3; max
+|diff| ~1.2e-4, no non-finite values. Sparse: Qwen4 shape -2.4%, Flash-Next
+shapes neutral.
+
+Served, TTFT ms, two pairs per model, fresh service per arm (base -> lazy):
+
+| model | pg8192 | pg2048 |
+|---|---|---|
+| 27B oq4.25++ | 12043 -> 12128, 12029 -> 12091 | 2795 -> 2836, 2796 -> 2843 |
+| Qwen4 oq4 | 2347 -> 2348, 2351 -> 2344 | 571 -> 576, 571 -> 574 |
+| Flash-Next oq4.5 | 4747 -> 4745, 4742 -> 4743 | 1250 -> 1247, 1249 -> 1251 |
+
+27B loses all four pairs (+0.6% at 8K, +1.5% at 2K) and Qwen4 loses both 2K
+pairs. The 2K loss (~45 ms) is larger than all of 27B's attention time at that
+length (~75 ms busy, of which the bench says lazy saves ~8%), so the slowdown
+is not in the attention math itself; the likeliest cause is the larger
+kernel's register or occupancy cost in the served shapes, which the isolated
+bench does not reproduce. A kernel-bench win in this file needs a served check
+before it counts.
