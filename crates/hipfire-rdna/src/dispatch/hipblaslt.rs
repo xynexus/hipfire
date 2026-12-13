@@ -13,7 +13,7 @@
 //!
 //! On by default (`HIPFIRE_PREFILL_HIPBLASLT=0` turns it off). The weight is
 //! expanded per call, so the route takes chunks of at least
-//! `HIPFIRE_PREFILL_HIPBLASLT_MIN_ROWS` (1024) rows, and a loader that puts
+//! `HIPFIRE_PREFILL_HIPBLASLT_MIN_ROWS` (256) rows, and a loader that puts
 //! compact dense-FFN weights on a GPU where the route runs calls
 //! [`Gpu::note_compact_dense_ffn`] so qwen35 prefill chunks at
 //! [`WIDE_PREFILL_CHUNK`] instead of 512.
@@ -24,13 +24,24 @@
 use super::*;
 use hip_bridge::{HipDataType, HipblasLt};
 
+/// The Opus dense, plain-block and Q8_0 routes' floor (what a quarter of the
+/// old 1024 was): kept apart so spec-decode verify batches stay off them.
+const OPUS_MIN_ROWS: usize = 256;
+
+/// 1024 while every call expanded its weight; with the expansions kept
+/// (`hblt_keep_next`) the route wins from a few hundred rows. Gfx1151, 544-row
+/// prefill, copies kept: Qwen3.8-27B 1137-1195 -> 793-853 ms, Qwen4-35B-A3B
+/// 206-210 -> 187-192; 2K / 8K unchanged.
+// ponytail: one floor whether or not the copy was kept; a weight left unkept
+// (memory short) pays its expansion per call from 256 rows. Key the floor on
+// the copy if that shows up.
 fn route_min_rows() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
         std::env::var("HIPFIRE_PREFILL_HIPBLASLT_MIN_ROWS")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(1024)
+            .unwrap_or(256)
     })
 }
 
@@ -50,7 +61,7 @@ fn route_enabled() -> bool {
 /// before the K-split in [`Gpu::hblt_matmul_io`]; with it, Qwen3.8-27B
 /// (gfx1151) 2.7K / 3.6K / 18.5K tokens at 2048 vs 3072: 5.25 / 6.49 / 37.5 s
 /// vs 4.79 / 6.50 / 36.9 (4096: 37.5 at 18.5K). A prompt under a chunk runs
-/// as one pass: a remainder under the route's 1024 rows falls to W4A8.
+/// as one pass: a remainder under the route's 256 rows falls to W4A8.
 pub const WIDE_PREFILL_CHUNK: usize = 3072;
 
 static WIDE_PREFILL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -114,13 +125,13 @@ impl Gpu {
     }
 
     /// [`Self::oq_compact_bf16_route`] for the Opus dense (Oq4/Oq8 G256) and
-    /// DFlash drafter plain-block GEMMs, at a quarter of the row floor: their
+    /// DFlash drafter plain-block GEMMs, from [`OPUS_MIN_ROWS`]: their
     /// fallbacks (int8 WMMA, A16 nibble WMMA, W4A8 dp4a) run far below
     /// hipBLASLt, so the route pays from a few hundred rows. Flash-Next,
     /// 743-token prefill: 2.08 -> 1.45 s. The compact route keeps the full floor
     /// (its W4A8 kernels are even with hipBLASLt at ~700 rows on the 27B).
     pub fn opus_dense_bf16_route(&mut self, n: usize, k: usize) -> bool {
-        n >= route_min_rows() / 4
+        n >= OPUS_MIN_ROWS
             && k % 256 == 0
             && self.arch_caps.has_wmma_w32()
             && route_enabled()
@@ -752,7 +763,7 @@ impl Gpu {
         k: usize,
         n: usize,
     ) -> HipResult<bool> {
-        if n < route_min_rows() / 4
+        if n < OPUS_MIN_ROWS
             || k % 32 != 0
             || !self.arch_caps.has_wmma_w32()
             || !route_enabled()
@@ -829,7 +840,7 @@ impl Gpu {
         k: usize,
         n: usize,
     ) -> HipResult<bool> {
-        if n < route_min_rows() / 4 || !self.q8_0_f16out_hipblaslt_ok(m, k, n) {
+        if n < OPUS_MIN_ROWS || !self.q8_0_f16out_hipblaslt_ok(m, k, n) {
             return Ok(false);
         }
         let y16 = Self::grow_scratch(

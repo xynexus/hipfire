@@ -1681,3 +1681,23 @@ Token tiles per entry on the cold set: `GMT_QT` 4 2.41 ms vs 8 2.54 (5 % of
 the tail, ~2 % of the kernel; output differs because entries past 64 rows are
 cut, so the real gain needs a second kernel for small entries -- not worth
 it); `GMT_QT` 2 does not build.
+
+## The bf16 route's row floor: 1024 -> 256
+
+The compact (and trellis-adjacent) projections took hipBLASLt only from 1024
+rows because each call expanded its weight to bf16; under that the W4A8
+kernel ran (`gemm_oq_compact_grouped_wmma`, 14.9 ms of a 544-token Qwen4
+prefill at ~6 TFLOPS). Since every expansion is kept (fa52306df), the floor
+was only costing. Stdin daemon, copies kept, prefill ms (512 / 2K / 8K-class
+prompts, two runs each):
+
+| model | floor 1024 | floor 256 |
+|---|---|---|
+| Qwen3.8-27B | 1137 1195 / 3709 3714 / 16541 16714 | 793 853 / 3703 3704 / 16551 16687 |
+| Qwen4-35B-A3B | 206-210 / 718-726 / 3182-3203 | 187-192 / 712-721 / 3142-3174 |
+| Flash-Next | 369 372 / 1400 1403 / 5974 6146 | 369 372 / 1399 1402 / 5959 6124 |
+
+Flash-Next does not move: its Opus dense weights already took the route from
+256 rows. That quarter floor stays at 256 (`OPUS_MIN_ROWS`) rather than
+following the new floor down to 64, which would put spec-decode verify
+batches on hipBLASLt unmeasured.
