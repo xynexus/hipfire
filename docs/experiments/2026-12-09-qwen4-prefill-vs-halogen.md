@@ -1767,3 +1767,8 @@ copies are kept), served off / on / off / on: pg2048 2787 / 2805 / 2830 /
 2774 ms, pg8192 12248 / 12178 / 12388 / 12156. The late-allocation loss is
 gone, and so is the gain: at most ~1 %, inside the noise, for ~150 lines and
 400 MB. Not landed.
+
+Decode check after the prefill changes (served Qwen4 pg2048,512, warm):
+default vs `HIPFIRE_HBLT_KEEP_MIN_MB=24` alternated, 98.8 / 99.5, 100.9 /
+100.3, 105.3 / 105.1 tok/s -- no difference, both drift up with run order. A
+92.6 seen once earlier was a low run, not a regression. Halogen: 109.2.
