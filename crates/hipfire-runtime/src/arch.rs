@@ -758,8 +758,7 @@ pub trait BatchServingBackend {
     /// the length).
     fn session_tokens(&self, session_id: &str) -> Option<&[u32]>;
 
-    /// A PARKED session's last-row logits, `[vocab]` f32. `None` for the
-    /// active session: park it first ([`SessionServingBackend::save_active_session`]).
+    /// A resident session's last-row logits, `[vocab]` f32 (active or parked).
     fn session_logits(&self, session_id: &str) -> Option<&GpuTensor>;
 
     /// Size the NEXT allocation of `session_id` (its creation, or a fork into
@@ -775,8 +774,16 @@ pub trait BatchServingBackend {
 
     /// Advance every `(session_id, token)` by one position in ONE forward
     /// (row b = session b at its own position). Each session's logits become
-    /// its new last row, and every named session is left parked.
+    /// its new last row. A lone session may stay in the active slot (its
+    /// speculation carries to its next step); several are left parked.
     fn decode_batch(&mut self, gpu: &mut Gpu, steps: &[(&str, u32)]) -> Result<(), String>;
+
+    /// Whether the last single-session [`Self::decode_batch`] cost no trunk
+    /// forward (a speculative draft already verified it), so the caller may
+    /// commit another token in the same step.
+    fn last_step_free(&self) -> bool {
+        false
+    }
 }
 
 const _: Option<&dyn BatchServingBackend> = None;

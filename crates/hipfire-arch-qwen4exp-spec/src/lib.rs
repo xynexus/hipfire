@@ -780,14 +780,14 @@ impl ContinuousBatching for Qwen4ExpSpec {
     fn max_batch_sessions(&self) -> usize {
         8
     }
-    /// A lone request keeps MTP speculation on the legacy path; from two in
-    /// flight they share one batched greedy forward per step instead of
-    /// queueing behind each other. Served on Qwen4-35B (gfx1151, 128-token
-    /// replies): N=8 at once gives 86 tok/s aggregate at threshold 2, 85 at 3
-    /// and 77 at 4. At N=4 every threshold gives about 71. A higher threshold
-    /// only delays the batch behind serial MTP requests.
+    /// Every greedy request takes the batch runner: a batch of one speculates
+    /// through the MTP head exactly as the legacy path does (the backend's
+    /// lone-session step), and a request already decoding there simply gains
+    /// company when another arrives, instead of making it wait out a legacy
+    /// MTP run. With routing fixed at admission, any threshold above 1 left
+    /// the newcomer queued behind that run.
     fn spec_batch_threshold(&self) -> Option<usize> {
-        Some(2)
+        Some(1)
     }
 }
 

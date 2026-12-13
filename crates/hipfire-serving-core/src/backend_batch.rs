@@ -23,7 +23,7 @@ use std::time::Instant;
 use hipfire_generate::{
     compute_qwen35_prefix_hash, generate_prefix_hash_json, prefix_hash_preflight_done_json,
     GenerateBatchDecodeEnvelope, GenerateBatchPrefillEnvelope, GenerateBatchPrefillSession,
-    PrefixHashPreflightEnvelope, Qwen35SemanticBoundaryCheckpoint,
+    PrefixHashPreflightEnvelope, Qwen35DecodeTokenOutcome, Qwen35SemanticBoundaryCheckpoint,
 };
 use hipfire_state::{
     generate_state_kinds_include_required, model_worker_runtime_view_json,
@@ -72,15 +72,6 @@ fn batch_backend_ref(
         .as_ref()
         .and_then(|b| b.backend.batch_backend_ref())
         .ok_or_else(|| "the loaded backend has no batched execution".to_string())
-}
-
-/// Park the active session (decode reads parked logits).
-fn save_active(m: &mut LoadedModel, gpu: &mut hipfire_rdna::Gpu) -> Result<(), String> {
-    m.registered_backend
-        .as_mut()
-        .and_then(|b| b.backend.session_backend())
-        .ok_or("the loaded backend owns no sessions")?
-        .save_active_session(gpu)
 }
 
 pub fn probe(m: &LoadedModel) -> Result<(), String> {
@@ -488,8 +479,8 @@ pub fn prefill(
                 .iter()
                 .find(|d| d.session_id == p.id)
                 .map_or(0, |d| d.allocation_epoch);
-            // Park it: decode reads parked logits.
-            save_active(m, gpu)?;
+            // Left in the slot: the next session's activation parks it, and a
+            // session that then decodes alone keeps its warm MTP head.
             Ok(PrefillResult {
                 prefix_hash: prefix_hash(m, session, &tokens),
                 id: p.id,
@@ -570,8 +561,8 @@ pub fn decode_step(
 ) -> Result<(), String> {
     probe(m)?;
     let arena = loaded_model_state_arena_backend(m);
-    // Decode reads parked logits.
-    save_active(m, gpu)?;
+    // No park first: `session_logits` serves the active session too, and a lone
+    // session left in the slot keeps its pending speculation.
     let im_end_token = {
         let tokenizer = m
             .tokenizer
@@ -588,66 +579,91 @@ pub fn decode_step(
         .map(|b| b.backend.eos_token())
         .ok_or("no registered backend")?;
     let t0 = Instant::now();
-    let mut outcomes = Vec::with_capacity(envelope.sessions.len());
-    {
-        let bb = batch_backend_ref(m)?;
-        let vocab = bb.batch_vocab_size();
-        for session in &envelope.sessions {
-            let sid = &session.session_id;
-            let cap = bb.session_kv_capacity(sid).unwrap_or(0);
-            let history = bb.session_tokens(sid).ok_or_else(|| {
-                format!("decode session {sid} is not resident for batched decode")
-            })?;
-            if history.len() != session.logical_position {
-                return Err(format!(
-                    "decode session {sid} logical_position mismatch: expected={} resident={}",
-                    session.logical_position,
-                    history.len()
-                ));
+    // Each session commits one token per step. A lone session may commit more:
+    // while its backend reports a step cost no forward (a speculative draft
+    // was already verified), the next token is free too, so the step goes on
+    // until a token needs a forward, a stop, or the budget.
+    let lone = envelope.sessions.len() == 1;
+    let mut committed: Vec<Vec<u32>> = vec![Vec::new(); envelope.sessions.len()];
+    let mut texts: Vec<String> = vec![String::new(); envelope.sessions.len()];
+    let mut finals: Vec<Option<Qwen35DecodeTokenOutcome>> = vec![None; envelope.sessions.len()];
+    loop {
+        let mut outcomes = Vec::with_capacity(envelope.sessions.len());
+        {
+            let bb = batch_backend_ref(m)?;
+            let vocab = bb.batch_vocab_size();
+            for (i, session) in envelope.sessions.iter().enumerate() {
+                let sid = &session.session_id;
+                let position = session.logical_position + committed[i].len();
+                let cap = bb.session_kv_capacity(sid).unwrap_or(0);
+                let history = bb.session_tokens(sid).ok_or_else(|| {
+                    format!("decode session {sid} is not resident for batched decode")
+                })?;
+                if history.len() != position {
+                    return Err(format!(
+                        "decode session {sid} logical_position mismatch: expected={position} resident={}",
+                        history.len()
+                    ));
+                }
+                // A step writes one KV row at `position`.
+                if position >= cap {
+                    return Err(format!(
+                        "decode session {sid} at logical_position={position} is past its KV capacity {cap}"
+                    ));
+                }
+                let logits = bb
+                    .session_logits(sid)
+                    .ok_or_else(|| format!("decode session {sid} has no logits"))?;
+                outcomes.push(crate::qwen35_decode::decode_token_outcome(
+                    m,
+                    gpu,
+                    logits,
+                    vocab,
+                    eos,
+                    session
+                        .max_tokens_remaining
+                        .saturating_sub(committed[i].len()),
+                    im_end_token,
+                    history,
+                    session.max_think_tokens,
+                    session.ignore_eos,
+                )?);
             }
-            // A step writes one KV row at `logical_position`.
-            if session.logical_position >= cap {
-                return Err(format!(
-                    "decode session {sid} at logical_position={} is past its KV capacity {cap}",
-                    session.logical_position
-                ));
-            }
-            let logits = bb
-                .session_logits(sid)
-                .ok_or_else(|| format!("decode session {sid} has no parked logits"))?;
-            outcomes.push(crate::qwen35_decode::decode_token_outcome(
-                m,
-                gpu,
-                logits,
-                vocab,
-                eos,
-                session.max_tokens_remaining,
-                im_end_token,
-                history,
-                session.max_think_tokens,
-                session.ignore_eos,
-            )?);
+        }
+        let steps: Vec<(&str, u32)> = envelope
+            .sessions
+            .iter()
+            .zip(&outcomes)
+            .map(|(s, o)| (s.session_id.as_str(), o.token))
+            .collect();
+        batch_backend(m)?.decode_batch(gpu, &steps)?;
+        for (i, o) in outcomes.into_iter().enumerate() {
+            committed[i].push(o.token);
+            texts[i].push_str(&o.text);
+            finals[i] = Some(o);
+        }
+        let o = finals[0].as_ref().expect("one outcome per session");
+        let room = batch_backend_ref(m)?
+            .session_kv_capacity(&envelope.sessions[0].session_id)
+            .is_some_and(|cap| envelope.sessions[0].logical_position + committed[0].len() < cap);
+        if !(lone && !o.stop && room && batch_backend_ref(m)?.last_step_free()) {
+            break;
         }
     }
-    let steps: Vec<(&str, u32)> = envelope
-        .sessions
-        .iter()
-        .zip(&outcomes)
-        .map(|(s, o)| (s.session_id.as_str(), o.token))
-        .collect();
-    batch_backend(m)?.decode_batch(gpu, &steps)?;
-    for (session, o) in envelope.sessions.iter().zip(&outcomes) {
+    for (i, session) in envelope.sessions.iter().enumerate() {
+        let o = finals[i].as_ref().expect("one outcome per session");
         let line = serde_json::json!({
             "type": "generate_batch_decode_step_session_done",
             "id": envelope.id,
             "batch_id": envelope.batch_id,
             "session_id": session.id,
             "runtime_state_handle": session.session_id,
-            "token": o.token,
-            "text": o.text,
+            "token": committed[i][0],
+            "tokens": committed[i],
+            "text": texts[i],
             "stop": o.stop,
             "finish_reason": o.finish_reason(),
-            "logical_position": session.logical_position + 1,
+            "logical_position": session.logical_position + committed[i].len(),
         });
         let _ = writeln!(stdout, "{line}");
     }

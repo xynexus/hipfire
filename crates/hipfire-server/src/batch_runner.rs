@@ -3358,7 +3358,7 @@ mod tests {
         assert!(arch_supports_continuous_batching(Some("qwen4exp")));
         assert!(arch_supports_continuous_batching(Some("qwen4_exp")));
         // A lone qwen4exp request keeps MTP; two in flight take the batch path.
-        assert_eq!(arch_spec_batch_threshold(Some("qwen4exp")), Some(2));
+        assert_eq!(arch_spec_batch_threshold(Some("qwen4exp")), Some(1));
         assert_eq!(arch_spec_batch_threshold(Some("qwen3_5")), None);
         // An arch tag with no ContinuousBatching capability (or unknown) is not
         // eligible — it routes to the legacy path.

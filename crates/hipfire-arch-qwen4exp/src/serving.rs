@@ -178,6 +178,12 @@ struct Sessions {
     /// Positions a session about to be ALLOCATED needs (prompt + max_tokens),
     /// consumed when its state is built. Absent = the model's `max_seq`.
     reserved: HashMap<String, usize>,
+    /// The last lone-session batch step was a speculative HIT: its logits came
+    /// from a verify already run, at no trunk forward.
+    last_free: bool,
+    /// The session the MTP head cache (and a pending `due` prompt tail)
+    /// describes; `None` when it describes nothing.
+    mtp_owner: Option<String>,
 }
 
 impl Sessions {
@@ -1044,9 +1050,8 @@ impl Qwen4ExpBackend {
         self.mtp_flush_owed(gpu)?;
         let m = self.mtp.as_mut().expect("spec_decode_step needs a head");
         // Chain length: what the checkpoint holds, and what still fits.
-        let k = (m.ckpt.rows - 1)
-            .min(self.max_seq.saturating_sub(pos + 1))
-            .max(1);
+        let cap = self.state.capacity().unwrap_or(self.max_seq);
+        let k = (m.ckpt.rows - 1).min(cap.saturating_sub(pos + 1)).max(1);
         let mut drafts: Vec<u32> = Vec::with_capacity(k);
         let mut probs: Vec<f32> = Vec::new();
         let tau = m.tau;
@@ -1281,6 +1286,40 @@ impl Qwen4ExpBackend {
         .map_err(|e| format!("qwen4_exp mtp fill: {e:?}"))
     }
 
+    /// Positions the active session's state can hold (a batch session is sized
+    /// to its request; the legacy session to `max_seq`).
+    fn active_cap(&self) -> usize {
+        self.state.capacity().unwrap_or(self.max_seq)
+    }
+
+    /// The active sequence's confirmed length. A verify puts its drafts in
+    /// `history` ahead of confirmation; they count only once a step hits them.
+    fn committed_len(&self) -> usize {
+        self.mtp
+            .as_ref()
+            .and_then(|m| m.pending.as_ref())
+            .map_or(self.history.len(), |p| p.pos0 + p.next)
+    }
+
+    /// Undo a pending verify's unconfirmed rows: the state and history return
+    /// to `committed_len()`. The caller's logits (the last confirmed row's)
+    /// are untouched.
+    fn settle_pending(&mut self, gpu: &mut Gpu) -> Result<(), String> {
+        self.mtp_flush_owed(gpu)?;
+        let Some(m) = self.mtp.as_mut() else {
+            return Ok(());
+        };
+        let Some(p) = m.pending.take() else {
+            return Ok(());
+        };
+        let (keep, at) = (p.next, p.pos0 + p.next);
+        m.ckpt
+            .restore(gpu, &mut self.state, at, keep, p.drafts.len() + 1)
+            .map_err(|e| format!("qwen4_exp mtp: {e:?}"))?;
+        self.history.truncate(at);
+        Ok(())
+    }
+
     /// Drop speculation state at a sequence boundary.
     fn mtp_reset(&mut self) {
         if let Some(m) = self.mtp.as_mut() {
@@ -1403,7 +1442,7 @@ impl SimpleAr for Qwen4ExpBackend {
             self.mtp_prefill_rows(gpu, pos0, n)?;
         }
         // Speculate when a head is attached and the verify's second row fits.
-        if self.mtp.is_some() && pos >= 1 && pos + 1 < self.max_seq {
+        if self.mtp.is_some() && pos >= 1 && pos + 1 < self.active_cap() {
             return self.spec_decode_step(gpu, token, pos);
         }
         self.mtp_flush_owed(gpu)?;
@@ -1874,11 +1913,19 @@ impl Qwen4ExpBackend {
 
     /// Move the active session out of the slot into `parked`.
     fn park_active(&mut self, gpu: &mut Gpu) -> Result<(), String> {
+        if self.sessions.active.is_none() {
+            return Ok(());
+        }
+        // A parked state must be the committed sequence: undo a verify's
+        // drafts the history has not confirmed (the logits row stands).
+        self.settle_pending(gpu)?;
         let Some((id, prefix_hash, epoch)) = self.sessions.active.take() else {
             return Ok(());
         };
         let logits = self.snapshot_logits(gpu)?;
-        self.mtp_reset();
+        // The head cache stays: it is this session's until another one takes
+        // the slot (`activate_session`), so a park-and-return (a checkpoint
+        // mint, a release of others) does not cost the session its drafts.
         let parked = ParkedSession {
             state: std::mem::replace(&mut self.state, TrunkState::parked()),
             history: std::mem::take(&mut self.history),
@@ -1960,7 +2007,7 @@ impl SessionServingBackend for Qwen4ExpBackend {
             out.extend(self.page_descriptors_for(
                 id,
                 &self.state,
-                self.history.len(),
+                self.committed_len(),
                 *epoch,
                 "active",
             ));
@@ -1977,7 +2024,7 @@ impl SessionServingBackend for Qwen4ExpBackend {
 
     fn active_logical_position(&self) -> Result<usize, String> {
         match self.sessions.active {
-            Some(_) => Ok(self.history.len()),
+            Some(_) => Ok(self.committed_len()),
             None => Err("qwen4_exp: no active session".to_string()),
         }
     }
@@ -2008,9 +2055,12 @@ impl SessionServingBackend for Qwen4ExpBackend {
                 (true, None, self.sessions.epoch())
             }
         };
-        // The MTP head's prompt cache belongs to the parked sequence; verify is
-        // exact, so a cold head only costs acceptance until it refills.
-        self.mtp_reset();
+        // The MTP head's cache belongs to the sequence that last held the slot;
+        // verify is exact, so a cold head only costs acceptance until it refills.
+        if self.sessions.mtp_owner.as_deref() != Some(session_id) {
+            self.mtp_reset();
+            self.sessions.mtp_owner = Some(session_id.to_string());
+        }
         self.sessions.active = Some((session_id.to_string(), prefix_hash, epoch));
         Ok(created)
     }
@@ -2041,6 +2091,9 @@ impl SessionServingBackend for Qwen4ExpBackend {
             if let Some(p) = self.sessions.parked.remove(id) {
                 Self::free_parked(gpu, p);
                 released += 1;
+            }
+            if self.sessions.mtp_owner.as_ref() == Some(id) {
+                self.sessions.mtp_owner = None;
             }
         }
         if self.sessions.active.is_none() && self.activate_session(gpu, DEFAULT_SESSION)? {
@@ -2428,7 +2481,13 @@ impl BatchServingBackend for Qwen4ExpBackend {
         }
         self.ensure_active(gpu)?;
         self.ensure_lm_coarse(gpu);
-        self.mtp_reset();
+        // A continuing prefill (the next segment after a boundary checkpoint)
+        // keeps the head cache it built: write the previous segment's owed
+        // tail rows now, before this segment's forward overwrites them.
+        self.settle_pending(gpu)?;
+        if let Some((pos0, n)) = self.mtp.as_mut().and_then(|m| m.due.take()) {
+            self.mtp_prefill_rows(gpu, pos0, n)?;
+        }
         let start = self.history.len();
         let cap = self.state.capacity().unwrap_or(self.max_seq);
         if start + tokens.len() > cap {
@@ -2451,6 +2510,14 @@ impl BatchServingBackend for Qwen4ExpBackend {
                 self.history.truncate(pos0);
                 return Err(e);
             }
+            // The MTP head's prompt rows, as `prefill_chunks`: a session that
+            // decodes alone speculates from a warm head. The last chunk's rows
+            // wait for the first decode step.
+            match self.mtp.as_mut() {
+                Some(m) if end == start + tokens.len() => m.due = Some((pos0, part.len())),
+                Some(_) => self.mtp_prefill_rows(gpu, pos0, part.len())?,
+                None => {}
+            }
             hipfire_runtime::prefill_progress::report(end - start, tokens.len());
         }
         Ok(())
@@ -2458,7 +2525,7 @@ impl BatchServingBackend for Qwen4ExpBackend {
 
     fn session_tokens(&self, session_id: &str) -> Option<&[u32]> {
         match &self.sessions.active {
-            Some((id, ..)) if id == session_id => Some(&self.history),
+            Some((id, ..)) if id == session_id => Some(&self.history[..self.committed_len()]),
             _ => self
                 .sessions
                 .parked
@@ -2468,7 +2535,14 @@ impl BatchServingBackend for Qwen4ExpBackend {
     }
 
     fn session_logits(&self, session_id: &str) -> Option<&GpuTensor> {
-        self.sessions.parked.get(session_id).map(|p| &p.logits)
+        match &self.sessions.active {
+            Some((id, ..)) if id == session_id => Some(self.scratch.logits()),
+            _ => self.sessions.parked.get(session_id).map(|p| &p.logits),
+        }
+    }
+
+    fn last_step_free(&self) -> bool {
+        self.sessions.last_free
     }
 
     fn reserve_session_capacity(&mut self, session_id: &str, positions: usize) {
@@ -2486,29 +2560,38 @@ impl BatchServingBackend for Qwen4ExpBackend {
     }
 
     fn decode_batch(&mut self, gpu: &mut Gpu, steps: &[(&str, u32)]) -> Result<(), String> {
-        self.park_active(gpu)?;
+        self.sessions.last_free = false;
         match steps {
             [] => Ok(()),
-            // One row: exactly today's decode step (`decode_step_into`), so a
-            // lone batched session is bit-identical to the plain path.
+            // One row: the single-session decode step, speculating through the
+            // MTP head when one is attached (draft + verify, exact). The
+            // session stays in the slot afterwards, so its pending drafts and
+            // head cache carry to its next step; whatever takes the slot next
+            // parks it, which settles them.
             [(id, tok)] => {
                 self.activate_session(gpu, id)?;
-                let pos = self.history.len();
-                let cap = self.state.capacity().unwrap_or(self.max_seq);
+                let pos = self.committed_len();
+                let cap = self.active_cap();
                 if pos >= cap {
                     return Err(format!(
                         "qwen4_exp batched decode: session {id} at {pos} is past its capacity {cap}"
                     ));
                 }
-                self.history.push(*tok);
-                let r = self.forward(gpu, pos, false);
-                if r.is_err() {
-                    self.history.pop();
-                }
-                r?;
-                self.park_active(gpu)
+                let spec = self.mtp.is_some() && pos >= 1 && pos + 1 < cap;
+                let verifies = |b: &Self| b.mtp.as_ref().map_or(0, |m| m.stats.verifies);
+                let v0 = verifies(self);
+                SimpleAr::decode_step(self, gpu, *tok, pos)?;
+                self.sessions.last_free = spec && verifies(self) == v0;
+                Ok(())
             }
-            _ => self.decode_parked_rows(gpu, steps),
+            _ => {
+                self.park_active(gpu)?;
+                // The rows forward overwrites the head's inputs: no session
+                // owns the head cache after it.
+                self.mtp_reset();
+                self.sessions.mtp_owner = None;
+                self.decode_parked_rows(gpu, steps)
+            }
         }
     }
 }
