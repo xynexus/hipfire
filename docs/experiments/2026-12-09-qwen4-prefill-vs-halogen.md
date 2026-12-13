@@ -1677,3 +1677,7 @@ layout would not pay; nibble prefetch depth 2 / 4 (non-XH path) 2.79 vs 2.63
 on the cold set; tile-table order (hot first, last, shuffled, interleaved
 with the cold) 6.23-6.54, the hot and cold parts do not overlap whatever the
 order. What is left for the tail is per-entry cost, not load shape or depth.
+Token tiles per entry on the cold set: `GMT_QT` 4 2.41 ms vs 8 2.54 (5 % of
+the tail, ~2 % of the kernel; output differs because entries past 64 rows are
+cut, so the real gain needs a second kernel for small entries -- not worth
+it); `GMT_QT` 2 does not build.
