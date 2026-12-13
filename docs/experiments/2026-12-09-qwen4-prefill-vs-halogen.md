@@ -1610,3 +1610,16 @@ built before timing:
 | Flash-Next after | 367-374 | 1408-1410 | 5996-6363 | 7.4 GB |
 | 27B before | 1127-1187 | 3653-3663 | 16474-16548 | 48.2 GB |
 | 27B after | 1129-1191 | 3666-3676 | 16507-16636 | 48.6 GB |
+
+Served Qwen4 after both hipBLASLt changes (warm): 211 / 576 / 2369 ms at
+pg512 / 2048 / 8192 (was 225 / 585 / 2413; halogen 190 / 531 / 2100).
+
+Qwen4 at 10.6K (current build, copies kept): 3227 ms. Above linear from 2.6K:
+row-sparse attention +149 ms (283 ms), qsa_select +22, indexer GEMMs +15;
+everything else scales with the rows. The HC kernels (112 ms at 2.6K) already
+read f16 streams and move ~22 GB a 2.6K prefill, ~79 % of peak bandwidth.
+
+Negative: K/V prefetch depth in the row-sparse kernel (`AQ_G` 1 / 2 / 4):
+6.70 / 6.80 / 6.88 ms at 10620 x 2428 (16 heads), flat. It does ~92 GFLOP
+there (23 % of WMMA peak) and moves ~5.8 GB of K/V tiles (~850 GB/s): reuse
+of each tile across more rows, not latency hiding, is what is left.
