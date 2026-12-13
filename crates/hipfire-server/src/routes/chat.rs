@@ -2470,11 +2470,14 @@ impl Drop for CancelWorkerOnDrop {
 ///
 /// The number is hardware- and drafter-specific — it is where speculation's wasted draft
 /// compute stops being absorbable — so it is a knob, not a constant to trust elsewhere.
-fn spec_batch_threshold() -> usize {
+/// The arch's own threshold (`ContinuousBatching::spec_batch_threshold`) wins over
+/// the default; the env knob, when set, wins over both, for measuring a crossover.
+fn spec_batch_threshold(arch: Option<&str>) -> usize {
     std::env::var("HIPFIRE_QWEN35_BATCH_SPEC_THRESHOLD")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|n| *n >= 1)
+        .or_else(|| crate::batch_runner::arch_spec_batch_threshold(arch))
         .unwrap_or(5)
 }
 
@@ -2488,6 +2491,208 @@ impl Drop for InflightGuard {
         self.0
             .text_inflight
             .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Whether this request takes the continuous-batching path, plus the in-flight
+/// guard that keeps it counted until the caller drops it (the end of the request,
+/// streamed or not). Streamed and non-streamed requests share one count, so the
+/// spec/batch threshold sees every text request in flight.
+fn batch_route(
+    state: &SharedState,
+    loaded: &LoadedModelContext,
+    body: &ChatRequest,
+    stop: Option<&Vec<String>>,
+    has_image: bool,
+    req_id: &str,
+) -> (bool, InflightGuard) {
+    // Continuous-batching path: hand the request to the batch runner (which owns
+    // the engine and fuses concurrent same-model requests) and await its streamed
+    // tokens, instead of taking the engine per-request. Gated by the flag that
+    // spawns the runner AND by batch-eligibility (arch declares ContinuousBatching
+    // + runtime envelope) — ineligible models fall through to the legacy path.
+    let __bt_enabled =
+        server_prefill_batch_enabled(&SchedulerPolicyEnv::from_pairs(std::env::vars()));
+    let __bt_elig =
+        crate::batch_runner::batch_eligible(loaded.arch.as_deref(), loaded.batch_prefill_capable);
+    // Batching and speculation are mutually exclusive per request, because speculation
+    // lives on the legacy path and the batched path never speculates. Which wins depends
+    // on concurrency, and measurably crosses over:
+    //
+    //   N        1     2     3     4     6     8     (s/request, 9B, 60-token replies)
+    //   batch  4.60  4.23  3.47  2.92  2.44  2.38
+    //   spec   2.08  2.06  2.06  2.47  2.59  2.66
+    //
+    // Speculation is nearly free while the GPU is idle and gets worse as it saturates —
+    // rejected draft tokens are wasted compute that a busy GPU cannot absorb. Batching is
+    // the reverse. They cross between 4 and 6, so a drafter-loaded model keeps its drafter
+    // below the threshold and takes the batch path at or above it.
+    let inflight = state
+        .text_inflight
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        + 1;
+    let guard = InflightGuard(std::sync::Arc::clone(state));
+    let __bt_spec =
+        loaded.has_draft_model && inflight < spec_batch_threshold(loaded.arch.as_deref());
+    if std::env::var("HIPFIRE_DEBUG_BATCH_ROUTE").as_deref() == Ok("1") {
+        eprintln!(
+            "[batch-route] enabled={__bt_enabled} eligible={__bt_elig} arch={:?} capable={:?} \
+             drafter={} inflight={inflight} -> {}",
+            loaded.arch,
+            loaded.batch_prefill_capable,
+            loaded.has_draft_model,
+            if __bt_enabled && __bt_elig && !__bt_spec {
+                "BATCH"
+            } else {
+                "legacy"
+            }
+        );
+    }
+    // The batched path decodes greedily and carries none of these; a request that
+    // asks for one goes to the legacy path rather than having it silently ignored.
+    let has_stop = stop.is_some_and(|s| !s.is_empty());
+    let __bt_unhonoured = batch_unhonoured(body, has_stop, has_image);
+    if let Some(reason) = __bt_unhonoured.filter(|_| __bt_enabled && __bt_elig && !__bt_spec) {
+        tracing::info!(request_id = %req_id, "taking the legacy path: the batched path cannot honour {reason}");
+    }
+    (
+        __bt_enabled && __bt_elig && !__bt_spec && __bt_unhonoured.is_none(),
+        guard,
+    )
+}
+
+/// Register a request with the batch runner and admit it through the work
+/// scheduler. Tokens arrive on the returned channel.
+async fn submit_batch_job(
+    state: &SharedState,
+    body: &ChatRequest,
+    model_arg: &str,
+    loaded: &LoadedModelContext,
+    req_id: &str,
+    request_max_tokens: u32,
+    owner: WorkloadOwner,
+) -> Result<
+    (
+        RequestGenerationControls,
+        tokio::sync::mpsc::UnboundedReceiver<crate::batch_runner::BatchEvent>,
+    ),
+    String,
+> {
+    let controls = {
+        let cfg = state.config.lock().await;
+        let resolved = cfg.resolve_for_model(model_arg);
+        request_generation_controls(
+            &resolved,
+            body.chat_template_kwargs.as_ref(),
+            body.reasoning_effort.as_deref(),
+            body.reasoning.as_ref(),
+            body.presence_penalty,
+            body.frequency_penalty,
+        )
+    };
+    let assistant_prefix = controls
+        .assistant_prefix
+        .clone()
+        .unwrap_or_else(|| "plain".to_string());
+    // `controls.max_think_tokens` already encodes the batch-prefill daemon's
+    // `enable_thinking = (max_think_tokens != 1)` convention: it is Some(1)
+    // when thinking is disabled and Some(budget)/None otherwise. Pass it
+    // through unchanged (None → 0, which the daemon reads as thinking-on).
+    let max_think_tokens: u32 = controls.max_think_tokens.unwrap_or(0);
+    let messages_history =
+        serde_json::to_value(chat_messages_to_prompt_messages(&body.messages)).ok();
+    let spec = crate::batch_runner::SessionSpec {
+        id: req_id.to_string(),
+        prompt: last_user_text(&body.messages),
+        messages_history,
+        system_prompt: body.system.clone(),
+        state_kinds: vec!["attention_kv".to_string(), "deltanet_recurrent".to_string()],
+        assistant_prefix,
+        policy: crate::batch_runner::GenerationPolicy {
+            max_tokens: request_max_tokens as usize,
+            max_think_tokens,
+            ignore_eos: body.ignore_eos.unwrap_or(false),
+        },
+        tools: body.tools.clone(),
+        solo: body.deterministic.unwrap_or(false),
+    };
+    let solo = spec.solo;
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let worker_key_id = loaded.worker_key_id.clone().unwrap_or_default();
+    // Register the pending request first so the runner can always resolve a
+    // granted lease's workload ids back to their session inputs + channel.
+    {
+        let mut inbox = state.batch_inbox.lock().await;
+        inbox.insert(
+            req_id.to_string(),
+            crate::batch_runner::ScheduledJob::Text(crate::batch_runner::PendingRequest {
+                spec,
+                worker_key_id: worker_key_id.clone(),
+                tx,
+                resume_position: None,
+            }),
+        );
+    }
+    // Admit through the ContinuousWorkScheduler (the batch runner's front-end):
+    // same worker key = microbatch-compatible, up to the batch max. On backpressure
+    // or duplicate id, unregister and surface the error.
+    let (microbatch_key, microbatch_max) =
+        crate::batch_runner::text_microbatch(&worker_key_id, req_id, solo);
+    let workload = hipfire_scheduler::WorkloadSpec::microbatchable(
+        req_id.to_string(),
+        hipfire_scheduler::WorkloadClass::TokenPrefill,
+        hipfire_scheduler::clamp_scheduler_priority(body.priority.unwrap_or(64)),
+        now_ms(),
+        hipfire_scheduler::WorkloadResources::default(),
+        microbatch_key,
+        microbatch_max,
+    )
+    .with_owner(owner);
+    if let Err(e) = state.work_scheduler.lock().await.enqueue(workload) {
+        state.batch_inbox.lock().await.remove(req_id);
+        return Err(format!("scheduler admission: {e}"));
+    }
+    state.prefill_notify.notify_waiters();
+    Ok((controls, rx))
+}
+
+/// The `DoneEvent` for a request the batch runner served. The runner counts
+/// committed tokens; `fallback_tokens` covers a Done that carries none.
+fn batched_done_event(
+    req_id: &str,
+    done_json: Value,
+    finish_reason: String,
+    first_token: Option<Duration>,
+    elapsed: Duration,
+    fallback_tokens: u32,
+) -> hipfire_generate::DoneEvent {
+    let token_count = done_json
+        .get("completion_tokens")
+        .and_then(Value::as_u64)
+        .map_or(fallback_tokens, |n| n as u32);
+    let prompt_tokens = done_json
+        .get("prompt_tokens")
+        .and_then(Value::as_u64)
+        .map(|n| n as u32);
+    // The prompt length and how much of it a cached prefix covered, as the
+    // usage builders read them.
+    let extra = ["prompt_tokens", "cached_tokens"]
+        .into_iter()
+        .filter_map(|k| done_json.get(k).map(|v| (k.to_string(), v.clone())))
+        .collect();
+    let (tok_s, decode_tok_s, ttft_ms) = batched_timings(first_token, elapsed, token_count);
+    hipfire_generate::DoneEvent {
+        id: req_id.to_string(),
+        tokens: token_count,
+        tok_s,
+        prefill_tokens: prompt_tokens,
+        prefill_ms: None,
+        prefill_tok_s: None,
+        decode_tok_s,
+        ttft_ms,
+        finish_reason: Some(finish_reason),
+        response_id: None,
+        extra,
     }
 }
 
@@ -2537,135 +2742,26 @@ where
         Err(e) => return Err(crate::routes::responses::load_error_body(&e)),
     };
 
-    // Continuous-batching path: hand the request to the batch runner (which owns
-    // the engine and fuses concurrent same-model requests) and await its streamed
-    // tokens, instead of taking the engine per-request. Gated by the flag that
-    // spawns the runner AND by batch-eligibility (arch declares ContinuousBatching
-    // + runtime envelope) — ineligible models fall through to the legacy path.
-    let __bt_enabled =
-        server_prefill_batch_enabled(&SchedulerPolicyEnv::from_pairs(std::env::vars()));
-    let __bt_elig =
-        crate::batch_runner::batch_eligible(loaded.arch.as_deref(), loaded.batch_prefill_capable);
-    // Batching and speculation are mutually exclusive per request, because speculation
-    // lives on the legacy path and the batched path never speculates. Which wins depends
-    // on concurrency, and measurably crosses over:
-    //
-    //   N        1     2     3     4     6     8     (s/request, 9B, 60-token replies)
-    //   batch  4.60  4.23  3.47  2.92  2.44  2.38
-    //   spec   2.08  2.06  2.06  2.47  2.59  2.66
-    //
-    // Speculation is nearly free while the GPU is idle and gets worse as it saturates —
-    // rejected draft tokens are wasted compute that a busy GPU cannot absorb. Batching is
-    // the reverse. They cross between 4 and 6, so a drafter-loaded model keeps its drafter
-    // below the threshold and takes the batch path at or above it.
-    let inflight = state
-        .text_inflight
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        + 1;
-    let _inflight_guard = InflightGuard(std::sync::Arc::clone(&state));
-    let __bt_spec = loaded.has_draft_model
-        && inflight
-            < crate::batch_runner::arch_spec_batch_threshold(loaded.arch.as_deref())
-                .unwrap_or_else(spec_batch_threshold);
-    if std::env::var("HIPFIRE_DEBUG_BATCH_ROUTE").as_deref() == Ok("1") {
-        eprintln!(
-            "[batch-route] enabled={__bt_enabled} eligible={__bt_elig} arch={:?} capable={:?} \
-             drafter={} inflight={inflight} -> {}",
-            loaded.arch,
-            loaded.batch_prefill_capable,
-            loaded.has_draft_model,
-            if __bt_enabled && __bt_elig && !__bt_spec {
-                "BATCH"
-            } else {
-                "legacy"
-            }
-        );
-    }
-    // The batched path decodes greedily and carries none of these; a request that
-    // asks for one goes to the legacy path rather than having it silently ignored.
-    let has_stop = stop.as_ref().is_some_and(|s| !s.is_empty());
-    let __bt_unhonoured = batch_unhonoured(&body, has_stop, image_base64.is_some());
-    if let Some(reason) = __bt_unhonoured.filter(|_| __bt_enabled && __bt_elig && !__bt_spec) {
-        tracing::info!(request_id = %req_id, "taking the legacy path: the batched path cannot honour {reason}");
-    }
-    if __bt_enabled && __bt_elig && !__bt_spec && __bt_unhonoured.is_none() {
-        let controls = {
-            let cfg = state.config.lock().await;
-            let resolved = cfg.resolve_for_model(&model_arg);
-            request_generation_controls(
-                &resolved,
-                body.chat_template_kwargs.as_ref(),
-                body.reasoning_effort.as_deref(),
-                body.reasoning.as_ref(),
-                body.presence_penalty,
-                body.frequency_penalty,
-            )
-        };
-        let assistant_prefix = controls
-            .assistant_prefix
-            .clone()
-            .unwrap_or_else(|| "plain".to_string());
-        // `controls.max_think_tokens` already encodes the batch-prefill daemon's
-        // `enable_thinking = (max_think_tokens != 1)` convention: it is Some(1)
-        // when thinking is disabled and Some(budget)/None otherwise. Pass it
-        // through unchanged (None → 0, which the daemon reads as thinking-on).
-        let max_think_tokens: u32 = controls.max_think_tokens.unwrap_or(0);
-        let messages_history =
-            serde_json::to_value(chat_messages_to_prompt_messages(&body.messages)).ok();
-        let spec = crate::batch_runner::SessionSpec {
-            id: req_id.clone(),
-            prompt: last_user_text(&body.messages),
-            messages_history,
-            system_prompt: body.system.clone(),
-            state_kinds: vec!["attention_kv".to_string(), "deltanet_recurrent".to_string()],
-            assistant_prefix,
-            policy: crate::batch_runner::GenerationPolicy {
-                max_tokens: request_max_tokens as usize,
-                max_think_tokens,
-                ignore_eos: body.ignore_eos.unwrap_or(false),
-            },
-            tools: body.tools.clone(),
-            solo: body.deterministic.unwrap_or(false),
-        };
-        let solo = spec.solo;
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let worker_key_id = loaded.worker_key_id.clone().unwrap_or_default();
-        // Register the pending request first so the runner can always resolve a
-        // granted lease's workload ids back to their session inputs + channel.
-        {
-            let mut inbox = state.batch_inbox.lock().await;
-            inbox.insert(
-                req_id.clone(),
-                crate::batch_runner::ScheduledJob::Text(crate::batch_runner::PendingRequest {
-                    spec,
-                    worker_key_id: worker_key_id.clone(),
-                    tx,
-                    resume_position: None,
-                }),
-            );
-        }
-        // Admit through the ContinuousWorkScheduler (the batch runner's front-end):
-        // same worker key = microbatch-compatible, up to the batch max. On backpressure
-        // or duplicate id, unregister and surface the error.
-        let (microbatch_key, microbatch_max) =
-            crate::batch_runner::text_microbatch(&worker_key_id, &req_id, solo);
-        let workload = hipfire_scheduler::WorkloadSpec::microbatchable(
-            req_id.clone(),
-            hipfire_scheduler::WorkloadClass::TokenPrefill,
-            hipfire_scheduler::clamp_scheduler_priority(body.priority.unwrap_or(64)),
-            now_ms(),
-            hipfire_scheduler::WorkloadResources::default(),
-            microbatch_key,
-            microbatch_max,
+    let (__bt_take, _inflight_guard) = batch_route(
+        &state,
+        &loaded,
+        &body,
+        stop.as_ref(),
+        image_base64.is_some(),
+        &req_id,
+    );
+    if __bt_take {
+        let (controls, mut rx) = submit_batch_job(
+            &state,
+            &body,
+            &model_arg,
+            &loaded,
+            &req_id,
+            request_max_tokens,
+            owner.clone(),
         )
-        .with_owner(owner.clone());
-        if let Err(e) = state.work_scheduler.lock().await.enqueue(workload) {
-            state.batch_inbox.lock().await.remove(&req_id);
-            return Err(
-                json!({"error": {"message": format!("scheduler admission: {e}"), "type": "server_error"}}),
-            );
-        }
-        state.prefill_notify.notify_waiters();
+        .await
+        .map_err(|e| json!({"error": {"message": e, "type": "server_error"}}))?;
 
         let mut text = String::new();
         let mut finish_reason = "stop".to_string();
@@ -2697,16 +2793,14 @@ where
                 None => break,
             }
         }
-        // The runner counts committed tokens; the word count is only a fallback
-        // for a Done that carries none.
-        let token_count = done_json
-            .get("completion_tokens")
-            .and_then(Value::as_u64)
-            .map_or_else(|| text.split_whitespace().count() as u32, |n| n as u32);
-        let prompt_tokens = done_json
-            .get("prompt_tokens")
-            .and_then(Value::as_u64)
-            .map(|n| n as u32);
+        let done = batched_done_event(
+            &req_id,
+            done_json,
+            finish_reason.clone(),
+            first_token.map(|f| f.duration_since(admitted)),
+            admitted.elapsed(),
+            text.split_whitespace().count() as u32,
+        );
         let opened_think = opens_think(&controls, loaded.thinks);
         let reasoning = reasoning_of(
             &text,
@@ -2725,30 +2819,6 @@ where
         // legacy path does when the daemon hands it none.
         let (final_text, tool_calls) =
             parse_inline_tool_calls(&final_text, &req_id, body.tools.as_ref());
-        // The prompt length and how much of it a cached prefix covered, as the
-        // usage builders read them; usage used to report no cache hits on this path.
-        let extra = ["prompt_tokens", "cached_tokens"]
-            .into_iter()
-            .filter_map(|k| done_json.get(k).map(|v| (k.to_string(), v.clone())))
-            .collect();
-        let (tok_s, decode_tok_s, ttft_ms) = batched_timings(
-            first_token.map(|f| f.duration_since(admitted)),
-            admitted.elapsed(),
-            token_count,
-        );
-        let done = hipfire_generate::DoneEvent {
-            id: req_id.clone(),
-            tokens: token_count,
-            tok_s,
-            prefill_tokens: prompt_tokens,
-            prefill_ms: None,
-            prefill_tok_s: None,
-            decode_tok_s,
-            ttft_ms,
-            finish_reason: Some(finish_reason),
-            response_id: None,
-            extra,
-        };
         return Ok(Some(BlockingChatResult {
             req_id,
             created,
@@ -3167,6 +3237,102 @@ async fn stream_chat(
                 return;
             }
         };
+
+        let (bt_take, _inflight_guard) = batch_route(
+            &state,
+            &loaded,
+            &body,
+            stop.as_ref(),
+            image_base64.is_some(),
+            &req_id,
+        );
+        // ponytail: a streamed request with tools stays on the legacy path (the
+        // batched stream does not parse tool calls); route it here if agents
+        // stream tools under load.
+        if bt_take && !has_tools {
+            let (controls, mut rx) = match submit_batch_job(
+                &state,
+                &body,
+                &model_arg,
+                &loaded,
+                &req_id,
+                request_max_tokens,
+                owner.clone(),
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = tx.send(Ok(sse_error(&e))).await;
+                    let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+                    return;
+                }
+            };
+            let mut think_filter = ThinkStreamFilter::for_controls(&controls, loaded.thinks);
+            let admitted = std::time::Instant::now();
+            let mut first_token: Option<std::time::Instant> = None;
+            let (mut n_tokens, mut finish_reason, mut done_json) =
+                (0u32, "stop".to_string(), Value::Null);
+            loop {
+                match rx.recv().await {
+                    Some(crate::batch_runner::BatchEvent::Token(t)) => {
+                        if tx.is_closed() {
+                            state.batch_inbox.lock().await.remove(&req_id);
+                            return;
+                        }
+                        first_token.get_or_insert_with(std::time::Instant::now);
+                        live.token();
+                        n_tokens += 1;
+                        for delta in think_filter.observe(&t, preserve_thinking) {
+                            let (field, text) = match &delta {
+                                AssistantDelta::Content(t) => ("content", t),
+                                AssistantDelta::Reasoning(t) => ("reasoning_content", t),
+                            };
+                            let mut chunk = openai_chat_completion_delta_chunk_json(
+                                &req_id, created, &model_arg, field, text,
+                            );
+                            if include_timings {
+                                chunk["timings"] = live.chunk_json();
+                            }
+                            let _ = tx.send(Ok(Event::default().data(chunk.to_string()))).await;
+                        }
+                    }
+                    Some(crate::batch_runner::BatchEvent::Done(done)) => {
+                        if let Some(r) = done.get("finish_reason").and_then(|v| v.as_str()) {
+                            finish_reason = r.to_string();
+                        }
+                        done_json = done;
+                        break;
+                    }
+                    Some(crate::batch_runner::BatchEvent::Error(_, e)) => {
+                        let _ = tx.send(Ok(sse_error(&e))).await;
+                        let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+                        return;
+                    }
+                    None => break,
+                }
+            }
+            let done = batched_done_event(
+                &req_id,
+                done_json,
+                finish_reason,
+                first_token.map(|f| f.duration_since(admitted)),
+                admitted.elapsed(),
+                n_tokens,
+            );
+            if let Some(accounting) = &accounting {
+                report_done_usage(accounting, &done);
+            }
+            let mut chunk = openai_chat_completion_done_chunk_json(&req_id, &model_arg, &done);
+            chunk["created"] = json!(created);
+            if include_usage {
+                chunk["usage"] = openai_usage_json(&done);
+            }
+            chunk["timings"] = openai_timings_json(&done);
+            let _ = tx.send(Ok(Event::default().data(chunk.to_string()))).await;
+            let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+            return;
+        }
 
         if let Err(e) = wait_for_prefill_scheduler_turn(
             &state,

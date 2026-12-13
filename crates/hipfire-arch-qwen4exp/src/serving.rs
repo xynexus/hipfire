@@ -1841,8 +1841,12 @@ impl Qwen4ExpBackend {
     /// would misplace rows: under f32 every session takes `max_seq`.
     fn new_state(&mut self, gpu: &mut Gpu, id: &str, min_cap: usize) -> Result<TrunkState, String> {
         let reserved = self.sessions.reserved.remove(id);
+        // A fork with no reservation (a boundary checkpoint) inherits its
+        // source's capacity: falling back to `max_seq` made every checkpoint
+        // hold the whole context (GBs each at a 256K max_seq).
         let cap = match (self.kv_mode, reserved) {
             (QsaKvMode::Kvarn { .. }, Some(r)) => r.max(min_cap).div_ceil(128) * 128,
+            (QsaKvMode::Kvarn { .. }, None) if min_cap > 0 => min_cap,
             _ => self.max_seq,
         }
         .min(self.max_seq);
