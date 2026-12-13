@@ -690,6 +690,10 @@ pub struct Gpu {
     /// K tiles for every block a KVarN prefill chunk completes
     /// (`kvarn_attend`'s whole-chunk path), grown on demand.
     kvarn_chunk_tiles: Option<GpuTensor>,
+    /// [`Self::kvarn_attend_qsa`]'s f32/f16 K and V for a chunk's whole
+    /// prefix, and the position list it gathers, grown on demand.
+    kvarn_qsa_scratch: Option<GpuTensor>,
+    kvarn_qsa_iota: Option<GpuTensor>,
     bf16_x_source_ptr: *mut c_void,
     /// Displaced FP16/BF16 activation-staging buffers that may still be
     /// referenced by captured graph nodes.
@@ -1204,6 +1208,8 @@ impl Gpu {
             gdn_chunk_scratch: None,
             gdn_chunk_scratch_bytes: 0,
             kvarn_chunk_tiles: None,
+            kvarn_qsa_scratch: None,
+            kvarn_qsa_iota: None,
             bf16_x_source_ptr: std::ptr::null_mut(),
             capture_staging_scratch: Vec::new(),
             fp8_x_scratch: None,

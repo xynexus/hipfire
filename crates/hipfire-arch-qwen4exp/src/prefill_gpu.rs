@@ -2504,7 +2504,11 @@ pub fn prefill_chunk_into(
                 let r = (|| -> HipResult<()> {
                     weight_gemm(gpu, &pw.key_proj, &g_emb, &b.ple_key, n)?;
                     weight_gemm(gpu, &pw.value_proj, &g_emb, &b.ple_value, n)?;
-                    if ckpt.is_none() && ple_rows_enabled() {
+                    let snaps = ckpt.as_deref().map(|c| c.ple[l].as_ref());
+                    // A checkpoint without a PLE slot for this layer keeps the per-row loop.
+                    let ckpt_rows = snaps.is_none()
+                        || std::env::var("HIPFIRE_QWEN4EXP_PLE_CKPT_ROWS").as_deref() != Ok("0");
+                    if ple_rows_enabled() && ckpt_rows && !matches!(snaps, Some(None)) {
                         crate::ple_gpu::ple_tail_rows(
                             gpu,
                             cfg,
@@ -2516,6 +2520,7 @@ pub fn prefill_chunk_into(
                             &b.ple_out,
                             n,
                             [&b.hc_normed, &b.hc_mix],
+                            snaps.flatten(),
                         )?;
                         return gpu.add_inplace_f32(&wide, &rows(&b.ple_out, n, width));
                     }

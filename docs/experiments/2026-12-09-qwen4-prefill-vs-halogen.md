@@ -1819,3 +1819,39 @@ With `ignore_eos` now honoured (this commit), FN `--oq4.5` thinking off, same
 greedy text differs per serial; 62.6 is a run that wrote end tokens and turned
 repetitive) vs halogen 86.5 / 90.8 / 92.5 on its own list text. Equal-mode
 decode gap ~10-25 %.
+
+FN verify-time n-gram gather (host blocked on the PLE rows of a verify, 256
+verifies per line, served `--oq4.5`): p50 32 / 36 / 636 / 233 us, p90 0.8-1.5
+ms, p99 1.6-4.3 ms; 60-173 ms per 256 verifies = 0.2-0.7 ms per ~39 ms round.
+The prefetch runs one draft step (~1.5 ms) ahead and is often too late (rows
+still on NVMe at p50 in two of four windows), but the whole stall is at most
+~2 % of a round, and only where it outlasts the GPU work queued before the PLE
+layer. Not the decode gap. An 8-bit table (halogen's is 51 GB, ours 102 GB) would
+not help: a row is a few hundred bytes, under one 4 KiB page, so it changes
+neither the number nor the latency of the reads -- only readiness (an earlier
+prefetch) can.
+
+## Batch regression check and revived sub-noise candidates (2026-12-13)
+
+State box: Strix Halo gfx1151, 128 GB UMA. Served daemon, greedy.
+
+**Batch A/B** (N=4, max_tokens 128, ~512-token prompts; baseline 947f2c58b vs
+current, both served; aggregate tok/s): Qwen4 sync 29.5 → 80.0 (baseline ran on
+a cold kernel cache, so this is inflated), staggered 47.5 → 47.9; 27B sync
+19.8 → 26.5, staggered 21.7 → 24.9; Flash-Next sync 42.6 → 43.8, staggered
+42.3 → 42.4. No regression. Qwen4 and Flash-Next serialise concurrent requests
+(TTFT 272 → 1842 → 3390 → 5151 ms): arch 26 has no batched serving path yet,
+see `docs/plans/2026-11-27-qwen4exp-continuous-batching.md`.
+
+**Revived candidates**, paired A/B (env switch per arm, 3 pairs each):
+
+| candidate | on | off | verdict |
+|---|---|---|---|
+| FN n-gram prefetch of every verify row + PLE rows path under a checkpoint | median 81.7 tok/s, wins 7/9 runs | 68.5 | land |
+| 27B QSA prefill attention with preallocated scratch (pg8192 TTFT) | 12197 / 12130 / 12020 ms | 12207 / 12318 / 12264 | land (~1.2%, 3/3) |
+| 27B DFlash draft lm_head two-stage (coarse q2 + top-512 exact) | 34.4 / 25.2 / 34.4 tok/s | 35.8 / 35.8 / 44.1 | rejected, reverted |
+
+Flash-Next decode varies 61–93 tok/s run to run, so the FN result rests on the
+pair count, not the spread. The draft two-stage loses on every pair: the coarse
+pass plus per-row top-K/gather costs more than the exact draft head it replaces
+at 16 rows.
