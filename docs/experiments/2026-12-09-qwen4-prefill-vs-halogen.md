@@ -1887,3 +1887,22 @@ fits one chunk either way, is +2.3%, so the larger scratch itself costs —
 allocation without 2 MiB pages, see the late-alloc note). Qwen4 gains ~0.9% at
 8K with 8192 and loses 3.8% with 6144 (an uneven 6144+2048 split). A per-model
 default for a 22 ms Qwen4-only win is not worth the special case. Not landed.
+
+### Keeping all of Flash-Next's bf16 trunk copies (2026-12-14), parked
+
+A per-request split of the 10.6K-token trace showed ~190 ms of `*_dequant_bf16`
+kernels (the hipBLASLt route expanding trunk weights each chunk). With the model
+warmed, the default 18 GiB headroom already keeps the 110 largest copies (4.7 GB)
+and drops 404 small ones (2.4 GB); the trace had been taken before they were
+kept. Headroom 12 GB (debug override, keeps all 514, 7.1 GB), served paired
+TTFT ms (pg8192 / pg2048):
+
+| | default 18 GiB | 12 GiB |
+|---|---|---|
+| 1 | 4731 / 1252 | 4728 / 1240 |
+| 2 | 4752 / 1250 | 4728 / 1244 |
+| 3 | 4741 / 1255 | 4742 / 1245 |
+
+2K wins 3/3 (~0.7%), 8K 2/3 (~0.2%); host MemAvailable 29 -> 27 GB. Same
+values, so quality-neutral. Not landed: it trades 2.4 GB of host headroom for
+~10 ms, a policy call left to the operator.
