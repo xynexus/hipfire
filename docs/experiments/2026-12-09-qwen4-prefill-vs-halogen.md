@@ -1906,3 +1906,26 @@ TTFT ms (pg8192 / pg2048):
 2K wins 3/3 (~0.7%), 8K 2/3 (~0.2%); host MemAvailable 29 -> 27 GB. Same
 values, so quality-neutral. Not landed: it trades 2.4 GB of host headroom for
 ~10 ms, a policy call left to the operator.
+
+### Flash-Next sparse attention, 4 rows a workgroup (2026-12-14), rejected
+
+`attention_qsa_prefill_sparse12` gives a wave 1 row x 12 heads (4 of 16 WMMA
+rows idle) and reads each selected 16-key tile once a row. Variant: a
+workgroup owns 4 rows x 12 heads = 3 full WMMA tiles over the union of the 4
+rows' selected blocks; each wave reads only its 64 of 256 dims of K and V,
+partial scores are summed through double-buffered LDS (one barrier a tile),
+each wave multiplies P into its 64 output dims. Correct (max |diff| vs the
+16-row kernel <= 5.1e-6), 256 VGPRs + 80 B spill. `bench_attn_splitk_rows`
+SPARSE at 24/2 heads, ms (current / 4-row):
+
+| prefix, rows | current | 4-row |
+|---|---|---|
+| 6144, 2048 | 8.1-8.5 | 16.3 |
+| 8192, 4096 | 18.6-19.4 | 33.7 |
+| 10620, 2428 | 11.5-11.7 | 22.3 |
+| 32768, 4096 | 28.4-28.7 | 60.8 |
+
+About 2x slower everywhere: per tile it does 24 WMMAs a wave against 32, so
+the union of 4 rows' 512-block selections must be ~2.5x one row's tiles. The
+selections of neighbouring rows overlap too little for a shared walk to pay;
+reading K/V once a row is not this kernel's bound.
