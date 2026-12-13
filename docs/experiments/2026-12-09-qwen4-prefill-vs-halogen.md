@@ -1761,3 +1761,9 @@ warm-up (an 8K prompt among the first requests), before the bf16 copies were
 built; served, it first grows at the first long prompt, after them, and
 GEMMs on a late-grown heap run slower. Taken out rather than left opt-in. A
 second try would need the scratch sized before the copies are kept.
+
+Second try, scratch sized for a 32K prefix at the first chunk (before the
+copies are kept), served off / on / off / on: pg2048 2787 / 2805 / 2830 /
+2774 ms, pg8192 12248 / 12178 / 12388 / 12156. The late-allocation loss is
+gone, and so is the gain: at most ~1 %, inside the noise, for ~150 lines and
+400 MB. Not landed.
