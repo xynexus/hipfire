@@ -1701,3 +1701,25 @@ Flash-Next does not move: its Opus dense weights already took the route from
 256 rows. That quarter floor stays at 256 (`OPUS_MIN_ROWS`) rather than
 following the new floor down to 64, which would put spec-decode verify
 batches on hipBLASLt unmeasured.
+
+## Served scoreboard after the floor change (919b33887)
+
+Warm, one model per freshly started service (a second model loaded beside a
+resident one finds too little memory for its bf16 copies: the 27B kept none
+next to a resident Qwen4 and ran 1066 / 3060 / 12997), each timed only after
+its expert warm-up and kept-copies log lines. True TTFT ms, median of 3:
+
+| model | pg512 | pg2048 | pg8192 |
+|---|---|---|---|
+| Qwen4-35B-A3B | 200 (halogen 190) | 572 (531) | 2344 (2100) |
+| Qwen3.8-27B | **808** (967) | **2794** (3147) | 12299 (11649) |
+| Flash-Next | 431 (406) | 1178 (1118) | 4572 (3941) |
+
+The 27B now leads at 512 and 2048. Every model loses most at 8K: there the
+per-token cost decides (Flash-Next marginal 0.55 ms a token against
+halogen's 0.46).
+
+Flash-Next routed gate_up on the 10.6K routing (layer 24: 267 experts, top 15
+hold 77 %, the cold ones ~95 rows each): hot 14.6-15.4 ms at 35-37 TFLOPS,
+cold 6.2 ms at 25, all 21.2-21.4 ms at 32.5. At long prompts the cold tail
+is no longer the problem; the kernel's ~36 TFLOPS on full tiles is.
