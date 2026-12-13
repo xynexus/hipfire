@@ -102,9 +102,9 @@ pub struct HipblasLt {
     _lib: Library,
     handle: Handle,
     plans: Mutex<HashMap<Key, Plan>>,
-    /// (m, k, operand type, output type) -> the solution [`Self::tune_class`]
-    /// measured fastest; new plans of the class start on it.
-    tuned: Mutex<HashMap<(u64, u64, HipDataType, HipDataType), i32>>,
+    /// (m, k, row bucket, operand type, output type) -> the solution
+    /// [`Self::tune_class`] measured fastest; new plans of the class start on it.
+    tuned: Mutex<HashMap<(u64, u64, u64, HipDataType, HipDataType), i32>>,
     f_desc_create: unsafe extern "C" fn(*mut Handle, u32, u32) -> u32,
     f_desc_set: unsafe extern "C" fn(Handle, u32, *const c_void, usize) -> u32,
     f_layout_create: unsafe extern "C" fn(*mut Handle, u32, u64, u64, i64) -> u32,
@@ -399,11 +399,18 @@ impl HipblasLt {
     }
 
     /// Whether [`Self::tune_class`] has run for this (m, k, types).
-    pub fn class_tuned(&self, m: usize, k: usize, ab: HipDataType, d: HipDataType) -> bool {
+    pub fn class_tuned(
+        &self,
+        m: usize,
+        n: usize,
+        k: usize,
+        ab: HipDataType,
+        d: HipDataType,
+    ) -> bool {
         self.tuned
             .lock()
             .unwrap()
-            .contains_key(&(m as u64, k as u64, ab, d))
+            .contains_key(&(m as u64, k as u64, row_bucket(n as u64), ab, d))
     }
 
     /// [`Self::tune`] once for the problem's (m, k, types) class: the winning
@@ -430,7 +437,7 @@ impl HipblasLt {
         stream: *mut c_void,
         sync: impl FnMut(),
     ) -> HipblasLtResult<()> {
-        let class = (m as u64, k as u64, ab_type, d_type);
+        let class = (m as u64, k as u64, row_bucket(n as u64), ab_type, d_type);
         // Recorded first, so a failing tune is not retried every call.
         self.tuned.lock().unwrap().insert(class, -1);
         let (ta, tb, acc) = (true, false, false);
@@ -567,7 +574,7 @@ impl HipblasLt {
                 .tuned
                 .lock()
                 .unwrap()
-                .get(&(key.m, key.k, key.ab, key.d))
+                .get(&(key.m, key.k, row_bucket(key.n), key.ab, key.d))
                 .and_then(|id| algos.iter().position(|a| a.solution() == *id))
                 .unwrap_or(0);
             Ok(Plan {
@@ -580,4 +587,11 @@ impl HipblasLt {
             })
         }
     }
+}
+
+/// The row-count class a tuned pick applies to: the next power of two. The
+/// best kernel for a 512-row GEMM is not the best for 4096 rows (fewer M
+/// tiles than WGPs), and one tuned at either was used for both.
+fn row_bucket(n: u64) -> u64 {
+    n.next_power_of_two()
 }

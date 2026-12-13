@@ -1568,3 +1568,26 @@ WGP two workgroups — 40 on gfx1151's 20 WGPs, so 48 heads ran 40 + 8.
 Served engine_compare after deploying it (one load, two runs): decode pg512,128
 100.0, pg2048,512 102.9 (was 96.1), pg8192,512 88.1 tok/s (was 71.6); halogen
 83.8 / 109.2 / 90.8.
+
+### Chunk size and hipBLASLt tuning by row count
+
+Negative: prefill chunk (`HIPFIRE_QWEN4EXP_PREFILL_CHUNK`, stdin daemon, three
+2.6K + three 10.6K requests). Flash-Next 10.6K 6134-6319 ms at 4096,
+6870-8174 at 8192, 6626-6743 at 12288; Qwen4 3262-3374 / 3230-3273 /
+3403-3434. Halogen's lower cost per token on long prompts is not a chunk-size
+effect here.
+
+Warm served TTFT (each model loaded and its idle warm-up finished first; a
+model timed straight after a switch pages its experts and builds its bf16
+copies inside the timed runs): Qwen4 225 / 585 / 2413, Flash-Next 471 / 1179 /
+4616, 27B 1127 / 3043 / 12839 ms at pg512 / 2048 / 8192 (halogen 190 / 531 /
+2100, 406 / 1118 / 3941, 967 / 3147 / 11649).
+
+hipBLASLt candidates were timed once per (m, k) — on the first prompt long
+enough — and the winner reused for every row count. A Qwen4 trace with a
+2.6K request first then a 544-token one: the bf16 GEMMs took 150 ms at 544 rows
+(11 TFLOPS) against 230 ms at 2604, and that prefill 325 ms against 224 ms when
+the 512-row class was the one tuned. Classes are now (m, k, next power of two
+of the rows). Mixed order 512 -> 2.6K -> 10.6K (the served order, three each,
+first of each pays the tuning once): Qwen4 2.6K 750-752 -> 735-739 ms, 512
+unchanged, 10.6K within noise; Flash-Next 2.6K 1449 -> 1446.

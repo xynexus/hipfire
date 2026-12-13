@@ -355,9 +355,10 @@ impl Gpu {
     /// `y16[N,M] = x16[N,K] . w16[M,K]^T`, all `dt`, each operand with its
     /// rows' stride, on hipBLASLt.
     ///
-    /// The first wide call of a small (m, k) times the heuristic's candidates
-    /// in place (`HipblasLt::tune_class`: ~16 x 6 runs, once a process) and
-    /// later calls of that shape start on the winner.
+    /// The first wide call of a small (m, k) in each power-of-two row range
+    /// times the heuristic's candidates in place (`HipblasLt::tune_class`:
+    /// ~16 x 6 runs, once a process) and later calls of that class start on
+    /// the winner.
     /// `HIPFIRE_HIPBLASLT_TUNE=0` keeps the heuristic's first.
     #[allow(clippy::too_many_arguments)]
     fn hblt_matmul(
@@ -452,7 +453,7 @@ impl Gpu {
             && self.active_capture.is_none()
             && self.verify_capturing_b.is_none()
             && self.replay_capturing_n.is_none()
-            && !lt.class_tuned(m, k, dt, out)
+            && !lt.class_tuned(m, n, k, dt, out)
             && *TUNE.get_or_init(|| std::env::var("HIPFIRE_HIPBLASLT_TUNE").as_deref() != Ok("0"))
         {
             let hip = &self.hip;
