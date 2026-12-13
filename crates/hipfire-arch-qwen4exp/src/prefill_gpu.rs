@@ -2952,3 +2952,353 @@ pub fn mtp_cache_rows(
     gpu.free_tensor(visible)?;
     r
 }
+
+// ── Cross-session decode (continuous batching) ──────────────────────────────
+
+/// One decode step for `states.len()` INDEPENDENT sessions in one layer-major
+/// forward: row `b` is session `b`'s newest token (the last of `histories[b]`)
+/// at its own position, against its own state.
+///
+/// Everything that reads a weight runs once over all rows: the hyper-connection
+/// reads, the DeltaNet projections, the routed experts (grouped across rows by
+/// `moe_small_rows`), the PLE key/value projections and the `lm_head`. Only
+/// sequence state is per row:
+///
+/// * DeltaNet conv ring + recurrence: the routed kernels (one launch each, a
+///   state pointer per session), bit-identical to the linear ones;
+/// * QSA: projection, cache write and attention per session (`qsa_rows` on
+///   that row alone);
+/// * PLE: the dilated ring per row.
+///
+/// Leaves `[n, vocab]` logits in `logits`. The rows' streams stay in `b`.
+/// No MTP taps and no speculation: the batched path is greedy.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_rows_multi(
+    gpu: &mut Gpu,
+    cfg: &Qwen4ExpConfig,
+    w: &TrunkWeights,
+    states: &mut [&mut TrunkState],
+    s: &mut TrunkScratch,
+    b: &mut BatchScratch,
+    embed_table: &[f32],
+    ngram_rows: Option<&dyn NgramRows>,
+    histories: &[&[u32]],
+    eos: u32,
+    logits: &GpuTensor,
+) -> HipResult<()> {
+    let n = states.len();
+    if n == 0 || n != histories.len() || n > b.rows || histories.iter().any(|h| h.is_empty()) {
+        return Err(HipError::new(
+            0,
+            &format!(
+                "qwen4_exp batched decode: {n} states, {} histories, scratch holds {}",
+                histories.len(),
+                b.rows
+            ),
+        ));
+    }
+    b.tail_due.set(false);
+    let (hidden, hc, layers) = (cfg.hidden, cfg.gated_residual.count, cfg.layers);
+    let width = hc * hidden;
+
+    // Seed every stream with a copy of its row's token embedding.
+    let mut seeded: Vec<f32> = Vec::with_capacity(n * hidden);
+    for h in histories {
+        let tok = *h.last().expect("non-empty") as usize;
+        seeded.extend_from_slice(&embed_table[tok * hidden..(tok + 1) * hidden]);
+    }
+    let up = gpu.upload_f32(&seeded, &[n * hidden])?;
+    let idx: Vec<u8> = (0..n * hc)
+        .flat_map(|i| ((i / hc) as i32).to_le_bytes())
+        .collect();
+    let map = gpu.upload_raw_pooled(&idx, &[idx.len()])?;
+    let r = gpu.zaya_gather_rows_f32(&rows(&b.wide, n, width), &up, &map.buf, hidden, n * width);
+    gpu.free_tensor(map)?;
+    gpu.free_tensor(up)?;
+    r?;
+    b.wide_half.set(false);
+
+    // Positions are the identity, so one list serves every session's RoPE and
+    // visibility: session b reads `visible[..=pos_b]`.
+    let max_len = histories.iter().map(|h| h.len()).max().unwrap_or(1);
+    let vis: Vec<f32> = (0..max_len).map(bits).collect();
+    let visible = gpu.upload_f32(&vis, &[vis.len()])?;
+
+    // DeltaNet routing: `[session][layer]` device pointers to each session's
+    // recurrence and conv ring (0 on a QSA layer, never read there).
+    let mut rec = vec![0u64; n * layers];
+    let mut conv = vec![0u64; n * layers];
+    for (i, st) in states.iter().enumerate() {
+        for (l, g) in st.gdn.iter().enumerate() {
+            if let Some(g) = g {
+                rec[i * layers + l] = g.recurrent.buf.as_ptr() as u64;
+                conv[i * layers + l] = g.conv.buf.as_ptr() as u64;
+            }
+        }
+    }
+    let bytes = |v: &[u64]| v.iter().flat_map(|p| p.to_le_bytes()).collect::<Vec<u8>>();
+    let rec_t = gpu.upload_raw_pooled(&bytes(&rec), &[rec.len()])?;
+    let conv_t = gpu.upload_raw_pooled(&bytes(&conv), &[conv.len()])?;
+    let row_idx: Vec<u8> = (0..n as i32).flat_map(|i| i.to_le_bytes()).collect();
+    let row_t = gpu.upload_raw_pooled(&row_idx, &[n])?;
+
+    let ids: Option<Vec<u64>> = cfg.ngram.as_ref().map(|ng| {
+        histories
+            .iter()
+            .flat_map(|h| ple_ngram_ids(ng, cfg.vocab as u64, eos, h, h.len() - 1, 1))
+            .collect()
+    });
+
+    let wide = rows(&b.wide, n, width);
+    let result = (|| -> HipResult<()> {
+        let mut owed = Owed::No;
+        for l in 0..layers {
+            let lw = &w.layers[l];
+            if lw.ple.is_some() {
+                wide_as(gpu, b, n, width, false)?;
+            }
+            if owed == Owed::Routed && lw.ple.is_some() {
+                moe_block_materialize(gpu, cfg, b, n)?;
+                owed = Owed::F32;
+            }
+            if owed != Owed::No && lw.ple.is_some() {
+                hc_write_rows(gpu, cfg, b, &b.wide, &b.block_out, n)?;
+                owed = Owed::No;
+            }
+            if let (Some(pw), Some(ng), Some(src), Some(ids)) = (
+                lw.ple.as_ref(),
+                cfg.ngram.as_ref(),
+                ngram_rows,
+                ids.as_ref(),
+            ) {
+                let emb = src
+                    .gather(ids, ng.head_dim())
+                    .map_err(|e| HipError::new(0, &e))?;
+                let g_emb = gpu.upload_f32(&emb, &[emb.len()])?;
+                let r = (|| -> HipResult<()> {
+                    weight_gemm(gpu, &pw.key_proj, &g_emb, &b.ple_key, n)?;
+                    weight_gemm(gpu, &pw.value_proj, &g_emb, &b.ple_value, n)?;
+                    for (t, st) in states.iter().enumerate() {
+                        let ps = st.ple[l].as_ref().expect("ple state on the ple layer");
+                        ple_tail(
+                            gpu,
+                            cfg,
+                            pw,
+                            ps,
+                            &row(&b.wide, t, width),
+                            &row(&b.ple_key, t, width),
+                            &row(&b.ple_value, t, hidden),
+                            &row(&b.ple_out, t, width),
+                        )?;
+                    }
+                    gpu.add_inplace_f32(&wide, &rows(&b.ple_out, n, width))
+                })();
+                gpu.free_tensor(g_emb)?;
+                r?;
+            }
+
+            hc_read_rows(
+                gpu,
+                cfg,
+                &lw.attn_hc,
+                b,
+                &b.wide,
+                &b.mixed,
+                n,
+                std::mem::replace(&mut owed, Owed::No),
+            )?;
+            match &lw.mixer {
+                TokenMixer::Gdn(gw) => {
+                    gdn_rows_routed(gpu, cfg, gw, b, (&rec_t, &conv_t, &row_t), l, n)?;
+                }
+                TokenMixer::Qsa(qw) => {
+                    // ponytail: one `qsa_rows` per session, so the QSA q/k/v/o
+                    // projections are read B times a step. Split projection
+                    // (batched over B rows) from per-cache attention if the B>1
+                    // step profile shows it.
+                    for (t, st) in states.iter_mut().enumerate() {
+                        let cache = st.qsa[l].as_mut().expect("kv cache on a sparse-attn layer");
+                        let pos = histories[t].len() - 1;
+                        qsa_rows(
+                            gpu,
+                            cfg,
+                            qw,
+                            b,
+                            &s.qsa,
+                            cache,
+                            &row(&b.mixed, t, hidden),
+                            &row(&b.block_out, t, hidden),
+                            pos,
+                            1,
+                            &visible,
+                            false,
+                        )?;
+                    }
+                }
+            }
+            hc_read_rows(gpu, cfg, &lw.mlp_hc, b, &b.wide, &b.mixed, n, Owed::F32)?;
+            let mut deferred = false;
+            if n <= MOE_SMALL_ROWS
+                && moe_small_rows_enabled()
+                && moe_small_rows(
+                    gpu,
+                    cfg,
+                    &lw.moe,
+                    &mut s.moe,
+                    b,
+                    &b.mixed,
+                    &b.block_out,
+                    n,
+                    l,
+                )?
+            {
+            } else if n <= MOE_SMALL_ROWS && moe_small_rows_enabled() {
+                for t in 0..n {
+                    crate::moe_gpu::moe_forward(
+                        gpu,
+                        cfg,
+                        &lw.moe,
+                        &mut s.moe,
+                        &row(&b.mixed, t, hidden),
+                        &row(&b.block_out, t, hidden),
+                        Some(l),
+                    )?;
+                }
+            } else {
+                deferred = moe_rows(gpu, cfg, &lw.moe, b, &b.mixed, &b.block_out, n, Some(l))?;
+            }
+            owed = if deferred { Owed::Routed } else { Owed::F32 };
+        }
+        hc_read_rows(gpu, cfg, &w.mixer, b, &b.wide, &b.collapsed, n, owed)?;
+        wide_as(gpu, b, n, width, false)?;
+        crate::trunk_gpu::lm_head_rows(gpu, w, &b.collapsed, logits, n)
+    })();
+    for t in [visible, rec_t, conv_t, row_t] {
+        gpu.free_tensor(t)?;
+    }
+    result?;
+    crate::moe_gpu::moe_flush_trace(gpu, cfg, &mut s.moe)
+}
+
+/// [`gdn_rows`] for rows that belong to different sessions: the projections,
+/// gates, norms and output run over all `n` rows; the conv ring and the
+/// recurrence take each row's session state through `tables` = (recurrence
+/// pointers, conv pointers, row → session), `[session][layer]` with a stride
+/// of `cfg.layers`. f32 out in `b.block_out`.
+fn gdn_rows_routed(
+    gpu: &mut Gpu,
+    cfg: &Qwen4ExpConfig,
+    w: &GdnWeights,
+    b: &BatchScratch,
+    tables: (&GpuTensor, &GpuTensor, &GpuTensor),
+    layer: usize,
+    n: usize,
+) -> HipResult<()> {
+    let (rec, conv, row_of) = tables;
+    let d = &cfg.deltanet;
+    let hd = d.key_head_dim;
+    let vh = d.value_heads;
+    let ratio = d.value_per_key();
+    weight_gemm_rows_shared_x(
+        gpu,
+        &b.mixed,
+        &[
+            (&w.in_proj_qkv, &b.g_qkv),
+            (&w.in_proj_z, &b.g_z),
+            (&w.in_proj_a, &b.g_alpha),
+            (&w.in_proj_b, &b.g_beta),
+        ],
+        &[
+            w.in_proj_qkvz.as_ref().map(|c| (0, c)),
+            w.in_proj_ab.as_ref().map(|c| (2, c)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>(),
+        n,
+        Some(16),
+    )?;
+    gpu.fused_sigmoid_alpha_gate_f32_batched(&b.g_beta, &b.g_alpha, &w.dt_bias, &w.a_log, vh, n)?;
+    gpu.conv1d_silu_split_routed_f32_n(
+        &b.g_q_raw,
+        &b.g_k_raw,
+        &b.g_v,
+        &b.g_qkv,
+        &w.conv_weight,
+        conv,
+        row_of,
+        cfg.layers,
+        layer,
+        d.key_heads * hd,
+        d.z_dim(),
+        n,
+        n,
+    )?;
+    gpu.fused_qk_l2_norm_scale_f32_batched(
+        &b.g_q_raw,
+        &b.g_k_raw,
+        d.key_heads,
+        hd,
+        1.0 / (hd as f32).sqrt(),
+        cfg.rms_norm_eps,
+        n,
+    )?;
+    if ratio > 1 {
+        gpu.repeat_interleave_qk_f32_batched(
+            &b.g_q_raw,
+            &b.g_k_raw,
+            &b.g_q,
+            &b.g_k,
+            d.key_heads,
+            ratio,
+            hd,
+            n,
+        )?;
+    } else {
+        let bytes = n * d.key_heads * hd * 4;
+        gpu.memcpy_dtod_auto(&b.g_q.buf, &b.g_q_raw.buf, bytes)?;
+        gpu.memcpy_dtod_auto(&b.g_k.buf, &b.g_k_raw.buf, bytes)?;
+    }
+    gpu.gated_delta_net_f32_routed_batch_seq(
+        &b.g_q,
+        &b.g_k,
+        &b.g_v,
+        &b.g_alpha,
+        &b.g_beta,
+        rec,
+        row_of,
+        &b.g_attn,
+        cfg.layers,
+        layer,
+        n,
+        vh,
+        d.value_head_dim,
+        n,
+    )?;
+    if d.output_gate_sigmoid {
+        gpu.gated_norm_sigmoid_f32(
+            &b.g_attn,
+            &b.g_z,
+            &w.norm_weight,
+            &b.g_gated,
+            vh as i32,
+            d.value_head_dim as i32,
+            n as i32,
+            cfg.rms_norm_eps,
+        )?;
+    } else {
+        let span = d.z_dim();
+        for t in 0..n {
+            gpu.gated_norm_f32(
+                &row(&b.g_attn, t, span),
+                &row(&b.g_z, t, span),
+                &w.norm_weight,
+                &row(&b.g_gated, t, span),
+                vh,
+                d.value_head_dim,
+                cfg.rms_norm_eps,
+            )?;
+        }
+    }
+    weight_gemm(gpu, &w.out_proj, &b.g_gated, &b.block_out, n)
+}

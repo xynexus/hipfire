@@ -486,6 +486,19 @@ pub trait ServingBackend: Send {
         None
     }
 
+    /// The backend's cross-request batched forward over its own sessions
+    /// (continuous batching), when it has one. The daemon's batch executor
+    /// drives it; session bookkeeping still goes through
+    /// [`Self::session_backend`].
+    fn batch_backend(&mut self) -> Option<&mut dyn BatchServingBackend> {
+        None
+    }
+
+    /// Read-only form of [`Self::batch_backend`].
+    fn batch_backend_ref(&self) -> Option<&dyn BatchServingBackend> {
+        None
+    }
+
     /// Routed-expert pager counters, for per-request statistics; `None` when
     /// the model's experts are not paged.
     fn expert_pager_stats(&self) -> Option<crate::weight_pager::ModulePagerStats> {
@@ -729,6 +742,44 @@ pub trait SessionServingBackend {
         request: SequenceStateCheckpointRequest<'_>,
     ) -> Result<(), String>;
 }
+
+/// Continuous-batching execution over a backend's OWN sessions (the ones
+/// [`SessionServingBackend`] manages). Greedy and non-speculative: sampling,
+/// stops and the think budget are the daemon's; this only moves tokens through
+/// the forward and keeps each session's last-row logits.
+pub trait BatchServingBackend {
+    /// Append `tokens` to the ACTIVE session and run them through the forward
+    /// from its current position, leaving the last row's logits as that
+    /// session's logits. Never resets: a fresh prompt resets first through
+    /// [`SessionServingBackend::reset_active_session`].
+    fn prefill_active(&mut self, gpu: &mut Gpu, tokens: &[u32]) -> Result<(), String>;
+
+    /// Every token a resident session has committed (its logical position is
+    /// the length).
+    fn session_tokens(&self, session_id: &str) -> Option<&[u32]>;
+
+    /// A PARKED session's last-row logits, `[vocab]` f32. `None` for the
+    /// active session: park it first ([`SessionServingBackend::save_active_session`]).
+    fn session_logits(&self, session_id: &str) -> Option<&GpuTensor>;
+
+    /// Size the NEXT allocation of `session_id` (its creation, or a fork into
+    /// it) to `positions` instead of the model's full context. A backend may
+    /// round up or ignore it; [`Self::session_kv_capacity`] is the truth.
+    fn reserve_session_capacity(&mut self, session_id: &str, positions: usize);
+
+    /// Positions a resident session can hold.
+    fn session_kv_capacity(&self, session_id: &str) -> Option<usize>;
+
+    /// Logits row width.
+    fn batch_vocab_size(&self) -> usize;
+
+    /// Advance every `(session_id, token)` by one position in ONE forward
+    /// (row b = session b at its own position). Each session's logits become
+    /// its new last row, and every named session is left parked.
+    fn decode_batch(&mut self, gpu: &mut Gpu, steps: &[(&str, u32)]) -> Result<(), String>;
+}
+
+const _: Option<&dyn BatchServingBackend> = None;
 
 // Object-safety guard: the daemon will hold `Box<dyn SessionServingBackend>`
 // (S4). Naming the `dyn` type here forces a compile error at the trait

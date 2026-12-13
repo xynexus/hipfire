@@ -40,12 +40,12 @@ use crate::prefill_gpu::{prefill_chunk_into, BatchScratch};
 use crate::trunk_gpu::{decode_step_into, TensorReader, TrunkScratch, TrunkState, TrunkWeights};
 use hipfire_arch_api::ARCH_ID_QWEN4EXP;
 use hipfire_rdna::{Gpu, GpuTensor};
-use hipfire_runtime::arch::SessionServingBackend;
 use hipfire_runtime::arch::{
     run_simple_ar, ArchCaps, Architecture, FactoryLoadedBackend, GenerateCtx, ModelShapeProfile,
     OutputProtocol, PromptGenerationProfile, ServeOutcome, ServingBackend, ServingFactory,
     ServingFactoryOptions, SimpleAr,
 };
+use hipfire_runtime::arch::{BatchServingBackend, SessionServingBackend};
 use hipfire_runtime::hfq::HfqFile;
 use hipfire_runtime::tokenizer::Tokenizer;
 use hipfire_state::{
@@ -175,6 +175,9 @@ struct Sessions {
     /// The session in the slot, if any: `(id, prefix_hash, allocation epoch)`.
     active: Option<(String, Option<SequenceStatePrefixHash>, u64)>,
     next_epoch: u64,
+    /// Positions a session about to be ALLOCATED needs (prompt + max_tokens),
+    /// consumed when its state is built. Absent = the model's `max_seq`.
+    reserved: HashMap<String, usize>,
 }
 
 impl Sessions {
@@ -1371,11 +1374,7 @@ impl SimpleAr for Qwen4ExpBackend {
         // only `attach_mtp` built one: with drafting off `lmhead_twostage` was
         // silently ignored (Qwen4 plain decode: 2.5 ms of a 17 ms token). Built
         // on the first request whose sampler a shortlist can serve.
-        if self.weights.lm_coarse.is_none()
-            && hipfire_runtime::llama::lmhead_twostage_shortlist().is_some()
-        {
-            self.weights.lm_coarse = build_q8_coarse(gpu, &self.weights.lm_head, false);
-        }
+        self.ensure_lm_coarse(gpu);
         self.prefill_chunks(gpu, tokens, false, &mut |_, _, _, _| Ok(()))
     }
 
@@ -1426,12 +1425,10 @@ impl ServingBackend for Qwen4ExpBackend {
     }
 
     fn caps(&self) -> ArchCaps {
-        // Everything off by design: no DFlash drafter, no CASK, no VL or MTP
-        // serving yet. Prefill IS batched, but inside `SimpleAr::prefill` — the
-        // arch-api `batched_prefill` seam (cross-request batching) is not
-        // implemented, so it is not claimed. `docs/model-support.toml` says the same, and a
-        // capability claimed here that the trunk cannot honour is worse than one
-        // that is simply absent.
+        // MTP when a head is attached; nothing else. Cross-request batching is
+        // not an `ArchCaps` flag: it is `batch_backend` below plus the spec
+        // crate's `ContinuousBatching`. A capability claimed here that the
+        // trunk cannot honour is worse than one that is simply absent.
         ArchCaps {
             mtp: self.mtp.is_some(),
             ..ArchCaps::default()
@@ -1557,6 +1554,14 @@ impl ServingBackend for Qwen4ExpBackend {
     }
 
     fn session_backend_ref(&self) -> Option<&dyn SessionServingBackend> {
+        Some(self)
+    }
+
+    fn batch_backend(&mut self) -> Option<&mut dyn BatchServingBackend> {
+        Some(self)
+    }
+
+    fn batch_backend_ref(&self) -> Option<&dyn BatchServingBackend> {
         Some(self)
     }
 
@@ -1811,8 +1816,27 @@ fn err<E: std::fmt::Debug>(what: &str) -> impl FnOnce(E) -> String + '_ {
 }
 
 impl Qwen4ExpBackend {
-    fn new_state(&self, gpu: &mut Gpu) -> Result<TrunkState, String> {
-        TrunkState::with_kv(gpu, &self.cfg, self.max_seq, self.kv_mode).map_err(err("state"))
+    /// A state for session `id`: its reserved capacity if one was asked for
+    /// (at least `min_cap`, rounded to a KVarN block), else `max_seq`. f32 KV
+    /// stores K/V per head at a `max_seq` stride, so a fork between two sizes
+    /// would misplace rows: under f32 every session takes `max_seq`.
+    fn new_state(&mut self, gpu: &mut Gpu, id: &str, min_cap: usize) -> Result<TrunkState, String> {
+        let reserved = self.sessions.reserved.remove(id);
+        let cap = match (self.kv_mode, reserved) {
+            (QsaKvMode::Kvarn { .. }, Some(r)) => r.max(min_cap).div_ceil(128) * 128,
+            _ => self.max_seq,
+        }
+        .min(self.max_seq);
+        TrunkState::with_kv(gpu, &self.cfg, cap, self.kv_mode).map_err(err("state"))
+    }
+
+    /// Positions a resident session can hold.
+    fn session_cap(&self, id: &str) -> Option<usize> {
+        let state = match &self.sessions.active {
+            Some((a, ..)) if a == id => &self.state,
+            _ => &self.sessions.parked.get(id)?.state,
+        };
+        Some(state.capacity().unwrap_or(self.max_seq))
     }
 
     fn snapshot_logits(&self, gpu: &mut Gpu) -> Result<GpuTensor, String> {
@@ -1956,7 +1980,7 @@ impl SessionServingBackend for Qwen4ExpBackend {
                 (false, p.prefix_hash, p.epoch)
             }
             None => {
-                self.state = self.new_state(gpu)?;
+                self.state = self.new_state(gpu, session_id, 0)?;
                 self.history.clear();
                 (true, None, self.sessions.epoch())
             }
@@ -2019,7 +2043,11 @@ impl SessionServingBackend for Qwen4ExpBackend {
         if src_id == request.dest_session_id {
             return Ok(());
         }
-        let mut state = self.new_state(gpu)?;
+        let src_cap = self.sessions.parked[src_id]
+            .state
+            .capacity()
+            .unwrap_or(self.max_seq);
+        let mut state = self.new_state(gpu, request.dest_session_id, src_cap)?;
         let src = &self.sessions.parked[src_id];
         state.copy_from(gpu, &src.state).map_err(err("fork"))?;
         let logits = gpu
@@ -2231,4 +2259,233 @@ fn mtp_tau_env() -> Option<f32> {
             .ok()
             .and_then(|v| v.parse().ok())
     })
+}
+
+// ── Continuous batching (plan 2026-11-27, P2/P3) ────────────────────────────
+//
+// The daemon's batch executor prefills each session through the single-sequence
+// batched forward (`prefill_active`, appending from the session's position) and
+// advances every decoding session together (`decode_batch`). Greedy only: the
+// MTP head is never consulted here, and every slot activation drops its cache.
+
+impl Qwen4ExpBackend {
+    /// Build the `lm_head` coarse tier on first use when `lmhead_twostage` asks
+    /// for one (only `attach_mtp` built it before).
+    fn ensure_lm_coarse(&mut self, gpu: &mut Gpu) {
+        if self.weights.lm_coarse.is_none()
+            && hipfire_runtime::llama::lmhead_twostage_shortlist().is_some()
+        {
+            self.weights.lm_coarse = build_q8_coarse(gpu, &self.weights.lm_head, false);
+        }
+    }
+
+    fn batch_scratch(&mut self, gpu: &mut Gpu) -> Result<&mut BatchScratch, String> {
+        if self.batch.is_none() {
+            self.batch = Some(
+                BatchScratch::new(gpu, &self.cfg, self.chunk_rows)
+                    .map_err(|e| format!("qwen4_exp prefill scratch: {e:?}"))?,
+            );
+        }
+        Ok(self.batch.as_mut().expect("just allocated"))
+    }
+
+    /// B >= 2: every named session (all parked) through one forward.
+    fn decode_parked_rows(&mut self, gpu: &mut Gpu, steps: &[(&str, u32)]) -> Result<(), String> {
+        let mut taken: Vec<(String, ParkedSession)> = Vec::with_capacity(steps.len());
+        for &(id, tok) in steps {
+            if taken.iter().any(|(t, _)| t == id) {
+                self.sessions.parked.extend(taken);
+                return Err(format!(
+                    "qwen4_exp batched decode: session {id} named twice"
+                ));
+            }
+            match self.sessions.parked.remove(id) {
+                Some(mut p) => {
+                    p.history.push(tok);
+                    taken.push((id.to_string(), p));
+                }
+                None => {
+                    self.sessions.parked.extend(taken);
+                    return Err(format!(
+                        "qwen4_exp batched decode: session {id} is not resident"
+                    ));
+                }
+            }
+        }
+        let n = taken.len();
+        let vocab = self.cfg.vocab;
+        let r = (|| -> Result<(), String> {
+            if let Some((id, p)) = taken
+                .iter()
+                .find(|(_, p)| p.history.len() > p.state.capacity().unwrap_or(self.max_seq))
+            {
+                return Err(format!(
+                    "qwen4_exp batched decode: session {id} at {} is past its capacity",
+                    p.history.len() - 1
+                ));
+            }
+            let logits = gpu
+                .alloc_tensor(&[n * vocab], hipfire_rdna::DType::F32)
+                .map_err(err("batched logits"))?;
+            let r = (|| -> Result<(), String> {
+                self.batch_scratch(gpu)?;
+                let Self {
+                    cfg,
+                    weights,
+                    scratch,
+                    embed,
+                    ngram,
+                    eos,
+                    batch,
+                    ..
+                } = self;
+                let resident;
+                let streamed;
+                let rows: Option<&dyn NgramRows> = match ngram {
+                    NgramSource::None => None,
+                    NgramSource::Resident(t) => {
+                        resident = ResidentRows { table: t };
+                        Some(&resident)
+                    }
+                    NgramSource::Streamed { hfq, hasher, layer } => {
+                        streamed = HfqShardRows::new(hfq, hasher, *layer)?;
+                        Some(&streamed)
+                    }
+                };
+                let (mut states, histories): (Vec<&mut TrunkState>, Vec<&[u32]>) = taken
+                    .iter_mut()
+                    .map(|(_, p)| (&mut p.state, p.history.as_slice()))
+                    .unzip();
+                crate::prefill_gpu::decode_rows_multi(
+                    gpu,
+                    cfg,
+                    weights,
+                    &mut states,
+                    scratch,
+                    batch.as_mut().expect("allocated above"),
+                    embed,
+                    rows,
+                    &histories,
+                    *eos,
+                    &logits,
+                )
+                .map_err(|e| format!("qwen4_exp batched decode: {e:?}"))?;
+                for (i, (_, p)) in taken.iter().enumerate() {
+                    gpu.memcpy_dtod_at_auto(
+                        &p.logits.buf,
+                        0,
+                        &logits.buf,
+                        i * vocab * 4,
+                        vocab * 4,
+                    )
+                    .map_err(err("batched logits"))?;
+                }
+                Ok(())
+            })();
+            let _ = gpu.free_tensor(logits);
+            r
+        })();
+        if r.is_err() {
+            // The forward may have advanced some states: their sessions no
+            // longer match their histories, so they are dropped, not reparked.
+            for (_, p) in taken {
+                Self::free_parked(gpu, p);
+            }
+            return r;
+        }
+        self.sessions.parked.extend(taken);
+        r
+    }
+}
+
+impl BatchServingBackend for Qwen4ExpBackend {
+    fn prefill_active(&mut self, gpu: &mut Gpu, tokens: &[u32]) -> Result<(), String> {
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        self.ensure_active(gpu)?;
+        self.ensure_lm_coarse(gpu);
+        self.mtp_reset();
+        let start = self.history.len();
+        let cap = self.state.capacity().unwrap_or(self.max_seq);
+        if start + tokens.len() > cap {
+            return Err(format!(
+                "qwen4_exp prefill: logical_position={start} + prefill={} > capacity={cap}",
+                tokens.len()
+            ));
+        }
+        self.history.extend_from_slice(tokens);
+        let chunk = self.chunk_rows;
+        for (c, part) in tokens.chunks(chunk).enumerate() {
+            let pos0 = start + c * chunk;
+            let end = pos0 + part.len();
+            let rest = self.history.split_off(end);
+            let r = self.forward(gpu, pos0, false);
+            self.history.extend(rest);
+            if let Err(e) = r {
+                // A partial chunk left the state past the history: the
+                // session cannot be continued.
+                self.history.truncate(pos0);
+                return Err(e);
+            }
+            hipfire_runtime::prefill_progress::report(end - start, tokens.len());
+        }
+        Ok(())
+    }
+
+    fn session_tokens(&self, session_id: &str) -> Option<&[u32]> {
+        match &self.sessions.active {
+            Some((id, ..)) if id == session_id => Some(&self.history),
+            _ => self
+                .sessions
+                .parked
+                .get(session_id)
+                .map(|p| p.history.as_slice()),
+        }
+    }
+
+    fn session_logits(&self, session_id: &str) -> Option<&GpuTensor> {
+        self.sessions.parked.get(session_id).map(|p| &p.logits)
+    }
+
+    fn reserve_session_capacity(&mut self, session_id: &str, positions: usize) {
+        self.sessions
+            .reserved
+            .insert(session_id.to_string(), positions);
+    }
+
+    fn session_kv_capacity(&self, session_id: &str) -> Option<usize> {
+        self.session_cap(session_id)
+    }
+
+    fn batch_vocab_size(&self) -> usize {
+        self.cfg.vocab
+    }
+
+    fn decode_batch(&mut self, gpu: &mut Gpu, steps: &[(&str, u32)]) -> Result<(), String> {
+        self.park_active(gpu)?;
+        match steps {
+            [] => Ok(()),
+            // One row: exactly today's decode step (`decode_step_into`), so a
+            // lone batched session is bit-identical to the plain path.
+            [(id, tok)] => {
+                self.activate_session(gpu, id)?;
+                let pos = self.history.len();
+                let cap = self.state.capacity().unwrap_or(self.max_seq);
+                if pos >= cap {
+                    return Err(format!(
+                        "qwen4_exp batched decode: session {id} at {pos} is past its capacity {cap}"
+                    ));
+                }
+                self.history.push(*tok);
+                let r = self.forward(gpu, pos, false);
+                if r.is_err() {
+                    self.history.pop();
+                }
+                r?;
+                self.park_active(gpu)
+            }
+            _ => self.decode_parked_rows(gpu, steps),
+        }
+    }
 }
