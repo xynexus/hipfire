@@ -72,6 +72,15 @@ fn arch_supports_continuous_batching(arch: Option<&str>) -> bool {
         .is_some()
 }
 
+/// The arch's own speculation-vs-batch crossover
+/// (`ContinuousBatching::spec_batch_threshold`), if it declares one.
+pub fn arch_spec_batch_threshold(arch: Option<&str>) -> Option<usize> {
+    arch_registry()
+        .resolve(arch?)
+        .and_then(|a| a.caps.continuous_batching)
+        .and_then(|c| c.spec_batch_threshold())
+}
+
 /// Runtime toggles the fused batch path can't (or shouldn't yet) run under.
 /// Conservative: DFlash, pipeline-parallel > 1, and hierarchical KV route to the
 /// proven legacy path. (Hierarchical KV would fall to the serial-swap decode
@@ -3345,6 +3354,12 @@ mod tests {
             arch_supports_continuous_batching(Some("qwen3_5_moe")),
             "qwen3.5 MoE declares ContinuousBatching"
         );
+        // qwen4exp (arch 26): the daemon reports the factory family "qwen4exp".
+        assert!(arch_supports_continuous_batching(Some("qwen4exp")));
+        assert!(arch_supports_continuous_batching(Some("qwen4_exp")));
+        // A lone qwen4exp request keeps MTP; two in flight take the batch path.
+        assert_eq!(arch_spec_batch_threshold(Some("qwen4exp")), Some(2));
+        assert_eq!(arch_spec_batch_threshold(Some("qwen3_5")), None);
         // An arch tag with no ContinuousBatching capability (or unknown) is not
         // eligible — it routes to the legacy path.
         assert!(!arch_supports_continuous_batching(Some(

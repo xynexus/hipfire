@@ -2563,7 +2563,10 @@ where
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         + 1;
     let _inflight_guard = InflightGuard(std::sync::Arc::clone(&state));
-    let __bt_spec = loaded.has_draft_model && inflight < spec_batch_threshold();
+    let __bt_spec = loaded.has_draft_model
+        && inflight
+            < crate::batch_runner::arch_spec_batch_threshold(loaded.arch.as_deref())
+                .unwrap_or_else(spec_batch_threshold);
     if std::env::var("HIPFIRE_DEBUG_BATCH_ROUTE").as_deref() == Ok("1") {
         eprintln!(
             "[batch-route] enabled={__bt_enabled} eligible={__bt_elig} arch={:?} capable={:?} \
