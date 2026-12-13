@@ -181,6 +181,26 @@ valuable on its own (single-stream memory) whether or not batching lands.
 - The batched path is greedy-only (a server-side rule today); sampled requests
   keep taking the legacy path.
 
+## Remaining work
+
+- **Speculative decoding inside the batch.** This is the lever that makes
+  batched decode pay at small B. Today a batch of one speculates through the
+  MTP head, but a batch of two or more takes one plain greedy row per session
+  per step: ~20 tok/s per session on Qwen4 at B=3, against ~95 for a lone
+  MTP request. The step to build:
+  - each session drafts its own MTP chain (k tokens);
+  - all sessions' `[token, d1..dk]` rows are verified in one batched forward,
+    B·(k+1) rows;
+  - each session commits its accepted prefix and restores its own checkpoint
+    on a miss.
+  The pieces exist: the per-session verify checkpoint, the routed GDN state
+  tables, and per-row QSA. What is missing is a per-session MTP head cache
+  (today one cache follows the active slot) and a rows path that verifies
+  several sessions' chains at their own positions. qwen35 has the same shape
+  in `qwen35_batch_spec`.
+- Batch the QSA projections across sessions (today `qsa_rows` runs once per
+  session, so they are read B times a step).
+
 ## Log
 
 - 2026-11-27 **P0a DONE — KVarN for the QSA layers, default KVarN-8.**
@@ -406,3 +426,63 @@ valuable on its own (single-stream memory) whether or not batching lands.
   Next lever: batch the QSA projections (still read once per session) and
   speculate inside the batch. The per-row forward is the floor now, not
   routing.
+
+- 2026-12-14 **One path: every greedy request through the batch runner; a
+  batch of one speculates.**
+  Before this change, routing was fixed at admission. In a burst the first
+  request ran legacy MTP to completion with the batch queued behind it, and a
+  request routed to the batch alone decoded plainly (~58 tok/s vs ~95 MTP).
+  - **A batch of one uses MTP.** The backend's single-session step is
+    `SimpleAr::decode_step`, the same draft-and-verify as the legacy path.
+    - The session stays in the slot between steps, so its pending drafts
+      and head cache carry over.
+    - A HIT costs no forward (`last_step_free`), so the daemon step keeps
+      committing tokens until one needs a forward, a stop, or the budget.
+      The step reports them as `tokens: [..]`, the protocol qwen35's batched
+      speculation already uses.
+    - Whatever takes the slot next parks the session. Parking settles the
+      unconfirmed drafts (checkpoint restore + history truncate), so a
+      parked state is always the committed sequence.
+    - The head cache belongs to `mtp_owner`, and is reset only when a
+      different session takes the slot. A boundary-checkpoint mint (park,
+      fork, re-activate) no longer costs the session its head. That raised
+      acceptance from 2.0 to 2.4–3.1 tokens a verify.
+    - Batch prefill writes the head's prompt rows, as `prefill_chunks`
+      does.
+  - **A running request gains company instead of blocking.** The threshold is
+    1 for `qwen4-exp`: every greedy request goes to the runner, and the runner's
+    mid-cycle admission adds a newcomer to the running cycle. The lone session's
+    step becomes the plain batched step for as long as it has company, and goes
+    back to MTP when it is alone again. There is no cross-path handover to get
+    wrong: streaming, usage and the think filter are the batch path's own.
+    Requests the batch path cannot honour (sampling, penalties, stop strings,
+    images, streamed tools) still take the legacy path.
+  - **Greedy identity.** In one daemon, a lone batch session produces exactly
+    the legacy MTP text over 128 tokens, on short and ~800-token prompts.
+    Served, a lone request's text is not reproducible across server restarts
+    even on the legacy path (three restarts gave three md5s), so served md5s
+    cannot settle identity.
+
+  Served, halo gfx1151, 128-token streamed replies to ~800-token prompts:
+
+  | model | case | deploy (legacy routing) | this branch |
+  |---|---|---|---|
+  | Qwen4-35B | 1 request | TTFT 268 ms, 89.7 tok/s | TTFT 368 ms, 88.4 tok/s |
+  | Qwen4-35B | 4 at once | 70.7 tok/s aggregate | 80.5 aggregate, all TTFT 1.29 s, 25 tok/s each |
+  | Qwen4-35B | 8 at once | (4 admitted, the rest 429) | 90.3 aggregate, TTFT 1.4–2.9 s, 13–15 tok/s each |
+  | Qwen4-35B | 512 tokens, second 2 s later | 2nd TTFT 3.3 s; 107 / 111 tok/s; 103 aggregate | 2nd TTFT 374 ms; 44 / 46 tok/s; 76 aggregate |
+  | Flash-Next | 1 request | TTFT 614 ms, 51.5 tok/s (earlier warm run) | TTFT 710 ms, 52.4 tok/s |
+  | Flash-Next | 4 at once | 43.4 aggregate | 45.4 aggregate, all TTFT 3.0 s |
+  | Flash-Next | 8 at once | (4 admitted) | 46.5 aggregate |
+  | Flash-Next | 512 tokens, second 2 s later | 2nd TTFT 15.9 s | 2nd TTFT 744 ms; 23 tok/s each; 42 aggregate |
+
+  - A lone request keeps MTP speed.
+  - TTFT is ~100 ms higher. Batch prefill mints up to 4 boundary checkpoints
+    for the prefix cache (state copies, plus a short tail segment), which the
+    legacy path does not.
+  - Under concurrency every request starts promptly, but aggregate
+    throughput for two long requests drops ~25% against serial MTP. Two
+    sessions decode plainly at ~38 tok/s each, below one MTP stream. That
+    is what speculation inside the batch (Remaining work) would recover.
+  - Text is coherent in every reply checked, including a request that
+    started alone on MTP and was joined mid-generation.
