@@ -1772,3 +1772,14 @@ Decode check after the prefill changes (served Qwen4 pg2048,512, warm):
 default vs `HIPFIRE_HBLT_KEEP_MIN_MB=24` alternated, 98.8 / 99.5, 100.9 /
 100.3, 105.3 / 105.1 tok/s -- no difference, both drift up with run order. A
 92.6 seen once earlier was a low run, not a regression. Halogen: 109.2.
+
+## Flash-Next --oq4.5 (the deployed FN file) kept no copies
+
+The served FN file is `--oq4.5` (its `model_overrides`: mtp k=7, kvarn8, q2
+two-stage head), not `--oq4`. Next to its expert cache it had 24.0 GB free for
+5.4 GB of copies, 0.7 GB short of the 18 GiB reserve, and the keep was
+all-or-nothing: none kept. Now the largest that fit are kept (110 of 514,
+4.7 GB). Served warm, fresh service: pg512/2048/8192 497 / 1283 / 4844 ->
+468 / 1248 / 4793 ms. Decode on this file (pg512,128 / pg2048,512): 56.3 /
+63.1 tok/s (the `--oq4` file without overrides: 46.5 / 49.5; halogen 67.9 /
+84.1).

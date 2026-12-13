@@ -296,25 +296,30 @@ impl Gpu {
     }
 
     /// Idle work: keep the bf16 expansion of one weight a prefill used, so the
-    /// next does not redo it (27B: ~260 ms of a 2.7K-token prefill). All of
-    /// the wanted ones, or none where `PREFILL_COPIES_HEADROOM` would not stay.
+    /// next does not redo it (27B: ~260 ms of a 2.7K-token prefill). As many
+    /// of the wanted ones as leave `PREFILL_COPIES_HEADROOM`, largest first.
     pub fn hblt_keep_next(&mut self) -> HipResult<()> {
         self.bind_thread()?;
         let mut need: usize = self.hblt_wanted.iter().map(w_bytes).sum();
         let free = crate::pool::admissible_free(&self.hip, self.integrated).unwrap_or(0);
         // Short of memory, the small ones go first: they save the least each.
-        if free < need + crate::pool::PREFILL_COPIES_HEADROOM {
-            self.hblt_wanted.retain(|w| w_bytes(w) >= KEEP_LARGE);
-            need = self.hblt_wanted.iter().map(w_bytes).sum();
-        }
-        if free < need + crate::pool::PREFILL_COPIES_HEADROOM {
+        // (All-or-nothing left Flash-Next --oq4.5, next to its expert cache,
+        // with none of its 5.4 GB for want of 0.7.)
+        let budget = free.saturating_sub(crate::pool::PREFILL_COPIES_HEADROOM);
+        if need > budget {
+            let wanted = self.hblt_wanted.len();
+            self.hblt_wanted.sort_by_key(w_bytes); // pop() takes the largest
+            let mut drop = 0;
+            while need > budget && drop < wanted {
+                need -= w_bytes(&self.hblt_wanted[drop]);
+                drop += 1;
+            }
+            self.hblt_wanted.drain(..drop);
             eprintln!(
-                "[hipblaslt] not keeping {} bf16 weights: {:.1} GB, {:.1} GB free",
-                self.hblt_wanted.len(),
+                "[hipblaslt] not keeping {drop} of {wanted} bf16 weights: {:.1} GB of {:.1} GB free fits",
                 need as f64 / 1e9,
                 free as f64 / 1e9
             );
-            self.hblt_wanted.clear();
         }
         // Building these stalls the host on memory (the kernel compacts), and
         // a host guard unloads the model over that: wait until it has passed.
@@ -1377,9 +1382,6 @@ pub(super) fn x_pad(k: usize) -> i32 {
             .unwrap_or(64)
     })
 }
-
-/// Expansions this large are kept before smaller ones when memory is short.
-const KEEP_LARGE: usize = 24 << 20;
 
 /// Smallest bf16 expansion [`Gpu::hblt_keep_next`] keeps; below it the weight
 /// is expanded at every use. `HIPFIRE_HBLT_KEEP_MIN_MB` (debug override).
