@@ -1723,3 +1723,32 @@ Flash-Next routed gate_up on the 10.6K routing (layer 24: 267 experts, top 15
 hold 77 %, the cold ones ~95 rows each): hot 14.6-15.4 ms at 35-37 TFLOPS,
 cold 6.2 ms at 25, all 21.2-21.4 ms at 32.5. At long prompts the cold tail
 is no longer the problem; the kernel's ~36 TFLOPS on full tiles is.
+
+## Qwen3.8-27B prefill attention on the QSA f16 kernel
+
+The 27B's 8K deficit is its attention: trace at 2589 / 10605 tokens,
+`attention_prefill_kvarn_wmma` 132 / 1768 ms (+1241 above linear) of 4445 /
+16809 ms busy, ~12.5 TFLOPS (24 / 4 heads, head_dim 256, 16 layers). That
+kernel dequantizes every K/V sub-tile into LDS per query head -- 6 times per
+KV head -- between barriers, the design the Qwen4 sparse-attention pass
+replaced. Bench, one 3072-row chunk: it 9.5 ms (12.2 TFLOPS), at ctx 10605
+48.8-49.3; `attention_qsa_prefill_wmma` at 24 / 4 heads 6.97 ms (16.7).
+
+`kvarn_attend_qsa` (whole-chunk path, >= 256 rows): gather the prefix from the
+records and the Q8_0 V (`qsa_gather_kvarn`), overwrite the chunk's keys and
+the pre-chunk part of its first block in f32 from `fa_k` / the window, f16
+K + V tiles, then the QSA kernel. No key is read at lower precision than the
+old kernel gave its row (it read the chunk's earlier blocks as records).
+Stdin daemon, copies kept, prefill ms (512 / 2K / 10.6K prompts, 2 runs):
+
+| route | 512 | 2K | 10.6K |
+|---|---|---|---|
+| old kernel | 810-870 | 3765-3865 | 16788-17021 |
+| QSA kernel | 795-860 | 3665-3764 | 16504-16654 |
+
+-2 to -2.6 % at 2K and up; less than the kernel bench promised (the prefix
+gather and conversion each chunk). Greedy 48-token outputs identical on the
+512 and 10.6K prompts; the 2K one takes another branch 12 tokens in (a
+nonsense-word continuation). The wt2 KLD harness does not run this path
+(0.0244971 both ways, bit-identical), so there is no KLD number for it.
+`HIPFIRE_KVARN_PREFILL_QSA=0` keeps the old kernel.
