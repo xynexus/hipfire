@@ -89,3 +89,23 @@ extern "C" __global__ void ple_conv_ring_advance_rows(
     for (int i = 0; i < state_len - rows; ++i) st[i] = st[i + rows];
     for (int i = 0; i < rows; ++i) st[state_len - rows + i] = x[(long long)i * channels + c];
 }
+
+// grid [ceil(channels/256), rows]. Slot t of `snaps` = the ring after row t
+// (what ple_conv_ring_advance_rows leaves with rows = t + 1), laid out like
+// the ring: a verify's per-row rollback points in one launch. Reads the ring
+// BEFORE it advances.
+__launch_bounds__(PR_THREADS)
+extern "C" __global__ void ple_conv_ring_snapshots_rows(
+    const float* __restrict__ state, const float* __restrict__ x,
+    float* __restrict__ snaps, int channels, int state_len
+) {
+    const int c = blockIdx.x * PR_THREADS + threadIdx.x;
+    const int t = blockIdx.y;
+    if (c >= channels) return;
+    const float* st = state + (long long)c * state_len;
+    float* o = snaps + ((long long)t * channels + c) * state_len;
+    for (int i = 0; i < state_len; ++i) {
+        const int j = i + t + 1; // index into (old ring ++ the chunk's rows)
+        o[i] = j < state_len ? st[j] : x[(long long)(j - state_len) * channels + c];
+    }
+}

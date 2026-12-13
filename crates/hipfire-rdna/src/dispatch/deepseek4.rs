@@ -4185,6 +4185,7 @@ impl Gpu {
         kernel: i32,
         dilation: i32,
         rows: usize,
+        snaps: Option<&GpuTensor>,
     ) -> HipResult<()> {
         self.bind_thread()?;
         self.ensure_kernel(
@@ -4207,6 +4208,22 @@ impl Gpu {
                        ptr out.buf.as_ptr(), i32 channels, i32 state_len, i32 kernel,
                        i32 dilation],
         )?;
+        // Per-row rollback points (a verify's checkpoint), before the advance.
+        if let Some(snaps) = snaps {
+            self.ensure_kernel(
+                "ple_rows",
+                kernels::PLE_ROWS_SRC,
+                "ple_conv_ring_snapshots_rows",
+            )?;
+            self.launch_kernargs(
+                "ple_conv_ring_snapshots_rows",
+                [blocks, rows as u32, 1],
+                [256, 1, 1],
+                0,
+                &kernargs![ptr state.buf.as_ptr(), ptr x.buf.as_ptr(), ptr snaps.buf.as_ptr(),
+                           i32 channels, i32 state_len],
+            )?;
+        }
         self.launch_kernargs(
             "ple_conv_ring_advance_rows",
             [blocks, 1, 1],

@@ -1205,6 +1205,25 @@ impl Qwen4ExpBackend {
                 }
             }
         }
+        // Every verify row's n-gram rows, again (WILLNEED on a cached page is
+        // ~free): a chain that ran to its cap or to EOS never fed its last
+        // draft through a step, and fixed drafts (DFlash, prompt lookup,
+        // script) skip the loop, so those rows were read cold in the verify.
+        let seq = if verify_prefetch() {
+            [&[token][..], &drafts].concat()
+        } else {
+            Vec::new()
+        };
+        for j in 0..seq.len() {
+            ngram_prefetch(
+                &self.ngram,
+                &self.cfg,
+                self.eos,
+                &self.history,
+                &seq[..j],
+                seq[j],
+            );
+        }
         m.stats.verifies += 1;
         self.history.push(token);
         self.history.extend_from_slice(&drafts);
@@ -2488,4 +2507,11 @@ impl BatchServingBackend for Qwen4ExpBackend {
             _ => self.decode_parked_rows(gpu, steps),
         }
     }
+}
+
+/// `HIPFIRE_QWEN4EXP_VERIFY_PREFETCH=0`: skip the pre-verify n-gram prefetch
+/// of every verify row (diagnostic A/B only).
+fn verify_prefetch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("HIPFIRE_QWEN4EXP_VERIFY_PREFETCH").as_deref() != Ok("0"))
 }

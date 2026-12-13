@@ -133,7 +133,9 @@ pub fn ple_tail(
 /// batched prefill used to loop it per row: ~7 launches a token). Row inputs
 /// `wide`/`key` are `[n, hc*hidden]`, `value` `[n, hidden]`; `out` `[n, hc*hidden]`.
 /// `t` is two `[n, hc*hidden]` scratch buffers the caller is not using; `key`
-/// is overwritten (it holds the conv output once its norm is taken).
+/// is overwritten (it holds the conv output once its norm is taken). `snaps`,
+/// when given, receives the conv ring after each row (slot t = after row t,
+/// each slot laid out like `s.conv_state`): a verify's rollback points.
 #[allow(clippy::too_many_arguments)]
 pub fn ple_tail_rows(
     gpu: &mut Gpu,
@@ -146,6 +148,7 @@ pub fn ple_tail_rows(
     out: &GpuTensor,
     n: usize,
     t: [&GpuTensor; 2],
+    snaps: Option<&GpuTensor>,
 ) -> HipResult<()> {
     let ng = cfg
         .ngram
@@ -175,6 +178,7 @@ pub fn ple_tail_rows(
         ng.conv_kernel as i32,
         ng.ngram_size as i32,
         n,
+        snaps,
     )?;
     let o = out.sub_offset(0, n * width);
     gpu.add_f32(
