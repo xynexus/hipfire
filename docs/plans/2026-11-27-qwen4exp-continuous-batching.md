@@ -300,3 +300,48 @@ valuable on its own (single-stream memory) whether or not batching lands.
   Gotcha: a pool buffer can be larger than its tensor, and two tensors of one
   shape can get different capacities, so a copy between them uses
   `min(dst, src)` capacity. Copying `src.buf.size()` overran the destination.
+
+- 2026-12-13 **P2–P5 code: cross-request batching wired end to end.**
+  Fully resident experts, so decode is bandwidth-bound. The lone-request path is
+  unchanged: one request keeps the legacy generate with MTP (`mtp_mode on`).
+  - **Runtime seam.** New `BatchServingBackend` trait, reached through
+    `ServingBackend::batch_backend()`. Its methods: prefill into the active
+    session, the session's tokens and parked logits, per-session capacity
+    (`reserve_session_capacity` / `session_kv_capacity`), vocab, and
+    `decode_batch(&[(session, token)])`.
+  - **P2.** `hipfire_serving_core::backend_batch` is a generic executor over
+    that seam: render, prefix hash, attach-by-fork, and boundary checkpoints
+    (`backend-checkpoint:` ids via the arena checkpoint op), with
+    over-limit eviction through `eviction_victims`
+    (`registered_evict_sessions_over_limit`). Each session prefills serially
+    through the existing chunked batched forward. Under KVarN, a new session
+    is sized to prompt + `max_tokens` (rounded to a 128-token tile); under f32
+    KV it stays at `max_seq`, because the f32 K/V stride is `max_seq` and a
+    fork between sizes would misplace rows.
+  - **P3.** `prefill_gpu::decode_rows_multi`: one layer-major step over B
+    sessions. Dense linears, lm_head and the routed MoE run over B rows, so each
+    weight is read once a step. GDN goes through the routed
+    `gated_delta_net_f32_routed_batch_seq` / `conv1d_silu_split_routed_f32_n`
+    with per-session state pointer tables. PLE uses each session's own n-gram
+    history and ring. QSA runs one `qsa_rows` per session, which re-reads the
+    QSA projections per session (marked; batch them if the profile shows it).
+    B=1 does not take this path: it is today's `decode_step_into`, so it is
+    bit-identical by construction. Greedy only; `ignore_eos` honoured.
+  - **P4.** `ContinuousBatching` registered for `qwen4-exp`
+    (`max_batch_sessions` 8). The new `spec_batch_threshold` is `Some(2)`, so
+    the server sends a request to the batch path once 2 or more are in flight,
+    and keeps a lone request on MTP. `batch_executor_for(26)` returns the
+    `backend-owned` executor. The probe needs only the batch hook; an MTP head
+    is not a refusal, because routing is by concurrency. `has_draft_model` is
+    now also true for a backend that reports `caps().mtp`.
+  - **P5.** A `serve_fixture` section runs 4 sessions with different prompt
+    lengths, teacher-forced for 6 steps. It decodes them together vs each one
+    alone, asserts logits within 2 % of the scale, and reports argmax
+    agreement. It also does a checkpoint → fork → replay round trip,
+    bit-exact against the uninterrupted session, and checks that release frees
+    all 10 sessions.
+
+  **Not yet measured.** The GPU fixture run and the B = 1/2/4/8 throughput
+  sweep did not run: the GPU lock was held by a serving worker for the whole
+  window. The threshold of 2 is a guess until that sweep says where batched
+  decode beats MTP on aggregate.
