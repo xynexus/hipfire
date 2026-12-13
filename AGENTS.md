@@ -92,7 +92,7 @@ the relevant docs under `docs/`.
   Pop by explicit ref and check `git stash list` first.
   - This rule used to read "`git stash` is unusable — the untracked `.agents/`
     symlink tree makes it fail". That cause is gone: `.agents/` was once a farm
-    of symlinks-to-symlinks, and today `.claude -> .agents` is the single symlink
+    of symlinks-to-symlinks, and today `.agents -> .claude` is the single symlink
     in the repo with nothing symlinked underneath. Re-tested 2026-08-20 on a
     faithful clone with a real dirty tree: `stash push -u` and `pop` both
     round-tripped byte-for-byte on git 2.53.0.
@@ -103,8 +103,11 @@ the relevant docs under `docs/`.
     cover it, which is how that script used to eat dirty trees.
   - To compare against HEAD without any of this, `git show HEAD:<path>` and
     `git diff <path>` still do the job.
-- `git add` cannot stage through the `.claude` symlink — it fails with "beyond a
-  symbolic link". Stage agent skills and docs via their real `.agents/...` path.
+- `.claude/` is the real directory and `.agents` a symlink to it (swapped
+  2026-12-13: Claude Code refuses to create agent worktrees while `.claude` is a
+  symlink). `git add` cannot stage through the `.agents` symlink — it fails with
+  "beyond a symbolic link" — so stage agent skills and docs via their real
+  `.claude/...` path. Reading through `.agents/...` still works.
 - Preserve unrelated user changes. When committing or pushing, stage only files
   that belong to the current task and use descriptive messages.
 
