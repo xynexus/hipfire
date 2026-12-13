@@ -215,10 +215,11 @@ impl Gpu {
         if let Some(b) = self.hblt_kept.get(&key) {
             return Ok((b.as_ptr(), wl));
         }
-        // Only what the ~32 MB cache would not still hold for the GEMM: below
-        // that, one fresh from its expansion is faster than one from DRAM.
-        const KEEP_MIN: usize = 24 << 20;
-        if self.prefill_weight_copies && m * k * 2 >= KEEP_MIN && !self.hblt_wanted.contains(&key) {
+        // Every one, small ones too: a kept 4 MiB copy read once by the GEMM
+        // beats expanding it each prefill (Q8_0's expansion runs at ~90 GB/s).
+        // Qwen4 512-token prefill 213-216 -> 204-209 ms for 2.2 GB more.
+        if self.prefill_weight_copies && m * k * 2 >= keep_min() && !self.hblt_wanted.contains(&key)
+        {
             self.hblt_wanted.push(key);
         }
         let w16 = Self::grow_scratch(
@@ -241,6 +242,7 @@ impl Gpu {
             OpusBf16::Oq4 => "oq4_dequant_bf16",
             OpusBf16::Oq4F16 => "oq4_dequant_f16",
             OpusBf16::Oq8 => "oq8_dequant_bf16",
+            OpusBf16::Q8_0F16 => "q8_0_dequant_f16",
         };
         self.ensure_kernel(HBLT_MODULE, kernels::OQ_COMPACT_DEQUANT_BF16_SRC, func)?;
         let (mi, ki) = (m as i32, k as i32);
@@ -261,9 +263,11 @@ impl Gpu {
                 let ws = unsafe { (wp as *mut u8).add(m * k) } as *mut c_void;
                 kernargs![ptr wp, ptr ws, ptr w16, i32 mi, i32 ki, i32 pad].to_vec()
             }
+            OpusBf16::Q8_0F16 => kernargs![ptr wp, ptr w16, u64 (m * k) as u64].to_vec(),
         };
         let groups = match fmt {
             OpusBf16::Compact256(_) => (m * (k / 256)).div_ceil(8),
+            OpusBf16::Q8_0F16 => (m * k).div_ceil(256),
             _ => (m * k / 8).div_ceil(256),
         };
         self.launch_kernargs(func, [groups as u32, 1, 1], [256, 1, 1], 0, &args)
@@ -285,8 +289,13 @@ impl Gpu {
     /// the wanted ones, or none where `PREFILL_COPIES_HEADROOM` would not stay.
     pub fn hblt_keep_next(&mut self) -> HipResult<()> {
         self.bind_thread()?;
-        let need: usize = self.hblt_wanted.iter().map(w_bytes).sum();
+        let mut need: usize = self.hblt_wanted.iter().map(w_bytes).sum();
         let free = crate::pool::admissible_free(&self.hip, self.integrated).unwrap_or(0);
+        // Short of memory, the small ones go first: they save the least each.
+        if free < need + crate::pool::PREFILL_COPIES_HEADROOM {
+            self.hblt_wanted.retain(|w| w_bytes(w) >= KEEP_LARGE);
+            need = self.hblt_wanted.iter().map(w_bytes).sum();
+        }
         if free < need + crate::pool::PREFILL_COPIES_HEADROOM {
             eprintln!(
                 "[hipblaslt] not keeping {} bf16 weights: {:.1} GB, {:.1} GB free",
@@ -906,25 +915,9 @@ impl Gpu {
             0,
             &kernargs![ptr x.buf.as_ptr(), ptr x16, i32 (n * k) as i32],
         )?;
-        let w16 = Self::grow_scratch(
-            &mut self.hblt_w_bf16,
-            &mut self.hblt_w_bytes,
-            m * k * 2,
-            &self.hip,
-        )?;
-        self.ensure_kernel(
-            HBLT_MODULE,
-            kernels::OQ_COMPACT_DEQUANT_BF16_SRC,
-            "q8_0_dequant_f16",
-        )?;
-        self.launch_kernargs(
-            "q8_0_dequant_f16",
-            [(m * k).div_ceil(256) as u32, 1, 1],
-            [256, 1, 1],
-            0,
-            &kernargs![ptr w.buf.as_ptr(), ptr w16, u64 (m * k) as u64],
-        )?;
-        self.hblt_matmul(m, n, k, (w16, k), (x16, k), y16, HipDataType::F16)
+        // Kept expanded like the Opus weights (idle work).
+        let w16 = self.hblt_w16(w.buf.as_ptr(), OpusBf16::Q8_0F16, m, k)?;
+        self.hblt_matmul(m, n, k, w16, (x16, k), y16, HipDataType::F16)
     }
 
     /// [`Self::gemm_oq4_bf16_hipblaslt`] with the activation already rotated
@@ -1325,6 +1318,8 @@ pub(super) enum OpusBf16 {
     Compact128(usize),
     /// `OqCompact` (G256) with this block stride.
     Compact256(usize),
+    /// Q8_0, to f16 (unpadded rows).
+    Q8_0F16,
 }
 
 /// A weight the route expands: pointer, format, rows, columns.
@@ -1335,7 +1330,7 @@ pub(super) type HbltWeight = (*mut c_void, OpusBf16, usize, usize);
 /// the caches: 8192 x 2048 at 2.7K rows, 2.9 -> 2.5 ms.
 fn w_stride(fmt: OpusBf16, k: usize) -> usize {
     match fmt {
-        OpusBf16::DflashPlain(_) => k,
+        OpusBf16::DflashPlain(_) | OpusBf16::Q8_0F16 => k,
         _ if k < 1024 => k,
         _ => k + w_pad(),
     }
@@ -1369,5 +1364,20 @@ pub(super) fn x_pad(k: usize) -> i32 {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(64)
+    })
+}
+
+/// Expansions this large are kept before smaller ones when memory is short.
+const KEEP_LARGE: usize = 24 << 20;
+
+/// Smallest bf16 expansion [`Gpu::hblt_keep_next`] keeps; below it the weight
+/// is expanded at every use. `HIPFIRE_HBLT_KEEP_MIN_MB` (debug override).
+fn keep_min() -> usize {
+    static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("HIPFIRE_HBLT_KEEP_MIN_MB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map_or(0, |mb| mb << 20)
     })
 }

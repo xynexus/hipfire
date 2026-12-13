@@ -1591,3 +1591,22 @@ the 512-row class was the one tuned. Classes are now (m, k, next power of two
 of the rows). Mixed order 512 -> 2.6K -> 10.6K (the served order, three each,
 first of each pays the tuning once): Qwen4 2.6K 750-752 -> 735-739 ms, 512
 unchanged, 10.6K within noise; Flash-Next 2.6K 1449 -> 1446.
+
+### Keeping the small bf16 expansions too
+
+At 544 tokens a Qwen4 prefill still expanded weights at every request: 79
+Q8_0 HC mix_up weights (8192 x 256, 4 MiB f16 each, 46 us each: the Q8_0
+expansion runs at ~90 GB/s) and the Oq8 weights under the 24 MiB keep floor
+(16 / 4 / 2 MiB), ~10 ms a request; the Q8_0 route never kept at all. Now
+every expansion is kept (idle work), and when memory is short the ones under
+24 MiB are dropped before the large ones. Stdin daemon, served order, copies
+built before timing:
+
+| | 512 | 2.6K | 10.6K | kept |
+|---|---|---|---|---|
+| Qwen4 before | 212-216 | 723-732 | 3195-3209 | 1.4 GB |
+| Qwen4 after | 204-209 | 716-723 | 3135-3177 | 3.6 GB |
+| Flash-Next before | 379-380 | 1408-1411 | 5981-6345 | 5.5 GB |
+| Flash-Next after | 367-374 | 1408-1410 | 5996-6363 | 7.4 GB |
+| 27B before | 1127-1187 | 3653-3663 | 16474-16548 | 48.2 GB |
+| 27B after | 1129-1191 | 3666-3676 | 16507-16636 | 48.6 GB |
