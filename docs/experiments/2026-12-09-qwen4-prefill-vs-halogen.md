@@ -1623,3 +1623,57 @@ Negative: K/V prefetch depth in the row-sparse kernel (`AQ_G` 1 / 2 / 4):
 6.70 / 6.80 / 6.88 ms at 10620 x 2428 (16 heads), flat. It does ~92 GFLOP
 there (23 % of WMMA peak) and moves ~5.8 GB of K/V tiles (~850 GB/s): reuse
 of each tile across more rows, not latency hiding, is what is left.
+
+Negative: the row-sparse kernel's 4 waves walking ONE block list (the union of
+the workgroup's 8 / 4 rows' selections) so their K/V tile loads meet in cache,
+each wave masking the blocks only its neighbours chose. Bench (smooth random
+top-512 masks): 16 heads 2604 3.43 -> 3.57-3.71 ms, 10620 x 2428 6.85 ->
+7.65-7.96, 32768 x 4096 19.5 -> 21.2-21.5; 24 heads 6144 x 2048 8.3 -> 9.9,
+32768 x 4096 28.4 -> 36.3-37.1. The union's extra tiles cost more than the
+cache reuse saves, so the kernel is not simply bound by tile traffic; an LDS
+version would pay the same union.
+
+Negative: lazy softmax max in the row-sparse kernel (move the running max only
+when a tile beats it by 2^8, skipping most O rescales). Within +-2 % of the
+current kernel at every bench shape, both signs: the rescale is not the cost.
+
+Neutral: row-sparse attention for Flash-Next below 4096 keys (24 heads). Bench
+1024 / 2593 / 4096 square: 1.01-1.04 / 5.16-5.34 / 11.97-12.45 ms against
+0.99-1.01 / 5.12-5.18 / 11.93-12.16 for the kernel used now; the l > 4096 cut
+stays.
+
+Where the engines stand per token (both rocprofv3 kernel traces, ~2.6-2.7K
+tokens, one chunk, warm, copies kept). Qwen4: ours 705 ms busy / 716 span for
+2604 tokens, halogen 0.22.1 746 / 765 for ~2.7K: level. Ahead on trunk GEMMs
+(269 vs ~295 ms scaled), HC and attention; behind on routed gate_up (+10),
+DeltaNet (+9) and small kernels. Flash-Next: ours 1487 ms for 2593 tokens,
+halogen 1360 for ~2.7K, 14 % behind: trunk GEMMs level (529 vs ~535), routed
+gate_up 288 vs ~241 and down 170 vs ~140 (+77 ms together), HC, attention and
+DeltaNet ~+11 each.
+
+### Flash-Next routed gate_up: hot experts fine, the cold tail is slow
+
+Real routing (layer 24 of a 2593-token prefill, from the MoE trace): 219 of
+512 experts active, the top 15 hold 78 % of the 25930 rows (one takes 2285 of
+2593 tokens; layers 12 / 40: 71 % / 82 %). `bench_moe_tiles` on that routing,
+gate_up 1280 x 2560 Oq4G256:
+
+| rows benched | ms | TFLOPS | weight GB/s |
+|---|---|---|---|
+| all 219 experts, 25930 rows | 6.2-6.5 | 26-27 | 57 |
+| the 15 hot experts, 20252 rows | 3.7-3.8 | 35 | 7 |
+| the 204 cold experts, 5678 rows | 2.63 | 14 | 131 |
+
+The hot experts already run faster than halogen's whole kernel (~34 TFLOPS
+average from its trace). The cold tail -- ~28 rows (two token tiles) an
+expert -- is 22 % of the rows and 40 % of the time, streaming 345 MB of
+weights at half the bandwidth ceiling (floor ~1.35 ms). In the model this
+kernel is 6.0 ms a layer, 288 ms of a 2.6K prefill.
+
+Negative, all on this routing: coalesced weight loads (each wave reading
+512 contiguous bytes per instruction instead of 16 row streams; timing
+only, wrong output) 6.39-6.72 vs 6.20-6.54 ms -- a fragment-major expert
+layout would not pay; nibble prefetch depth 2 / 4 (non-XH path) 2.79 vs 2.63
+on the cold set; tile-table order (hot first, last, shuffled, interleaved
+with the cold) 6.23-6.54, the hot and cold parts do not overlap whatever the
+order. What is left for the tail is per-entry cost, not load shape or depth.
