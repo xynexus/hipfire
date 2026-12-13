@@ -341,7 +341,26 @@ valuable on its own (single-stream memory) whether or not batching lands.
     bit-exact against the uninterrupted session, and checks that release frees
     all 10 sessions.
 
-  **Not yet measured.** The GPU fixture run and the B = 1/2/4/8 throughput
-  sweep did not run: the GPU lock was held by a serving worker for the whole
-  window. The threshold of 2 is a guess until that sweep says where batched
-  decode beats MTP on aggregate.
+  **Measured (halo gfx1151, 2026-12-13).**
+  - Fixture (bf16): B=4 × 6 teacher-forced steps, together vs alone, max|d|
+    2.3e-7 (scale 0.71), argmax 24/24. The checkpoint attach + replay is
+    bit-identical, and all 10 sessions are released.
+  - Daemon, Qwen4-35B-A3B oq4, KVarN-8, experts resident, greedy, 32 steps,
+    short chat prompts. Step time is wall time per `generate_batch_decode_step`,
+    including the JSON round trip:
+
+    | B | ms/step | aggregate tok/s | per-session tok/s |
+    |---|---:|---:|---:|
+    | 1 | 17.3 | 57.7 | 57.7 |
+    | 2 | 27.7 | 72.2 | 36.1 |
+    | 4 | 40.0 | 100.1 | 25.0 |
+    | 8 | 67.5 | 118.5 | 14.8 |
+
+  - Session 0's text is identical to the legacy greedy `generate` at every B
+    (MTP on for the legacy request).
+  - The oq4 fixture faults in `mq_rotate_x_swiglu` (GPU memory fault) right
+    after its first prefill, before the batching section. Pre-existing: the
+    same fault reproduces at the base commit, without this work.
+  - Not run: Flash-Next (too large for a short window), a served end-to-end
+    A/B through the HTTP router, and a measurement of where MTP's single-stream
+    rate crosses the B=2 aggregate. The threshold of 2 is a guess until then.
