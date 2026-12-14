@@ -2237,3 +2237,53 @@ about +2.4 GB on Flash-Next's gate_up), and every gate_up reader moved to that
 layout: the decode and verify slot kernels, the cold tail and the CPU oracle.
 The +2.4 GB would come out of the bf16 trunk copies (~1/3 of them), giving
 back part of the ~5%.
+
+### Flash-Next GDN out_proj as 4-bit trellis (2026-12-15), in progress
+
+Decode is Flash-Next's largest gap (MTP round ~45 ms vs halogen's ~34 at
+the same tokens per round), and decode is bytes per token. The deployed
+`--oq4.5` file still stores the 36 GDN `linear_attn.out_proj` weights
+([2560, 6144]) as Oq8G256, 544 MB in all. Re-encoding them as `qtip4-real`
+with LDLQ halves that.
+
+Recipe: fresh trunk Hessians (`calibrate_qwen4exp`, `HIPFIRE_CALIB_SET=trunk8`,
+131072 tokens of `calib-multi-8m.txt` as 32 x 4096), then `hipfire-quantize
+--input <deployed oq4.5> --copy-untargeted --tensor-format
+'model.language_model.layers.*.linear_attn.out_proj.weight=qtip4-real' --ldlq
+--hessian <trunk8>`. Only out_proj changes; the file is 279 MB smaller.
+
+wt2 KLD vs the bf16 teacher (24 x 2048, kvarn4, same daemon both arms):
+
+| | mean KLD | p99 | PPL | argmax |
+|---|---|---|---|---|
+| deployed `--oq4.5` | 0.0715 | 0.1336 | 3.724 | 0.9027 |
+| out_proj trellis | 0.0768 | 0.1488 | 3.739 | 0.8994 |
+
++0.0053 mean KLD. The `--oq4` build that tied halogen 0.21.0 sat at 0.0881,
+so this stays well inside the quality halogen is compared at.
+
+Served A/B, fresh restart per arm, 3 alternating reps, TTFT ms and 2K->512
+decode (MTP on):
+
+| | 8K | 2K | 512 | decode |
+|---|---|---|---|---|
+| deployed | 4678 4644 4678 | 1214 1221 1217 | 441 444 442 | 46.6 48.0 47.8 |
+| out_proj trellis | 4646 4686 4658 | 1215 1207 1210 | 441 441 443 | 47.9 58.6 58.4 |
+
+Prefill is unchanged. The 2K decode jump is not the bytes: greedy text
+differs between the two files, so MTP acceptance differs. A second A/B split
+the two effects, decode tok/s for 512 tokens, 2 reps:
+
+| | code | proof | prose |
+|---|---|---|---|
+| deployed, MTP off | 36.0 36.2 | 36.5 36.7 | 36.7 36.8 |
+| out_proj trellis, MTP off | 37.5 38.1 | 38.0 38.5 | 38.0 38.2 |
+| deployed, MTP on | 49.3 45.9 | 53.5 53.5 | 46.4 46.5 |
+| out_proj trellis, MTP on | 46.4 46.1 | 55.0 54.9 | 48.8 48.8 |
+
+Plain decode gains 4.3%, which is the bytes. With MTP the mean gain is only
+1.7%. The likely cause is the verify forward: the trellis rows kernel
+(`gemv_qtip4g256_rows_v2_N`) stages the x rows in LDS as f16 with 25%
+padding, so at K = 6144 it fits only 2-3 rows. Verify chains of 4-8 rows
+fall back to `gemv_qtip4g256_lut_rows`, which runs trellis weights at
+40-90 GB/s. Next step: a verify kernel that fits K = 6144 at 4-8 rows.
