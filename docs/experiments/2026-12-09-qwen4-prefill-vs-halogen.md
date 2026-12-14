@@ -2093,3 +2093,21 @@ The token-major grid points every block in flight at the same lines and
 serializes on a few L2 channels (6 ms). A win would need a tiling whose
 weight + z re-reads come under ~250 MB, e.g. a stream-split sum through LDS
 with a much larger token tile per block.
+
+### Routed-combine read with every expert gather in flight (2026-12-14), rejected
+
+`hc_norm_read_rows_sh_rc` (the hc read that also applies the shared gate and
+adds the k routed expert rows) runs ~1.75 ms per 4096 rows at ~190 GB/s. Its
+`for j < k` loop loads `inv[j]` and then expert row j, one dependent round trip
+per slot; the variant loaded all slots' indices, then all k gathers, then ran
+the same fmaf chain in slot order (bit-identical). Served, HEAD / variant, TTFT
+ms, 3 pairs (pg8192 / pg2048 / pg512):
+
+| | Qwen4 | Flash-Next |
+|---|---|---|
+| 1 | 2320/566/194 vs 2320/567/193 | 4753/1256/507 vs 4770/1258/475 |
+| 2 | 2342/572/192 vs 2324/571/194 | 4761/1250/471 vs 4768/1257/474 |
+| 3 | 2325/567/195 vs 2350/572/194 | 4760/1258/472 vs 4765/1259/476 |
+
+Noise on Qwen4, Flash-Next 8K slower in all three pairs. With 256-thread
+blocks, one row each, occupancy already hides the gathers' latency. Reverted.
