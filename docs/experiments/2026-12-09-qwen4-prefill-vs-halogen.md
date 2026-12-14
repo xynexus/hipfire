@@ -2188,3 +2188,30 @@ in a warm-up request), stdin prefill ms, 2.6K / 10.6K, two runs each:
 
 Tuning moves 4096 by noise (the heuristic's first pick is right there) and
 recovers part of 8192's loss, not enough. Reverted.
+
+### Routed tile GEMMs at 8 waves a workgroup (2026-12-14), landed
+
+`gemm_moe_tiles_f16_wmma` ran 16-wave workgroups of 256 output columns, so
+Flash-Next's 640-wide gate_up left its third workgroup half idle. At 8 waves
+(128 columns) 640 splits evenly and there are twice as many workgroups.
+Accumulation precision is unchanged; only the staging row sums split
+differently. The FWHT-256 epilogue needs 16 waves, so its instantiations are
+built only at 16, and the rotated launcher falls back to a separate rotate at 8.
+
+`bench_moe_tiles` on real routing, 16 vs 8 waves, ms: Flash-Next gate_up 7.60
+vs 7.37, down 3.52 vs 3.26; Qwen4 gate_up 5.45 vs 5.31, down 2.74 vs 2.70.
+
+Flash-Next `--oq4.5` wt2 KLD vs the bf16 teacher (24 x 2048): mean 0.0696 vs
+0.0715, p99 0.1340 vs 0.1336, PPL 3.739 vs 3.724, argmax 0.9030 vs 0.9027.
+Mixed directions, read as routing noise.
+
+Served A/B, 3 alternating reps, TTFT ms 8K / 2K / 512 and decode tok/s at 2K:
+
+| | 8K | 2K | 512 | decode |
+|---|---|---|---|---|
+| Flash-Next, 16 waves | 4751 4759 4752 | 1242 1244 1242 | 455 460 458 | 48.5 |
+| Flash-Next, 8 waves | 4642 4643 4650 | 1215 1212 1215 | 443 441 443 | 50.5 |
+| Qwen4, 16 waves | 2328 2325 2325 | 569 566 566 | 196 197 194 | noisy |
+| Qwen4, 8 waves | 2314 2320 2314 | 562 565 564 | 192 195 193 | noisy |
+
+Flash-Next gains 2-3% at every length; Qwen4 gains ~0.5%, 3/3 pairs.

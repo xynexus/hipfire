@@ -836,8 +836,10 @@ impl Gpu {
             Some("gemm_oqc128_moe_tiles_f16_wmma_q_o3") => "gemm_oqc128_moe_tiles_f16_wmma_qgu_o3",
             _ => return Ok(false),
         };
+        // A group must fit in a workgroup's columns: with 8 waves (128) there
+        // is no FWHT-256 kernel, and the caller rotates separately.
         let func = match group {
-            256 => format!("{base}_r"),
+            256 if moe_tiles_q_rows() / 2 >= 256 => format!("{base}_r"),
             128 => format!("{base}_r128"),
             _ => return Ok(false),
         };
@@ -865,8 +867,12 @@ impl Gpu {
         )?;
         self.launch_kernargs(
             &func,
-            [(m / 2).div_ceil(256) as u32, n_tiles as u32, 1],
-            [512, 1, 1],
+            [
+                (m / 2).div_ceil(moe_tiles_q_rows() / 2) as u32,
+                n_tiles as u32,
+                1,
+            ],
+            [moe_tiles_q_rows() as u32, 1, 1],
             0,
             &kernargs![ptr tiles.buf.as_ptr(), ptr x16.buf.as_ptr(), ptr rows.buf.as_ptr(),
                        ptr y16.buf.as_ptr(), i32 m as i32, i32 k as i32, ptr s1, ptr s2,
@@ -1201,10 +1207,10 @@ fn moe_tiles_q(m: usize) -> bool {
     m % 32 == 0 && std::env::var("HIPFIRE_MOE_TILES_Q").as_deref() != Ok("0")
 }
 
-/// Weight rows a `_q` workgroup covers, and its thread count: 16 waves x 2
+/// Weight rows a `_q` workgroup covers, and its thread count: 8 waves x 2
 /// tiles of 16 (`GMT_QW` in the kernel).
 fn moe_tiles_q_rows() -> usize {
-    512
+    256
 }
 
 /// Token rows a tile-table entry covers for [`Gpu::moe_tm_gu_swiglu_rot`].
