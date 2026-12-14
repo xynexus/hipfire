@@ -2056,3 +2056,40 @@ only, and later row counts start on the heuristic's first candidate, which
 is 3x slow for this shape (the case `tune_class` exists for). With
 `tune_class` at 4096 rows, 3996 and 4059 rows keep the tuned solution (35.7
 TFLOPS), so served tail chunks are not affected.
+
+### Fusing the hyper-connection mix_up GEMM with the stream mean (2026-12-14), parked
+
+Each Qwen4 hc read ends in the mix_up GEMM (Q8_0 [8192, 256] through
+hipBLASLt, f16 out, 0.59 ms at 4096 rows) and `hc_input_map_norm_sig_hh`,
+which reads that f16 pre-sigmoid mix back with the f16 streams (0.88 ms at
+4096 rows; 80 calls a 4096-row chunk). One WMMA kernel computing
+`inv * sum_s sigmoid(W_s . z) * st_s * scale_s * (1 + w_s)` straight into
+`x_out` drops the 16 KB/row mix write and read; projected ~0.8 ms a call.
+
+Correct (max |diff| 1e-4 of 1.4 against the two-kernel path at 4096, 2428 and
+517 rows; wt2 KLD 0.061331 -> 0.061722, PPL 6.456 -> 6.453, top token 89.54%
+-> 89.66%, inside the routing-perturbation range), but not fast. Microbench,
+ms, two kernels / fused:
+
+| variant | 4096 rows | 2428 rows |
+|---|---|---|
+| wave = 16 cols x 4 streams x 4 token tiles, block 8 waves (128 cols x 64 tokens), z f16 in LDS | 1.54 / 1.44 | 0.95 / 0.87 |
+| same, staging loads batched, epilogue prefetched, k loop unrolled | 1.52 / 1.33 | 0.96 / 0.87 |
+| same, grid token-major (blocks in flight share one weight slice) | - / 6.1 | - / 2.5 |
+| z f16 from global, block 4 waves (32 cols x 128 tokens) | 1.53 / 2.07 | 0.96 / 1.34 |
+
+Served (3 pairs, TTFT ms, off / on): pg8192 2320 / 2319, 2327 / 2313, 2320 /
+2321; pg2048 568 / 562, 568 / 563, 566 / 559; pg512 neutral. About -5 ms at
+2K, nothing at 8K.
+
+Why: with k = 256 the GEMM is traffic-bound, not compute-bound. A wave must
+hold all four streams of its columns for the in-lane stream sum, so a block
+spans 4x the weight rows per output column, and the tiling re-reads the 4 MB
+weight and the z rows far more often than hipBLASLt does: ~416 MB a 4096-row
+call against ~356 MB for GEMM + map, both moving at ~300 GB/s effective.
+Stubbing out the k loop, the staging or the epilogue one at a time each left
+~1.3 ms, consistent with a shared traffic bound rather than one slow phase.
+The token-major grid points every block in flight at the same lines and
+serializes on a few L2 channels (6 ms). A win would need a tiling whose
+weight + z re-reads come under ~250 MB, e.g. a stream-split sum through LDS
+with a much larger token tile per block.
