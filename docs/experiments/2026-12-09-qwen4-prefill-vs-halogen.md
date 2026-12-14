@@ -1985,3 +1985,46 @@ is not in the attention math itself; the likeliest cause is the larger
 kernel's register or occupancy cost in the served shapes, which the isolated
 bench does not reproduce. A kernel-bench win in this file needs a served check
 before it counts.
+
+### Qwen4 at 10.6K: where the time goes; tile-major down copies (2026-12-14), landed
+
+rocprofv3, stdin daemon, deployed Qwen4 oq4 (kvarn8, MTP), 10620-token
+prompt, busy 3852 ms:
+
+| stage | ms |
+|---|---|
+| hipBLASLt trunk GEMMs (bf16 + f16) | ~1460 |
+| routed gate_up (tile-major, `gemm_moe_tm_gu_esc_r`) | 547 |
+| hyper-connection read / inject / input map (`hc_*`) | ~600 |
+| routed down (`gemm_oq4_moe_tiles_f16_wmma_q_h`) | 328 |
+| sparse attention | 314 |
+| DeltaNet chunk + gate | ~210 |
+
+The `hc_*` kernels move 73-84% of peak bandwidth (input map 160 MB a 4096-row
+call in 0.88 ms; the routed-combine read ~340 MB in 1.76 ms), so they have
+little left to give. The routed GEMMs ran at ~26 (gate_up) and ~22 (down)
+TFLOPS against halogen's ~35.
+
+Down had no tile-major path. `gemm_moe_tm_dn` is the tile-major gate_up
+kernel's main loop (a wave owns four 16-row weight tiles) with the token rows
+read in sorted order (no gather) and a plain f16 epilogue; `TT` token tiles is
+now a template parameter. Its copy (`moe_tm_pack_oq4_dn`) keeps row order and
+exact f32 scales (the gate_up Oq4 pack rounds scales to f16). Built at idle
+after every layer's gate_up copy, same headroom rule: Qwen4 5.6 GB, 40 layers.
+Oq4G256 down only, so Flash-Next (compact G128 down, and no room for gate_up
+copies) is unaffected.
+
+`bench_moe_tm_dn`, 32768 rows x [2048 x 512], ms (shipped / tile-major):
+synthetic routing 2.49 / 2.13 at 4 token tiles (2.17 at 3, 2.42 at 5, 2.38 at
+2); the 8K trace's real counts, layer 0 2.52 / 2.20, layer 20 2.44 / 2.12.
+Max |diff| 1-2e-3 of 2.3.
+
+Served, TTFT ms, three pairs, `HIPFIRE_QWEN4EXP_TM_DN=0` vs on:
+
+| | pg8192 | pg2048 | pg512 |
+|---|---|---|---|
+| off | 2352 / 2352 / 2351 | 576 / 573 / 571 | 194 / 198 / 196 |
+| on | 2316 / 2324 / 2313 | 561 / 563 / 563 | 193 / 192 / 193 |
+
+Every pair wins: -1.4% at 8K, -2% at 2K. wt2 KLD (24 x 2048, tuner off):
+0.061335 off, 0.061331 on; top token 89.68% / 89.54%, PPL 6.442 / 6.456.

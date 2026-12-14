@@ -151,6 +151,7 @@ fn main() {
             router_sg: None,
             router_sg16: None,
             gate_up_tm: None,
+            down_tm: None,
         };
         let mut s = MoeScratch::new(&mut gpu, &cfg).unwrap();
 

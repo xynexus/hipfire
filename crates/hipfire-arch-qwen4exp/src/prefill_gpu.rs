@@ -2186,6 +2186,11 @@ fn moe_rows_grouped(
             hipfire_rdna::moe_tm_bytes(tw(gf), 2 * mi, hidden, df.fwht())?,
         ))
     });
+    // The layer's tile-major down copies (Oq4G256 down only), and the bytes of each.
+    let tm_dn = w
+        .down_tm
+        .as_ref()
+        .and_then(|t| Some((t, hipfire_rdna::moe_tm_dn_bytes(tw(df), hidden, mi)?)));
     // Tile tables and the (token, slot) -> sorted-row map.
     let total = n * k;
     let mut t_gu: Vec<u64> = Vec::new();
@@ -2197,7 +2202,10 @@ fn moe_rows_grouped(
             Some(_) => hipfire_rdna::MOE_TM_ROWS,
             None => hipfire_rdna::moe_tile_rows(tw(gf), 2 * mi, hidden),
         },
-        hipfire_rdna::moe_tile_rows(tw(df), hidden, mi),
+        match tm_dn {
+            Some(_) => hipfire_rdna::MOE_TM_DN_ROWS,
+            None => hipfire_rdna::moe_tile_rows(tw(df), hidden, mi),
+        },
     );
     for (&(e, start, cnt), (gu, dn)) in spans.iter().zip(&pairs) {
         let gu_at = match tm {
@@ -2208,9 +2216,13 @@ fn moe_rows_grouped(
             let meta = (start + r) as u64 | (((cnt - r).min(gu_rows) as u64) << 32);
             t_gu.extend([gu_at, meta]);
         }
+        let dn_at = match tm_dn {
+            Some((t, bytes)) => t.buf.as_ptr() as u64 + (e * bytes) as u64,
+            None => dn.buf.buf.as_ptr() as u64,
+        };
         for r in (0..cnt).step_by(dn_rows) {
             let meta = (start + r) as u64 | (((cnt - r).min(dn_rows) as u64) << 32);
-            t_dn.extend([dn.buf.buf.as_ptr() as u64, meta]);
+            t_dn.extend([dn_at, meta]);
         }
     }
     let (n_tiles, n_tiles_dn) = (t_gu.len() / 2, t_dn.len() / 2);
@@ -2334,8 +2346,12 @@ fn moe_rows_grouped(
     let eo = rows(&b.m_eo, total, hidden);
     // f16 expert outputs where the kernel writes them: the combine sums them
     // in f32.
-    let eo_h =
-        gpu.gemm_moe_tiles_f16_wmma_yh(tw(df), &m_tiles_dn, n_tiles_dn, &i16, &eo, hidden, mi)?;
+    let eo_h = if tm_dn.is_some() {
+        gpu.moe_tm_dn(&m_tiles_dn, n_tiles_dn, &i16, &eo, hidden, mi)?;
+        true
+    } else {
+        gpu.gemm_moe_tiles_f16_wmma_yh(tw(df), &m_tiles_dn, n_tiles_dn, &i16, &eo, hidden, mi)?
+    };
     if !eo_h {
         gpu.gemm_moe_tiles_f16_wmma(tw(df), &m_tiles_dn, n_tiles_dn, &i16, &eo, hidden, mi)?;
     }

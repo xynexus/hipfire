@@ -1505,8 +1505,9 @@ impl ServingBackend for Qwen4ExpBackend {
             if !more {
                 self.warmed = false;
                 let n = &self.weights.layers;
-                let n = n.iter().filter(|l| l.moe.gate_up_tm.is_some()).count();
-                eprintln!("qwen4_exp: prefill expert copies for {n} layers");
+                let gu = n.iter().filter(|l| l.moe.gate_up_tm.is_some()).count();
+                let dn = n.iter().filter(|l| l.moe.down_tm.is_some()).count();
+                eprintln!("qwen4_exp: prefill expert copies for {gu} layers (down: {dn})");
             } else if let (Some(a), Some(b)) = (stall0, memory_stall_us()) {
                 let wall = t0.elapsed().as_micros().max(1) as u64;
                 if b.saturating_sub(a) * 50 > wall {

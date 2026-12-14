@@ -396,6 +396,10 @@ pub struct MoeWeights {
     /// The layer's gate_up experts repacked tile-major for the prefill
     /// (`Gpu::moe_tm_pack`, `moe_tm_bytes` each). Set by [`build_moe_tm`].
     pub gate_up_tm: Option<GpuTensor>,
+    /// The layer's Oq4G256 down experts repacked tile-major for the prefill
+    /// (`Gpu::moe_tm_pack_dn`, `moe_tm_dn_bytes` each). Set by
+    /// [`build_moe_tm`] once every layer has its gate_up copies.
+    pub down_tm: Option<GpuTensor>,
 }
 
 pub struct MoeScratch {
@@ -1078,9 +1082,10 @@ impl GuFmt {
 }
 
 /// Give the first layer without one its tile-major gate_up copy (the prefill's
-/// faster layout; decode keeps the row-major experts). `Ok(false)`: nothing
-/// left to build, the setting is off, or the copies of every layer would not
-/// leave `PREFILL_COPIES_HEADROOM` free.
+/// faster layout; decode keeps the row-major experts), and once every layer
+/// has those, its tile-major down copy. `Ok(false)`: nothing left to build,
+/// the setting is off, or the copies of every layer would not leave
+/// `PREFILL_COPIES_HEADROOM` free.
 pub fn build_moe_tm(
     gpu: &mut Gpu,
     cfg: &Qwen4ExpConfig,
@@ -1090,6 +1095,9 @@ pub fn build_moe_tm(
         return Ok(false);
     }
     let left = layers.iter().filter(|l| l.moe.gate_up_tm.is_none()).count();
+    if left == 0 {
+        return build_moe_tm_dn(gpu, cfg, layers);
+    }
     let Some(w) = layers
         .iter_mut()
         .map(|l| &mut l.moe)
@@ -1140,6 +1148,57 @@ pub fn build_moe_tm(
     }
     gpu.device_synchronize()?;
     w.gate_up_tm = Some(slab);
+    Ok(true)
+}
+
+/// [`build_moe_tm`]'s down half: the first layer without a tile-major down
+/// copy gets one, if every layer's would leave `PREFILL_COPIES_HEADROOM` free.
+fn build_moe_tm_dn(
+    gpu: &mut Gpu,
+    cfg: &Qwen4ExpConfig,
+    layers: &mut [crate::trunk_gpu::LayerWeights],
+) -> HipResult<bool> {
+    // Debug: `HIPFIRE_QWEN4EXP_TM_DN=0` keeps the row-major down kernel (A/B).
+    if std::env::var("HIPFIRE_QWEN4EXP_TM_DN").as_deref() == Ok("0") {
+        return Ok(false);
+    }
+    let left = layers.iter().filter(|l| l.moe.down_tm.is_none()).count();
+    let Some(w) = layers
+        .iter_mut()
+        .map(|l| &mut l.moe)
+        .find(|w| w.down_tm.is_none())
+    else {
+        return Ok(false);
+    };
+    let m = &cfg.moe;
+    let (hidden, mi, n) = (cfg.hidden, m.intermediate, m.num_experts);
+    let all: Vec<usize> = (0..n).collect();
+    if !w.down.all_resident(&all)? {
+        return Ok(false);
+    }
+    let mut experts = Vec::with_capacity(n);
+    for e in 0..n {
+        let (_, dn) = ExpertStack::expert_pair(&w.gate_up, &w.down, gpu, e)?;
+        match slot_fmt(&dn, hidden, mi).and_then(|f| f.tile_weights()) {
+            Some(hipfire_rdna::MoeTileWeights::Oq4G256) => experts.push(dn.buf),
+            _ => return Ok(false),
+        }
+    }
+    let Some(bytes) =
+        hipfire_rdna::moe_tm_dn_bytes(hipfire_rdna::MoeTileWeights::Oq4G256, hidden, mi)
+    else {
+        return Ok(false);
+    };
+    let free = hipfire_rdna::pool::admissible_free(&gpu.hip, gpu.integrated).unwrap_or(0);
+    if free < left * n * bytes + hipfire_rdna::pool::PREFILL_COPIES_HEADROOM {
+        return Ok(false);
+    }
+    let slab = gpu.alloc_tensor(&[n * bytes / 4], DType::F32)?;
+    for (e, src) in experts.iter().enumerate() {
+        gpu.moe_tm_pack_dn(src, &slab.sub_offset(e * bytes / 4, bytes / 4), hidden, mi)?;
+    }
+    gpu.device_synchronize()?;
+    w.down_tm = Some(slab);
     Ok(true)
 }
 
@@ -1386,10 +1445,14 @@ impl MoeWeights {
             router_sg,
             router_sg16,
             gate_up_tm,
+            down_tm,
         } = self;
         gate_up.free(gpu);
         down.free(gpu);
-        for t in [shared_gu, router_sg16, gate_up_tm].into_iter().flatten() {
+        for t in [shared_gu, router_sg16, gate_up_tm, down_tm]
+            .into_iter()
+            .flatten()
+        {
             let _ = gpu.free_tensor(t);
         }
         if let Some(t) = router_sg {

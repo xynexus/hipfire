@@ -219,7 +219,10 @@ pub mod lmhead_twostage;
 mod mamba2;
 mod misc;
 mod moe;
-pub use moe::{moe_tile_rows, moe_tile_rows_gu, moe_tm_bytes, MoeTileWeights, MOE_TM_ROWS};
+pub use moe::{
+    moe_tile_rows, moe_tile_rows_gu, moe_tm_bytes, moe_tm_dn_bytes, MoeTileWeights, MOE_TM_DN_ROWS,
+    MOE_TM_ROWS,
+};
 mod norm;
 mod npu_io;
 pub use npu_io::OpusNpuIoLayout;

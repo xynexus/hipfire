@@ -707,6 +707,7 @@ impl TrunkWeights {
                 router_sg: None,
                 router_sg16: None,
                 gate_up_tm: None,
+                down_tm: None,
             }
             .fuse_shared(gpu)?;
             let ple = match cfg.ngram.as_ref().filter(|n| n.layer_idx == l) {
@@ -1142,6 +1143,7 @@ pub fn upload_mtp_head(
             router_sg: None,
             router_sg16: None,
             gate_up_tm: None,
+            down_tm: None,
         }
         .fuse_shared(gpu)?,
         mixer: hcw(gpu, "mtp.hyper_connection_mixer", false)?,
