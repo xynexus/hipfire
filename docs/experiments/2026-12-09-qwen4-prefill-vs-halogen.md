@@ -2162,3 +2162,29 @@ either way, 8192 gained only ~0.9% at 8K (earlier entry), so aliasing the
 scratch's phase buffers (DeltaNet ~57K, attention ~40K, MoE ~92K floats a
 row on Flash-Next, never live at once) to afford 8192 chunks is not worth
 building for the chunk size alone.
+
+### Where Flash-Next's 8192-row chunk loses, and tuning every trunk GEMM (2026-12-14), rejected
+
+Kernel traces (stdin daemon, all 514 copies kept in both, 2.6K + 10.6K
+requests), ms per 1K tokens, chunk 4096 vs 8192: trunk hipBLASLt 263 vs 316,
+routed gate_up 152 vs 144, routed down 77 vs 74, attention 63 vs 66. The
+routed GEMMs gain only ~5% from twice the rows; the loss is hipBLASLt, whose
+problems over `TUNE_MAX_FLOP` (24 GFLOP, so every big Flash-Next trunk GEMM)
+skip tuning and take the heuristic's first candidate (MT128x64x64 at 8192 rows
+where 4096 rows get MT96x128x64). Per routed row our gate_up costs 0.28 us at a
+2593-row chunk and 0.24 at 4096, halogen's 0.17 at 14K in one chunk (its
+q4moe6: ~8000 256-thread workgroups, 64-column x 128-row tiles; ours: 16-wave
+workgroups of 256 columns, the third of 640 half idle) -- its lead is mostly
+the kernel, not the chunk size.
+
+Temporary override raising the cap (every class tuned, the tuning runs placed
+in a warm-up request), stdin prefill ms, 2.6K / 10.6K, two runs each:
+
+| | 2.6K | 10.6K |
+|---|---|---|
+| 4096, default | 1477 1517 | 6434 6431 |
+| 4096, all tuned | 1475 1517 | 6402 6418 |
+| 8192, all tuned | 1471 1518 | 6631 6711 |
+
+Tuning moves 4096 by noise (the heuristic's first pick is right there) and
+recovers part of 8192's loss, not enough. Reverted.
