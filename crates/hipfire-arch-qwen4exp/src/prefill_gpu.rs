@@ -2886,8 +2886,48 @@ impl Row0Checkpoint {
 /// position's OUTPUT. So the prompt (and a speculative step that was accepted
 /// without the head drafting from it) only needs fuse → attn read → K/V/indexer
 /// write. `trunk_wide` is `[n, width]`, `embeds` the `n` next-token embeddings.
+///
+/// Runs in pieces of `hb.rows()` rows (entries are per position), so `hb` can
+/// be far smaller than a prefill chunk.
 #[allow(clippy::too_many_arguments)]
 pub fn mtp_cache_rows(
+    gpu: &mut Gpu,
+    cfg: &Qwen4ExpConfig,
+    head: &crate::mtp_gpu::MtpWeightsGpu,
+    hb: &BatchScratch,
+    cache: &mut QsaCache,
+    trunk_wide: &GpuTensor,
+    embeds: &[f32],
+    pos0: usize,
+    n: usize,
+    fusion: crate::mtp::Fusion,
+) -> HipResult<()> {
+    let (hidden, width) = (cfg.hidden, cfg.gated_residual.count * cfg.hidden);
+    if n == 0 || embeds.len() < n * hidden {
+        return Err(HipError::new(0, "qwen4_exp mtp_cache_rows: bad row count"));
+    }
+    let mut i = 0;
+    while i < n {
+        let m = (n - i).min(hb.rows);
+        mtp_cache_piece(
+            gpu,
+            cfg,
+            head,
+            hb,
+            cache,
+            &trunk_wide.sub_offset(i * width, m * width),
+            &embeds[i * hidden..(i + m) * hidden],
+            pos0 + i,
+            m,
+            fusion,
+        )?;
+        i += m;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mtp_cache_piece(
     gpu: &mut Gpu,
     cfg: &Qwen4ExpConfig,
     head: &crate::mtp_gpu::MtpWeightsGpu,
@@ -2902,9 +2942,6 @@ pub fn mtp_cache_rows(
     let (hidden, hc) = (cfg.hidden, cfg.gated_residual.count);
     let width = hc * hidden;
     let eps = cfg.rms_norm_eps;
-    if n == 0 || n > hb.rows {
-        return Err(HipError::new(0, "qwen4_exp mtp_cache_rows: bad row count"));
-    }
     // Same arithmetic as `mtp_gpu::fuse_inputs`, batched: `fc_hidden` runs on
     // each of the n*hc streams (one GEMM over [n*hc, hidden]), `fc_embedding`
     // once per row, and the embedding projection is added per `fusion`.

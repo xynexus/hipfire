@@ -2111,3 +2111,27 @@ ms, 3 pairs (pg8192 / pg2048 / pg512):
 
 Noise on Qwen4, Flash-Next 8K slower in all three pairs. With 256-thread
 blocks, one row each, occupancy already hides the gathers' latency. Reverted.
+
+### MTP head scratch capped at 512 rows (2026-12-14), landed
+
+Every `BatchScratch` buffer is f32 and sized per routed row: 250,021 floats a
+row on Flash-Next, 4.1 GB at the 4096-row prefill chunk. The MTP head held a
+second full-chunk scratch only for its prompt-cache pass, so Flash-Next paid
+8.2 GB of scratch and the loader's bf16 weight copies (kept only while host
+headroom allows) fell to 110 of 514. `mtp_cache_rows` now runs in pieces of
+the head scratch's rows (entries are per position, so pieces are exact), and
+that scratch is capped at 512 rows. Served, HEAD / change, 3 pairs, TTFT ms
+(pg8192 / pg2048 / pg512), decode tok/s at pg2048,512:
+
+| | 512-row cap | 2048-row cap |
+|---|---|---|
+| Flash-Next 8K | 4763/4758/4768 vs 4777/4782/4743 | 4787/4757/4761 vs 4741/4751/4758 |
+| Flash-Next 2K | ~1257 vs ~1245, -10 x3 | 1259/1257/1257 vs 1243/1251/1247 |
+| Flash-Next 512 | ~474 vs ~457, -17 x3 | 484/478/473 vs 463/462/461 |
+| Flash-Next bf16 copies | 110 vs 514 | 110 vs 341 |
+| Qwen4 TTFT | neutral (2320/565/194 vs 2319/566/192) | 2K +1..+5 x3 |
+| Qwen4 decode | 98.9/99.5/104.4 vs 97.1/97.6/99.7 | 106.0/93.6/96.9 vs 98.6/101.3/103.1 |
+
+Qwen4 decode swings ~94-106 run to run either way; it keeps its 467 copies
+regardless. 512 rows frees the most and keeps Qwen4's 2K prompt neutral (a
+2048-row cap still splits a templated "2048-token" prompt into two pieces).

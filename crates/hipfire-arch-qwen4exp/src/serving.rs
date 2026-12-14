@@ -337,8 +337,11 @@ enum Rows {
 /// gfx1151). 4096 since the gate_up tile kernel dequantizes each weight
 /// fragment once per 64 token rows: a 2760-token prompt as one chunk 4266 ->
 /// 4092 ms, and the expert GEMM at 4096 rows is 16.3 ms against 2 x 10.1 ms at
-/// 2048 (`bench_moe_tiles`). The scratch is ~1.4 GB, sized for every routed row.
+/// 2048 (`bench_moe_tiles`). The scratch is f32 and sized for every routed row: 4.1 GB
+/// on Flash-Next at 4096 rows.
 const PREFILL_CHUNK: usize = 4096;
+/// Rows of the MTP head's batch scratch (its prompt-cache pass runs in pieces).
+const MTP_CACHE_ROWS: usize = 512;
 
 /// [`PREFILL_CHUNK`], or `HIPFIRE_QWEN4EXP_PREFILL_CHUNK` (debug override, for
 /// sweeping the chunk size).
@@ -861,7 +864,10 @@ impl Qwen4ExpBackend {
                 .zeros(&[cfg.vocab], hipfire_rdna::DType::F32)
                 .map_err(e)?,
             pick: gpu.zeros(&[2], hipfire_rdna::DType::F32).map_err(e)?,
-            hb: BatchScratch::new(gpu, cfg, self.chunk_rows).map_err(e)?,
+            // The head's prompt-cache rows run in pieces (`mtp_cache_rows`): a
+            // full chunk's scratch here cost 4.1 GB on Flash-Next, which then kept
+            // only 110 of its 514 bf16 weight copies.
+            hb: BatchScratch::new(gpu, cfg, self.chunk_rows.min(MTP_CACHE_ROWS)).map_err(e)?,
             vb: BatchScratch::new(gpu, cfg, rows).map_err(e)?,
             ckpt: crate::prefill_gpu::Row0Checkpoint::new(gpu, cfg, &self.state, rows)
                 .map_err(e)?,
