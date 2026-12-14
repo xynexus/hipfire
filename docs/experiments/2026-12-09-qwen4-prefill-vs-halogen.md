@@ -2215,3 +2215,25 @@ Served A/B, 3 alternating reps, TTFT ms 8K / 2K / 512 and decode tok/s at 2K:
 | Qwen4, 8 waves | 2314 2320 2314 | 562 565 564 | 192 195 193 | noisy |
 
 Flash-Next gains 2-3% at every length; Qwen4 gains ~0.5%, 3/3 pairs.
+
+### Tile-major gate_up for Flash-Next: what it is worth, what it would cost (2026-12-14), not pursued yet
+
+After the 8-wave change, `bench_moe_tm` (Flash-Next shape, 512 x [1280 x
+2560], o3 overlays, synthetic routing, two runs): shipped `_q` 8.71 / 8.44 ms,
+tile-major 6.56 / 6.47, identical outputs. At the routed gate_up's ~21% share
+of Flash-Next prefill, that is ~5% of TTFT.
+
+Qwen4 gets tile-major gate_up as idle-time copies; Flash-Next never does,
+because the copies are all-or-nothing and need every layer's ~0.95 GB plus the
+18 GB headroom. A temporary override (per-layer copies, 8 GB headroom) showed
+why: after the 514 bf16 trunk copies Flash-Next has ~10.5 GB free, so only 2
+of 47 layers fit, and the stdin A/B (2.6K / 10.6K prefill, two loads each arm)
+could not separate them: 1435 1483 / 6148 6273 vs 1446 1484 / 6160 6289.
+Reverted.
+
+Getting the gain on Flash-Next therefore needs the experts STORED tile-major
+(a loader repack, since the tile-major form is ~5.5% larger than compact G128,
+about +2.4 GB on Flash-Next's gate_up), and every gate_up reader moved to that
+layout: the decode and verify slot kernels, the cold tail and the CPU oracle.
+The +2.4 GB would come out of the bf16 trunk copies (~1/3 of them), giving
+back part of the ~5%.
