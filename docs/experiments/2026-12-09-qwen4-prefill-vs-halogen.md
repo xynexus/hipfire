@@ -2028,3 +2028,31 @@ Served, TTFT ms, three pairs, `HIPFIRE_QWEN4EXP_TM_DN=0` vs on:
 
 Every pair wins: -1.4% at 8K, -2% at 2K. wt2 KLD (24 x 2048, tuner off):
 0.061335 off, 0.061331 on; top token 89.68% / 89.54%, PPL 6.442 / 6.456.
+
+### hipBLASLt workspace for split-K solutions (2026-12-14), rejected
+
+The wrapper offers hipBLASLt no workspace, so its heuristic never lists
+split-K (GSU) solutions. The hypothesis: the low-TFLOPS trunk shapes of the
+Qwen4 10.6K trace (m 256 k 8192 at 26 TFLOPS, m 8192 k 256 at 29, m 512 k
+2048) leave the GPU short of tiles and split-K would fill it. A 64 MiB
+workspace was plumbed through the plan preference and `matmul`, and every
+candidate of each shape timed (`bench_hblt_shape`, 4096 rows, best
+candidate, ms, no workspace / 64 MiB):
+
+| m x k | none | 64 MiB |
+|---|---|---|
+| 256 x 8192 bf16 | 0.660 | 0.681 |
+| 512 x 2048 bf16 | 0.228 | 0.232 |
+| 8192 x 256 f16 | 0.609 | 0.609 |
+| 32 x 2048 bf16 | 0.043 | 0.037 |
+| 2048 x 512 bf16 | 0.248 | 0.252 |
+
+Nothing the heuristic adds with a workspace beats what it lists without one;
+the only gain is 6 us on the m 32 GEMM (~1 ms a 10K prompt). Reverted.
+
+The same runs seemed to show m 2048 k 512 at 10 TFLOPS for any row count not
+the first one timed. That is the bench: `tune` sets the pick of one plan
+only, and later row counts start on the heuristic's first candidate, which
+is 3x slow for this shape (the case `tune_class` exists for). With
+`tune_class` at 4096 rows, 3996 and 4059 rows keep the tuned solution (35.7
+TFLOPS), so served tail chunks are not affected.
