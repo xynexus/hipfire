@@ -2135,3 +2135,30 @@ that scratch is capped at 512 rows. Served, HEAD / change, 3 pairs, TTFT ms
 Qwen4 decode swings ~94-106 run to run either way; it keeps its 467 copies
 regardless. 512 rows frees the most and keeps Qwen4's 2K prompt neutral (a
 2048-row cap still splits a templated "2048-token" prompt into two pieces).
+
+### Flash-Next prefill chunk 8192 after the MTP scratch cap (2026-12-14), rejected
+
+Retried `HIPFIRE_QWEN4EXP_PREFILL_CHUNK=8192` once the head's scratch no longer
+doubled the 4.1 GB one. Served, 3 pairs, TTFT ms, 4096 vs 8192:
+
+| | pg8192 | pg16384 | pg2048 (of pg2048,512) | bf16 copies |
+|---|---|---|---|---|
+| 1 | 4755 vs 5023 | 9819 vs 10644 | 1289 vs 1255 | 514 vs 94 |
+| 2 | 4754 vs 5008 | 9796 vs 10569 | 1252 vs 1263 | 514 vs 94 |
+| 3 | 4739 vs 5010 | 9867 vs 10482 | 1251 vs 1296 | 514 vs 94 |
+
+8192 is 5-8% slower: its 8.2 GB scratch leaves room for only 94 of 514 bf16
+weight copies, and re-expanding the rest every prefill costs more than the
+larger routed-expert batches save. A larger chunk needs a smaller scratch
+first (it is all f32, 250,021 floats a row). Decode at pg2048,512 read
+49.0/53.6/53.5 vs 61.5/61.1/60.9 tok/s, checked separately below.
+
+The decode difference did not hold. Re-run with decode tests first
+(pg2048,512 then pg8192,512), 4096 vs 8192, tok/s: 2K 49.2/53.4/53.3 vs
+50.3/48.2/44.7, 8K 44.3/44.4/44.2 vs 44.1/44.1/44.2. The 61 tok/s appeared
+only when pg2048,512 followed a 16K-token request in the 8192 arm, an
+ordering effect, not a chunk-size one. On Qwen4, which keeps its copies
+either way, 8192 gained only ~0.9% at 8K (earlier entry), so aliasing the
+scratch's phase buffers (DeltaNet ~57K, attention ~40K, MoE ~92K floats a
+row on Flash-Next, never live at once) to afford 8192 chunks is not worth
+building for the chunk size alone.
