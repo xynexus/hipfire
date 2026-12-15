@@ -2331,3 +2331,15 @@ Landed.
 `ROC_ACTIVE_WAIT_TIMEOUT=2000` (spin before the interrupt wait on GPU
 completion) changes nothing: 49.4 57.2 47.9 vs 49.4 57.2 47.7, three pairs
 all within 0.2. The gap is not interrupt wake-up latency. Not pursued.
+
+Pinned host tap for the draft step (draft token's embedding row written by
+the host into pinned memory, argmax written there by the kernel, one event
+wait instead of a synchronous upload + download per draft): neutral, 3
+alternating reps, copies vs tap: code 49.2 49.3 49.4 vs 49.3 49.6 49.4,
+proof 57.2 57.2 57.3 vs 57.0 57.3 57.3, prose 47.8 47.8 47.7 vs 47.8 47.8
+47.9. Not landed. The per-draft gap is the chain itself: the host needs each
+draft token before it can enqueue the next step. Removing it means a
+device-side chain (embedding gather from a device token id, the tau gate
+applied after the fact), which needs a device copy of the embedding table
+(~1.3 GB bf16) out of the bf16-copy headroom. Bound: the ~7% of decode the
+trace shows as host round trips.
