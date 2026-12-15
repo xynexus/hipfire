@@ -1893,27 +1893,7 @@ impl HfqFile {
         len: usize,
     ) -> Option<impl FnOnce() -> Option<Vec<u8>> + Send + 'static> {
         use std::os::unix::io::AsRawFd;
-        if self.st_source.is_some() || len == 0 {
-            return None;
-        }
-        // (file offset, size) per name: `&self` is not Sync, a raw fd is.
-        let mut at = Vec::with_capacity(names.len());
-        for n in names {
-            let idx = self.resolve_idx(n)?;
-            if self.bf16_packed[idx].is_some() {
-                return None;
-            }
-            at.push((self.tensors[idx].data_offset, self.tensors[idx].data_size));
-        }
-        let mut offs = Vec::with_capacity(ranges.len());
-        for &(i, o) in ranges {
-            let (base, size) = *at.get(i as usize)?;
-            if o.checked_add(len)? > size {
-                return None;
-            }
-            offs.push((base + o) as libc::off_t);
-        }
-        let file = self._file.try_clone().ok()?;
+        let (file, offs) = self.resolve_byte_ranges(names, ranges, len)?;
         Some(move || {
             let fd = file.as_raw_fd();
             let mut out = vec![0u8; offs.len() * len];
@@ -1959,6 +1939,67 @@ impl HfqFile {
             });
             ok.then_some(out)
         })
+    }
+
+    /// `ranges` resolved to absolute file offsets, plus a file handle a thread
+    /// can own: `&self` is not Sync, a cloned file is.
+    #[cfg(unix)]
+    fn resolve_byte_ranges(
+        &self,
+        names: &[String],
+        ranges: &[(u32, usize)],
+        len: usize,
+    ) -> Option<(std::fs::File, Vec<libc::off_t>)> {
+        if self.st_source.is_some() || len == 0 {
+            return None;
+        }
+        let mut at = Vec::with_capacity(names.len());
+        for n in names {
+            let idx = self.resolve_idx(n)?;
+            if self.bf16_packed[idx].is_some() {
+                return None;
+            }
+            at.push((self.tensors[idx].data_offset, self.tensors[idx].data_size));
+        }
+        let mut offs = Vec::with_capacity(ranges.len());
+        for &(i, o) in ranges {
+            let (base, size) = *at.get(i as usize)?;
+            if o.checked_add(len)? > size {
+                return None;
+            }
+            offs.push((base + o) as libc::off_t);
+        }
+        Some((self._file.try_clone().ok()?, offs))
+    }
+
+    /// Only the WILLNEED hints of [`Self::tensor_byte_ranges`], issued from a
+    /// detached thread: the serving thread hinted a decode step's n-gram rows
+    /// itself, between enqueueing the step and blocking on its result. False
+    /// when the ranges do not resolve (the caller hints in place).
+    #[cfg(unix)]
+    pub fn tensor_byte_ranges_prefetch_detached(
+        &self,
+        names: &[String],
+        ranges: &[(u32, usize)],
+        len: usize,
+    ) -> bool {
+        use std::os::unix::io::AsRawFd;
+        let Some((file, offs)) = self.resolve_byte_ranges(names, ranges, len) else {
+            return false;
+        };
+        std::thread::spawn(move || {
+            for o in offs {
+                unsafe {
+                    libc::posix_fadvise(
+                        file.as_raw_fd(),
+                        o,
+                        len as libc::off_t,
+                        libc::POSIX_FADV_WILLNEED,
+                    );
+                }
+            }
+        });
+        true
     }
 
     /// Ask the kernel to start reading `[offset, offset + len)` of `name` into

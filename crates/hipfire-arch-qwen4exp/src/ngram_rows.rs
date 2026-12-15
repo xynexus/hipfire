@@ -179,6 +179,16 @@ impl NgramRows for HfqShardRows<'_> {
         // (~50 us), ~1.6 s per 2048-row prefill chunk. WILLNEED for all of them
         // first lets the device serve them in parallel.
         let row_bytes = head_dim * self.elem_bytes();
+        #[cfg(unix)]
+        {
+            let (names, ranges) = self.ranges(rows, row_bytes);
+            if self
+                .hfq
+                .tensor_byte_ranges_prefetch_detached(&names, &ranges, row_bytes)
+            {
+                return;
+            }
+        }
         for &r in rows {
             let loc = self.hasher.locate(r);
             let name = format!("{}{}.weight", self.prefix, loc.shard);

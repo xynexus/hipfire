@@ -2316,3 +2316,18 @@ after each draft/verify argmax. Flash-Next decode has no hipGraph capture.
 Deployed: the out_proj-trellis file is now the default Flash-Next model
 (`Qwen3.8-Flash-Next-180B--outq4.oq4.5`, same per-model settings). The
 previous file stays on disk and returns with one `default_model` line.
+
+#### Draft-step host gap: n-gram prefetch and active wait (2026-12-15)
+
+The trace's ~1 ms gap after each draft step's argmax sits where the serving
+thread hints the step's n-gram rows WILLNEED, then blocks on the token read.
+Turning the prefetch off costs ~4% (proof 55.9/56.5 -> 53.9/54.6, prose
+46.9/47.1 -> 44.2/45.2), so the hints are needed. Moving them to a detached
+thread with its own file handle (`HfqFile::tensor_byte_ranges_prefetch_detached`)
+is a sub-noise gain with identical text, 3 alternating reps: proof 56.9 56.9
+57.1 -> 57.3 57.2 57.2, prose 47.5 47.5 47.6 -> 47.5 47.9 47.8, code mixed.
+Landed.
+
+`ROC_ACTIVE_WAIT_TIMEOUT=2000` (spin before the interrupt wait on GPU
+completion) changes nothing: 49.4 57.2 47.9 vs 49.4 57.2 47.7, three pairs
+all within 0.2. The gap is not interrupt wake-up latency. Not pursued.
