@@ -989,18 +989,46 @@ pub fn qwen35_decode_token_outcome(
         .q35_config
         .as_ref()
         .ok_or_else(|| "qwen35 config missing".to_string())?;
+    decode_token_outcome(
+        m,
+        gpu,
+        logits,
+        config.vocab_size,
+        config.eos_token,
+        max_tokens_remaining,
+        im_end_token,
+        history,
+        max_think_tokens,
+        ignore_eos,
+    )
+}
+
+/// [`qwen35_decode_token_outcome`] for any arch: greedy argmax over `vocab`
+/// logits, the think budget, terminators (`eos`, `im_end_token`, the
+/// tokenizer's) unless `ignore_eos`, and UTF-8-safe text.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_token_outcome(
+    m: &LoadedModel,
+    gpu: &mut hipfire_rdna::Gpu,
+    logits: &hipfire_rdna::GpuTensor,
+    vocab: usize,
+    eos: u32,
+    max_tokens_remaining: usize,
+    im_end_token: Option<u32>,
+    history: &[u32],
+    max_think_tokens: u32,
+    ignore_eos: bool,
+) -> Result<Qwen35DecodeTokenOutcome, String> {
     let tokenizer = m
         .tokenizer
         .as_ref()
         .ok_or_else(|| "generate_batch_decode_step requires a tokenizer".to_string())?;
     let token = gpu
-        .argmax_f32(logits, config.vocab_size)
-        .map_err(|e| format!("qwen35 decode argmax: {e:?}"))?;
+        .argmax_f32(logits, vocab)
+        .map_err(|e| format!("batch decode argmax: {e:?}"))?;
     let token = tokenizer.close_think_at_budget(history.iter().copied(), max_think_tokens, token);
     let is_terminator = !ignore_eos
-        && (token == config.eos_token
-            || im_end_token == Some(token)
-            || tokenizer.is_terminator(token))
+        && (token == eos || im_end_token == Some(token) || tokenizer.is_terminator(token))
         && !tokenizer.tool_call_open(history.iter().copied());
     let stop = is_terminator || max_tokens_remaining <= 1;
     let text = if is_terminator {

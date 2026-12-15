@@ -389,6 +389,137 @@ fn main() {
         println!("  sessions: swap exact, isolated, fork deep-copies, release frees (3 -> 1)");
     }
 
+    // 6. Continuous batching (plan P3/P5): B sessions decoded TOGETHER in one
+    // forward vs each decoded ALONE (the one-row path = today's decode step),
+    // teacher-forced on the same tokens, within the batched forward's bound
+    // (the 2% of 3b: rows in one GEMM vs a GEMV). Then a checkpoint taken after
+    // prefill, attached into a new session and replayed alone, must reproduce
+    // the alone arm bit-for-bit.
+    {
+        use hipfire_runtime::arch::{BatchServingBackend, SessionServingBackend};
+        use hipfire_state::{SequenceStateCheckpointRequest, SequenceStateForkRequest};
+        let ok = |r: Result<(), String>| r.unwrap_or_else(|e| fail(format!("batching: {e}")));
+        let act = |m: &mut Qwen4ExpBackend, gpu: &mut hipfire_rdna::Gpu, id: &str| {
+            m.activate_session(gpu, id)
+                .unwrap_or_else(|e| fail(format!("batching: activate {id}: {e}")));
+        };
+        let logits = |m: &Qwen4ExpBackend, gpu: &mut hipfire_rdna::Gpu, id: &str| {
+            gpu.download_f32(
+                m.session_logits(id)
+                    .unwrap_or_else(|| fail(format!("batching: {id} has no logits"))),
+            )
+            .unwrap_or_else(|e| fail(format!("download: {e:?}")))
+        };
+        let argmax = |l: &[f32]| {
+            l.iter()
+                .enumerate()
+                .fold((0usize, f32::NEG_INFINITY), |(bi, bv), (i, &v)| {
+                    if v > bv {
+                        (i, v)
+                    } else {
+                        (bi, bv)
+                    }
+                })
+                .0
+        };
+        const B: usize = 4;
+        const STEPS: usize = 6;
+        let ids: Vec<String> = (0..B).map(|b| format!("b{b}")).collect();
+        let alone: Vec<String> = (0..B).map(|b| format!("a{b}")).collect();
+        for (b, id) in ids.iter().enumerate() {
+            act(&mut m, &mut gpu, id);
+            ok(m.reset_active_session(&mut gpu));
+            // Different lengths, so the rows sit at different positions.
+            let p: Vec<u32> = prompt
+                .iter()
+                .take(prompt.len() - b)
+                .map(|t| (t + 3 * b as u32) % vocab as u32)
+                .collect();
+            ok(m.prefill_active(&mut gpu, &p));
+            ok(m.save_active_session(&mut gpu));
+            ok(m.fork_session_state(
+                &mut gpu,
+                SequenceStateForkRequest {
+                    source_session_id: id,
+                    dest_session_id: &alone[b],
+                    requested_prefix_hash: None,
+                },
+            ));
+        }
+        let pos0 = m.session_tokens("b0").map(|h| h.len()).unwrap_or(0);
+        ok(m.checkpoint_session_state(
+            &mut gpu,
+            SequenceStateCheckpointRequest {
+                source_session_id: "b0",
+                dest_session_id: "ck0",
+                expected_logical_position: pos0,
+                requested_prefix_hash: None,
+                checkpoint_prefix_hash: None,
+            },
+        ));
+        let script = |b: usize, k: usize| ((k * 13 + b * 7 + 1) % vocab) as u32;
+        let (mut worst, mut scale, mut agree) = (0.0f32, 1e-6f32, 0usize);
+        for k in 0..STEPS {
+            let steps: Vec<(&str, u32)> = ids
+                .iter()
+                .enumerate()
+                .map(|(b, id)| (id.as_str(), script(b, k)))
+                .collect();
+            ok(m.decode_batch(&mut gpu, &steps));
+            for (b, a) in alone.iter().enumerate() {
+                ok(m.decode_batch(&mut gpu, &[(a.as_str(), script(b, k))]));
+                let (lt, la) = (logits(&m, &mut gpu, &ids[b]), logits(&m, &mut gpu, a));
+                if !lt.iter().all(|v| v.is_finite()) {
+                    fail(format!("batching: session {b} step {k} logits not finite"));
+                }
+                let d = lt
+                    .iter()
+                    .zip(&la)
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0.0, f32::max);
+                worst = worst.max(d);
+                scale = scale.max(la.iter().fold(0.0f32, |a, v| a.max(v.abs())));
+                agree += usize::from(argmax(&lt) == argmax(&la));
+            }
+        }
+        println!(
+            "  batching: B={B} x {STEPS} steps together vs alone: max|d| {worst:.3e} \
+             (scale {scale:.3}), argmax agrees {agree}/{}",
+            B * STEPS
+        );
+        if worst > 0.02 * scale {
+            fail(format!(
+                "batched decode diverges from per-session decode: max|d| {worst:.3e} > 2% of {scale:.3}"
+            ));
+        }
+        // Attach the checkpoint and replay session 0's script alone.
+        ok(m.fork_session_state(
+            &mut gpu,
+            SequenceStateForkRequest {
+                source_session_id: "ck0",
+                dest_session_id: "r0",
+                requested_prefix_hash: None,
+            },
+        ));
+        for k in 0..STEPS {
+            ok(m.decode_batch(&mut gpu, &[("r0", script(0, k))]));
+        }
+        if logits(&m, &mut gpu, "r0") != logits(&m, &mut gpu, "a0") {
+            fail("batching: checkpoint attach + replay differs from the alone arm".into());
+        }
+        let mut all: Vec<String> = ids.iter().chain(&alone).cloned().collect();
+        all.extend(["ck0".to_string(), "r0".to_string()]);
+        let freed = m
+            .release_sessions(&mut gpu, &all)
+            .unwrap_or_else(|e| fail(format!("release: {e}")));
+        if freed != all.len() {
+            fail(format!("batching: released {freed} of {}", all.len()));
+        }
+        println!(
+            "  batching: checkpoint attach + replay is bit-identical; {freed} sessions released"
+        );
+    }
+
     // Whether the experts came from the pager, and if so how hard it worked.
     // Printed HERE, after decoding — read at load time every counter is zero,
     // and "paged agrees with resident" is evidence only if the paged run paged.

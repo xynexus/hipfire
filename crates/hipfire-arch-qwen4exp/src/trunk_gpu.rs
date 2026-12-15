@@ -1509,6 +1509,11 @@ impl TrunkState {
         }
     }
 
+    /// Positions the sparse-attention caches hold; `None` without one.
+    pub fn capacity(&self) -> Option<usize> {
+        self.qsa.iter().flatten().map(|q| q.max_seq()).min()
+    }
+
     pub fn is_parked(&self) -> bool {
         self.gdn.is_empty()
     }

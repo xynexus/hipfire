@@ -566,7 +566,7 @@ pub fn qwen35_semantic_boundary_checkpoints(
 /// to that boundary — and a long tool conversation has a boundary per turn: one cold
 /// 28.7K-token Corrode conversation minted ~45 at once, most released straight back
 /// (the server keeps 16), and two of them together drove GTT to 107 GiB.
-fn cold_mint_max() -> usize {
+pub(crate) fn cold_mint_max() -> usize {
     std::env::var("HIPFIRE_PREFIX_MINT_MAX")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -577,7 +577,7 @@ fn cold_mint_max() -> usize {
 /// requests share (system turn, then stacked shared turns: `p1`, `p1 + p2`); the last
 /// is where this conversation's next step attaches. The middle of one conversation is
 /// reached by nobody else.
-fn cap_cold_boundaries<T>(mut boundaries: Vec<T>, max: usize) -> Vec<T> {
+pub(crate) fn cap_cold_boundaries<T>(mut boundaries: Vec<T>, max: usize) -> Vec<T> {
     if max == 0 || boundaries.len() <= max {
         return boundaries;
     }

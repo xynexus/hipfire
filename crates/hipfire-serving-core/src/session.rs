@@ -2786,6 +2786,53 @@ pub fn lfm2_evict_sessions_over_limit(
     lfm2_release_sessions(m, gpu, &victims)
 }
 
+/// [`qwen35_evict_sessions_over_limit`] for a registered backend that owns its
+/// sessions: prefix checkpoints (ids starting with `checkpoint_prefix`) get
+/// `limit`, live request sessions the request leak guard. Never the active
+/// session, the legacy slot, or `in_use`.
+pub fn registered_evict_sessions_over_limit(
+    m: &mut LoadedModel,
+    gpu: &mut hipfire_rdna::Gpu,
+    limit: usize,
+    in_use: &[&str],
+    checkpoint_prefix: &str,
+) -> Result<usize, String> {
+    let Some(s) = registered_sessions_ref(m) else {
+        return Ok(0);
+    };
+    let mut active = None;
+    let mut sessions: Vec<(String, u64)> = Vec::new();
+    for d in s.state_page_descriptors() {
+        if d.role == "active" {
+            active = Some(d.session_id.clone());
+        }
+        if !in_use.contains(&d.session_id.as_str())
+            && !sessions.iter().any(|(id, _)| *id == d.session_id)
+        {
+            sessions.push((d.session_id, d.allocation_epoch));
+        }
+    }
+    let (checkpoints, requests): (Vec<_>, Vec<_>) = sessions
+        .into_iter()
+        .partition(|(id, _)| id.starts_with(checkpoint_prefix));
+    let mut victims = eviction_victims(&checkpoints, active.as_deref(), limit);
+    victims.extend(eviction_victims(
+        &requests,
+        active.as_deref(),
+        resident_request_session_limit(),
+    ));
+    if victims.is_empty() {
+        return Ok(0);
+    }
+    tracing::debug!(
+        "evicting {} resident session(s) over limit {limit}: {victims:?}",
+        victims.len()
+    );
+    registered_sessions(m)
+        .expect("checked above")
+        .release_sessions(gpu, &victims)
+}
+
 pub fn sequence_state_arena_resident_session_count(
     arena_backend: SequenceStateArenaBackend,
     m: &LoadedModel,

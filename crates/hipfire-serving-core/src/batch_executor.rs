@@ -33,7 +33,7 @@ use std::io::Write;
 use hipfire_generate::{
     GenerateBatchDecodeEnvelope, GenerateBatchPrefillEnvelope, PrefixHashPreflightEnvelope,
 };
-use hipfire_model::{is_qwen35_family_arch_id, ARCH_ID_LFM2_MOE};
+use hipfire_model::{is_qwen35_family_arch_id, ARCH_ID_LFM2_MOE, ARCH_ID_QWEN4EXP};
 
 use crate::model::LoadedModel;
 
@@ -254,7 +254,57 @@ impl BatchExecutor for Lfm2MoeBatchExecutor {
     }
 }
 
+/// A registered backend that owns its sessions and runs its own batched
+/// forward (`ServingBackend::batch_backend`): qwen4exp (arch 26). Serial
+/// per-session prefill, ONE forward per decode step. See `backend_batch`.
+pub struct BackendBatchExecutor;
+
+impl BatchExecutor for BackendBatchExecutor {
+    fn name(&self) -> &'static str {
+        "backend-owned"
+    }
+
+    fn probe(&self, m: &LoadedModel) -> Result<(), String> {
+        crate::backend_batch::probe(m)
+    }
+
+    fn emit_ready(&self, stdout: &mut dyn Write, envelope: &GenerateBatchPrefillEnvelope) {
+        crate::backend_batch::emit_ready(stdout, envelope);
+    }
+
+    fn prefill(
+        &self,
+        m: &mut LoadedModel,
+        gpu: &mut hipfire_rdna::Gpu,
+        stdout: &mut dyn Write,
+        envelope: &GenerateBatchPrefillEnvelope,
+        pflash_active: bool,
+    ) -> Result<(), String> {
+        crate::backend_batch::prefill(m, gpu, stdout, envelope, pflash_active)
+    }
+
+    fn prefix_hash_preflight(
+        &self,
+        m: &LoadedModel,
+        stdout: &mut dyn Write,
+        envelope: &PrefixHashPreflightEnvelope,
+    ) -> Result<(), String> {
+        crate::backend_batch::prefix_hash_preflight(m, stdout, envelope)
+    }
+
+    fn decode_step(
+        &self,
+        m: &mut LoadedModel,
+        gpu: &mut hipfire_rdna::Gpu,
+        stdout: &mut dyn Write,
+        envelope: &GenerateBatchDecodeEnvelope,
+    ) -> Result<(), String> {
+        crate::backend_batch::decode_step(m, gpu, stdout, envelope)
+    }
+}
+
 static QWEN35_BATCH_EXECUTOR: Qwen35BatchExecutor = Qwen35BatchExecutor;
+static BACKEND_BATCH_EXECUTOR: BackendBatchExecutor = BackendBatchExecutor;
 #[cfg(feature = "arch-lfm2moe")]
 static LFM2_MOE_BATCH_EXECUTOR: Lfm2MoeBatchExecutor = Lfm2MoeBatchExecutor;
 
@@ -273,6 +323,11 @@ pub fn has_draft_model(m: &LoadedModel) -> bool {
     m.dflash
         .as_ref()
         .is_some_and(|d| d.draft_weights.is_some() || d.draft_config.is_some())
+        // A registered backend whose legacy path speculates (qwen4exp's MTP
+        // head): the same batch-vs-speculation choice, made by concurrency.
+        || m.registered_backend
+            .as_ref()
+            .is_some_and(|b| b.backend.caps().mtp)
 }
 
 pub fn batch_executor_for(arch_id: u32) -> Option<&'static dyn BatchExecutor> {
@@ -282,6 +337,9 @@ pub fn batch_executor_for(arch_id: u32) -> Option<&'static dyn BatchExecutor> {
     #[cfg(feature = "arch-lfm2moe")]
     if arch_id == ARCH_ID_LFM2_MOE {
         return Some(&LFM2_MOE_BATCH_EXECUTOR);
+    }
+    if arch_id == ARCH_ID_QWEN4EXP {
+        return Some(&BACKEND_BATCH_EXECUTOR);
     }
     None
 }
@@ -361,6 +419,11 @@ mod tests {
         // must report unbatchable rather than reach an arch it is not.
         assert!(batch_executor_for(9).is_none(), "deepseek4");
         assert!(batch_executor_for(0).is_none(), "llama");
+        assert_eq!(
+            batch_executor_for(ARCH_ID_QWEN4EXP).map(|e| e.name()),
+            Some("backend-owned"),
+            "qwen4exp"
+        );
         assert!(batch_executor_for(u32::MAX).is_none(), "unknown arch");
     }
 

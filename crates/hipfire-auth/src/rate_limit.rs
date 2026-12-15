@@ -25,7 +25,10 @@ impl Default for RatePolicy {
             request_burst: 15.0,
             text_tokens_per_minute: 120_000.0,
             text_token_burst: 30_000.0,
-            max_in_flight_text: 4,
+            // The continuous-batching runner fuses up to 8 sessions
+            // (`max_batch_sessions` for qwen35 and qwen4-exp); a lower cap
+            // turns the batch's tail into 429s for one anonymous principal.
+            max_in_flight_text: 8,
             max_in_flight_images: 1,
             megapixel_steps_per_minute: 80.0,
             megapixel_step_burst: 40.0,

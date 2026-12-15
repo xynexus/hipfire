@@ -40,8 +40,8 @@
 
 use hipfire_arch_api::{
     default_importance, default_precision_class, default_requires, register_arch, transformer_role,
-    Arch, ArchId, CapReq, Dt, ExpertLayout, Ingest, Init, PrecisionClass, TensorRole, TensorSpec,
-    ToyFixture, ToyModel,
+    Arch, ArchId, CapReq, ContinuousBatching, Dt, ExpertLayout, Ingest, Init, PrecisionClass,
+    TensorRole, TensorSpec, ToyFixture, ToyModel,
 };
 
 /// Qwen3.8-Flash-Next (`qwen4_exp`) header id.
@@ -773,8 +773,26 @@ impl ToyModel for Qwen4ExpSpec {
     }
 }
 
+// Concurrent requests run through the server's continuous-batching runner: the
+// backend owns its sessions and advances them in one forward per decode step
+// (hipfire-serving-core `backend_batch`). 8 = `moe_small_rows`' row tile.
+impl ContinuousBatching for Qwen4ExpSpec {
+    fn max_batch_sessions(&self) -> usize {
+        8
+    }
+    /// Every greedy request takes the batch runner: a batch of one speculates
+    /// through the MTP head exactly as the legacy path does (the backend's
+    /// lone-session step), and a request already decoding there simply gains
+    /// company when another arrives, instead of making it wait out a legacy
+    /// MTP run. With routing fixed at admission, any threshold above 1 left
+    /// the newcomer queued behind that run.
+    fn spec_batch_threshold(&self) -> Option<usize> {
+        Some(1)
+    }
+}
+
 static QWEN4EXP_SPEC: Qwen4ExpSpec = Qwen4ExpSpec;
-register_arch!(QWEN4EXP_SPEC, Ingest, ToyModel);
+register_arch!(QWEN4EXP_SPEC, Ingest, ToyModel, ContinuousBatching);
 
 #[cfg(test)]
 mod tests {

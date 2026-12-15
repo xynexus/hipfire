@@ -171,6 +171,14 @@ pub trait ContinuousBatching: Sync + 'static {
     /// Default upper bound on sessions fused into one batch (a starting value;
     /// `HIPFIRE_SERVER_PREFILL_BATCH_MAX` still overrides at runtime).
     fn max_batch_sessions(&self) -> usize;
+
+    /// Concurrency at or above which a request takes the batch path even
+    /// though the loaded model can speculate on the legacy path (a drafter or
+    /// an MTP head). `None` = the server's default, measured for the qwen35
+    /// DFlash drafter.
+    fn spec_batch_threshold(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// The arch supports a speculative-decode *chain* drafter (linear draft of N
