@@ -2441,3 +2441,22 @@ For the quality budget: the halogen-matched `--oq4` file (KLD 0.0881) has an
 8-bit trunk (qt 35) and plain Oq4G256 gate_up; `--outq4.oq4.5` (0.0768) has the
 4-bit trellis trunk and compact G128 o3 gate_up -- most of its quality margin is
 the gate_up format, so that is the last place to spend it.
+
+## Flash-Next verify round cost by draft count, re-measured (2026-12-15)
+
+Served `--outq4.oq4.5`, tau forced to 0.3 so rounds of every width occur,
+`HIPFIRE_QWEN4EXP_MTP_LOG` wall time between consecutive verifies (host + GPU,
+four 512-token prompts, 655 rounds), median ms:
+
+| drafts (verify rows - 1) | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
+|---|---|---|---|---|---|---|---|
+| rounds | 130 | 39 | 38 | 39 | 37 | 23 | 344 |
+| ms | 36.6 | 45.0 | 52.0 | 60.8 | 67.2 | 72.9 | 76.1 |
+
+An extra draft now costs ~7 ms (draft step + verify row), down from ~13 ms on
+12-06 and close to halogen's ~6 ms. What remains is the base: ~29 ms for a round
+extrapolated to zero drafts against halogen's ~22 ms (code: 4.25 tokens in
+43.7 ms a round). That base is per-token work, not the speculation: the
+dependency-bound idle between small kernels (graph replay already shown not to
+help, 2026-12-03) and the trunk/expert bytes. Closing it means fusing kernels
+across the layer, not tuning the MTP loop.
