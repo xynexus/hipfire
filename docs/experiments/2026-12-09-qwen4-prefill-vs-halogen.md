@@ -2413,3 +2413,31 @@ each dequantized weight tile serves eight token tiles -- is the right one for
 the format. The tile-major kernel's lead is its pre-transformed operand layout
 (cheap dequant), not its register blocking; Flash-Next only gets it from
 tile-major STORAGE (see "Tile-major gate_up for Flash-Next" above). Reverted.
+
+## Flash-Next tile-major gate_up as the ONLY copy: decode check (2026-12-15), not pursued
+
+Storing Flash-Next's gate_up tile-major (the earlier section's plan) means
+decode and verify read that layout too. The tile-major kernel itself would do
+for them: `bench_moe_tm SHAPE=512,1280,2560 O3=1`, 10 experts (`COUNTS`, and
+`TOKENS` at most the row count -- the bench's gather otherwise reads past X
+and faults in the shipped kernel, a bench artefact):
+
+| rows | shipped `_qgu_o3_r128` | tile-major |
+|---|---|---|
+| 10 (1 each, decode) | 0.133 ms | 0.076 ms |
+| 80 (8 each, verify) | 0.139 ms | 0.081 ms |
+| 640 | 3.88 ms | 3.08 ms |
+| 20480 | 8.26 ms | 6.02 ms |
+
+But those small cases are cache-warm (10 experts, 19 MB, inside the 32 MB last
+level). The decode slot kernels are already at the bandwidth ceiling cold
+(`bench_moe_slots_bw`, compact o3 gate_up, 10 random experts: 79.7 us, 231
+GB/s; `bench_moe_slots_rows_wmma` verify: 203-206 GB/s), and the tile-major
+form is ~5.5% more bytes. Net: ~5% prefill TTFT, a few % slower decode
+gate_up, a KLD cost (Qwen4's analogue 0.0586 -> 0.0612), plus a loader repack,
+a GPU-side tile-table builder for decode, and a CPU oracle. Not pursued.
+
+For the quality budget: the halogen-matched `--oq4` file (KLD 0.0881) has an
+8-bit trunk (qt 35) and plain Oq4G256 gate_up; `--outq4.oq4.5` (0.0768) has the
+4-bit trellis trunk and compact G128 o3 gate_up -- most of its quality margin is
+the gate_up format, so that is the last place to spend it.
