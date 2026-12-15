@@ -6,7 +6,8 @@
 
 // GPU top-K pass 1/3 for the two-stage lm_head: global min/max of the coarse scores as
 // order-preserving u32 keys, written into the TAIL of the shared `stats` buffer
-// (`stats[nbins]` = min key, init 0xFFFFFFFF; `stats[nbins+1]` = max key, init 0). The
+// (`stats[nbins]` = ~min key, `stats[nbins+1]` = max key, both init 0 -- the min is
+// kept inverted so a zero-filled buffer is the identity for both atomics). The
 // histogram pass then reads lo/hi straight from `stats` on the device — folding min/max
 // and the histogram into one buffer means only a single host download for the whole
 // top-K, instead of one round-trip per pass. LDS block-reduce → one atomic PER BLOCK
@@ -39,7 +40,7 @@ extern "C" __global__ void lmhead_coarse_minmax(
         __syncthreads();
     }
     if (t == 0) {
-        atomicMin(&stats[nbins], smin[0]);
+        atomicMax(&stats[nbins], ~smin[0]);
         atomicMax(&stats[nbins + 1], smax[0]);
     }
 }

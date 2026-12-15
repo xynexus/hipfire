@@ -3066,69 +3066,8 @@ fn coarse_scores_host(
     Ok((cv, coarse_us))
 }
 
-/// Device top-K over `coarse` [V]: min/max → histogram → threshold scan → compact.
-/// Returns (idx device buffer, count) — a SUPERSET of the exact top-`kk` (the fine bf16
-/// pass rescores exactly, so extra candidates are harmless). Replaces the host download
-/// + `select_nth`: only three tiny scalars (min/max, histogram, count) cross to the host.
-fn gpu_topk(
-    gpu: &mut Gpu,
-    coarse: &GpuTensor,
-    vocab: usize,
-    kk: usize,
-) -> Result<(GpuTensor, usize), String> {
-    const NBINS: usize = 4096;
-    let kk = kk.min(vocab).max(1);
-    // Folded stats buffer: [0..NBINS) histogram bins (zeroed) | [NBINS] min key | [NBINS+1]
-    // max key. min/max writes the tail; the histogram reads lo/hi from it on-device — so
-    // the whole top-K needs ONE host download (the histogram), not a round-trip per pass.
-    let stats = gpu
-        .zeros(&[NBINS + 2], DType::F32)
-        .map_err(|e| format!("{e:?}"))?;
-    // Init the min slot to 0xFFFFFFFF so atomicMin reduces it (max slot stays 0 from zeros).
-    let lo_slot = stats.sub_offset(NBINS, 1);
-    gpu.hip
-        .memset(&lo_slot.buf, 0xFF, 4)
-        .map_err(|e| format!("{e:?}"))?;
-    gpu.lmhead_coarse_minmax(coarse, &stats, vocab, NBINS)
-        .map_err(|e| format!("zaya topk minmax: {e:?}"))?;
-    gpu.lmhead_coarse_hist(coarse, &stats, vocab, NBINS)
-        .map_err(|e| format!("zaya topk hist: {e:?}"))?;
-    let _ = gpu.hip.device_synchronize();
-    let sb = gpu
-        .download_raw(&stats, (NBINS + 2) * 4)
-        .map_err(|e| format!("{e:?}"))?;
-    let _ = gpu.free_tensor(stats);
-    let rd =
-        |i: usize| u32::from_le_bytes([sb[i * 4], sb[i * 4 + 1], sb[i * 4 + 2], sb[i * 4 + 3]]);
-    let lo = rd(NBINS);
-    let hi = rd(NBINS + 1);
-    // scan bins top-down until the cumulative count reaches kk → threshold τ.
-    let mut acc = 0usize;
-    let mut boundary = 0usize;
-    for b in (0..NBINS).rev() {
-        acc += rd(b) as usize;
-        if acc >= kk {
-            boundary = b;
-            break;
-        }
-    }
-    let range = (hi as u64) - (lo as u64) + 1;
-    let tau = (lo as u64 + (boundary as u64) * range / (NBINS as u64)) as u32;
-    let cap = acc + 512; // count == acc up to boundary integer-division rounding; +slack.
-                         // Sentinel-fill idx (0xFFFFFFFF), compact key≥τ rows into it, and let the fine gather
-                         // run over all `cap` slots skipping sentinels — so no count round-trip is needed.
-    let idxbuf = gpu
-        .zeros(&[cap], DType::F32)
-        .map_err(|e| format!("{e:?}"))?;
-    gpu.hip
-        .memset(&idxbuf.buf, 0xFF, cap * 4)
-        .map_err(|e| format!("{e:?}"))?;
-    let counter = gpu.zeros(&[1], DType::F32).map_err(|e| format!("{e:?}"))?; // device write-cursor for compact (not read back)
-    gpu.lmhead_coarse_compact(coarse, &idxbuf, &counter, vocab, tau, cap)
-        .map_err(|e| format!("zaya topk compact: {e:?}"))?;
-    let _ = gpu.free_tensor(counter);
-    Ok((idxbuf, cap))
-}
+/// The shared device top-K ([`hipfire_rdna::lmhead_twostage::gpu_topk`]).
+use hipfire_rdna::lmhead_twostage::gpu_topk;
 
 /// Parse `HIPFIRE_ZAYA_LMHEAD` → (bits, correction rank, top-K) for the two-stage
 /// serving lm_head, or None for the default full bf16 path. Presets: `q4` (Q4

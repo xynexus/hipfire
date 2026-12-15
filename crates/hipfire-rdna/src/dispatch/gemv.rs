@@ -5782,9 +5782,9 @@ impl Gpu {
             &kernargs![ptr wp, ptr ip, ptr xp, ptr op, i32 kv, i32 hv],
         )
     }
-    /// GPU top-K pass 1/3: global min/max of `coarse` [V] as order-preserving u32 keys,
-    /// written to the tail of `stats` [nbins+2] (`stats[nbins]` init 0xFFFFFFFF,
-    /// `stats[nbins+1]` init 0). See kernels/src/lmhead_coarse_minmax.hip.
+    /// GPU top-K pass 1/4: global min/max of `coarse` [V] as order-preserving u32 keys,
+    /// written to the tail of `stats` (`stats[nbins]` = ~min, `stats[nbins+1]` = max,
+    /// both init 0). See kernels/src/lmhead_coarse_minmax.hip.
     pub fn lmhead_coarse_minmax(
         &mut self,
         coarse: &GpuTensor,
@@ -5810,7 +5810,7 @@ impl Gpu {
         )
     }
 
-    /// GPU top-K pass 2/3: histogram `coarse` [V] into `stats[0..nbins)` linear bins over
+    /// GPU top-K pass 2/4: histogram `coarse` [V] into `stats[0..nbins)` linear bins over
     /// the key range read from `stats[nbins..nbins+2]` (device-side, no host round-trip).
     /// `stats` bins pre-zeroed. See kernels/src/lmhead_coarse_hist.hip.
     pub fn lmhead_coarse_hist(
@@ -5838,15 +5838,39 @@ impl Gpu {
         )
     }
 
-    /// GPU top-K pass 3/3: compact indices with key >= `tau` (u32 bits) into `idx`,
-    /// bumping `counter`. See kernels/src/lmhead_coarse_compact.hip.
+    /// GPU top-K pass 3/4: the threshold, from the histogram in `stats`, on the
+    /// device. See kernels/src/lmhead_coarse_compact.hip.
+    pub fn lmhead_coarse_tau(
+        &mut self,
+        stats: &GpuTensor,
+        nbins: usize,
+        kk: usize,
+        cap: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        self.ensure_kernel(
+            "lmhead_coarse_compact",
+            kernels::LMHEAD_COARSE_COMPACT_SRC,
+            "lmhead_coarse_tau",
+        )?;
+        self.launch_kernargs(
+            "lmhead_coarse_tau",
+            [1, 1, 1],
+            [32, 1, 1],
+            0,
+            &kernargs![ptr stats.buf.as_ptr(), i32 nbins as i32, i32 kk as i32, i32 cap as i32],
+        )
+    }
+
+    /// GPU top-K pass 4/4: compact the indices with key >= the threshold in
+    /// `stats` into `idx` (at most `cap`). See kernels/src/lmhead_coarse_compact.hip.
     pub fn lmhead_coarse_compact(
         &mut self,
         coarse: &GpuTensor,
+        stats: &GpuTensor,
         idx: &GpuTensor,
-        counter: &GpuTensor,
         v: usize,
-        tau: u32,
+        nbins: usize,
         cap: usize,
     ) -> HipResult<()> {
         self.bind_thread()?;
@@ -5855,15 +5879,14 @@ impl Gpu {
             kernels::LMHEAD_COARSE_COMPACT_SRC,
             "lmhead_coarse_compact",
         )?;
-        let (cp, ip, np) = (coarse.buf.as_ptr(), idx.buf.as_ptr(), counter.buf.as_ptr());
-        let (vv, tv, capv) = (v as i32, tau as i32, cap as i32);
         let grid = ((v as u32).div_ceil(256)).clamp(1, 2048);
         self.launch_kernargs(
             "lmhead_coarse_compact",
             [grid, 1, 1],
             [256, 1, 1],
             0,
-            &kernargs![ptr cp, i32 vv, i32 tv, ptr ip, ptr np, i32 capv],
+            &kernargs![ptr coarse.buf.as_ptr(), i32 v as i32, ptr stats.buf.as_ptr(),
+                       i32 nbins as i32, ptr idx.buf.as_ptr(), i32 cap as i32],
         )
     }
 

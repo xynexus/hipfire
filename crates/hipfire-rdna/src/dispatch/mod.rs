@@ -2465,13 +2465,19 @@ impl Gpu {
     pub fn zeros(&mut self, shape: &[usize], dtype: DType) -> HipResult<GpuTensor> {
         self.bind_thread()?;
         let tensor = self.alloc_tensor(shape, dtype)?;
+        self.memset_tensor(&tensor, 0)?;
+        Ok(tensor)
+    }
+
+    /// Every byte of `t` (its shape's bytes) set to `byte`, on the active stream.
+    pub fn memset_tensor(&mut self, t: &GpuTensor, byte: u8) -> HipResult<()> {
+        self.bind_thread()?;
         match self.active_stream.as_ref() {
             Some(stream) => self
                 .hip
-                .memset_async(&tensor.buf, 0, tensor.byte_size(), stream)?,
-            None => self.hip.memset(&tensor.buf, 0, tensor.byte_size())?,
+                .memset_async(&t.buf, byte as i32, t.byte_size(), stream),
+            None => self.hip.memset(&t.buf, byte as i32, t.byte_size()),
         }
-        Ok(tensor)
     }
 
     /// Upload raw bytes to GPU (for quantized weights).

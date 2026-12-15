@@ -10,7 +10,7 @@
 // (`stats[nbins]`, `stats[nbins+1]`) — no host round-trip between the passes. Bins are
 // written in place at `stats[0..nbins)` (pre-zeroed by the caller). Binning in the
 // actual key range (not the full u32 range) keeps selectivity high however the scores
-// cluster. The host then scans bins top-down to the top-K threshold. grid-strided.
+// cluster. lmhead_coarse_tau then scans bins top-down to the top-K threshold. grid-strided.
 __device__ __forceinline__ unsigned int zmk_mono_h(float f) {
     unsigned int u = __float_as_uint(f);
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
@@ -19,7 +19,7 @@ __device__ __forceinline__ unsigned int zmk_mono_h(float f) {
 extern "C" __global__ void lmhead_coarse_hist(
     const float* __restrict__ coarse, int V, unsigned int* __restrict__ stats, int nbins
 ) {
-    const unsigned int lo = stats[nbins];
+    const unsigned int lo = ~stats[nbins];  // stored inverted (see minmax)
     const unsigned int hi = stats[nbins + 1];
     const unsigned long long range = (unsigned long long)hi - (unsigned long long)lo + 1ull;
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < V; i += gridDim.x * blockDim.x) {

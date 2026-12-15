@@ -15,7 +15,7 @@
 //!   n_probes default 64
 //!
 //! For `n_probes` deterministic (xorshift-seeded) f32 hidden vectors it computes
-//! (a) full logits via `gemv_bf16_f32` over ALL vocab rows → `argmax_full`, and
+//! (a) full logits on the CPU over ALL vocab rows → `argmax_full`, and
 //! (b) the two-stage argmax via `lmhead_twostage_serve_bf16` → `argmax_two`, and
 //! reports `recall@1 = matches / n_probes`. `recall@1 == 1.0` means the coarse
 //! shortlist is greedy-exact (lossless) at this `topk`.
@@ -106,7 +106,6 @@ fn main() {
         coarse.kdim, coarse.bits
     );
 
-    let logits_full = gpu.zeros(&[vocab], DType::F32).expect("alloc logits_full");
     let logits_two = gpu.zeros(&[vocab], DType::F32).expect("alloc logits_two");
 
     let mut matches = 0usize;
@@ -116,10 +115,21 @@ fn main() {
         let h: Vec<f32> = (0..hidden).map(|_| next_f32(&mut pseed)).collect();
         let fnorm = gpu.upload_f32(&h, &[hidden]).expect("upload hidden");
 
-        // (a) full bf16 logits over ALL rows → argmax_full.
-        gpu.gemv_bf16_f32(&lmhead_bf16, &fnorm, &logits_full, vocab, hidden)
-            .expect("full gemv");
-        let full = gpu.download_f32(&logits_full).expect("download full");
+        // (a) full logits over ALL rows on the CPU (the bf16 weights, f32 math)
+        // → argmax_full.
+        let full: Vec<f32> = (0..vocab)
+            .map(|v| {
+                (0..hidden)
+                    .map(|i| {
+                        let b = u16::from_le_bytes([
+                            wbytes[2 * (v * hidden + i)],
+                            wbytes[2 * (v * hidden + i) + 1],
+                        ]);
+                        f32::from_bits((b as u32) << 16) * h[i]
+                    })
+                    .sum()
+            })
+            .collect();
         let (amax_full, lf) = argmax(&full);
 
         // (b) two-stage → argmax_two.

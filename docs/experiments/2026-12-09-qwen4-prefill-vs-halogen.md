@@ -2460,3 +2460,34 @@ extrapolated to zero drafts against halogen's ~22 ms (code: 4.25 tokens in
 dependency-bound idle between small kernels (graph replay already shown not to
 help, 2026-12-03) and the trunk/expert bytes. Closing it means fusing kernels
 across the layer, not tuning the MTP loop.
+
+## Two-stage lm_head top-K threshold on the device (2026-12-15), landed
+
+`gpu_topk` (the shortlist step of the two-stage lm_head, run for every MTP draft
+step and every verify row on Flash-Next) synchronised the device and downloaded
+the 4096-bin histogram to pick its threshold on the host, and issued five
+fills and three allocations a call. Now a one-wave `lmhead_coarse_tau` kernel
+scans the bins and leaves the threshold in device memory for the compact pass:
+no host round trip, two fills and one allocation. The shortlist is capped at
+2 kk + 512; the scan stops before a bin that would overflow it (the top bin
+always stands), so every kept key is above every dropped one and the coarse
+argmax is always in. zaya's private copy of the same function now calls the
+shared one.
+
+A first version freed the stats right after queueing the passes; the pool
+handed them to the next row's call, whose zeroing raced the compact. The
+stats now share the returned idx allocation. (`verify_lmhead_twostage`'s GPU
+reference GEMV gave NaN on its synthetic weights; it now uses a CPU reference:
+recall@1 64/64 at top-K 32 and 256.)
+
+Served, three alternating pairs, decode tok/s (code / proof / prose):
+
+| | Flash-Next | Qwen4 (one pair) |
+|---|---|---|
+| HEAD | 55.7-56.4 / 57.8-57.9 / 47.5-48.0 | 92.6 / 109.2 / 74.1 |
+| device threshold | 55.9 / 58.1-58.3 / 47.5-48.2 | 93.5 / 110.6 / 74.7 |
+
+Proof wins 3/3 pairs, Qwen4 all three prompts; code differs in text, not a
+like-for-like pair. Flash-Next's code reply alternates between two greedy
+texts on HEAD alone (`ce094d` / `c657d8` across runs), so its two-variant
+output is pre-existing nondeterminism, not this change.
