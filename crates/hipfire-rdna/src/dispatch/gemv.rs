@@ -2337,9 +2337,17 @@ impl Gpu {
             "qtip4 rows: nr {nr}"
         );
         // v2 (x rows staged as f16 in LDS, each symbol decoded once for all
-        // rows) when the rows fit LDS; HIPFIRE_QTIP4_ROWS_V2=0 is the debug A/B.
-        let lds = (4096 + nr * (k + k / 4)) * 2;
-        if nr >= 2 && lds <= 65536 && std::env::var("HIPFIRE_QTIP4_ROWS_V2").as_deref() != Ok("0") {
+        // rows); HIPFIRE_QTIP4_ROWS_V2=0 is the debug A/B. Rows of K that do
+        // not fit LDS are staged in K chunks of kc (a multiple of 1024):
+        // Flash-Next's GDN out_proj (K = 6144) fits only 3 rows whole.
+        let fits = |kc: usize| (4096 + nr * (kc + kc / 4)) * 2 <= 65536;
+        let kc = if fits(k) {
+            k
+        } else {
+            (32768 - 4096) / nr * 4 / 5 / 1024 * 1024
+        };
+        let lds = (4096 + nr * (kc + kc / 4)) * 2;
+        if nr >= 2 && kc >= 1024 && std::env::var("HIPFIRE_QTIP4_ROWS_V2").as_deref() != Ok("0") {
             const NAMES: [&str; 7] = [
                 "gemv_qtip4g256_rows_v2_2",
                 "gemv_qtip4g256_rows_v2_3",
@@ -2378,7 +2386,7 @@ impl Gpu {
                 lds as u32,
                 &kernargs![ptr a_raw.buf.as_ptr(), ptr x.buf.as_ptr(), ptr y.buf.as_ptr(),
                            i32 m as i32, i32 k as i32, i32 rpb as i32,
-                           ptr y2.buf.as_ptr(), i32 m1 as i32],
+                           ptr y2.buf.as_ptr(), i32 m1 as i32, i32 kc as i32],
             )?;
             return Ok(true);
         }

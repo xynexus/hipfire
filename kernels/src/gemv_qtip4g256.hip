@@ -573,12 +573,13 @@ QTIP4_V4(gemv_qtip4g256_v4_r2j4_residual, true, 2, 4)
 // Here NR x rows sit in LDS as f16, each lane decodes its 32 symbols ONCE per
 // weight row (4 weight rows per wave: 2.1x v1 at 5 rows; 1 and 2 were
 // slower) and reuses them across all NR rows.
-// LDS (4096 + NR*(K+K/16))*2 B must fit 64 KB: the dispatch checks.
+// LDS (4096 + NR*(KC+KC/4))*2 B must fit 64 KB: the dispatch picks KC.
 #define QTIP4_ROWS_V2_ROWS 128
 template <int NR>
 __device__ __forceinline__ void qtip4_rows_v2_body(
     const char* __restrict__ A, const float* __restrict__ x,
-    float* __restrict__ y, int M, int K, int rpb, float* __restrict__ y2, int M1
+    float* __restrict__ y, int M, int K, int rpb, float* __restrict__ y2, int M1,
+    int KC
 ) {
     constexpr int R = 4;
     extern __shared__ _Float16 smem[];
@@ -587,16 +588,24 @@ __device__ __forceinline__ void qtip4_rows_v2_body(
     // 16-B aligned padding (8 halves per 32) so a lane's 32 x values are four
     // 128-bit LDS reads instead of sixteen 32-bit ones.
     #define XQ(i) ((i) + (((i) >> 5) << 3))
-    const int KP = K + K / 4;
+    // K chunks of KC (a multiple of 1024) when NR rows of K do not fit LDS
+    // (Flash-Next out_proj, K = 6144, at 4-8 verify rows); KC >= K stages once.
+    const bool once = KC >= K;
+    if (once) KC = K;
+    const int KP = KC + KC / 4;
     for (int r = threadIdx.x; r < 4096; r += 256)
         lut[r] = (_Float16)qtip_decode(((r & 0xFu) << 8) | (r & 0xF0u) | ((unsigned int)r >> 8));
-    for (int n = 0; n < NR; ++n)
-        for (int i = threadIdx.x * 4; i < K; i += 1024) {
-            const float4 v = *(const float4*)(x + (long long)n * K + i);
-            _Float16* xr = xs + n * KP;
-            xr[XQ(i)] = (_Float16)v.x; xr[XQ(i + 1)] = (_Float16)v.y;
-            xr[XQ(i + 2)] = (_Float16)v.z; xr[XQ(i + 3)] = (_Float16)v.w;
-        }
+    auto stage = [&](int k0) {
+        const int kn = min(KC, K - k0);
+        for (int n = 0; n < NR; ++n)
+            for (int i = threadIdx.x * 4; i < kn; i += 1024) {
+                const float4 v = *(const float4*)(x + (long long)n * K + k0 + i);
+                _Float16* xr = xs + n * KP;
+                xr[XQ(i)] = (_Float16)v.x; xr[XQ(i + 1)] = (_Float16)v.y;
+                xr[XQ(i + 2)] = (_Float16)v.z; xr[XQ(i + 3)] = (_Float16)v.w;
+            }
+    };
+    if (once) stage(0);
     __syncthreads();
     const int lane = threadIdx.x & 31;
     const int wave = threadIdx.x >> 5;
@@ -607,16 +616,27 @@ __device__ __forceinline__ void qtip4_rows_v2_body(
     typedef const __attribute__((address_space(1))) float g_f32;
     const int r0 = blockIdx.x * rpb;
     const int r1 = min(M, r0 + rpb);
-    for (int rb = r0 + wave * R; rb < r1; rb += 8 * R) {
+    // Uniform trip count across waves: the chunked path syncs inside.
+    for (int rbase = r0; rbase < r1; rbase += 8 * R) {
+        const int rb = rbase + wave * R;
+        if (once && rb >= r1) continue;
         float acc[R][NR];
         #pragma unroll
         for (int r = 0; r < R; ++r)
             #pragma unroll
             for (int n = 0; n < NR; ++n) acc[r][n] = 0.0f;
-        for (int g0 = 0; g0 < ng; g0 += 4) {
+        for (int k0 = 0; k0 < K; k0 += KC) {
+        if (!once) {
+            __syncthreads();
+            stage(k0);
+            __syncthreads();
+        }
+        const int gb = k0 / 256;
+        const int ge = min(K, k0 + KC) / 256;
+        for (int g0 = gb; g0 < ge; g0 += 4) {
             const int g = g0 + gl;
-            const bool live = g < ng;
-            const int gg = live ? g : 0;
+            const bool live = g < ge;
+            const int gg = live ? g : gb;
             uint4 w[R];
             float sc[R];
             #pragma unroll
@@ -645,7 +665,7 @@ __device__ __forceinline__ void qtip4_rows_v2_body(
             }
             #pragma unroll
             for (int n = 0; n < NR; ++n) {
-                const uint4* xg = (const uint4*)(xs + n * KP + XQ(gg * 256 + c * 32));
+                const uint4* xg = (const uint4*)(xs + n * KP + XQ((gg - gb) * 256 + c * 32));
                 uint4 xq[4];
                 #pragma unroll
                 for (int q = 0; q < 4; ++q) xq[q] = xg[q];
@@ -662,6 +682,7 @@ __device__ __forceinline__ void qtip4_rows_v2_body(
                 #pragma unroll
                 for (int r = 0; r < R; ++r) acc[r][n] += sc[r] * p[r];
             }
+        }
         }
         #pragma unroll
         for (int r = 0; r < R; ++r)
@@ -687,9 +708,9 @@ __launch_bounds__(256)                                                       \
 extern "C" __global__ void gemv_qtip4g256_rows_v2_##N(                       \
     const char* __restrict__ A, const float* __restrict__ x,                 \
     float* __restrict__ y, int M, int K, int rpb,                            \
-    float* __restrict__ y2, int M1                                           \
+    float* __restrict__ y2, int M1, int KC                                   \
 ) {                                                                          \
-    qtip4_rows_v2_body<N>(A, x, y, M, K, rpb, y2, M1);                       \
+    qtip4_rows_v2_body<N>(A, x, y, M, K, rpb, y2, M1, KC);                   \
 }
 QTIP4_ROWS_V2(2)
 QTIP4_ROWS_V2(3)
