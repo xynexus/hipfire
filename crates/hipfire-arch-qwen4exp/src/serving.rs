@@ -2244,9 +2244,10 @@ fn mtp_chain_trunk() -> bool {
 }
 
 /// The chain cutoff for a head that does not carry its own: the stock heads of
-/// this family are over-confident past the first draft, and 0.85 is where the
-/// served sweep peaks for both.
-const MTP_TAU_STOCK: f32 = 0.85;
+/// this family are over-confident past the first draft. 0.9 since Flash-Next's
+/// trunk went trellis (verify rows cost more relative to the serial step):
+/// served code 49.2 -> 56.1, held-out hmean 62.9 -> 63.7 against 0.85.
+const MTP_TAU_STOCK: f32 = 0.9;
 
 /// `HIPFIRE_QWEN4EXP_MTP_TAU`: debug override of the chain cutoff (0 = a fixed
 /// chain of `mtp_k` drafts).

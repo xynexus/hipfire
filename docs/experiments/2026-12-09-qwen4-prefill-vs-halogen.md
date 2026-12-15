@@ -2343,3 +2343,30 @@ device-side chain (embedding gather from a device token id, the tau gate
 applied after the fact), which needs a device copy of the embedding table
 (~1.3 GB bf16) out of the bf16-copy headroom. Bound: the ~7% of decode the
 trace shows as host round trips.
+
+Verify n-gram rows on reader threads (the background `start()` job prefill
+chunks use, for verifies of up to 8 rows too, instead of the blocking gather
+at the PLE layer): slightly worse, 3/3 pairs on every prompt, HEAD vs job:
+code 49.5 49.3 49.4 vs 49.2 49.2 49.1, proof 57.4 57.2 57.1 vs 57.0 57.0
+57.0, prose 48.0 47.8 47.8 vs 47.6 47.7 47.6. Reverted.
+
+#### Flash-Next MTP chain cutoff 0.85 -> 0.9 (2026-12-15), landed
+
+Splitting the decode trace per round: ~100 verifies for 256 tokens (2.6
+tokens each), ~40 ms busy a round, nearly all of it the verify forward; a
+draft step is ~0.5 ms. The verify's cost grows with its rows (the routed
+experts scale with the distinct experts touched), so how many drafts a
+round carries is the knob. The cutoff (tau, `HIPFIRE_QWEN4EXP_MTP_TAU`) was
+last swept 12-06 at 0.75/0.8/0.85, rising with tau, before the trunk went
+trellis. Greedy output does not depend on it. Served, 2 reps each:
+
+| tau | code | proof | prose | held-out hmean (8 prompts) |
+|---|---|---|---|---|
+| 0.85 (was stock) | 49.2 49.2 | 57.1 57.1 | 47.8 47.6 | 62.91 62.87 |
+| 0.875 | 54.4 51.9 | 56.1 56.2 | 47.5 47.6 | 64.02 64.22 |
+| 0.9 | 56.1 55.3 56.1 56.0 | 57.7 57.6 57.6 57.6 | 47.8 47.7 47.8 47.7 | 63.61 63.81 |
+| 0.95 | 50.2 50.3 | 54.4 54.4 | 46.9 47.2 | |
+
+0.9 is best over all 11 prompts (code +14%, held-out +1.3%) and becomes the
+stock cutoff. Qwen4's sidecar carries its own (0.75), so only Flash-Next
+moves.
