@@ -2287,3 +2287,32 @@ Plain decode gains 4.3%, which is the bytes. With MTP the mean gain is only
 padding, so at K = 6144 it fits only 2-3 rows. Verify chains of 4-8 rows
 fall back to `gemv_qtip4g256_lut_rows`, which runs trellis weights at
 40-90 GB/s. Next step: a verify kernel that fits K = 6144 at 4-8 rows.
+
+Follow-up, same day. The K-chunked verify kernel landed (718449d53):
+`bench_qtip4_rows_kchunk` puts it at 61/83 us for 2560x6144 at 4/8 rows,
+against 171/271 for the LUT fallback, max diff 5e-4. Served, it is within
+noise: old vs new binary on the out_proj-trellis file, proof 54.5/56.0 vs
+55.9/57.1 and prose 48.8/49.5 vs 46.9/47.6. Qwen4 is identical (same greedy
+text, same speed). An earlier "code" column is dropped from all these tables:
+it is the first request after a restart, and its decode-time kernels are
+still cold. The same Qwen4 text ran at 66 then 94 tok/s.
+
+A rocprofv3 trace of one 256-token MTP decode (out_proj-trellis file, proof
+prompt, 55.5 tok/s) shows why the kernel barely moves the served number.
+Verify is mostly 2 rows: 5628 `rows_v2_2` calls against 2436 for 3-8 rows.
+In the decode window (4.7 s) the GPU is busy 3.96 s:
+
+| | ms |
+|---|---|
+| routed expert slot GEMV/GEMM (oqc128 slots, o3 + o1) | 1555 |
+| trellis trunk GEMV rows (2-8 rows) | 742 |
+| hc mixup + read split | 243 |
+| idle, gaps under 5 us (146K launches) | 327 |
+| idle, host round trip per round (argmax -> copy) | 356 |
+
+So ~15% of decode is idle: about half launch gaps, and half the host sync
+after each draft/verify argmax. Flash-Next decode has no hipGraph capture.
+
+Deployed: the out_proj-trellis file is now the default Flash-Next model
+(`Qwen3.8-Flash-Next-180B--outq4.oq4.5`, same per-model settings). The
+previous file stays on disk and returns with one `default_model` line.
