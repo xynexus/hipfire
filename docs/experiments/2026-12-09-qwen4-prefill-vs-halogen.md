@@ -2370,3 +2370,20 @@ trellis. Greedy output does not depend on it. Served, 2 reps each:
 0.9 is best over all 11 prompts (code +14%, held-out +1.3%) and becomes the
 stock cutoff. Qwen4's sidecar carries its own (0.75), so only Flash-Next
 moves.
+
+## Qwen4 MTP chain cutoff sweep (2026-12-15), kept at the sidecar's 0.75
+
+Same served protocol as the Flash-Next sweep (512-token greedy decode, warm
+prompt first, arms interleaved, two passes; tok/s, the two passes agree to 0.4):
+
+| cutoff | code | proof | prose | hmean |
+|---|---|---|---|---|
+| 0.65 | 93.0 | 101.9 | 75.5 | 88.7 |
+| 0.75 (sidecar) | 92.4 | 109.0 | 74.0 | 89.6 |
+| 0.85 | 88.8 | 106.3 | 78.9 | 90.0 |
+| 0.9 | 88.8 | 102.4 | 80.0 | 89.5 |
+
+A higher cutoff trades code and proof for prose. Net it is +0.5% at best, inside
+what a different prompt mix would flip, so the head keeps its own 0.75. Unlike
+Flash-Next, Qwen4's trunk verify rows did not get more expensive, so the
+optimum did not move.
