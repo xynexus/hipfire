@@ -2387,3 +2387,29 @@ A higher cutoff trades code and proof for prose. Net it is +0.5% at best, inside
 what a different prompt mix would flip, so the head keeps its own 0.75. Unlike
 Flash-Next, Qwen4's trunk verify rows did not get more expensive, so the
 optimum did not move.
+
+## Routed gate_up with two gate/up pairs a wave (2026-12-15), rejected
+
+Hypothesis: the tile-major gate_up kernel beats the shipped `_qgu_o3` one on
+Flash-Next by ~25% because a staged token operand feeds four WMMAs there (four
+weight tiles a wave) and only two here, so the shipped kernel is bound by LDS
+token reads. Test: the `_q` body generalised to two gate/up tile pairs a wave
+(4 waves of 32 columns, the 128-row entry split over grid z), bit-identical
+output.
+
+`bench_moe_tiles GU=72 FUSED=1`, ms, 2K tokens (20480 rows) / 8K tokens
+(81920 rows), two runs each:
+
+| kernel | 2K | 8K |
+|---|---|---|
+| shipped (1 pair, 8 token tiles) | 8.08 / 8.24 | 19.81 / 19.80 |
+| 2 pairs, 4 token tiles (228 B/lane spill, 3 waves/SIMD) | 12.89 / 12.92 | — |
+| 2 pairs, 2 token tiles (no spill, 6 waves/SIMD) | 18.64 / 18.67 | 38.77 / 38.89 |
+
+The no-spill form doubles the work per token tile on the weight side and
+takes 2.3x as long: the compact o3 dequant (nibbles, f16 scale, three overlay
+patches a 16-column step) is what bounds this kernel, and the shipped design --
+each dequantized weight tile serves eight token tiles -- is the right one for
+the format. The tile-major kernel's lead is its pre-transformed operand layout
+(cheap dequant), not its register blocking; Flash-Next only gets it from
+tile-major STORAGE (see "Tile-major gate_up for Flash-Next" above). Reverted.
