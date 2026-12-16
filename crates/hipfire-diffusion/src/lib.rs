@@ -239,6 +239,10 @@ pub enum LinearPrecision {
 #[derive(Default)]
 struct RocmWeightCache {
     entries: std::collections::HashMap<(usize, usize), hipfire_rdna::GpuTensor>,
+    /// On-disk plain-Opus weights as stored, `[packed codes | f32 scales]`, by name.
+    opus_blobs: std::collections::HashMap<String, hipfire_rdna::GpuTensor>,
+    /// Tensors rebuilt during a run (rotary tables), keyed by content.
+    tables: std::collections::HashMap<(u64, usize), hipfire_rdna::GpuTensor>,
     /// F16 convolution weights in the matrix kernel's `[OC, tap, IC]` order,
     /// keyed by [`LazyWeight::key`].
     conv_f16: std::collections::HashMap<String, hipfire_rdna::GpuTensor>,
@@ -386,19 +390,19 @@ where
         .enumerate()
         .for_each(|(row, (prow, srow))| {
             let row_base = row * k * elem_stride;
+            let mut group = [0f32; GROUP];
             for g in 0..ng {
                 let goff = g * GROUP;
-                let mut amax = 0f32;
-                for i in 0..GROUP {
-                    amax = amax.max(val(row_base, goff + i).abs());
+                for (i, v) in group.iter_mut().enumerate() {
+                    *v = val(row_base, goff + i);
                 }
-                let scale = if amax > 0.0 { amax / 7.0 } else { 1.0 };
+                let scale = hipfire_quantize::codecs::symmetric_clipsearch(&group, 7.0);
                 srow[g] = scale;
                 let inv = 1.0 / scale;
                 let mut i = 0;
                 while i < GROUP {
-                    let q0 = (val(row_base, goff + i) * inv).round().clamp(-7.0, 7.0) as i32;
-                    let q1 = (val(row_base, goff + i + 1) * inv).round().clamp(-7.0, 7.0) as i32;
+                    let q0 = (group[i] * inv).round().clamp(-7.0, 7.0) as i32;
+                    let q1 = (group[i + 1] * inv).round().clamp(-7.0, 7.0) as i32;
                     prow[(goff + i) / 2] = ((q0 & 0xf) | ((q1 & 0xf) << 4)) as u8;
                     i += 2;
                 }
@@ -486,8 +490,33 @@ mod quantize_wua8_tests {
     }
 }
 
+fn content_hash(data: &[f32]) -> u64 {
+    data.iter().fold(data.len() as u64, |hash, value| {
+        (hash.rotate_left(5) ^ u64::from(value.to_bits())).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    })
+}
+
 impl RocmWeightCache {
+    /// [`Self::resident_ptr`] for a tensor that does not outlive the run. A rotary
+    /// table is rebuilt every step, and the allocator hands its address to the next
+    /// one: keyed by address, cos came back as the last step's sin.
+    fn resident_table(
+        &mut self,
+        gpu: &mut hipfire_rdna::Gpu,
+        tensor: &CpuTensor,
+    ) -> DiffusionResult<*mut std::ffi::c_void> {
+        let key = (content_hash(&tensor.data), tensor.data.len());
+        if !self.tables.contains_key(&key) {
+            let resident = gpu
+                .upload_f32(&tensor.data, &tensor.shape)
+                .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
+            self.tables.insert(key, resident);
+        }
+        Ok(self.tables[&key].buf.as_ptr())
+    }
+
     /// Return the raw device pointer for `tensor`, uploading it once on first use.
+    /// Keyed by host address, so `tensor` must live as long as the model.
     fn resident_ptr(
         &mut self,
         gpu: &mut hipfire_rdna::Gpu,
@@ -642,33 +671,10 @@ impl RocmWeightCache {
             )));
         }
         let ng = k / GROUP;
+        if weight.quant_type == QT_DIFFUSION_TENSOR_OQ8_PLAIN {
+            return self.resident_opus_blob(gpu, weight, m, k, 8);
+        }
         if !self.named_oq8.contains_key(&weight.name) {
-            // Already-quantized on disk: blob is [int8 M*K | f32 scales M*ng].
-            if weight.quant_type == QT_DIFFUSION_TENSOR_OQ8_PLAIN {
-                let blob = weight.read_bytes()?;
-                let packed_len = m * k;
-                if blob.len() != packed_len + m * ng * 4 {
-                    return Err(DiffusionError::InvalidMetadata(format!(
-                        "resident_oq8: oq8-plain {:?} has {} bytes, expected {}",
-                        weight.name,
-                        blob.len(),
-                        packed_len + m * ng * 4
-                    )));
-                }
-                let scales: Vec<f32> = blob[packed_len..]
-                    .chunks_exact(4)
-                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                    .collect();
-                let w_i8 = gpu
-                    .upload_raw(&blob[..packed_len], &[packed_len])
-                    .map_err(|e| DiffusionError::BackendUnavailable(e.to_string()))?;
-                let w_scales = gpu
-                    .upload_f32(&scales, &[m * ng])
-                    .map_err(|e| DiffusionError::BackendUnavailable(e.to_string()))?;
-                self.named_oq8.insert(weight.name.clone(), (w_i8, w_scales));
-                let (w_i8, w_scales) = self.named_oq8.get(&weight.name).unwrap();
-                return Ok((w_i8.buf.as_ptr(), w_scales.buf.as_ptr(), ng));
-            }
             // Fuse decode + per-group symmetric int8 quant and fan out over rows
             // with rayon (the bf16 fast path reads values straight from the
             // packed bytes, skipping the transient full-f32 decode).
@@ -713,6 +719,36 @@ impl RocmWeightCache {
         Ok((w_i8.buf.as_ptr(), w_scales.buf.as_ptr(), ng))
     }
 
+    /// A weight the artifact stores quantized, uploaded as it is: `(codes ptr,
+    /// scales ptr, groups per row)`, the scales right behind the codes.
+    fn resident_opus_blob(
+        &mut self,
+        gpu: &mut hipfire_rdna::Gpu,
+        weight: &ResidentWeight,
+        m: usize,
+        k: usize,
+        bits: usize,
+    ) -> DiffusionResult<(*mut std::ffi::c_void, *mut std::ffi::c_void, usize)> {
+        let (codes, groups) = (m * k * bits / 8, k / 256);
+        if !self.opus_blobs.contains_key(&weight.name) {
+            let blob = weight.read_bytes()?;
+            if blob.len() != codes + m * groups * 4 {
+                return Err(DiffusionError::InvalidMetadata(format!(
+                    "int{bits} weight {:?} has {} bytes, expected {}",
+                    weight.name,
+                    blob.len(),
+                    codes + m * groups * 4
+                )));
+            }
+            let resident = gpu
+                .upload_raw(&blob, &[blob.len()])
+                .map_err(|e| DiffusionError::BackendUnavailable(e.to_string()))?;
+            self.opus_blobs.insert(weight.name.clone(), resident);
+        }
+        let base = self.opus_blobs[&weight.name].buf.as_ptr();
+        Ok((base, unsafe { base.cast::<u8>().add(codes) }.cast(), groups))
+    }
+
     /// Load-time W4A8: return `(packed-int4 weight ptr, f32 scale ptr, n_groups)`
     /// for a resident linear weight `[out, in]` (`in % 256 == 0`), built once by
     /// decoding the bf16 source and per-group (256) symmetric int4 quantizing it,
@@ -738,36 +774,10 @@ impl RocmWeightCache {
             )));
         }
         let ng = k / GROUP;
+        if weight.quant_type == QT_DIFFUSION_TENSOR_OQ4_PLAIN {
+            return self.resident_opus_blob(gpu, weight, m, k, 4);
+        }
         if !self.named_w4a8.contains_key(&weight.name) {
-            // Already-quantized on disk (mixed-precision / oq4 artifact): the blob
-            // is [packed int4 M*K/2 | f32 scales M*ng] — upload directly, no
-            // read-of-bf16 and no requant. This is the load-time win.
-            if weight.quant_type == QT_DIFFUSION_TENSOR_OQ4_PLAIN {
-                let blob = weight.read_bytes()?;
-                let packed_len = m * k / 2;
-                if blob.len() != packed_len + m * ng * 4 {
-                    return Err(DiffusionError::InvalidMetadata(format!(
-                        "resident_w4a8: oq4-plain {:?} has {} bytes, expected {}",
-                        weight.name,
-                        blob.len(),
-                        packed_len + m * ng * 4
-                    )));
-                }
-                let scales: Vec<f32> = blob[packed_len..]
-                    .chunks_exact(4)
-                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                    .collect();
-                let w_i4 = gpu
-                    .upload_raw(&blob[..packed_len], &[packed_len])
-                    .map_err(|e| DiffusionError::BackendUnavailable(e.to_string()))?;
-                let w_scales = gpu
-                    .upload_f32(&scales, &[m * ng])
-                    .map_err(|e| DiffusionError::BackendUnavailable(e.to_string()))?;
-                self.named_w4a8
-                    .insert(weight.name.clone(), (w_i4, w_scales));
-                let (w_i4, w_scales) = self.named_w4a8.get(&weight.name).unwrap();
-                return Ok((w_i4.buf.as_ptr(), w_scales.buf.as_ptr(), ng));
-            }
             // Fuse decode + per-group int4 quant, fanned out over rows with rayon.
             let (packed, scales) = if weight.quant_type == QT_DIFFUSION_TENSOR_BF16 {
                 let prof = crate::gpu_ops::profile::enabled();
@@ -1054,6 +1064,29 @@ impl DiffusionGenerationRuntimeContext {
         }
     }
 
+    /// Free the device copies of the streamed weights whose names start with
+    /// `prefix`.
+    fn free_weights(&mut self, prefix: &str) -> DiffusionResult<()> {
+        let Some(gpu) = self.rocm_gpu.as_mut() else {
+            return Ok(());
+        };
+        let mut freed = false;
+        for cache in [
+            &mut self.rocm_weights.named_bf16,
+            &mut self.rocm_weights.opus_blobs,
+        ] {
+            for (_, weight) in cache.extract_if(|name, _| name.starts_with(prefix)) {
+                gpu.free_tensor(weight)
+                    .map_err(|e| DiffusionError::BackendUnavailable(e.to_string()))?;
+                freed = true;
+            }
+        }
+        if freed {
+            gpu.drain_pool();
+        }
+        Ok(())
+    }
+
     fn rocm_device_id(&self) -> Option<i32> {
         self.options.rocm_device_id
     }
@@ -1321,6 +1354,8 @@ pub(crate) fn decode_tensor_payload(
         QT_DIFFUSION_TENSOR_HFQ6_G256 => decode_hfq6_g256_slice(name, bytes, elem_count)?,
         QT_DIFFUSION_TENSOR_OQ4_G256 => decode_oq4g256_slice(name, bytes, elem_count)?,
         QT_DIFFUSION_TENSOR_OQ8_G256 => decode_oq8g256_slice(name, bytes, elem_count)?,
+        QT_DIFFUSION_TENSOR_OQ4_PLAIN => decode_oq_plain_slice(name, bytes, elem_count, 4)?,
+        QT_DIFFUSION_TENSOR_OQ8_PLAIN => decode_oq_plain_slice(name, bytes, elem_count, 8)?,
         QT_DIFFUSION_TENSOR_OQF_W4 => decode_oqf_slice(name, bytes, elem_count, 4)?,
         QT_DIFFUSION_TENSOR_OQF_W2 => decode_oqf_slice(name, bytes, elem_count, 2)?,
         QT_DIFFUSION_TENSOR_OQF_W1 => decode_oqf_slice(name, bytes, elem_count, 1)?,
@@ -1400,6 +1435,33 @@ impl ResidentWeight {
         file.read_exact_at(&mut buf, self.data_offset as u64)
             .map_err(|err| DiffusionError::Io(format!("read weight {:?}: {err}", self.name)))?;
         Ok(buf)
+    }
+
+    /// One row of a `[rows, width]` bf16 table, read from the file: an embedding
+    /// is mostly unused, so it is never held in memory.
+    pub(crate) fn read_bf16_row(&self, row: usize) -> DiffusionResult<Vec<f32>> {
+        use std::os::unix::fs::FileExt;
+        let [rows, width] = self.shape[..] else {
+            return Err(DiffusionError::InvalidMetadata(format!(
+                "{:?} is not a [rows, width] table",
+                self.name
+            )));
+        };
+        if row >= rows {
+            return Err(DiffusionError::InvalidRequest(format!(
+                "row {row} is past the {rows} rows of {:?}",
+                self.name
+            )));
+        }
+        if self.quant_type != QT_DIFFUSION_TENSOR_BF16 {
+            let start = row * width;
+            return Ok(self.decode()?.data[start..start + width].to_vec());
+        }
+        let mut buf = vec![0u8; width * 2];
+        std::fs::File::open(&self.path)
+            .and_then(|f| f.read_exact_at(&mut buf, (self.data_offset + row * width * 2) as u64))
+            .map_err(|err| DiffusionError::Io(format!("read weight {:?}: {err}", self.name)))?;
+        Ok(decode_bf16_slice(&buf))
     }
 
     /// Test-only: build a bf16-source `ResidentWeight` from f32 values (RNE
@@ -1953,12 +2015,16 @@ impl NativeDiffusionRuntime {
             };
         let is_krea2 = matches!(transformer_family, Some(TransformerDenoiserFamily::Krea2));
         let is_flux2 = matches!(transformer_family, Some(TransformerDenoiserFamily::Flux2));
-        let text_conditioner = if is_krea2 {
+        let is_qwen_image = matches!(
+            transformer_family,
+            Some(TransformerDenoiserFamily::QwenImage)
+        );
+        let text_conditioner = if is_krea2 || is_qwen_image {
             Self::load_krea2_conditioner(hfq, metadata, config)?
         } else {
             None
         };
-        let krea2_tokenizer = if is_krea2 {
+        let krea2_tokenizer = if is_krea2 || is_qwen_image {
             hfq.tensor_data_vec("tokenizer/tokenizer.json")
                 .and_then(|(_, bytes)| String::from_utf8(bytes).ok())
                 .and_then(|json| hipfire_model::tokenizer::Tokenizer::from_hf_json(&json).ok())
@@ -2055,7 +2121,9 @@ impl NativeDiffusionRuntime {
             .unwrap_or_else(|| text_encoder.clone());
         let heads = json_usize(&text_config, "num_attention_heads").unwrap_or(32);
         let kv_heads = json_usize(&text_config, "num_key_value_heads").unwrap_or(8);
-        let head_dim = json_usize(&text_config, "head_dim").unwrap_or(128);
+        let head_dim = json_usize(&text_config, "head_dim")
+            .or_else(|| Some(json_usize(&text_config, "hidden_size")? / heads))
+            .unwrap_or(128);
         let rope_theta = text_config
             .get("rope_parameters")
             .and_then(|params| json_f32(params, "rope_theta"))
@@ -2068,11 +2136,18 @@ impl NativeDiffusionRuntime {
             .and_then(|text| parse_json_lenient(&text).ok())
             .unwrap_or_else(|| json!({}));
         let select_layers = json_usize_vec(&model_index, "text_encoder_select_layers");
-        let fusion_heads = config
-            .transformer
-            .as_ref()
-            .and_then(|transformer| transformer.text_num_attention_heads)
-            .unwrap_or(20);
+        let (select_layers, fusion_heads) = if select_layers.is_empty() {
+            // Qwen-Image: the last hidden state, no fusion stack.
+            let layers = json_usize(&text_config, "num_hidden_layers").unwrap_or(28);
+            (vec![layers], None)
+        } else {
+            let heads = config
+                .transformer
+                .as_ref()
+                .and_then(|transformer| transformer.text_num_attention_heads)
+                .unwrap_or(20);
+            (select_layers, Some(heads))
+        };
         Krea2TextConditioner::from_hfq(
             hfq,
             "text_encoder/tensors/language_model",
@@ -2765,6 +2840,8 @@ pub use unet::*;
 
 mod vae;
 pub use vae::*;
+mod wan_vae;
+pub(crate) use wan_vae::*;
 
 mod superres;
 pub use superres::DiffusionSuperResModel;

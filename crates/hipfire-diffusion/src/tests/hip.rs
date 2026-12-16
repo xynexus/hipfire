@@ -324,6 +324,7 @@ fn flash_attention_resident_matches_cpu_reference() {
         (2, 2, 24, 10, 5),                           // cross-attn, q_seq != k_seq
         (1, 4, 20, 12, 12),                          // head_dim 20 (< wave width)
         (2, 1, 64, 9, 9),                            // single head, head_dim 64
+        (1, 1, 384, 40, 40),                         // single head, Wan VAE mid-block
     ];
     for (idx, (b, heads, head_dim, q_seq, k_seq)) in cases.into_iter().enumerate() {
         let hidden = heads * head_dim;

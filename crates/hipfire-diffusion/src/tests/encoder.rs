@@ -513,12 +513,12 @@ fn wan_image_decoder_assembles_and_runs_end_to_end() {
     tensors.extend(resnet("decoder.up_blocks.0.resnets.0"));
     write_hfqm_package_mem(&path, HFQ_ARCH_DIFFUSION, "{}", &tensors).unwrap();
     let hfq = HfqFile::open_index_only(&path).unwrap();
-    let decoder = WanImageDecoder::from_hfq(&hfq, "decoder").unwrap().unwrap();
+    let decoder = WanImageCoder::decoder(&hfq, "decoder").unwrap().unwrap();
     let latent = CpuTensor {
         shape: vec![1, 1, 2, 2],
         data: vec![1.0, 2.0, 3.0, 4.0],
     };
-    let out = decoder.decode(&latent).unwrap();
+    let out = decoder.forward(&latent).unwrap();
     // one up_block upsamples 2x2 -> 4x4; conv_out has 3 channels.
     assert_eq!(out.shape, vec![1, 3, 4, 4]);
     assert!(out.data.iter().all(|v| v.is_finite()));

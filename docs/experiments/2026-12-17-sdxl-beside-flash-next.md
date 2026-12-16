@@ -62,8 +62,8 @@ Old and new images differ by 43.6 dB PSNR at 1024 (mean 0.60/255).
 
 ## Limits
 
-- WMMA attention covers head dims 64 (SDXL) and 512 (VAE). FLUX, Krea and
-  Qwen-Image use 128 and keep the older kernel.
+- WMMA attention then covered head dims 64 (SDXL) and 512 (VAE) only; FLUX, Krea
+  and Qwen-Image (128) followed in `2026-12-17-mmdit-image-models.md`.
 - The WMMA convolution is gfx11 only; other targets keep the f32 kernel.
 - Linears still run as bf16, slightly coarser than the fp16 source; not compared.
 - A single-file SDXL checkpoint import still drops `add_embedding`. Use the

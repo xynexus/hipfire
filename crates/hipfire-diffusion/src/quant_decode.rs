@@ -237,6 +237,35 @@ pub(crate) fn decode_oq4g256_slice(
 /// scales]` at `bits` ∈ {1,2,4}: `f32 = (u − 2^(bits-1)) · scale[i/256]`. Mirrors
 /// `hipfire_quantize::opus_lowbit` (dense LSB-first codes, 256-group scales). The
 /// flat 256-group index equals the (row, group) scale index because K % 256 == 0.
+/// Decode a plain Opus weight: signed codes (int4 low nibble first, or int8),
+/// then one f32 scale per 256.
+pub(crate) fn decode_oq_plain_slice(
+    name: &str,
+    bytes: &[u8],
+    elem_count: usize,
+    bits: usize,
+) -> DiffusionResult<Vec<f32>> {
+    let codes = elem_count * bits / 8;
+    let expected = codes + elem_count / 256 * 4;
+    if bytes.len() != expected {
+        return Err(DiffusionError::InvalidMetadata(format!(
+            "plain int{bits} tensor {name:?} has {} bytes, expected {expected}",
+            bytes.len()
+        )));
+    }
+    let scales = decode_f32_slice(&bytes[codes..]);
+    Ok((0..elem_count)
+        .map(|i| {
+            let q = if bits == 8 {
+                bytes[i] as i8
+            } else {
+                ((bytes[i / 2] >> (4 * (i % 2))) << 4) as i8 >> 4
+            };
+            q as f32 * scales[i / 256]
+        })
+        .collect())
+}
+
 pub(crate) fn decode_oqf_slice(
     name: &str,
     bytes: &[u8],

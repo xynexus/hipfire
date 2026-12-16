@@ -231,6 +231,8 @@ impl DiffusionPipeline {
                     source.clone()
                 };
                 let images = if request.send_images {
+                    // The decoder needs several GB of its own at 1024x1024.
+                    runtime_context.free_weights("transformer/")?;
                     let (rgb, image_runtime_kind) = decode_to_rgb8_with_runtime_context(
                         runtime.decoder.as_ref(),
                         &decode_latents,
@@ -314,6 +316,8 @@ impl DiffusionPipeline {
             full_latents
         };
         let images = if request.send_images {
+            // The decoder needs several GB of its own at 1024x1024.
+            runtime_context.free_weights("transformer/")?;
             let (rgb, image_runtime_kind) = decode_to_rgb8_with_runtime_context(
                 runtime.decoder.as_ref(),
                 &decode_latents,
@@ -471,6 +475,8 @@ impl DiffusionPipeline {
         let mut generation_runtime_kind =
             merge_runtime_kind(runtime.kind, denoise_output.runtime_kind);
         let images = if request.send_images {
+            // The decoder needs several GB of its own at 1024x1024.
+            runtime_context.free_weights("transformer/")?;
             let (rgb, image_runtime_kind) = decode_to_rgb8_with_runtime_context(
                 runtime.decoder.as_ref(),
                 &latents,
@@ -825,6 +831,8 @@ impl DiffusionPipeline {
             false
         };
         let images = if request.batch.send_images {
+            // The decoder needs several GB of its own at 1024x1024.
+            runtime_context.free_weights("transformer/")?;
             let (rgb, image_runtime_kind) = decode_to_rgb8_with_runtime_context(
                 runtime.decoder.as_ref(),
                 &latents,

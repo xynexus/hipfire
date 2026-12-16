@@ -2181,30 +2181,32 @@ pub(crate) fn linear_resident_weight_hip_on_gpu(
     let input_gpu = gpu
         .upload_f32(&input.data, &input.shape)
         .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
-    let weight_ptr = cache.resident_bf16_named(gpu, weight)?;
-    let weight_bytes = out_features
-        .checked_mul(in_features)
-        .and_then(|v| v.checked_mul(std::mem::size_of::<u16>()))
-        .ok_or_else(|| {
-            DiffusionError::InvalidMetadata("linear weight size overflows".to_string())
-        })?;
-    let weight_view = hipfire_rdna::GpuTensor {
-        buf: unsafe { hip_bridge::DeviceBuffer::from_raw(weight_ptr, weight_bytes) },
-        shape: vec![out_features, in_features],
-        dtype: hipfire_rdna::DType::BF16,
-    };
     let output_gpu = gpu
         .alloc_tensor(&[rows, out_features], hipfire_rdna::DType::F32)
         .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
-    gpu.gemm_bf16_x_bf16_wmma(
-        &weight_view,
-        &input_gpu,
-        &output_gpu,
-        out_features,
-        in_features,
-        rows,
-    )
-    .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
+    if !expand_multiply(gpu, cache, weight, &input_gpu, &output_gpu, rows)? {
+        let weight_ptr = cache.resident_bf16_named(gpu, weight)?;
+        let weight_bytes = out_features
+            .checked_mul(in_features)
+            .and_then(|v| v.checked_mul(std::mem::size_of::<u16>()))
+            .ok_or_else(|| {
+                DiffusionError::InvalidMetadata("linear weight size overflows".to_string())
+            })?;
+        let weight_view = hipfire_rdna::GpuTensor {
+            buf: unsafe { hip_bridge::DeviceBuffer::from_raw(weight_ptr, weight_bytes) },
+            shape: vec![out_features, in_features],
+            dtype: hipfire_rdna::DType::BF16,
+        };
+        gpu.gemm_bf16_x_bf16_wmma(
+            &weight_view,
+            &input_gpu,
+            &output_gpu,
+            out_features,
+            in_features,
+            rows,
+        )
+        .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
+    }
     if let Some(bias) = bias {
         let bias_ptr = cache.resident_ptr(gpu, bias)?;
         let mut bias_args = hip_bridge::KernargBlob::new();
@@ -2237,6 +2239,55 @@ pub(crate) fn linear_resident_weight_hip_on_gpu(
         shape: output_shape.to_vec(),
         data,
     })
+}
+
+/// Multiply by a weight the artifact stores as plain int4/int8: expand it to bf16
+/// and run hipBLASLt, as the LLM prefill does. `false` when the weight is not
+/// stored that way or this GPU has no route for it.
+///
+/// Krea-2 at 1024x1024 on gfx1151: the tiled int8 kernels take 3x the bf16 file's
+/// step, this takes the same, and the activation stays bf16.
+fn expand_multiply(
+    gpu: &mut hipfire_rdna::Gpu,
+    cache: &mut RocmWeightCache,
+    weight: &ResidentWeight,
+    input: &hipfire_rdna::GpuTensor,
+    output: &hipfire_rdna::GpuTensor,
+    rows: usize,
+) -> DiffusionResult<bool> {
+    let int8 = weight.quant_type == QT_DIFFUSION_TENSOR_OQ8_PLAIN;
+    if !int8 && weight.quant_type != QT_DIFFUSION_TENSOR_OQ4_PLAIN {
+        return Ok(false);
+    }
+    let (m, k) = (weight.shape[0], weight.shape[1]);
+    // The row floor is the LLM's, whose alternative for few rows is a GEMV on
+    // the packed weight. There is none here.
+    if !gpu.qtip_bf16_route(rows.max(hipfire_rdna::Gpu::GEMV_ROWS_MAX + 1), k) {
+        return Ok(false);
+    }
+    let start = profile::enabled().then(std::time::Instant::now);
+    let (ptr, _, groups) = if int8 {
+        cache.resident_oq8(gpu, weight)?
+    } else {
+        cache.resident_w4a8(gpu, weight)?
+    };
+    let bytes = m * k / if int8 { 1 } else { 2 } + m * groups * 4;
+    let view = hipfire_rdna::GpuTensor {
+        buf: unsafe { hip_bridge::DeviceBuffer::from_raw(ptr, bytes) },
+        shape: vec![bytes],
+        dtype: hipfire_rdna::DType::Raw,
+    };
+    if int8 {
+        gpu.gemm_oq8_bf16_hipblaslt(&view, input, output, m, k, rows)
+    } else {
+        gpu.gemm_oq4_bf16_hipblaslt(&view, input, output, m, k, rows)
+    }
+    .map_err(|e| DiffusionError::BackendUnavailable(e.to_string()))?;
+    if let Some(start) = start {
+        let _ = gpu.hip.device_synchronize();
+        profile::add(&profile::GEMM_NS, start.elapsed().as_nanos() as u64);
+    }
+    Ok(true)
 }
 
 /// Fully resident linear: a resident `GpuTensor` activation × a streaming bf16
@@ -2329,7 +2380,8 @@ pub(crate) fn linear_resident_weight_resident(
     let use_oq8 = !use_w4a8
         && (ondisk_oq8
             || (quant_ok && std::env::var("HIPFIRE_DIFFUSION_OQ8").ok().as_deref() == Some("1")));
-    if let Some(fold_bits) = fold_bits_sel {
+    if expand_multiply(gpu, cache, weight, input, &output, rows)? {
+    } else if let Some(fold_bits) = fold_bits_sel {
         // Fold path: unsigned codes + dynamic-int8 activation (with per-group sum)
         // + register-tiled fold GEMM that cancels the weight zero-point.
         const GROUP: usize = 256;
@@ -3286,7 +3338,7 @@ pub(crate) fn download_resident(
     })
 }
 
-fn resident_dims4(shape: &[usize], label: &str) -> DiffusionResult<[usize; 4]> {
+pub(crate) fn resident_dims4(shape: &[usize], label: &str) -> DiffusionResult<[usize; 4]> {
     match shape {
         [a, b, c, d] => Ok([*a, *b, *c, *d]),
         _ => Err(DiffusionError::InvalidMetadata(format!(
@@ -3654,6 +3706,48 @@ pub(crate) fn group_norm_nchw_resident(
     )?;
     free_resident(gpu, mean)?;
     free_resident(gpu, inv_std)?;
+    Ok(output)
+}
+
+/// Device-resident RMSNorm over the channels of an NCHW tensor, with the SiLU
+/// that usually follows.
+pub(crate) fn rms_norm_nchw_resident(
+    gpu: &mut hipfire_rdna::Gpu,
+    cache: &mut RocmWeightCache,
+    input: &hipfire_rdna::GpuTensor,
+    gamma: &CpuTensor,
+    eps: f32,
+    silu: bool,
+) -> DiffusionResult<hipfire_rdna::GpuTensor> {
+    let [batch, channels, height, width] = resident_dims4(&input.shape, "RMSNorm input")?;
+    if gamma.data.len() != channels {
+        return Err(DiffusionError::InvalidMetadata(format!(
+            "RMSNorm gamma length {} != channels {channels}",
+            gamma.data.len()
+        )));
+    }
+    let dim = |value: usize| i32_kernel_dim("RMSNorm", value);
+    let gamma_ptr = cache.resident_ptr(gpu, gamma)?;
+    let output = alloc_resident_f32(gpu, &input.shape)?;
+    let mut args = hip_bridge::KernargBlob::new();
+    args.push_ptr(input.buf.as_ptr());
+    args.push_ptr(gamma_ptr);
+    args.push_ptr(output.buf.as_ptr());
+    for value in [batch, channels, height * width, usize::from(silu)] {
+        args.push_i32(dim(value)?);
+    }
+    args.push_f32(eps);
+    args.pad_to(16);
+    ensure_and_launch_diffusion_kernel(
+        gpu,
+        "diffusion_rms_norm_nchw_f32",
+        DIFFUSION_RMS_NORM_NCHW_HIP_SRC,
+        "diffusion_rms_norm_nchw_f32",
+        [dim((batch * height * width).div_ceil(256))? as u32, 1, 1],
+        [256, 1, 1],
+        0,
+        &mut args,
+    )?;
     Ok(output)
 }
 
@@ -4308,9 +4402,11 @@ fn attention_wmma_resident(
         &mut args,
     )?;
 
-    // Waves per query tile: the 512-wide head accumulates 128 dims per wave.
+    // Waves per query tile: the wide heads accumulate 128 dims per wave.
     let (name, split) = match head_dim {
         64 => ("diffusion_attention_wmma_h64", 1),
+        128 => ("diffusion_attention_wmma_h128", 1),
+        384 => ("diffusion_attention_wmma_h384", 3),
         _ => ("diffusion_attention_wmma_h512", 4),
     };
     let waves = batch * heads * q_seq.div_ceil(16) * split;
@@ -4370,10 +4466,9 @@ pub(crate) fn scaled_dot_product_attention_resident(
         return Ok(output);
     }
 
-    // SDXL's head sizes (UNet 64, VAE mid-block 512) run on the matrix units.
-    // ponytail: 128 (FLUX/Krea/Qwen-Image) keeps the q-tile kernel below until
-    // someone checks those models' images with f16 scores.
-    if gpu.arch_caps.has_wmma_w32() && matches!(head_dim, 64 | 512) {
+    // SDXL's head sizes (UNet 64, VAE mid-block 512) and the Wan VAE's 384 run on
+    // the matrix units.
+    if gpu.arch_caps.has_wmma_w32() && matches!(head_dim, 64 | 128 | 384 | 512) {
         attention_wmma_resident(gpu, q, k, v, &output, heads)?;
         return Ok(output);
     }
@@ -4968,7 +5063,7 @@ pub(crate) fn gated_residual_3d_resident(
 
 /// Device-resident Qwen interleaved RoPE over `[batch, seq, heads*head_dim]`.
 /// `cos`/`sin` are `[seq, head_dim/2]` frequency tables (resident-cached by
-/// pointer, stable across steps). Keeps the activation on-device.
+/// content). Keeps the activation on-device.
 #[allow(dead_code)]
 pub(crate) fn rope_qwen_resident(
     gpu: &mut hipfire_rdna::Gpu,
@@ -4999,8 +5094,8 @@ pub(crate) fn rope_qwen_resident(
     if total_pairs == 0 {
         return Ok(output);
     }
-    let cos_ptr = cache.resident_ptr(gpu, cos)?;
-    let sin_ptr = cache.resident_ptr(gpu, sin)?;
+    let cos_ptr = cache.resident_table(gpu, cos)?;
+    let sin_ptr = cache.resident_table(gpu, sin)?;
     let mut kernargs = hip_bridge::KernargBlob::new();
     kernargs.push_ptr(input.buf.as_ptr());
     kernargs.push_ptr(cos_ptr);
@@ -5228,8 +5323,22 @@ pub(crate) fn clip_activation_resident(
     input: &hipfire_rdna::GpuTensor,
     gelu: bool,
 ) -> DiffusionResult<hipfire_rdna::GpuTensor> {
-    let elements = checked_shape_elements("QuickGELU input", &input.shape)?;
-    let n = i32_kernel_dim("QuickGELU elements", elements)?;
+    let function = if gelu {
+        "diffusion_gelu_f32"
+    } else {
+        "diffusion_quick_gelu_f32"
+    };
+    activation_resident(gpu, input, function)
+}
+
+/// An elementwise kernel of the `diffusion_quick_gelu_f32` module.
+pub(crate) fn activation_resident(
+    gpu: &mut hipfire_rdna::Gpu,
+    input: &hipfire_rdna::GpuTensor,
+    function: &str,
+) -> DiffusionResult<hipfire_rdna::GpuTensor> {
+    let elements = checked_shape_elements("activation input", &input.shape)?;
+    let n = i32_kernel_dim("activation elements", elements)?;
     gpu.bind_thread()
         .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
     let output = alloc_resident_f32(gpu, &input.shape)?;
@@ -5243,11 +5352,7 @@ pub(crate) fn clip_activation_resident(
         gpu,
         "diffusion_quick_gelu_f32",
         DIFFUSION_QUICK_GELU_HIP_SRC,
-        if gelu {
-            "diffusion_gelu_f32"
-        } else {
-            "diffusion_quick_gelu_f32"
-        },
+        function,
         grid,
         [256, 1, 1],
         0,

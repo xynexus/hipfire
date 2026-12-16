@@ -720,6 +720,20 @@ extern "C" __global__ void diffusion_gelu_f32(
     float value = input[idx];
     output[idx] = 0.5f * value * (1.0f + erff(value * 0.70710678f));
 }
+
+extern "C" __global__ void diffusion_gelu_tanh_f32(
+    const float* input,
+    float* output,
+    int n
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) {
+        return;
+    }
+    float value = input[idx];
+    float arg = 0.7978845608f * (value + 0.044715f * value * value * value);
+    output[idx] = 0.5f * value * (1.0f + tanhf(arg));
+}
 "#;
 
 pub(crate) const DIFFUSION_CLIP_EMBEDDINGS_HIP_SRC: &str = r#"
@@ -1368,6 +1382,8 @@ extern "C" __global__ void diffusion_attention_wmma_h##HEAD_DIM(                
     attention_body<HEAD_DIM / 16, ND>(q, k, vt, output, batch, q_seq, k_seq, hidden, heads); \
 }
 ATTENTION(64, 4)
+ATTENTION(128, 8)
+ATTENTION(384, 8)
 ATTENTION(512, 8)
 "#;
 
@@ -1917,5 +1933,30 @@ extern "C" __global__ void diffusion_repeat_kv_heads_f32(
     int kv_head = head / group;
     long src = ((long)(b * seq + token)) * in_width + (long)kv_head * head_dim + dim;
     output[idx] = input[src];
+}
+"#;
+
+// RMSNorm over the channels of an NCHW tensor, optionally followed by SiLU. One
+// work-item per position; both passes walk the channels.
+pub(crate) const DIFFUSION_RMS_NORM_NCHW_HIP_SRC: &str = r#"
+#include <hip/hip_runtime.h>
+
+extern "C" __global__ void diffusion_rms_norm_nchw_f32(
+    const float* __restrict__ input, const float* __restrict__ gamma,
+    float* __restrict__ output, int batch, int channels, int spatial, int silu, float eps
+) {
+    long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (long)batch * spatial) return;
+    long base = (idx / spatial) * channels * spatial + idx % spatial;
+    float sum = 0.0f;
+    for (int c = 0; c < channels; c++) {
+        float v = input[base + (long)c * spatial];
+        sum += v * v;
+    }
+    const float inv = rsqrtf(sum / channels + eps);
+    for (int c = 0; c < channels; c++) {
+        float v = input[base + (long)c * spatial] * inv * gamma[c];
+        output[base + (long)c * spatial] = silu ? v / (1.0f + expf(-v)) : v;
+    }
 }
 "#;
