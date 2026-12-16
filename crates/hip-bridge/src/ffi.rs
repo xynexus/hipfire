@@ -237,6 +237,11 @@ impl Default for HipPointerAttribute {
 /// Loaded HIP runtime — holds the dlopen'd library and resolved function pointers.
 pub struct HipRuntime {
     _lib: Library,
+    /// Device pointers `malloc` handed out and `free` has not taken back; kept
+    /// only after [`HipRuntime::track_allocations`].
+    live: Option<std::sync::Mutex<std::collections::HashSet<usize>>>,
+    /// Modules loaded while tracking; each pins its code object on the device.
+    live_modules: std::sync::Mutex<Vec<usize>>,
 
     // Init
     fn_init: unsafe extern "C" fn(c_uint) -> u32,
@@ -290,6 +295,7 @@ pub struct HipRuntime {
 
     // Modules & kernels
     fn_module_load: unsafe extern "C" fn(*mut HipModule, *const c_char) -> u32,
+    fn_module_unload: unsafe extern "C" fn(HipModule) -> u32,
     fn_module_load_data: unsafe extern "C" fn(*mut HipModule, *const c_void) -> u32,
     fn_module_get_function: unsafe extern "C" fn(*mut HipFunction, HipModule, *const c_char) -> u32,
     fn_module_launch_kernel: unsafe extern "C" fn(
@@ -600,6 +606,11 @@ impl HipRuntime {
                     "hipStreamDestroy",
                     unsafe extern "C" fn(HipStream) -> u32
                 ),
+                fn_module_unload: load_fn!(
+                    lib,
+                    "hipModuleUnload",
+                    unsafe extern "C" fn(HipModule) -> u32
+                ),
                 fn_module_load: load_fn!(
                     lib,
                     "hipModuleLoad",
@@ -771,6 +782,8 @@ impl HipRuntime {
                     HipDestroyExtMemFn
                 ),
                 _lib: lib,
+                live: None,
+                live_modules: Default::default(),
             }
         };
 
@@ -1166,11 +1179,47 @@ impl HipRuntime {
                 &format!("hipMalloc({size} bytes = {:.2} MiB){where_}", mib(size)),
             ));
         }
+        if let Some(live) = &self.live {
+            live.lock().unwrap().insert(ptr as usize);
+        }
         Ok(DeviceBuffer {
             ptr,
             size,
             origin: BufferOrigin::Direct,
         })
+    }
+
+    /// Remember every later `malloc`, so [`Self::free_tracked`] can release what
+    /// is still live. For a runtime whose owner is torn down inside a process
+    /// that keeps going: `DeviceBuffer` has no `Drop`, so anything an early
+    /// return strands would otherwise stay allocated until exit.
+    pub fn track_allocations(&mut self) {
+        self.live.get_or_insert_with(Default::default);
+    }
+
+    fn track_module(&self, module: HipModule) {
+        if self.live.is_some() {
+            self.live_modules.lock().unwrap().push(module as usize);
+        }
+    }
+
+    /// Free every tracked allocation still live and return how many there were.
+    /// Modules loaded while tracking are unloaded too.
+    ///
+    /// # Safety
+    /// No `DeviceBuffer`, `Module` or `Function` from this runtime may be used or
+    /// freed afterwards, and no work may be in flight.
+    pub unsafe fn free_tracked(&self) -> usize {
+        let Some(live) = &self.live else { return 0 };
+        let pointers = std::mem::take(&mut *live.lock().unwrap_or_else(|e| e.into_inner()));
+        for &ptr in &pointers {
+            (self.fn_free)(ptr as *mut c_void);
+        }
+        let mut modules = self.live_modules.lock().unwrap_or_else(|e| e.into_inner());
+        for module in modules.drain(..) {
+            (self.fn_module_unload)(module as HipModule);
+        }
+        pointers.len()
     }
 
     /// Allocate page-locked host memory through HIP. This is the staging
@@ -1210,6 +1259,9 @@ impl HipRuntime {
             buf.ptr,
             buf.size
         );
+        if let Some(live) = &self.live {
+            live.lock().unwrap().remove(&(buf.ptr as usize));
+        }
         let code = unsafe { (self.fn_free)(buf.ptr) };
         self.check(code, "hipFree")
     }
@@ -1626,6 +1678,7 @@ impl HipRuntime {
         let mut module: HipModule = ptr::null_mut();
         let code = unsafe { (self.fn_module_load)(&mut module, c_path.as_ptr()) };
         self.check(code, "hipModuleLoad")?;
+        self.track_module(module);
         Ok(Module(module))
     }
 
@@ -1634,6 +1687,7 @@ impl HipRuntime {
         let code =
             unsafe { (self.fn_module_load_data)(&mut module, image.as_ptr() as *const c_void) };
         self.check(code, "hipModuleLoadData")?;
+        self.track_module(module);
         Ok(Module(module))
     }
 

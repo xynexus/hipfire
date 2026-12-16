@@ -374,6 +374,15 @@ pub static CONFIG_FIELDS: &[ConfigField] = &[
         "Model tag, alias, or path to use when a request omits the model."
     ),
     field!(
+        "default_image_model",
+        ConfigType::String,
+        Requirement::Optional,
+        None,
+        GLOBAL_RUNTIME,
+        ConfigMutability::LoadTime,
+        "Diffusion model the /sdapi/v1 image routes use when neither the request nor the client's sd_model_checkpoint option names one. Independent of default_model, which serves chat."
+    ),
+    field!(
         "prewarm_priority",
         ConfigType::U32,
         Requirement::Optional,

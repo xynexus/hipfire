@@ -239,10 +239,9 @@ pub enum LinearPrecision {
 #[derive(Default)]
 struct RocmWeightCache {
     entries: std::collections::HashMap<(usize, usize), hipfire_rdna::GpuTensor>,
-    /// F16 copies of weights, for the Phase 3 WMMA-GEMM convolution path. Keyed
-    /// the same way as `entries`; populated lazily by converting the resident
-    /// F32 weight once.
-    f16_entries: std::collections::HashMap<(usize, usize), hipfire_rdna::GpuTensor>,
+    /// F16 convolution weights in the matrix kernel's `[OC, tap, IC]` order,
+    /// keyed by [`LazyWeight::key`].
+    conv_f16: std::collections::HashMap<String, hipfire_rdna::GpuTensor>,
     /// BF16 copies of weights for the bf16 WMMA-GEMM linear path. Keyed the same
     /// way; built once by casting a *transient* F32 upload (freed immediately),
     /// so only the BF16 buffer (1x the source bf16 size) stays resident. This is
@@ -939,48 +938,54 @@ impl RocmWeightCache {
         Ok((w_u.buf.as_ptr(), w_scales.buf.as_ptr(), ng))
     }
 
-    /// Return the raw device pointer to an F16 copy of `tensor`, converting the
-    /// (resident) F32 weight once on first use. The F16 buffer holds the same
-    /// element count as `tensor`; the caller wraps it in a non-owning
-    /// [`hipfire_rdna::GpuTensor`] for the GEMM.
-    fn resident_f16_ptr(
+    /// BF16 device copy of a linear weight, streamed from the file when it has
+    /// not been expanded on the host.
+    fn resident_bf16_lazy(
         &mut self,
         gpu: &mut hipfire_rdna::Gpu,
-        tensor: &CpuTensor,
+        weight: &LazyWeight,
     ) -> DiffusionResult<*mut std::ffi::c_void> {
-        let key = (tensor.data.as_ptr() as usize, tensor.data.len());
-        if !self.f16_entries.contains_key(&key) {
-            let f32_ptr = self.resident_ptr(gpu, tensor)?;
-            let n = tensor.data.len();
-            let f16 = gpu
-                .alloc_tensor(&[n], hipfire_rdna::DType::F16)
-                .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
-            let mut kernargs = hip_bridge::KernargBlob::new();
-            kernargs.push_ptr(f32_ptr);
-            kernargs.push_ptr(f16.buf.as_ptr());
-            kernargs.push_i32(i32_kernel_dim("f32->f16 element count", n)?);
-            kernargs.pad_to(16);
-            let grid = [((n as u32).saturating_add(255)) / 256, 1, 1];
-            // No sync: the convert runs on the same stream as, and is enqueued
-            // before, the GEMM that reads the F16 buffer.
-            ensure_and_launch_diffusion_kernel(
-                gpu,
-                "diffusion_f32_to_f16",
-                DIFFUSION_F32_TO_F16_HIP_SRC,
-                "diffusion_f32_to_f16",
-                grid,
-                [256, 1, 1],
-                0,
-                &mut kernargs,
-            )?;
-            self.f16_entries.insert(key, f16);
+        match weight.source() {
+            Some(source) => self.resident_bf16_named(gpu, source),
+            None => self.resident_bf16_ptr(gpu, weight),
         }
-        Ok(self
-            .f16_entries
-            .get(&key)
-            .expect("f16 weight just inserted")
-            .buf
-            .as_ptr())
+    }
+
+    /// F16 device copy of an `[OC, IC, KH, KW]` weight, reordered to
+    /// `[OC', KH*KW, IC']` with OC'/IC' padded by zeros to multiples of 32/16,
+    /// so every matrix-unit operand is one contiguous, aligned load.
+    fn resident_conv_f16(
+        &mut self,
+        gpu: &mut hipfire_rdna::Gpu,
+        weight: &LazyWeight,
+    ) -> DiffusionResult<*mut std::ffi::c_void> {
+        use rayon::prelude::*;
+        let key = weight.key();
+        if !self.conv_f16.contains_key(&key) {
+            let [oc, ic, kh, kw] = weight.shape[..] else {
+                return Err(DiffusionError::InvalidMetadata(format!(
+                    "conv2d weight must be 4D, got {:?}",
+                    weight.shape
+                )));
+            };
+            let (taps, icp) = (kh * kw, ic.next_multiple_of(16));
+            let bits = weight.f16_bits()?;
+            let mut packed = vec![0u16; oc.next_multiple_of(32) * taps * icp];
+            packed
+                .par_chunks_mut(taps * icp)
+                .zip(bits.par_chunks(ic * taps))
+                .for_each(|(out, row)| {
+                    for (i, &value) in row.iter().enumerate() {
+                        out[(i % taps) * icp + i / taps] = value;
+                    }
+                });
+            let bytes: Vec<u8> = packed.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let tensor = gpu
+                .upload_raw(&bytes, &[bytes.len()])
+                .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
+            self.conv_f16.insert(key.clone(), tensor);
+        }
+        Ok(self.conv_f16[&key].buf.as_ptr())
     }
 
     /// Return the device pointer to the oq4 arch-combined buffer for `tensor`
@@ -1022,6 +1027,23 @@ struct DiffusionGenerationRuntimeContext {
     rocm_weights: RocmWeightCache,
 }
 
+impl Drop for DiffusionGenerationRuntimeContext {
+    /// Hand all device memory back: weights, pooled scratch, and whatever an
+    /// error or an interrupt stranded part-way through a step. The server runs
+    /// one context per image next to a loaded LLM, so leaving it to process exit
+    /// loses the whole image model's memory on every request.
+    fn drop(&mut self) {
+        let Some(gpu) = self.rocm_gpu.as_ref() else {
+            return;
+        };
+        let _ = gpu.bind_thread();
+        let _ = gpu.hip.device_synchronize();
+        // SAFETY: every buffer from this runtime belongs to `rocm_weights` or to
+        // `rocm_gpu`, both dropped with `self`, and neither frees on drop.
+        unsafe { gpu.hip.free_tracked() };
+    }
+}
+
 impl DiffusionGenerationRuntimeContext {
     fn new(options: DiffusionGenerationRuntimeOptions) -> Self {
         Self {
@@ -1043,8 +1065,10 @@ impl DiffusionGenerationRuntimeContext {
             ));
         };
         if self.rocm_gpu.is_none() {
-            let gpu = hipfire_rdna::Gpu::init_with_device(device_id)
+            let mut gpu = hipfire_rdna::Gpu::init_with_device(device_id)
                 .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
+            gpu.hip.track_allocations();
+            gpu.hipblaslt_tune = false; // same seed, same image
             self.rocm_gpu = Some(gpu);
             self.rocm_gpu_init_count += 1;
         }
@@ -1354,6 +1378,14 @@ impl ResidentWeight {
         &self.name
     }
 
+    pub(crate) fn quant_type(&self) -> u8 {
+        self.quant_type
+    }
+
+    pub(crate) fn byte_len(&self) -> usize {
+        self.data_size
+    }
+
     /// `pread` the packed payload from the HFQ. Transient: the caller uploads or
     /// decodes it and drops it, so only one weight's bytes are in RAM at a time.
     pub(crate) fn read_bytes(&self) -> DiffusionResult<Vec<u8>> {
@@ -1462,6 +1494,9 @@ pub use quant_encode::{
     HessianSidecar, PlainOpusPolicy, PlainQuantizeSummary, TensorQuantDiff,
 };
 
+mod lazy_weight;
+pub use lazy_weight::LazyWeight;
+
 mod quant_calib;
 pub use quant_calib::{
     calib_active, calib_begin, calib_finish_and_write, calib_observed_count,
@@ -1526,13 +1561,17 @@ impl DiffusionPipeline {
         validate_diffusion_hfq(&hfq, &metadata)?;
         let config = StableDiffusionConfig::from_hfq(&hfq, &metadata)?;
         let tokenizer = ClipTokenizer::from_hfq_file(&hfq).ok();
-        let tokenizer_2 = ClipTokenizer::from_hfq_file_with_prefix(&hfq, "tokenizer_2").ok();
-        let text_encoder = ClipTextEncoder::from_hfq_file_with_heads(
+        let sdxl = is_sdxl_pipeline_class(&config.pipeline_class);
+        let mut tokenizer_2 = ClipTokenizer::from_hfq_file_with_prefix(&hfq, "tokenizer_2").ok();
+        if let Some(tokenizer_2) = tokenizer_2.as_mut().filter(|_| sdxl) {
+            tokenizer_2.pad_with_bang();
+        }
+        let mut text_encoder = ClipTextEncoder::from_hfq_file_with_heads(
             &hfq,
             config.text_encoder.num_attention_heads.unwrap_or(12),
         )
         .ok();
-        let text_encoder_2 = config.text_encoder_2.as_ref().and_then(|config| {
+        let mut text_encoder_2 = config.text_encoder_2.as_ref().and_then(|config| {
             ClipTextEncoder::from_hfq_file_with_prefix_and_heads(
                 &hfq,
                 "text_encoder_2",
@@ -1540,6 +1579,15 @@ impl DiffusionPipeline {
             )
             .ok()
         });
+        for (encoder, config) in [
+            (&mut text_encoder, Some(&config.text_encoder)),
+            (&mut text_encoder_2, config.text_encoder_2.as_ref()),
+        ] {
+            if let (Some(encoder), Some(config)) = (encoder, config) {
+                encoder.penultimate = sdxl;
+                encoder.gelu = config.hidden_act.as_deref() == Some("gelu");
+            }
+        }
         let runtime_support_error = native_runtime_support_error(&hfq, &metadata)?;
         let (native_runtime, native_runtime_error) = if let Some(error) = runtime_support_error {
             (None, Some(error))
@@ -2161,6 +2209,7 @@ impl StableDiffusionConfig {
             max_position_embeddings: json_usize(&text_json, "max_position_embeddings")
                 .or(metadata.tokenizer.max_length.map(|value| value as usize)),
             vocab_size: json_usize(&text_json, "vocab_size"),
+            hidden_act: json_optional_string(&text_json, "hidden_act"),
         };
         let text_encoder_2 = text_2_json.as_ref().map(|text_json| TextEncoderConfig {
             class_name: json_string(text_json, "_class_name"),
@@ -2174,6 +2223,7 @@ impl StableDiffusionConfig {
                 .and_then(|tokenizer| tokenizer.max_length)
                 .map(|value| value as usize)),
             vocab_size: json_usize(text_json, "vocab_size"),
+            hidden_act: json_optional_string(text_json, "hidden_act"),
         });
         let unet = UnetConfig {
             class_name: json_string(&unet_json, "_class_name"),
@@ -3199,23 +3249,28 @@ pub struct ClipTextEncoder {
     hidden_size: usize,
     max_length: usize,
     n_heads: usize,
+    /// SDXL cross-attends to the second-to-last layer's output, without the
+    /// final layer norm. The pooled embedding still comes from the last layer.
+    penultimate: bool,
+    /// OpenCLIP bigG uses GELU; OpenAI CLIP uses QuickGELU.
+    gelu: bool,
 }
 
 #[derive(Debug, Clone)]
 struct ClipEncoderLayer {
-    q_proj_weight: CpuTensor,
+    q_proj_weight: LazyWeight,
     q_proj_bias: CpuTensor,
-    k_proj_weight: CpuTensor,
+    k_proj_weight: LazyWeight,
     k_proj_bias: CpuTensor,
-    v_proj_weight: CpuTensor,
+    v_proj_weight: LazyWeight,
     v_proj_bias: CpuTensor,
-    out_proj_weight: CpuTensor,
+    out_proj_weight: LazyWeight,
     out_proj_bias: CpuTensor,
     layer_norm1_weight: CpuTensor,
     layer_norm1_bias: CpuTensor,
-    fc1_weight: CpuTensor,
+    fc1_weight: LazyWeight,
     fc1_bias: CpuTensor,
-    fc2_weight: CpuTensor,
+    fc2_weight: LazyWeight,
     fc2_bias: CpuTensor,
     layer_norm2_weight: CpuTensor,
     layer_norm2_bias: CpuTensor,
@@ -3260,22 +3315,22 @@ impl ClipTextEncoder {
                 break;
             }
             layers.push(ClipEncoderLayer {
-                q_proj_weight: cpu_tensor_from_hfq(
+                q_proj_weight: LazyWeight::from_hfq(
                     hfq,
                     &format!("{prefix}.self_attn.q_proj.weight"),
                 )?,
                 q_proj_bias: cpu_tensor_from_hfq(hfq, &format!("{prefix}.self_attn.q_proj.bias"))?,
-                k_proj_weight: cpu_tensor_from_hfq(
+                k_proj_weight: LazyWeight::from_hfq(
                     hfq,
                     &format!("{prefix}.self_attn.k_proj.weight"),
                 )?,
                 k_proj_bias: cpu_tensor_from_hfq(hfq, &format!("{prefix}.self_attn.k_proj.bias"))?,
-                v_proj_weight: cpu_tensor_from_hfq(
+                v_proj_weight: LazyWeight::from_hfq(
                     hfq,
                     &format!("{prefix}.self_attn.v_proj.weight"),
                 )?,
                 v_proj_bias: cpu_tensor_from_hfq(hfq, &format!("{prefix}.self_attn.v_proj.bias"))?,
-                out_proj_weight: cpu_tensor_from_hfq(
+                out_proj_weight: LazyWeight::from_hfq(
                     hfq,
                     &format!("{prefix}.self_attn.out_proj.weight"),
                 )?,
@@ -3288,9 +3343,9 @@ impl ClipTextEncoder {
                     &format!("{prefix}.layer_norm1.weight"),
                 )?,
                 layer_norm1_bias: cpu_tensor_from_hfq(hfq, &format!("{prefix}.layer_norm1.bias"))?,
-                fc1_weight: cpu_tensor_from_hfq(hfq, &format!("{prefix}.mlp.fc1.weight"))?,
+                fc1_weight: LazyWeight::from_hfq(hfq, &format!("{prefix}.mlp.fc1.weight"))?,
                 fc1_bias: cpu_tensor_from_hfq(hfq, &format!("{prefix}.mlp.fc1.bias"))?,
-                fc2_weight: cpu_tensor_from_hfq(hfq, &format!("{prefix}.mlp.fc2.weight"))?,
+                fc2_weight: LazyWeight::from_hfq(hfq, &format!("{prefix}.mlp.fc2.weight"))?,
                 fc2_bias: cpu_tensor_from_hfq(hfq, &format!("{prefix}.mlp.fc2.bias"))?,
                 layer_norm2_weight: cpu_tensor_from_hfq(
                     hfq,
@@ -3324,6 +3379,8 @@ impl ClipTextEncoder {
             hidden_size,
             max_length,
             n_heads,
+            penultimate: false,
+            gelu: false,
         })
     }
 
@@ -3348,7 +3405,9 @@ impl ClipTextEncoder {
         tokens: &[u32],
         runtime_context: &mut DiffusionGenerationRuntimeContext,
     ) -> DiffusionResult<CpuTensor> {
-        self.encode_tokens_internal_with_runtime_context(tokens, runtime_context)
+        Ok(self
+            .encode_tokens_internal_with_runtime_context(tokens, runtime_context)?
+            .0)
     }
 
     pub fn encode_tokens_with_pooled(
@@ -3379,10 +3438,10 @@ impl ClipTextEncoder {
         end_token: u32,
         runtime_context: &mut DiffusionGenerationRuntimeContext,
     ) -> DiffusionResult<(CpuTensor, Option<Vec<f32>>)> {
-        let hidden_states =
+        let (hidden_states, last) =
             self.encode_tokens_internal_with_runtime_context(tokens, runtime_context)?;
         let pooled = self.pooled_text_embedding_with_runtime_context(
-            &hidden_states,
+            last.as_ref().unwrap_or(&hidden_states),
             tokens,
             end_token,
             runtime_context,
@@ -3390,11 +3449,13 @@ impl ClipTextEncoder {
         Ok((hidden_states, Some(pooled)))
     }
 
+    /// Returns the states the denoiser cross-attends to and, when those are the
+    /// penultimate layer's, the normalized last-layer states for pooling.
     fn encode_tokens_internal_with_runtime_context(
         &self,
         tokens: &[u32],
         runtime_context: &mut DiffusionGenerationRuntimeContext,
-    ) -> DiffusionResult<CpuTensor> {
+    ) -> DiffusionResult<(CpuTensor, Option<CpuTensor>)> {
         if tokens.len() > self.max_length {
             return Err(DiffusionError::InvalidRequest(format!(
                 "CLIP token length {} exceeds max_length {}",
@@ -3422,16 +3483,24 @@ impl ClipTextEncoder {
                 self.hidden_size
             )));
         }
-        for layer in &self.layers {
-            x = layer.forward_with_runtime_context(&x, self.n_heads, runtime_context)?;
+        let mut penultimate = None;
+        for (index, layer) in self.layers.iter().enumerate() {
+            if self.penultimate && index + 1 == self.layers.len() {
+                penultimate = Some(x.clone());
+            }
+            x = layer.forward_with_runtime_context(&x, self.n_heads, self.gelu, runtime_context)?;
         }
-        layer_norm_with_runtime_context(
+        let normed = layer_norm_with_runtime_context(
             &x,
             &self.final_layer_norm_weight,
             &self.final_layer_norm_bias,
             1e-5,
             runtime_context,
-        )
+        )?;
+        Ok(match penultimate {
+            Some(states) => (states, Some(normed)),
+            None => (normed, None),
+        })
     }
 
     /// Phase 1b device-resident CLIP encode. The token+position embedding gather
@@ -3443,7 +3512,7 @@ impl ClipTextEncoder {
         &self,
         tokens: &[u32],
         runtime_context: &mut DiffusionGenerationRuntimeContext,
-    ) -> DiffusionResult<CpuTensor> {
+    ) -> DiffusionResult<(CpuTensor, Option<CpuTensor>)> {
         let x_host = clip_token_position_embeddings(
             &self.token_embedding,
             &self.position_embedding,
@@ -3464,8 +3533,12 @@ impl ClipTextEncoder {
             let mut x = gpu
                 .upload_f32(&x_host.data, &x_host.shape)
                 .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
-            for layer in &self.layers {
-                x = layer.forward_resident(x, n_heads, gpu, cache)?;
+            let mut penultimate = None;
+            for (index, layer) in self.layers.iter().enumerate() {
+                if self.penultimate && index + 1 == self.layers.len() {
+                    penultimate = Some(download_resident(gpu, &x)?);
+                }
+                x = layer.forward_resident(x, n_heads, self.gelu, gpu, cache)?;
             }
             let normed = layer_norm_resident(
                 gpu,
@@ -3478,7 +3551,10 @@ impl ClipTextEncoder {
             free_resident(gpu, x)?;
             let output = download_resident(gpu, &normed)?;
             free_resident(gpu, normed)?;
-            Ok(output)
+            Ok(match penultimate {
+                Some(states) => (states, Some(output)),
+                None => (output, None),
+            })
         })
     }
 
@@ -3510,6 +3586,7 @@ impl ClipEncoderLayer {
         &self,
         x: &CpuTensor,
         n_heads: usize,
+        gelu: bool,
         runtime_context: &mut DiffusionGenerationRuntimeContext,
     ) -> DiffusionResult<CpuTensor> {
         let norm1 = layer_norm_with_runtime_context(
@@ -3530,7 +3607,7 @@ impl ClipEncoderLayer {
         )?;
         let hidden =
             linear_with_runtime_context(&norm2, &self.fc1_weight, &self.fc1_bias, runtime_context)?;
-        let activated = quick_gelu_with_runtime_context(&hidden, runtime_context)?;
+        let activated = clip_activation_with_runtime_context(&hidden, gelu, runtime_context)?;
         let mlp = linear_with_runtime_context(
             &activated,
             &self.fc2_weight,
@@ -3581,6 +3658,7 @@ impl ClipEncoderLayer {
         &self,
         x: hipfire_rdna::GpuTensor,
         n_heads: usize,
+        gelu: bool,
         gpu: &mut hipfire_rdna::Gpu,
         cache: &mut RocmWeightCache,
     ) -> DiffusionResult<hipfire_rdna::GpuTensor> {
@@ -3613,7 +3691,7 @@ impl ClipEncoderLayer {
             Some(&self.fc1_bias),
         )?;
         free_resident(gpu, norm2)?;
-        let activated = quick_gelu_resident(gpu, &hidden)?;
+        let activated = clip_activation_resident(gpu, &hidden, gelu)?;
         free_resident(gpu, hidden)?;
         let mlp = linear_optional_bias_resident(
             gpu,

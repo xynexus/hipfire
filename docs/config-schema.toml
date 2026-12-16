@@ -132,6 +132,17 @@ secret = false
 restart_impact = "none"
 
 [[field]]
+key = "default_image_model"
+type = "string"
+requirement = "optional"
+scopes = ["global", "runtime"]
+mutability = "load_time"
+owner = "hipfire-config"
+description = "Diffusion model the /sdapi/v1 image routes use when neither the request nor the client's sd_model_checkpoint option names one. Independent of default_model, which serves chat."
+secret = false
+restart_impact = "none"
+
+[[field]]
 key = "default_model"
 type = "string"
 requirement = "optional"

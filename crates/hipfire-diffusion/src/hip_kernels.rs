@@ -360,107 +360,92 @@ extern "C" __global__ void diffusion_conv2d_nchw_f32(
 }
 "#;
 
-// Phase 3 — im2col + WMMA-GEMM convolution.
+// Convolution on the matrix units, as a sum over taps of small GEMMs.
 //
-// The naive direct conv above is one thread per output element with an
-// in_channels*kh*kw inner loop; it is the dominant cost of the VAE decode
-// (high-resolution convs). These three kernels feed the matrix-core GEMM
-// (`Gpu::gemm_f16_wmma`, the no-LDS register-tiled WMMA kernel) instead:
-//   1. im2col lowers the activation into a [B*OH*OW, IC*KH*KW] column matrix,
-//   2. the conv weight is reshaped [OC, IC*KH*KW] and cast to F16 (once, cached),
-//   3. per batch, gemm computes Y[OC, OH*OW] = W_f16 @ X^T — which is exactly the
-//      NCHW output slice for that batch, so no transpose is needed,
-//   4. a per-output-channel bias is added.
-
-// Implicit-GEMM convolution: a WMMA GEMM that gathers the im2col columns from
-// the NCHW input on the fly instead of materializing a [B*OH*OW, K] column
-// matrix. This is the fused replacement for a separate im2col kernel + generic
-// gemm_f16_wmma — it removes the column-matrix allocation and its write+read
-// memory traffic.
+// `diffusion_conv_band_nhwc_f16` turns a horizontal band of the f32 NCHW input
+// into zero-padded f16 NHWC, channels rounded up to 16. With the weight stored
+// `[OC, tap, IC]` (`RocmWeightCache::resident_conv_f16`) both WMMA operands are
+// then contiguous 16-element runs: no per-element address arithmetic, which was
+// what starved the previous gather-as-you-go kernel.
 //
-// Per batch slice (blockIdx.z = b): Y_b[OC, OH*OW] = W_f16[OC, K] @ X_bᵀ where
-// X_b[n, c] is the im2col value for output position n=(oy,ox) and tap
-// c=(ic,ky,kx): input[b, ic, oy*stride-pad+ky, ox*stride-pad+kx] (0 if OOB).
-// Y_b[OC, OH*OW] lands directly as the NCHW output slice for batch b.
-//
-// WMMA layout matches gemm_f16_wmma (validated with the AMD matrix calculator):
-// A lane t holds row t cols 0..15; D[reg j][lane t] -> (2j+(t>>4), t&15).
-pub(crate) const DIFFUSION_CONV2D_IMPLICIT_WMMA_HIP_SRC: &str = r#"
+// Each wave owns 32 output channels x 32 output positions and loads every
+// operand once for two products. WMMA layout (AMD matrix calculator): operand
+// lane t holds row t&15, columns 0..15; D[reg j][lane t] -> (2j+(t>>4), t&15).
+pub(crate) const DIFFUSION_CONV2D_WMMA_HIP_SRC: &str = r#"
 #include <hip/hip_runtime.h>
-#include <hip/hip_fp16.h>
 
 typedef _Float16 __attribute__((ext_vector_type(16))) half16_t;
 typedef float    __attribute__((ext_vector_type(8)))  float8_t;
 
-__launch_bounds__(32, 2)
-extern "C" __global__ void diffusion_conv2d_implicit_wmma_f16(
-    const _Float16* __restrict__ W,     // [OC, K] f16, K = IC*KH*KW
-    const float*    __restrict__ input, // [B, IC, IH, IW] f32
-    float*          __restrict__ Y,     // [B, OC, OH*OW] f32
-    int OC, int K, int OHW,
-    int IC, int IH, int IW, int OH, int OW,
-    int KH, int KW, int pad, int stride
+extern "C" __global__ void diffusion_conv_band_nhwc_f16(
+    const float* __restrict__ input,   // [IC, IH, IW] of one batch entry
+    _Float16*    __restrict__ band,    // [BH, PW, ICP]
+    int total, int IC, int ICP, int IH, int IW, int PW,
+    int pad, int y0                    // band row 0 is input row y0 - pad
 ) {
-    const int row_start = blockIdx.x * 16;   // output channels
-    const int col_start = blockIdx.y * 16;   // output positions n
-    const int b = blockIdx.z;
-    const int tid = threadIdx.x;
-    if (row_start >= OC || col_start >= OHW) return;
+    long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int c = idx % ICP;
+    long pix = idx / ICP;
+    int x = (int)(pix % PW) - pad;
+    int y = (int)(pix / PW) + y0 - pad;
+    float v = 0.0f;
+    if (c < IC && x >= 0 && x < IW && y >= 0 && y < IH) {
+        v = input[((long)c * IH + y) * IW + x];
+    }
+    band[idx] = (_Float16)v;
+}
 
-    const _Float16* Wb = W;                              // weights shared across batch
-    const float* in_b = input + (long long)b * IC * IH * IW;
-    float* Yb = Y + (long long)b * OC * OHW;
+__launch_bounds__(32)
+extern "C" __global__ void diffusion_conv2d_wmma_f16(
+    const _Float16* __restrict__ W,    // [OC', taps, ICP]
+    const _Float16* __restrict__ X,    // [BH, PW, ICP]
+    float*          __restrict__ Y,    // [OC, OHW] of one batch entry
+    int OC, int OHW, int OW, int n0, int n_band,
+    int ICP, int PW, int KH, int KW, int stride
+) {
+    const int tid = threadIdx.x, t = tid & 15, hi = tid >> 4;
+    const int r0 = blockIdx.x * 32;    // output channels
+    const int p0 = blockIdx.y * 32;    // positions within the band
+    const _Float16* wp[2];
+    const _Float16* xp[2];
+    #pragma unroll
+    for (int h = 0; h < 2; h++) {
+        wp[h] = W + (long)(r0 + 16 * h + t) * KH * KW * ICP;
+        int n = min(p0 + 16 * h + t, n_band - 1);
+        xp[h] = X + ((long)(n / OW) * stride * PW + (n % OW) * stride) * ICP;
+    }
+    float8_t acc[2][2];
+    #pragma unroll
+    for (int i = 0; i < 4; i++) acc[i >> 1][i & 1] = (float8_t)(0.0f);
 
-    const int my_a_row = row_start + (tid & 15);         // output channel
-    const int my_b_row = col_start + (tid & 15);         // output position n
-    const bool a_in = (my_a_row < OC);
-    const bool b_in = (my_b_row < OHW);
-    const int oy = b_in ? (my_b_row / OW) : 0;
-    const int ox = b_in ? (my_b_row % OW) : 0;
-
-    float8_t acc = {0,0,0,0,0,0,0,0};
-
-    for (int k0 = 0; k0 < K; k0 += 16) {
-        half16_t a;
-        if (a_in) {
-            const _Float16* src = Wb + (long long)my_a_row * K + k0;
-            #pragma unroll
-            for (int j = 0; j < 16; j++) a[j] = (k0 + j < K) ? src[j] : (_Float16)0.0f;
-        } else {
-            #pragma unroll
-            for (int j = 0; j < 16; j++) a[j] = (_Float16)0.0f;
-        }
-
-        half16_t bb;
-        #pragma unroll
-        for (int j = 0; j < 16; j++) {
-            _Float16 val = (_Float16)0.0f;
-            int c = k0 + j;
-            if (b_in && c < K) {
-                int kx = c % KW;
-                int t = c / KW;
-                int ky = t % KH;
-                int ic = t / KH;
-                int iy = oy * stride - pad + ky;
-                int ix = ox * stride - pad + kx;
-                if (iy >= 0 && iy < IH && ix >= 0 && ix < IW) {
-                    val = (_Float16)in_b[((long long)ic * IH + iy) * IW + ix];
-                }
+    for (int ky = 0; ky < KH; ky++) {
+        for (int kx = 0; kx < KW; kx++) {
+            const _Float16* w0 = wp[0] + (ky * KW + kx) * ICP;
+            const _Float16* w1 = wp[1] + (ky * KW + kx) * ICP;
+            const _Float16* x0 = xp[0] + (long)(ky * PW + kx) * ICP;
+            const _Float16* x1 = xp[1] + (long)(ky * PW + kx) * ICP;
+            for (int c = 0; c < ICP; c += 16) {
+                half16_t a0 = *(const half16_t*)(w0 + c);
+                half16_t a1 = *(const half16_t*)(w1 + c);
+                half16_t b0 = *(const half16_t*)(x0 + c);
+                half16_t b1 = *(const half16_t*)(x1 + c);
+                acc[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, acc[0][0]);
+                acc[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b1, acc[0][1]);
+                acc[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b0, acc[1][0]);
+                acc[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, acc[1][1]);
             }
-            bb[j] = val;
         }
-
-        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, bb, acc);
     }
 
-    const int out_col = col_start + (tid & 15);
-    if (out_col < OHW) {
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        int n = p0 + 16 * (i & 1) + t;
+        if (n >= n_band) continue;
         #pragma unroll
         for (int j = 0; j < 8; j++) {
-            int out_row = row_start + 2 * j + (tid >> 4);
-            if (out_row < OC) {
-                Yb[(long long)out_row * OHW + out_col] = acc[j];
-            }
+            int r = r0 + 16 * (i >> 1) + 2 * j + hi;
+            if (r < OC) Y[(long)r * OHW + n0 + n] = acc[i >> 1][i & 1][j];
         }
     }
 }
@@ -588,10 +573,21 @@ extern "C" __global__ void diffusion_row_bias_f32(
 pub(crate) const DIFFUSION_GROUP_NORM_STATS_HIP_SRC: &str = r#"
 #include <hip/hip_runtime.h>
 
-// One wave (32 lanes) per (batch, group). A group's channels are contiguous in
-// NCHW within a batch, so its elements are one contiguous span. Two passes over
-// that span (mean, then sum of squared deviations) match the CPU reference
-// formula and avoid catastrophic cancellation.
+// One workgroup per (batch, group). A group's channels are contiguous in NCHW
+// within a batch, so its elements are one contiguous span. Two passes over that
+// span (mean, then sum of squared deviations) match the CPU reference formula
+// and avoid catastrophic cancellation.
+__device__ __forceinline__ float group_sum(float value, float* waves) {
+    for (int off = 16; off > 0; off >>= 1) value += __shfl_down(value, off);
+    const int wave = threadIdx.x >> 5, n = blockDim.x >> 5;
+    if ((threadIdx.x & 31) == 0) waves[wave] = value;
+    __syncthreads();
+    float total = 0.0f;
+    for (int i = 0; i < n; i++) total += waves[i];
+    __syncthreads();
+    return total;
+}
+
 extern "C" __global__ void diffusion_group_norm_stats_f32(
     const float* input,
     float* mean_out,
@@ -602,34 +598,27 @@ extern "C" __global__ void diffusion_group_norm_stats_f32(
     int groups,
     float eps
 ) {
+    __shared__ float waves[32];
     int bg = blockIdx.x;                 // 0 .. batch*groups - 1
     int group = bg % groups;
     int b = bg / groups;
     int cpg = channels / groups;
     long hw = (long)height * (long)width;
     long group_size = (long)cpg * hw;
-    long base = ((long)b * channels + (long)group * cpg) * hw;
-    int lane = threadIdx.x;              // 0 .. 31
+    const float* x = input + ((long)b * channels + (long)group * cpg) * hw;
+    const int step = blockDim.x;
 
     float s = 0.0f;
-    for (long i = lane; i < group_size; i += 32) {
-        s += input[base + i];
-    }
-    for (int off = 16; off > 0; off >>= 1) {
-        s += __shfl_down(s, off);
-    }
-    float total = __shfl(s, 0);
-    float mean = total / (float)group_size;
+    for (long i = threadIdx.x; i < group_size; i += step) s += x[i];
+    float mean = group_sum(s, waves) / (float)group_size;
 
     float vs = 0.0f;
-    for (long i = lane; i < group_size; i += 32) {
-        float d = input[base + i] - mean;
+    for (long i = threadIdx.x; i < group_size; i += step) {
+        float d = x[i] - mean;
         vs += d * d;
     }
-    for (int off = 16; off > 0; off >>= 1) {
-        vs += __shfl_down(vs, off);
-    }
-    if (lane == 0) {
+    vs = group_sum(vs, waves);
+    if (threadIdx.x == 0) {
         mean_out[bg] = mean;
         inv_std_out[bg] = rsqrtf(vs / (float)group_size + eps);
     }
@@ -717,6 +706,19 @@ extern "C" __global__ void diffusion_quick_gelu_f32(
     }
     float value = input[idx];
     output[idx] = value / (1.0f + expf(-1.702f * value));
+}
+
+extern "C" __global__ void diffusion_gelu_f32(
+    const float* input,
+    float* output,
+    int n
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) {
+        return;
+    }
+    float value = input[idx];
+    output[idx] = 0.5f * value * (1.0f + erff(value * 0.70710678f));
 }
 "#;
 
@@ -1221,6 +1223,152 @@ extern "C" __global__ void diffusion_softmax_rows_f32(
         }
     }
 }
+"#;
+
+// Flash attention on the matrix units (f16 operands, f32 accumulators).
+//
+// A wave owns 16 queries of one (batch, head) and streams the keys 16 at a
+// time. Both products are taken transposed — K.Qt and Vt.Pt — so that in every
+// result lane t&15 is the query: the running max, the softmax sum and the
+// rescale of the accumulators stay lane-local, with one half-wave swap per key
+// tile instead of a five-step reduction per score.
+//
+// NP = head_dim/16 score tiles. ND value tiles are accumulated per wave; when
+// ND < NP (wide heads, where NP accumulators do not fit in registers) several
+// waves share a query tile and each recomputes the scores.
+pub(crate) const DIFFUSION_WMMA_ATTENTION_HIP_SRC: &str = r#"
+#include <hip/hip_runtime.h>
+
+typedef _Float16 __attribute__((ext_vector_type(16))) half16_t;
+typedef float    __attribute__((ext_vector_type(8)))  float8_t;
+
+// Value of the same lane in the other half-wave.
+__device__ __forceinline__ unsigned swap_u32(unsigned x) {
+    return __builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false);
+}
+
+extern "C" __global__ void diffusion_attention_to_f16(
+    const float* __restrict__ in, _Float16* __restrict__ out, int n
+) {
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = (_Float16)in[i];
+}
+
+// [seq, hidden] f32 -> [hidden, seq'] f16, seq' = seq rounded up to 16.
+extern "C" __global__ void diffusion_attention_transpose_f16(
+    const float* __restrict__ in, _Float16* __restrict__ out,
+    int total, int batch, int seq, int seqp, int hidden
+) {
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    int s = i % seqp;
+    long r = i / seqp;
+    int d = r % hidden;
+    long b = r / hidden;
+    out[i] = s < seq ? (_Float16)in[(b * seq + s) * hidden + d] : (_Float16)0.0f;
+}
+
+template <int NP, int ND>
+__device__ __forceinline__ void attention_body(
+    const _Float16* __restrict__ q, const _Float16* __restrict__ k,
+    const _Float16* __restrict__ vt, float* __restrict__ output,
+    int batch, int q_seq, int k_seq, int hidden, int heads
+) {
+    const int tid = threadIdx.x & 31, t = tid & 15, hi = tid >> 4;
+    const int gid = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int q_tiles = (q_seq + 15) / 16;
+    constexpr int SPLIT = NP / ND;
+    if (gid >= batch * heads * q_tiles * SPLIT) return;
+    const int split = gid % SPLIT;
+    const int qt = (gid / SPLIT) % q_tiles;
+    const int bh = gid / SPLIT / q_tiles;
+    const int b = bh / heads, head_off = (bh % heads) * NP * 16;
+    const int seqp = (k_seq + 15) & ~15;
+    const int qi = qt * 16 + t;
+    const _Float16* qrow = q + ((long)b * q_seq + min(qi, q_seq - 1)) * hidden + head_off;
+    const _Float16* vrow = vt + ((long)b * hidden + head_off + split * ND * 16 + t) * seqp;
+    const _Float16* kbase = k + (long)b * k_seq * hidden + head_off;
+    // Scores in log2 units, so the softmax is the native exp2.
+    const float scale = 1.44269504f * rsqrtf((float)(NP * 16));
+
+    constexpr bool HOLD_Q = NP <= 8;
+    half16_t qreg[HOLD_Q ? NP : 1];
+    if (HOLD_Q) {
+        #pragma unroll
+        for (int c = 0; c < NP; c++) qreg[c] = *(const half16_t*)(qrow + c * 16);
+    }
+    float8_t acc[ND];
+    #pragma unroll
+    for (int d = 0; d < ND; d++) acc[d] = (float8_t)(0.0f);
+    float m = -INFINITY, l = 0.0f;
+
+    for (int k0 = 0; k0 < k_seq; k0 += 16) {
+        const _Float16* krow = kbase + (long)min(k0 + t, k_seq - 1) * hidden;
+        float8_t s = (float8_t)(0.0f);
+        #pragma unroll
+        for (int c = 0; c < NP; c++) {
+            half16_t qc = HOLD_Q ? qreg[HOLD_Q ? c : 0] : *(const half16_t*)(qrow + c * 16);
+            s = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+                *(const half16_t*)(krow + c * 16), qc, s);
+        }
+        // s[j] is this lane's query against key k0 + 2j + hi.
+        float best = m;
+        #pragma unroll
+        for (int j = 0; j < 8; j++) {
+            s[j] = (k0 + 2 * j + hi < k_seq) ? s[j] * scale : -INFINITY;
+            best = fmaxf(best, s[j]);
+        }
+        best = fmaxf(best, __uint_as_float(swap_u32(__float_as_uint(best))));
+        float corr = __builtin_amdgcn_exp2f(m - best);
+        m = best;
+
+        union { half16_t h; unsigned u[8]; } p;
+        float sum = 0.0f;
+        _Float16 own[8];
+        #pragma unroll
+        for (int j = 0; j < 8; j++) {
+            float e = __builtin_amdgcn_exp2f(s[j] - best);
+            own[j] = (_Float16)e;
+            sum += e;
+        }
+        #pragma unroll
+        for (int j = 0; j < 8; j += 2) {
+            union { _Float16 h[2]; unsigned u; } mine, theirs;
+            mine.h[0] = own[j];
+            mine.h[1] = own[j + 1];
+            theirs.u = swap_u32(mine.u);
+            p.h[2 * j]     = hi ? theirs.h[0] : mine.h[0];
+            p.h[2 * j + 1] = hi ? mine.h[0] : theirs.h[0];
+            p.h[2 * j + 2] = hi ? theirs.h[1] : mine.h[1];
+            p.h[2 * j + 3] = hi ? mine.h[1] : theirs.h[1];
+        }
+        sum += __uint_as_float(swap_u32(__float_as_uint(sum)));
+        l = l * corr + sum;
+        #pragma unroll
+        for (int d = 0; d < ND; d++) {
+            acc[d] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+                *(const half16_t*)(vrow + (long)d * 16 * seqp + k0), p.h, acc[d] * corr);
+        }
+    }
+
+    if (qi >= q_seq) return;
+    const float inv = 1.0f / l;
+    float* out = output + ((long)b * q_seq + qi) * hidden + head_off + split * ND * 16;
+    #pragma unroll
+    for (int d = 0; d < ND; d++) {
+        #pragma unroll
+        for (int j = 0; j < 8; j++) out[d * 16 + 2 * j + hi] = acc[d][j] * inv;
+    }
+}
+
+#define ATTENTION(HEAD_DIM, ND)                                                        \
+extern "C" __global__ void diffusion_attention_wmma_h##HEAD_DIM(                       \
+    const _Float16* q, const _Float16* k, const _Float16* vt, float* output,           \
+    int batch, int q_seq, int k_seq, int hidden, int heads) {                          \
+    attention_body<HEAD_DIM / 16, ND>(q, k, vt, output, batch, q_seq, k_seq, hidden, heads); \
+}
+ATTENTION(64, 4)
+ATTENTION(512, 8)
 "#;
 
 // Phase 3 — flash-style attention (online softmax, no seq×seq materialization).

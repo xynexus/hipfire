@@ -56,7 +56,7 @@ fn main() {
         let sel = Some((&mask, words, ratio));
         let o_d = gpu.alloc_tensor(&[n * nh * hd], DType::F32).unwrap();
         let o_s = gpu.alloc_tensor(&[n * nh * hd], DType::F32).unwrap();
-        let mut time = |g: &mut Gpu, o: &hipfire_rdna::GpuTensor, dense: bool| {
+        let time = |g: &mut Gpu, o: &hipfire_rdna::GpuTensor, dense: bool| {
             if dense {
                 std::env::set_var("HIPFIRE_QSA_PREFILL_DENSE", "1");
             } else {
