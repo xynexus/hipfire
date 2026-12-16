@@ -111,6 +111,7 @@ pub struct HipblasLt {
     f_pref_create: unsafe extern "C" fn(*mut Handle) -> u32,
     f_pref_set: unsafe extern "C" fn(Handle, u32, *const c_void, usize) -> u32,
     f_pref_destroy: unsafe extern "C" fn(Handle) -> u32,
+    f_destroy: unsafe extern "C" fn(Handle) -> u32,
     #[allow(clippy::type_complexity)]
     f_heuristic: unsafe extern "C" fn(
         Handle,
@@ -171,6 +172,12 @@ macro_rules! ck {
     }};
 }
 
+impl Drop for HipblasLt {
+    fn drop(&mut self) {
+        unsafe { (self.f_destroy)(self.handle) };
+    }
+}
+
 impl HipblasLt {
     pub fn load() -> HipblasLtResult<Self> {
         let lib = [
@@ -196,6 +203,7 @@ impl HipblasLt {
             f_pref_create: sym!("hipblasLtMatmulPreferenceCreate"),
             f_pref_set: sym!("hipblasLtMatmulPreferenceSetAttribute"),
             f_pref_destroy: sym!("hipblasLtMatmulPreferenceDestroy"),
+            f_destroy: sym!("hipblasLtDestroy"),
             f_heuristic: sym!("hipblasLtMatmulAlgoGetHeuristic"),
             f_matmul: sym!("hipblasLtMatmul"),
             handle,

@@ -300,6 +300,19 @@ pub(crate) fn quick_gelu_with_runtime_context(
     }
 }
 
+/// CLIP MLP activation. The GELU arm runs on the host: the GPU encode path is
+/// `clip_activation_resident`, so this only serves the CPU reference.
+pub(crate) fn clip_activation_with_runtime_context(
+    input: &CpuTensor,
+    gelu: bool,
+    runtime_context: &mut DiffusionGenerationRuntimeContext,
+) -> DiffusionResult<CpuTensor> {
+    if gelu {
+        return Ok(tensor_map(input, hipfire_cpu::tensor_ops::gelu));
+    }
+    quick_gelu_with_runtime_context(input, runtime_context)
+}
+
 pub(crate) fn clip_token_position_embeddings(
     token_embedding: &CpuTensor,
     position_embedding: &CpuTensor,

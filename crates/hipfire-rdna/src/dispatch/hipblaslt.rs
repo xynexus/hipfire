@@ -472,7 +472,8 @@ impl Gpu {
         // Not the f32 products: their M is a prompt's block count, so every
         // new prompt length would be a new class and pay the timing runs
         // (~30 ms) for a 0.3 ms GEMM.
-        if n >= TUNE_MIN_ROWS
+        if self.hipblaslt_tune
+            && n >= TUNE_MIN_ROWS
             && dt != HipDataType::F32
             && 2 * m * n * k <= TUNE_MAX_FLOP
             && self.active_capture.is_none()

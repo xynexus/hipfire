@@ -887,13 +887,19 @@ impl DiffusionSchedule {
             }
             return Ok(());
         }
-        if let Some(timestep) = self.train_timesteps.get(step).copied() {
-            let alpha = self.scheduler_alpha(timestep)?;
-            let sigma = self.scheduler_sigma(timestep)?;
-            for (latent, noise) in latents.data.iter_mut().zip(noise) {
-                *latent = *latent * alpha + *noise * sigma;
+        // DDIM and DPM-Solver step latents of unit variance, `alpha*x0 + sigma*n`.
+        // Euler integrates `x0 + sigma*n` and divides by sqrt(1 + sigma^2) itself,
+        // so the first form leaves it far too little noise at high sigma (grey
+        // blur from denoising strength ~0.5 up).
+        if self.solver != SchedulerSolver::Euler {
+            if let Some(timestep) = self.train_timesteps.get(step).copied() {
+                let alpha = self.scheduler_alpha(timestep)?;
+                let sigma = self.scheduler_sigma(timestep)?;
+                for (latent, noise) in latents.data.iter_mut().zip(noise) {
+                    *latent = *latent * alpha + *noise * sigma;
+                }
+                return Ok(());
             }
-            return Ok(());
         }
         let sigma = *self.sigmas.get(step).ok_or_else(|| {
             DiffusionError::InvalidRequest(format!("missing sigma for step {step}"))
@@ -1751,6 +1757,34 @@ mod flow_match_dynamic_tests {
                 .expect("plain Euler must still resolve");
             assert_eq!(sched.solver, SchedulerSolver::Euler);
         }
+    }
+
+    /// A configured Euler schedule also carries `train_timesteps`; it must still
+    /// get the additive form its step integrates.
+    #[test]
+    fn configured_euler_noise_is_additive() {
+        let config = SchedulerConfig {
+            class_name: "EulerDiscreteScheduler".into(),
+            beta_start: Some(0.00085),
+            beta_end: Some(0.012),
+            num_train_timesteps: Some(1000),
+            ..SchedulerConfig::default()
+        };
+        let sched = DiffusionSchedule::from_config_with_image_seq_len(&config, 20, None).unwrap();
+        assert!(!sched.train_timesteps.is_empty());
+        let sigma = sched.sigmas[5];
+        assert!(sigma > 1.0);
+        let mut latents = LatentBatch {
+            batch: 1,
+            channels: 1,
+            height: 1,
+            width: 2,
+            data: vec![1.0, 1.0],
+        };
+        sched
+            .add_noise_to_latents(&mut latents, &[1.0, 0.0], 5)
+            .unwrap();
+        assert_eq!(latents.data, [1.0 + sigma, 1.0]);
     }
 
     #[test]

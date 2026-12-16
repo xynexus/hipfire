@@ -248,6 +248,27 @@
     "env": []
   },
   {
+    "key": "default_image_model",
+    "type": {
+      "kind": "string"
+    },
+    "requirement": {
+      "kind": "optional"
+    },
+    "default": null,
+    "scopes": [
+      "global",
+      "runtime"
+    ],
+    "mutability": "load_time",
+    "owner": "hipfire-config",
+    "description": "Diffusion model the /sdapi/v1 image routes use when neither the request nor the client's sd_model_checkpoint option names one. Independent of default_model, which serves chat.",
+    "validation": null,
+    "secret": false,
+    "restart_impact": "none",
+    "env": []
+  },
+  {
     "key": "default_model",
     "type": {
       "kind": "string"

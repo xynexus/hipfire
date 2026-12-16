@@ -123,19 +123,19 @@ pub(crate) fn zero_clip_layer(hidden: usize) -> ClipEncoderLayer {
     };
     let norm_bias = bias.clone();
     ClipEncoderLayer {
-        q_proj_weight: square.clone(),
+        q_proj_weight: square.clone().into(),
         q_proj_bias: bias.clone(),
-        k_proj_weight: square.clone(),
+        k_proj_weight: square.clone().into(),
         k_proj_bias: bias.clone(),
-        v_proj_weight: square.clone(),
+        v_proj_weight: square.clone().into(),
         v_proj_bias: bias.clone(),
-        out_proj_weight: square.clone(),
+        out_proj_weight: square.clone().into(),
         out_proj_bias: bias.clone(),
         layer_norm1_weight: norm_weight.clone(),
         layer_norm1_bias: norm_bias.clone(),
-        fc1_weight: square.clone(),
+        fc1_weight: square.clone().into(),
         fc1_bias: bias.clone(),
-        fc2_weight: square,
+        fc2_weight: square.into(),
         fc2_bias: bias,
         layer_norm2_weight: norm_weight,
         layer_norm2_bias: norm_bias,
@@ -307,6 +307,7 @@ pub(crate) fn tiny_runtime_config() -> StableDiffusionConfig {
             num_attention_heads: Some(1),
             max_position_embeddings: Some(4),
             vocab_size: Some(4),
+            hidden_act: None,
         },
         text_encoder_2: None,
         unet: UnetConfig {
@@ -985,6 +986,8 @@ pub(crate) fn tiny_txt2img_test_pipeline(
         hidden_size: 2,
         max_length: 4,
         n_heads: 1,
+        penultimate: false,
+        gelu: false,
     };
     DiffusionPipeline {
         summary: summarize_hfq(Path::new("/tmp/tiny-runtime.hfq"), &metadata),
@@ -1065,6 +1068,8 @@ pub(crate) fn tiny_inpaint_test_pipeline(
         hidden_size: 2,
         max_length: 4,
         n_heads: 1,
+        penultimate: false,
+        gelu: false,
     };
     let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let pipeline = DiffusionPipeline {

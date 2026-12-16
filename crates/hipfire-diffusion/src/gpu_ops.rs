@@ -3313,7 +3313,7 @@ pub(crate) fn conv2d_nchw_resident(
     input: &hipfire_rdna::GpuTensor,
     weight: &CpuTensor,
     bias: Option<&CpuTensor>,
-    padding: usize,
+    [padding, pad_end]: [usize; 2],
     stride: usize,
 ) -> DiffusionResult<hipfire_rdna::GpuTensor> {
     if stride == 0 {
@@ -3336,8 +3336,8 @@ pub(crate) fn conv2d_nchw_resident(
             )));
         }
     }
-    let padded_h = in_h + 2 * padding;
-    let padded_w = in_w + 2 * padding;
+    let padded_h = in_h + padding + pad_end;
+    let padded_w = in_w + padding + pad_end;
     if kernel_h > padded_h || kernel_w > padded_w {
         return Err(DiffusionError::InvalidMetadata(format!(
             "conv2d kernel [{kernel_h}, {kernel_w}] is larger than padded input [{padded_h}, {padded_w}]"
@@ -3401,9 +3401,9 @@ pub(crate) fn conv2d_nchw_wmma_resident(
     gpu: &mut hipfire_rdna::Gpu,
     cache: &mut RocmWeightCache,
     input: &hipfire_rdna::GpuTensor,
-    weight: &CpuTensor,
+    weight: &LazyWeight,
     bias: Option<&CpuTensor>,
-    padding: usize,
+    [padding, pad_end]: [usize; 2],
     stride: usize,
 ) -> DiffusionResult<hipfire_rdna::GpuTensor> {
     if stride == 0 {
@@ -3413,10 +3413,11 @@ pub(crate) fn conv2d_nchw_wmma_resident(
     }
     // No matrix cores (RDNA2 etc.) → keep the portable direct-conv path.
     if !gpu.arch_caps.has_wmma_w32() {
-        return conv2d_nchw_resident(gpu, cache, input, weight, bias, padding, stride);
+        return conv2d_nchw_resident(gpu, cache, input, weight, bias, [padding, pad_end], stride);
     }
     let [batch, in_channels, in_h, in_w] = resident_dims4(&input.shape, "conv2d(wmma) input")?;
-    let [out_channels, weight_in_channels, kernel_h, kernel_w] = shape4(weight)?;
+    let [out_channels, weight_in_channels, kernel_h, kernel_w] =
+        resident_dims4(&weight.shape, "conv2d weight")?;
     if in_channels != weight_in_channels {
         return Err(DiffusionError::InvalidMetadata(format!(
             "conv2d input channels {in_channels} != weight input channels {weight_in_channels}"
@@ -3430,8 +3431,8 @@ pub(crate) fn conv2d_nchw_wmma_resident(
             )));
         }
     }
-    let padded_h = in_h + 2 * padding;
-    let padded_w = in_w + 2 * padding;
+    let padded_h = in_h + padding + pad_end;
+    let padded_w = in_w + padding + pad_end;
     if kernel_h > padded_h || kernel_w > padded_w {
         return Err(DiffusionError::InvalidMetadata(format!(
             "conv2d kernel [{kernel_h}, {kernel_w}] is larger than padded input [{padded_h}, {padded_w}]"
@@ -3447,57 +3448,100 @@ pub(crate) fn conv2d_nchw_wmma_resident(
     if output_elements == 0 {
         return Ok(output);
     }
-    let k_dim = in_channels
-        .checked_mul(kernel_h)
-        .and_then(|v| v.checked_mul(kernel_w))
-        .ok_or_else(|| DiffusionError::InvalidMetadata("conv2d K dim overflows".to_string()))?;
     let spatial = out_h
         .checked_mul(out_w)
         .ok_or_else(|| DiffusionError::InvalidMetadata("conv2d spatial overflows".to_string()))?;
 
-    // Resident F16 weight [OC, K] and resident F32 bias.
-    let weight_f16_ptr = cache.resident_f16_ptr(gpu, weight)?;
+    let weight_ptr = cache.resident_conv_f16(gpu, weight)?;
     let bias_ptr = match bias {
         Some(bias) => Some(cache.resident_ptr(gpu, bias)?),
         None => None,
     };
 
-    // Implicit-GEMM conv: one fused WMMA kernel that gathers the im2col columns
-    // from the input on the fly (no materialized column matrix). grid.z = batch;
-    // each (16×16) output tile is W_f16[OC,K] @ X_bᵀ for one batch slice, landing
-    // directly as that batch's NCHW output.
-    let grid = [
-        i32_kernel_dim("conv grid M", out_channels.div_ceil(16))? as u32,
-        i32_kernel_dim("conv grid N", spatial.div_ceil(16))? as u32,
-        i32_kernel_dim("conv grid batch", batch)? as u32,
-    ];
-    let mut conv_args = hip_bridge::KernargBlob::new();
-    conv_args.push_ptr(weight_f16_ptr);
-    conv_args.push_ptr(input.buf.as_ptr());
-    conv_args.push_ptr(output.buf.as_ptr());
-    conv_args.push_i32(i32_kernel_dim("conv OC", out_channels)?);
-    conv_args.push_i32(i32_kernel_dim("conv K", k_dim)?);
-    conv_args.push_i32(i32_kernel_dim("conv OHW", spatial)?);
-    conv_args.push_i32(i32_kernel_dim("conv IC", in_channels)?);
-    conv_args.push_i32(i32_kernel_dim("conv IH", in_h)?);
-    conv_args.push_i32(i32_kernel_dim("conv IW", in_w)?);
-    conv_args.push_i32(i32_kernel_dim("conv OH", out_h)?);
-    conv_args.push_i32(i32_kernel_dim("conv OW", out_w)?);
-    conv_args.push_i32(i32_kernel_dim("conv KH", kernel_h)?);
-    conv_args.push_i32(i32_kernel_dim("conv KW", kernel_w)?);
-    conv_args.push_i32(i32_kernel_dim("conv pad", padding)?);
-    conv_args.push_i32(i32_kernel_dim("conv stride", stride)?);
-    conv_args.pad_to(16);
-    ensure_and_launch_diffusion_kernel(
-        gpu,
-        "diffusion_conv2d_implicit_wmma_f16",
-        DIFFUSION_CONV2D_IMPLICIT_WMMA_HIP_SRC,
-        "diffusion_conv2d_implicit_wmma_f16",
-        grid,
-        [32, 1, 1],
-        0,
-        &mut conv_args,
-    )?;
+    // The f16 copy of the input is made a band of rows at a time, so a decoder
+    // convolution over a megapixel of 512 channels needs tens of megabytes of
+    // scratch rather than a gigabyte.
+    const BAND_POSITIONS: usize = 1 << 16;
+    let channels = in_channels.next_multiple_of(16);
+    let band_rows = (BAND_POSITIONS / out_w).clamp(1, out_h);
+    let band_h = |rows: usize| (rows - 1) * stride + kernel_h;
+    let band_elements =
+        checked_shape_elements("conv2d band", &[band_h(band_rows), padded_w, channels])?;
+    let band = gpu
+        .alloc_tensor(&[band_elements], hipfire_rdna::DType::F16)
+        .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
+    let dim = |value: usize| i32_kernel_dim("conv2d", value);
+    for b in 0..batch {
+        let offset = |tensor: &hipfire_rdna::GpuTensor, elements: usize| unsafe {
+            tensor.buf.as_ptr().cast::<f32>().add(elements).cast()
+        };
+        let input_ptr = offset(input, b * in_channels * in_h * in_w);
+        let output_ptr = offset(&output, b * out_channels * spatial);
+        for row0 in (0..out_h).step_by(band_rows) {
+            let rows = band_rows.min(out_h - row0);
+            let total = band_h(rows) * padded_w * channels;
+            let mut args = hip_bridge::KernargBlob::new();
+            args.push_ptr(input_ptr);
+            args.push_ptr(band.buf.as_ptr());
+            for value in [
+                total,
+                in_channels,
+                channels,
+                in_h,
+                in_w,
+                padded_w,
+                padding,
+                row0 * stride,
+            ] {
+                args.push_i32(dim(value)?);
+            }
+            args.pad_to(16);
+            ensure_and_launch_diffusion_kernel(
+                gpu,
+                "diffusion_conv2d_wmma_f16",
+                DIFFUSION_CONV2D_WMMA_HIP_SRC,
+                "diffusion_conv_band_nhwc_f16",
+                [dim(total.div_ceil(256))? as u32, 1, 1],
+                [256, 1, 1],
+                0,
+                &mut args,
+            )?;
+            let mut args = hip_bridge::KernargBlob::new();
+            args.push_ptr(weight_ptr);
+            args.push_ptr(band.buf.as_ptr());
+            args.push_ptr(output_ptr);
+            for value in [
+                out_channels,
+                spatial,
+                out_w,
+                row0 * out_w,
+                rows * out_w,
+                channels,
+                padded_w,
+                kernel_h,
+                kernel_w,
+                stride,
+            ] {
+                args.push_i32(dim(value)?);
+            }
+            args.pad_to(16);
+            ensure_and_launch_diffusion_kernel(
+                gpu,
+                "diffusion_conv2d_wmma_f16",
+                DIFFUSION_CONV2D_WMMA_HIP_SRC,
+                "diffusion_conv2d_wmma_f16",
+                [
+                    dim(out_channels.div_ceil(32))? as u32,
+                    dim((rows * out_w).div_ceil(32))? as u32,
+                    1,
+                ],
+                [32, 1, 1],
+                0,
+                &mut args,
+            )?;
+        }
+    }
+    free_resident(gpu, band)?;
 
     // Per-output-channel bias.
     if let Some(bias_ptr) = bias_ptr {
@@ -3577,7 +3621,7 @@ pub(crate) fn group_norm_nchw_resident(
         DIFFUSION_GROUP_NORM_STATS_HIP_SRC,
         "diffusion_group_norm_stats_f32",
         [bg as u32, 1, 1],
-        [32, 1, 1],
+        [512, 1, 1],
         0,
         &mut stats_args,
     )?;
@@ -3956,7 +4000,7 @@ pub(crate) fn linear_optional_bias_resident(
     gpu: &mut hipfire_rdna::Gpu,
     cache: &mut RocmWeightCache,
     input: &hipfire_rdna::GpuTensor,
-    weight: &CpuTensor,
+    weight: &LazyWeight,
     bias: Option<&CpuTensor>,
 ) -> DiffusionResult<hipfire_rdna::GpuTensor> {
     let (out_features, in_features) = weight.rows_cols()?;
@@ -4060,7 +4104,7 @@ pub(crate) fn linear_optional_bias_resident(
         // computes Y[B,M] = A_bf16[M,K] @ X[B,K]^T with the F32 input staged to
         // bf16 kernel-side. Map A=weight[out,in] (M=out,K=in), X=act[rows,in]
         // (B=rows) -> Y[rows,out], the linear's natural layout, no transpose.
-        let weight_ptr = cache.resident_bf16_ptr(gpu, weight)?;
+        let weight_ptr = cache.resident_bf16_lazy(gpu, weight)?;
         let weight_bytes = out_features
             .checked_mul(in_features)
             .and_then(|v| v.checked_mul(std::mem::size_of::<u16>()))
@@ -4205,6 +4249,95 @@ pub(crate) fn linear_optional_bias_resident(
     Ok(output)
 }
 
+/// `head_dim` 64 or 512 attention with f16 WMMA products and f32 accumulation.
+fn attention_wmma_resident(
+    gpu: &mut hipfire_rdna::Gpu,
+    q: &hipfire_rdna::GpuTensor,
+    k: &hipfire_rdna::GpuTensor,
+    v: &hipfire_rdna::GpuTensor,
+    output: &hipfire_rdna::GpuTensor,
+    heads: usize,
+) -> DiffusionResult<()> {
+    const MODULE: &str = "diffusion_attention_wmma";
+    let [batch, q_seq, hidden] = resident_dims3(&q.shape, "SDPA query")?;
+    let k_seq = k.shape[1];
+    let k_padded = k_seq.next_multiple_of(16);
+    let head_dim = hidden / heads;
+    let dim = |value: usize| i32_kernel_dim("attention", value);
+    let mut half = |elements: usize| {
+        gpu.alloc_tensor(&[elements], hipfire_rdna::DType::F16)
+            .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))
+    };
+    let q16 = half(batch * q_seq * hidden)?;
+    let k16 = half(batch * k_seq * hidden)?;
+    let vt16 = half(batch * hidden * k_padded)?;
+    for (src, dst) in [(q, &q16), (k, &k16)] {
+        let n = dst.shape[0];
+        let mut args = hip_bridge::KernargBlob::new();
+        args.push_ptr(src.buf.as_ptr());
+        args.push_ptr(dst.buf.as_ptr());
+        args.push_i32(dim(n)?);
+        args.pad_to(16);
+        ensure_and_launch_diffusion_kernel(
+            gpu,
+            MODULE,
+            DIFFUSION_WMMA_ATTENTION_HIP_SRC,
+            "diffusion_attention_to_f16",
+            [dim(n.div_ceil(256))? as u32, 1, 1],
+            [256, 1, 1],
+            0,
+            &mut args,
+        )?;
+    }
+    let total = batch * hidden * k_padded;
+    let mut args = hip_bridge::KernargBlob::new();
+    args.push_ptr(v.buf.as_ptr());
+    args.push_ptr(vt16.buf.as_ptr());
+    for value in [total, batch, k_seq, k_padded, hidden] {
+        args.push_i32(dim(value)?);
+    }
+    args.pad_to(16);
+    ensure_and_launch_diffusion_kernel(
+        gpu,
+        MODULE,
+        DIFFUSION_WMMA_ATTENTION_HIP_SRC,
+        "diffusion_attention_transpose_f16",
+        [dim(total.div_ceil(256))? as u32, 1, 1],
+        [256, 1, 1],
+        0,
+        &mut args,
+    )?;
+
+    // Waves per query tile: the 512-wide head accumulates 128 dims per wave.
+    let (name, split) = match head_dim {
+        64 => ("diffusion_attention_wmma_h64", 1),
+        _ => ("diffusion_attention_wmma_h512", 4),
+    };
+    let waves = batch * heads * q_seq.div_ceil(16) * split;
+    let mut args = hip_bridge::KernargBlob::new();
+    for tensor in [&q16, &k16, &vt16, output] {
+        args.push_ptr(tensor.buf.as_ptr());
+    }
+    for value in [batch, q_seq, k_seq, hidden, heads] {
+        args.push_i32(dim(value)?);
+    }
+    args.pad_to(16);
+    ensure_and_launch_diffusion_kernel(
+        gpu,
+        MODULE,
+        DIFFUSION_WMMA_ATTENTION_HIP_SRC,
+        name,
+        [dim(waves.div_ceil(4))? as u32, 1, 1],
+        [128, 1, 1],
+        0,
+        &mut args,
+    )?;
+    for tensor in [q16, k16, vt16] {
+        free_resident(gpu, tensor)?;
+    }
+    Ok(())
+}
+
 /// Device-resident scaled-dot-product attention over 3D `[b, seq, hidden]` q/k/v.
 pub(crate) fn scaled_dot_product_attention_resident(
     gpu: &mut hipfire_rdna::Gpu,
@@ -4234,6 +4367,14 @@ pub(crate) fn scaled_dot_product_attention_resident(
         .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
     let output = alloc_resident_f32(gpu, &output_shape)?;
     if output_elements == 0 {
+        return Ok(output);
+    }
+
+    // SDXL's head sizes (UNet 64, VAE mid-block 512) run on the matrix units.
+    // ponytail: 128 (FLUX/Krea/Qwen-Image) keeps the q-tile kernel below until
+    // someone checks those models' images with f16 scores.
+    if gpu.arch_caps.has_wmma_w32() && matches!(head_dim, 64 | 512) {
+        attention_wmma_resident(gpu, q, k, v, &output, heads)?;
         return Ok(output);
     }
 
@@ -5081,10 +5222,11 @@ fn launch_resident_slice_kernel(
     Ok(output)
 }
 
-/// Device-resident QuickGELU (`x * sigmoid(1.702 * x)`).
-pub(crate) fn quick_gelu_resident(
+/// Device-resident CLIP MLP activation: GELU, or QuickGELU (`x * sigmoid(1.702 * x)`).
+pub(crate) fn clip_activation_resident(
     gpu: &mut hipfire_rdna::Gpu,
     input: &hipfire_rdna::GpuTensor,
+    gelu: bool,
 ) -> DiffusionResult<hipfire_rdna::GpuTensor> {
     let elements = checked_shape_elements("QuickGELU input", &input.shape)?;
     let n = i32_kernel_dim("QuickGELU elements", elements)?;
@@ -5101,7 +5243,11 @@ pub(crate) fn quick_gelu_resident(
         gpu,
         "diffusion_quick_gelu_f32",
         DIFFUSION_QUICK_GELU_HIP_SRC,
-        "diffusion_quick_gelu_f32",
+        if gelu {
+            "diffusion_gelu_f32"
+        } else {
+            "diffusion_quick_gelu_f32"
+        },
         grid,
         [256, 1, 1],
         0,

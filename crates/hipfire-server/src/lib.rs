@@ -319,7 +319,11 @@ pub fn build_router(state: SharedState, cors_allowed_origins: &[String]) -> Rout
         Some(cors) => router.layer(cors),
         None => router,
     };
-    router.with_state(state)
+    // axum's default is 2 MB; a 1024x1024 PNG as base64 is already more, and an
+    // img2img request carries one per input plus a mask.
+    router
+        .layer(axum::extract::DefaultBodyLimit::max(64 << 20))
+        .with_state(state)
 }
 
 pub async fn serve(config: HipfireConfig) -> anyhow::Result<()> {

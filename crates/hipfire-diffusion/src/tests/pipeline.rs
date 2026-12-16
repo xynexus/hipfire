@@ -368,6 +368,8 @@ fn diffusion_pipeline_generate_batch_returns_sdapi_png_images_with_test_backend(
         hidden_size: 2,
         max_length: 4,
         n_heads: 1,
+        penultimate: false,
+        gelu: false,
     };
     let pipeline = DiffusionPipeline {
         summary: summarize_hfq(Path::new("/tmp/tiny-runtime.hfq"), &metadata),
@@ -577,6 +579,7 @@ fn diffusion_pipeline_prepares_secondary_clip_conditioning_when_available() {
         num_attention_heads: Some(1),
         max_position_embeddings: Some(4),
         vocab_size: Some(4),
+        hidden_act: None,
     });
     let tokenizer = ClipTokenizer::from_bytes(
         br#"{
@@ -614,6 +617,8 @@ fn diffusion_pipeline_prepares_secondary_clip_conditioning_when_available() {
         hidden_size: 2,
         max_length: 4,
         n_heads: 1,
+        penultimate: false,
+        gelu: false,
     };
     let pipeline = DiffusionPipeline {
         summary: summarize_hfq(Path::new("/tmp/tiny-sdxl-runtime.hfq"), &metadata),
@@ -698,6 +703,7 @@ fn diffusion_pipeline_reuses_positive_conditioning_when_cfg_is_identity() {
         num_attention_heads: Some(1),
         max_position_embeddings: Some(4),
         vocab_size: Some(4),
+        hidden_act: None,
     });
     let tokenizer = ClipTokenizer::from_bytes(
         br#"{
@@ -735,6 +741,8 @@ fn diffusion_pipeline_reuses_positive_conditioning_when_cfg_is_identity() {
         hidden_size: 2,
         max_length: 4,
         n_heads: 1,
+        penultimate: false,
+        gelu: false,
     };
     let pipeline = DiffusionPipeline {
         summary: summarize_hfq(Path::new("/tmp/tiny-sdxl-runtime.hfq"), &metadata),
@@ -870,6 +878,7 @@ fn diffusion_pipeline_passes_sdxl_conditioning_to_noise_backend() {
         num_attention_heads: Some(1),
         max_position_embeddings: Some(4),
         vocab_size: Some(4),
+        hidden_act: None,
     });
     let tokenizer = ClipTokenizer::from_bytes(
         br#"{
@@ -907,6 +916,8 @@ fn diffusion_pipeline_passes_sdxl_conditioning_to_noise_backend() {
         hidden_size: 2,
         max_length: 4,
         n_heads: 1,
+        penultimate: false,
+        gelu: false,
     };
     let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let pipeline = DiffusionPipeline {

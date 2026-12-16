@@ -121,13 +121,10 @@ impl VaeEncoderDownBlock {
         let down_weight = format!("{prefix}.downsamplers.0.conv.weight");
         let down_bias = format!("{prefix}.downsamplers.0.conv.bias");
         let downsampler = if hfq.find_tensor_info(&down_weight).is_some() {
-            Some(Conv2dLayer::from_hfq_with_stride(
-                hfq,
-                &down_weight,
-                Some(&down_bias),
-                1,
-                2,
-            )?)
+            Some(Conv2dLayer {
+                pad_end: 1,
+                ..Conv2dLayer::from_hfq_with_stride(hfq, &down_weight, Some(&down_bias), 0, 2)?
+            })
         } else {
             None
         };
@@ -160,6 +157,24 @@ impl VaeEncoderDownBlock {
         }
         if let Some(downsampler) = &self.downsampler {
             hidden = downsampler.forward_with_runtime_context(&hidden, runtime_context)?;
+        }
+        Ok(hidden)
+    }
+
+    /// Device-resident down block. Takes ownership of `hidden`.
+    fn forward_resident(
+        &self,
+        mut hidden: hipfire_rdna::GpuTensor,
+        gpu: &mut hipfire_rdna::Gpu,
+        cache: &mut RocmWeightCache,
+    ) -> DiffusionResult<hipfire_rdna::GpuTensor> {
+        for resnet in &self.resnets {
+            let next = resnet.forward_resident(&hidden, gpu, cache)?;
+            free_resident(gpu, std::mem::replace(&mut hidden, next))?;
+        }
+        if let Some(downsampler) = &self.downsampler {
+            let next = downsampler.forward_resident(&hidden, gpu, cache)?;
+            free_resident(gpu, std::mem::replace(&mut hidden, next))?;
         }
         Ok(hidden)
     }
@@ -328,6 +343,43 @@ impl NativeVaeEncoder {
         let conv_out = self.conv_out.as_ref().ok_or_else(|| {
             DiffusionError::InvalidMetadata("VAE encoder conv_out missing".to_string())
         })?;
+        if runtime_context.rocm_device_id().is_some() {
+            return runtime_context.with_rocm_gpu_weighted(|gpu, cache| {
+                let input = gpu
+                    .upload_f32(&image.data, &image.shape)
+                    .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
+                let mut hidden = conv_in.forward_resident(&input, gpu, cache)?;
+                free_resident(gpu, input)?;
+                for block in &self.down_blocks {
+                    hidden = block.forward_resident(hidden, gpu, cache)?;
+                }
+                if let Some(resnet) = &self.mid_resnet_0 {
+                    let next = resnet.forward_resident(&hidden, gpu, cache)?;
+                    free_resident(gpu, std::mem::replace(&mut hidden, next))?;
+                }
+                if let Some(attention) = &self.mid_attention {
+                    let next = attention.forward_resident(&hidden, gpu, cache)?;
+                    free_resident(gpu, std::mem::replace(&mut hidden, next))?;
+                }
+                if let Some(resnet) = &self.mid_resnet_1 {
+                    let next = resnet.forward_resident(&hidden, gpu, cache)?;
+                    free_resident(gpu, std::mem::replace(&mut hidden, next))?;
+                }
+                let next = conv_norm_out.forward_resident(&hidden, gpu, cache)?;
+                free_resident(gpu, std::mem::replace(&mut hidden, next))?;
+                let next = silu_resident(gpu, &hidden)?;
+                free_resident(gpu, std::mem::replace(&mut hidden, next))?;
+                let next = conv_out.forward_resident(&hidden, gpu, cache)?;
+                free_resident(gpu, std::mem::replace(&mut hidden, next))?;
+                if let Some(quant_conv) = &self.quant_conv {
+                    let next = quant_conv.forward_resident(&hidden, gpu, cache)?;
+                    free_resident(gpu, std::mem::replace(&mut hidden, next))?;
+                }
+                let output = download_resident(gpu, &hidden)?;
+                free_resident(gpu, hidden)?;
+                Ok(output)
+            });
+        }
         let mut hidden = conv_in.forward_with_runtime_context(image, runtime_context)?;
         for block in &self.down_blocks {
             hidden = block.forward_with_runtime_context(hidden, runtime_context)?;

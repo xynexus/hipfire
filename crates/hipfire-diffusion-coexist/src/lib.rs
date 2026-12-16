@@ -1066,7 +1066,7 @@ fn add_single_file_generated_configs(
             json!({
                 "_class_name": "AutoencoderKL",
                 "latent_channels": 4,
-                "scaling_factor": 0.18215,
+                "scaling_factor": if is_sdxl { 0.13025 } else { 0.18215 },
                 "block_out_channels": [128, 256, 512, 512],
                 "down_block_types": ["DownEncoderBlock2D", "DownEncoderBlock2D", "DownEncoderBlock2D", "DownEncoderBlock2D"],
                 "up_block_types": ["UpDecoderBlock2D", "UpDecoderBlock2D", "UpDecoderBlock2D", "UpDecoderBlock2D"],
@@ -1104,6 +1104,7 @@ fn add_single_file_generated_configs(
                 "intermediate_size": 5120,
                 "num_hidden_layers": 32,
                 "num_attention_heads": 20,
+                "hidden_act": "gelu",
                 "max_position_embeddings": 77,
                 "vocab_size": 49408
             }),

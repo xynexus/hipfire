@@ -274,12 +274,22 @@ fn synthetic_clip_text_encoder_forward_is_finite() {
         hidden_size: hidden,
         max_length: 2,
         n_heads: 3,
+        penultimate: false,
+        gelu: false,
     };
     let encoded = encoder.encode_tokens(&[0, 1]).unwrap();
 
     assert_eq!(encoded.shape, vec![2, hidden]);
     assert!(encoded.data.iter().all(|value| value.is_finite()));
     assert!(encoded.data.iter().any(|value| value.abs() > 0.001));
+
+    // SDXL: the states feeding the last (here: only) layer, un-normalized,
+    // while pooling still reads the normalized last layer.
+    let mut sdxl = encoder.clone();
+    sdxl.penultimate = true;
+    let (states, pooled) = sdxl.encode_tokens_with_pooled(&[0, 1], 1).unwrap();
+    assert_eq!(states.data, encoder.token_embedding.data[..2 * hidden]);
+    assert_eq!(pooled.unwrap(), encoded.data[hidden..]);
 
     {
         if let Err(error) = hipfire_rdna::Gpu::init_with_device(0) {
@@ -324,6 +334,8 @@ fn clip_text_encoder_pools_eos_hidden_state_and_applies_projection() {
         hidden_size: 2,
         max_length: 3,
         n_heads: 1,
+        penultimate: false,
+        gelu: false,
     };
 
     let (hidden, pooled) = encoder.encode_tokens_with_pooled(&[0, 1, 2], 1).unwrap();

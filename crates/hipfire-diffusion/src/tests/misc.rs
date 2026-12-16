@@ -444,13 +444,13 @@ fn attention_layer_runs_biasless_self_and_cross_attention() {
         data: vec![1.0, 0.0, 0.0, 1.0],
     };
     let attention = AttentionLayer {
-        to_q_weight: identity.clone(),
+        to_q_weight: identity.clone().into(),
         to_q_bias: None,
-        to_k_weight: identity.clone(),
+        to_k_weight: identity.clone().into(),
         to_k_bias: None,
-        to_v_weight: identity.clone(),
+        to_v_weight: identity.clone().into(),
         to_v_bias: None,
-        to_out_weight: identity,
+        to_out_weight: identity.into(),
         to_out_bias: None,
         heads: 1,
     };

@@ -32,6 +32,7 @@ pub struct TextEncoderConfig {
     pub num_attention_heads: Option<usize>,
     pub max_position_embeddings: Option<usize>,
     pub vocab_size: Option<usize>,
+    pub hidden_act: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]

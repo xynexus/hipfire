@@ -260,6 +260,9 @@ fn wmma_conv2d_resident_matches_cpu_reference_to_f16_tolerance() {
         ),
         (1, 8, 4, 4, 8, 1, 1, 0, 1),
         (2, 3, 6, 6, 5, 3, 3, 1, 2),
+        // Taller than one f16 band (65536 output positions), strided and not.
+        (1, 17, 300, 260, 3, 3, 3, 1, 1),
+        (1, 4, 600, 520, 33, 3, 3, 1, 2),
     ];
     for (case_idx, (b, ic, ih, iw, oc, kh, kw, pad, stride)) in cases.into_iter().enumerate() {
         let input = CpuTensor {
@@ -282,9 +285,9 @@ fn wmma_conv2d_resident_matches_cpu_reference_to_f16_tolerance() {
             &mut gpu,
             &mut cache,
             &input_gpu,
-            &weight,
+            &weight.into(),
             Some(&bias),
-            pad,
+            [pad, pad],
             stride,
         )
         .unwrap();
@@ -364,9 +367,14 @@ fn wmma_linear_resident_matches_cpu_reference_to_f16_tolerance() {
 
         let mut cache = RocmWeightCache::default();
         let input_gpu = gpu.upload_f32(&input.data, &input.shape).unwrap();
-        let out_gpu =
-            linear_optional_bias_resident(&mut gpu, &mut cache, &input_gpu, &weight, bias_ref)
-                .unwrap();
+        let out_gpu = linear_optional_bias_resident(
+            &mut gpu,
+            &mut cache,
+            &input_gpu,
+            &weight.clone().into(),
+            bias_ref,
+        )
+        .unwrap();
         let hip = download_resident(&mut gpu, &out_gpu).unwrap();
         free_resident(&mut gpu, out_gpu).unwrap();
         free_resident(&mut gpu, input_gpu).unwrap();
@@ -723,4 +731,73 @@ fn q4f16_g64_encoder_round_trips_through_decoder() {
             assert!((decoded[base + k] - orig).abs() <= step * 0.5 + 1e-2);
         }
     }
+}
+
+/// The matrix-unit attention kernels (head dims 64 and 512) against the f32 CPU
+/// reference: more than one batch and head, query and key lengths that are not
+/// multiples of 16, and scores spread widely enough that the running maximum
+/// moves between key tiles.
+#[test]
+fn wmma_attention_matches_cpu_reference() {
+    let Ok(mut gpu) = hipfire_rdna::Gpu::init_with_device(0) else {
+        eprintln!("skip: ROCm GPU unavailable for WMMA attention test");
+        return;
+    };
+    if !gpu.arch_caps.has_wmma_w32() {
+        return;
+    }
+    for (batch, q_seq, k_seq, heads, head_dim) in [
+        (2usize, 37usize, 77usize, 3usize, 64usize),
+        (1, 48, 48, 2, 64),
+        (1, 5, 3, 1, 64),
+        (1, 35, 50, 1, 512),
+    ] {
+        let hidden = heads * head_dim;
+        let fill = |seq: usize, seed: f32, gain: f32| CpuTensor {
+            shape: vec![batch, seq, hidden],
+            data: (0..batch * seq * hidden)
+                .map(|i| (i as f32 * 0.7131 + seed).sin() * gain * (1.0 + (i % 7) as f32 * 0.2))
+                .collect(),
+        };
+        let (q, k, v) = (
+            fill(q_seq, 0.3, 1.5),
+            fill(k_seq, 1.7, 1.5),
+            fill(k_seq, 2.9, 1.0),
+        );
+        let cpu = scaled_dot_product_attention(&q, &k, &v, heads).unwrap();
+        let up = |gpu: &mut hipfire_rdna::Gpu, t: &CpuTensor| gpu.upload_f32(&t.data, &t.shape);
+        let (q, k, v) = (
+            up(&mut gpu, &q).unwrap(),
+            up(&mut gpu, &k).unwrap(),
+            up(&mut gpu, &v).unwrap(),
+        );
+        let out = scaled_dot_product_attention_resident(&mut gpu, &q, &k, &v, heads).unwrap();
+        let hip = download_resident(&mut gpu, &out).unwrap();
+        let worst = hip
+            .data
+            .iter()
+            .zip(&cpu.data)
+            .map(|(h, c)| (h - c).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            worst < 5e-3,
+            "q{q_seq} k{k_seq} heads {heads} dim {head_dim}: max error {worst}"
+        );
+    }
+}
+
+/// Uploading from the file must not leave an f32 copy behind.
+#[test]
+fn lazy_weight_uploads_without_decoding() {
+    let source = ResidentWeight::from_bf16_parts("lazy/w", vec![1, 2], &[1.0, -2.0]);
+    let weight = LazyWeight::from_source(source).into_pointwise();
+    assert_eq!(weight.shape, [1, 2, 1, 1]);
+    assert_eq!(
+        weight.f16_bits().unwrap(),
+        [f32_to_f16_bits(1.0), f32_to_f16_bits(-2.0)]
+    );
+    assert!(weight.source().is_some(), "still not decoded");
+    assert_eq!(weight.data, [1.0, -2.0]);
+    assert_eq!(std::ops::Deref::deref(&weight).shape, [1, 2, 1, 1]);
+    assert!(weight.source().is_none());
 }

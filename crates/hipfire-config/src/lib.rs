@@ -384,6 +384,7 @@ pub struct HipfireConfig {
     pub models_network_dir: Option<String>,
     #[serde(default)]
     pub default_model: Option<String>,
+    pub default_image_model: Option<String>,
     #[serde(default = "default_prewarm_priority")]
     pub prewarm_priority: u32,
     #[serde(default = "default_max_seq")]
@@ -697,6 +698,7 @@ impl Default for HipfireConfig {
             models_dir: None,
             models_network_dir: None,
             default_model: None,
+            default_image_model: None,
             sampler_rng: default_sampler_rng(),
             prewarm_priority: default_prewarm_priority(),
             max_seq: default_max_seq(),

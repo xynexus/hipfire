@@ -1078,9 +1078,10 @@ fn rdb_test_conv(out_channels: usize, in_channels: usize, seed: f32) -> Conv2dLa
         data: fill(out_channels, seed + 100.0),
     };
     Conv2dLayer {
-        weight,
+        weight: weight.into(),
         bias: Some(bias),
         padding: 1,
+        pad_end: 0,
         stride: 1,
     }
 }
@@ -1409,9 +1410,14 @@ fn bf16_resident_linear_matches_cpu_reference() {
 
     let input_gpu = gpu.upload_f32(&input.data, &input.shape).unwrap();
     let mut cache = RocmWeightCache::default();
-    let out_gpu =
-        linear_optional_bias_resident(&mut gpu, &mut cache, &input_gpu, &weight, Some(&bias))
-            .unwrap();
+    let out_gpu = linear_optional_bias_resident(
+        &mut gpu,
+        &mut cache,
+        &input_gpu,
+        &weight.clone().into(),
+        Some(&bias),
+    )
+    .unwrap();
     let hip = download_resident(&mut gpu, &out_gpu).unwrap();
     free_resident(&mut gpu, out_gpu).unwrap();
     free_resident(&mut gpu, input_gpu).unwrap();
@@ -3061,6 +3067,8 @@ fn hip_clip_text_encoder_runtime_context_reuses_single_gpu() {
         hidden_size: hidden,
         max_length: 2,
         n_heads: 3,
+        penultimate: false,
+        gelu: false,
     };
     let (cpu_hidden, cpu_pooled) = encoder.encode_tokens_with_pooled(&[0, 1], 1).unwrap();
     let mut runtime_context =
@@ -3113,19 +3121,19 @@ fn hip_clip_text_encoder_resident_matches_cpu_reference_with_nonzero_weights() {
         data: vec![0.0; HIDDEN],
     };
     let layer = |seed: f32| ClipEncoderLayer {
-        q_proj_weight: mat(HIDDEN, HIDDEN, seed),
+        q_proj_weight: mat(HIDDEN, HIDDEN, seed).into(),
         q_proj_bias: vecf(HIDDEN, seed + 1.0),
-        k_proj_weight: mat(HIDDEN, HIDDEN, seed + 2.0),
+        k_proj_weight: mat(HIDDEN, HIDDEN, seed + 2.0).into(),
         k_proj_bias: vecf(HIDDEN, seed + 3.0),
-        v_proj_weight: mat(HIDDEN, HIDDEN, seed + 4.0),
+        v_proj_weight: mat(HIDDEN, HIDDEN, seed + 4.0).into(),
         v_proj_bias: vecf(HIDDEN, seed + 5.0),
-        out_proj_weight: mat(HIDDEN, HIDDEN, seed + 6.0),
+        out_proj_weight: mat(HIDDEN, HIDDEN, seed + 6.0).into(),
         out_proj_bias: vecf(HIDDEN, seed + 7.0),
         layer_norm1_weight: ones.clone(),
         layer_norm1_bias: zeros.clone(),
-        fc1_weight: mat(HIDDEN, HIDDEN, seed + 8.0),
+        fc1_weight: mat(HIDDEN, HIDDEN, seed + 8.0).into(),
         fc1_bias: vecf(HIDDEN, seed + 9.0),
-        fc2_weight: mat(HIDDEN, HIDDEN, seed + 10.0),
+        fc2_weight: mat(HIDDEN, HIDDEN, seed + 10.0).into(),
         fc2_bias: vecf(HIDDEN, seed + 11.0),
         layer_norm2_weight: ones.clone(),
         layer_norm2_bias: zeros.clone(),
@@ -3150,6 +3158,8 @@ fn hip_clip_text_encoder_resident_matches_cpu_reference_with_nonzero_weights() {
         hidden_size: HIDDEN,
         max_length: 3,
         n_heads: HEADS,
+        penultimate: false,
+        gelu: false,
     };
     let tokens = [2u32, 0, 3];
     let cpu = encoder.encode_tokens(&tokens).unwrap();
@@ -3209,4 +3219,89 @@ fn hip_clip_token_position_embeddings_match_cpu_reference() {
 
     assert_eq!(hip.shape, cpu.shape);
     assert!(f32_slices_close(&hip.data, &cpu.data, 1e-6));
+}
+
+#[test]
+fn dropping_a_runtime_context_returns_its_device_memory() {
+    let mut context = DiffusionGenerationRuntimeContext::new(DiffusionGenerationRuntimeOptions {
+        rocm_device_id: Some(0),
+        ..Default::default()
+    });
+    // Allocated, never freed: what an interrupted sampler step leaves behind.
+    let Ok(()) = context.with_rocm_gpu(|gpu| {
+        alloc_resident_f32(gpu, &[64, 1024, 1024]).map(drop)?;
+        alloc_resident_f32(gpu, &[16]).map(drop)
+    }) else {
+        return; // no GPU here
+    };
+    let gpu = context.rocm_gpu.as_ref().unwrap();
+    assert_eq!(unsafe { gpu.hip.free_tracked() }, 2);
+    assert_eq!(unsafe { gpu.hip.free_tracked() }, 0);
+}
+
+/// Device memory one context costs after it is gone, MB per context. Prints; run
+/// with `--ignored --nocapture` on an idle GPU.
+#[test]
+#[ignore]
+fn context_churn_memory() {
+    let mut free = Vec::new();
+    for _ in 0..6 {
+        let mut context =
+            DiffusionGenerationRuntimeContext::new(DiffusionGenerationRuntimeOptions {
+                rocm_device_id: Some(0),
+                ..Default::default()
+            });
+        context
+            .with_rocm_gpu(|gpu| {
+                let w = gpu
+                    .alloc_tensor(&[1280, 1280], hipfire_rdna::DType::BF16)
+                    .unwrap();
+                let x = gpu.zeros(&[1024, 1280], hipfire_rdna::DType::F32).unwrap();
+                let y = alloc_resident_f32(gpu, &[1024, 1280])?;
+                gpu.gemm_bf16_x_bf16_wmma(&w, &x, &y, 1280, 1280, 1024)
+                    .unwrap();
+                gpu.hip.device_synchronize().unwrap();
+                Ok(())
+            })
+            .unwrap();
+        drop(context);
+        let used: u64 = std::fs::read_dir("/sys/class/drm")
+            .unwrap()
+            .filter_map(|e| {
+                std::fs::read_to_string(e.ok()?.path().join("device/mem_info_gtt_used")).ok()
+            })
+            .filter_map(|s| s.trim().parse::<u64>().ok())
+            .max()
+            .unwrap_or(0);
+        free.push(used / 1_000_000);
+    }
+    println!("gtt used after each context, MB: {free:?}");
+}
+
+#[test]
+fn downsample_conv_pads_the_far_edges_only() {
+    // One-hot kernel at its top-left tap: output (y, x) must read input (2y, 2x).
+    let mut weight = CpuTensor::zeros(&[1, 1, 3, 3]);
+    weight.data[0] = 1.0;
+    let conv = Conv2dLayer {
+        weight: weight.into(),
+        bias: None,
+        padding: 0,
+        pad_end: 1,
+        stride: 2,
+    };
+    let input = CpuTensor {
+        shape: vec![1, 1, 4, 4],
+        data: (0..16).map(|v| v as f32).collect(),
+    };
+    let host = conv.forward(&input).unwrap();
+    assert_eq!(host.shape, [1, 1, 2, 2]);
+    assert_eq!(host.data, [0.0, 2.0, 8.0, 10.0]);
+    let Ok(mut gpu) = hipfire_rdna::Gpu::init_with_device(0) else {
+        return;
+    };
+    let mut cache = RocmWeightCache::default();
+    let x = gpu.upload_f32(&input.data, &input.shape).unwrap();
+    let y = conv.forward_resident(&x, &mut gpu, &mut cache).unwrap();
+    assert_eq!(download_resident(&mut gpu, &y).unwrap().data, host.data);
 }

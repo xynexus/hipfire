@@ -838,6 +838,10 @@ pub struct Gpu {
     /// `dispatch/hipblaslt.rs`.
     hipblaslt: Option<hip_bridge::HipblasLt>,
     hipblaslt_tried: bool,
+    /// Time hipBLASLt's candidate solutions once per shape and keep the fastest.
+    /// Which one wins varies from run to run, and they round differently: turn it
+    /// off where the same input must give the same output (image seeds).
+    pub hipblaslt_tune: bool,
     hblt_w_bf16: Option<DeviceBuffer>,
     hblt_w_bytes: usize,
     /// Whether prefills may keep a second copy of their weights in a faster
@@ -1243,6 +1247,7 @@ impl Gpu {
             rocblas: None,
             hipblaslt: None,
             hipblaslt_tried: false,
+            hipblaslt_tune: true,
             hblt_w_bf16: None,
             hblt_w_bytes: 0,
             prefill_weight_copies: false,
