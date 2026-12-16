@@ -70,14 +70,24 @@ pub fn read_adapter(path: &Path) -> Result<LoraAdapter, String> {
     Ok(container.adapter)
 }
 
-/// Where a low-rank delta is applied. This increment supports residual-stream
-/// targets only (exact to the steer hook); projection targets (`o_proj`/
-/// `down_proj`) are the portable follow-up (see the plan).
+/// Where a low-rank delta is applied.
+///
+/// `Residual` is the steer hook's block-boundary form. `Weight` and `WeightOut`
+/// name a base weight by its `.hfq` tensor name (imported LoRAs / weight edits):
+/// the arch applies them at that projection, or merges them into the weight when
+/// the weight is stored unquantized.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LoraTarget {
     /// Block-boundary residual after the given layer.
     Residual { layer: usize },
+    /// Standard LoRA on a linear `y = W x`: `y += scale · B(A·x)`, i.e.
+    /// `W' = W + scale · B A` (`A` reads the projection's input, `d_in` wide).
+    Weight { tensor: String },
+    /// Output-side edit on a linear: `y += scale · B(A·y)` on the projection's
+    /// own output, i.e. `W' = (I + scale · B A) W` (`A` is `d_out` wide). A
+    /// projection ablation `W' = W - s·U Uᵀ W` is `A = Uᵀ`, `B = -s·U`.
+    WeightOut { tensor: String },
 }
 
 /// One low-rank delta, applied as `y += scale · B (A·y_in)`. Stored row-major:

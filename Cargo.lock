@@ -1823,11 +1823,14 @@ dependencies = [
  "hipfire-arch-api",
  "hipfire-arch-qwen4exp-spec",
  "hipfire-kvquant",
+ "hipfire-lora-hfq",
  "hipfire-model",
+ "hipfire-primitives",
  "hipfire-quant-format",
  "hipfire-rdna",
  "hipfire-runtime",
  "hipfire-state",
+ "hipfire-steer",
  "serde_json",
 ]
 
@@ -2026,6 +2029,7 @@ dependencies = [
  "hipfire-arch-specs",
  "hipfire-arch-zaya",
  "hipfire-daemon-adapter",
+ "hipfire-gguf",
  "hipfire-hash",
  "hipfire-hub",
  "hipfire-kld",
@@ -2347,6 +2351,7 @@ dependencies = [
 name = "hipfire-lora-hfq"
 version = "0.3.0"
 dependencies = [
+ "hipfire-primitives",
  "hipfire-runtime",
  "hipfire-steer",
  "serde",

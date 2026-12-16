@@ -104,6 +104,7 @@ fn main() {
     };
     let up = |g: &mut Gpu, v: &[f32], shape: &[usize]| g.upload_f32(v, shape).unwrap();
     let gw = GdnWeights {
+        lora: Default::default(),
         in_proj_qkv: hipfire_arch_qwen4exp::trunk_gpu::f32_weight(
             &mut gpu,
             &w_qkv,

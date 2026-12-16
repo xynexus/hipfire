@@ -123,6 +123,9 @@ fn default_kv_adaptive() -> String {
 fn default_lmhead_twostage() -> String {
     String::new()
 }
+fn default_lora_adapter() -> String {
+    String::new()
+}
 fn default_oq_compact_multicol_wide() -> bool {
     false
 }
@@ -452,6 +455,8 @@ pub struct HipfireConfig {
     pub load_mem_reserve_gib: u32,
     #[serde(default = "default_lmhead_twostage")]
     pub lmhead_twostage: String,
+    #[serde(default = "default_lora_adapter")]
+    pub lora_adapter: String,
     #[serde(default = "default_flash_mode")]
     pub flash_mode: String,
     /// Resident model workers allowed at once, counting the active one.
@@ -725,6 +730,7 @@ impl Default for HipfireConfig {
             load_mem_check: default_load_mem_check(),
             load_mem_reserve_gib: default_load_mem_reserve_gib(),
             lmhead_twostage: default_lmhead_twostage(),
+            lora_adapter: default_lora_adapter(),
             flash_mode: default_flash_mode(),
             max_resident_workers: default_max_resident_workers(),
             dflash_draft: default_dflash_draft(),

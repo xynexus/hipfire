@@ -486,6 +486,36 @@ pub trait ServingBackend: Send {
         None
     }
 
+    /// Attach an imported weight-site adapter (a `.lora.hfq` from `hipfire lora
+    /// convert`). `None`: this backend takes no weight-site adapters (residual
+    /// steer adapters go through `hipfire_steer` instead). `id` / `scale`
+    /// override the file's.
+    fn lora_attach(
+        &mut self,
+        _gpu: &mut Gpu,
+        _path: &std::path::Path,
+        _id: Option<&str>,
+        _scale: Option<f32>,
+    ) -> Option<Result<String, String>> {
+        None
+    }
+
+    /// Set an attached weight-site adapter's intensity: `Some(false)` when no
+    /// such adapter, `None` when the backend takes none.
+    fn lora_set_scale(&mut self, _id: &str, _scale: f32) -> Option<bool> {
+        None
+    }
+
+    /// Detach a weight-site adapter (same `Option<bool>` reading as above).
+    fn lora_detach(&mut self, _gpu: &mut Gpu, _id: &str) -> Option<bool> {
+        None
+    }
+
+    /// Attached weight-site adapters, `(id, scale)`.
+    fn lora_list(&mut self) -> Vec<(String, f32)> {
+        Vec::new()
+    }
+
     /// Routed-expert pager counters, for per-request statistics; `None` when
     /// the model's experts are not paged.
     fn expert_pager_stats(&self) -> Option<crate::weight_pager::ModulePagerStats> {

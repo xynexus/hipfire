@@ -114,6 +114,7 @@ fn main() {
         }
     };
     let w = QsaWeights {
+        lora: Default::default(),
         q_proj: hipfire_arch_qwen4exp::trunk_gpu::f32_weight(&mut gpu, &qp, &[nh * hd * 2, hidden])
             .unwrap(),
         k_proj: hipfire_arch_qwen4exp::trunk_gpu::f32_weight(&mut gpu, &kp, &[nkv * hd, hidden])

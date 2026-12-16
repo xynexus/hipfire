@@ -1030,6 +1030,36 @@ pub(crate) fn load(
             // Apply MTP config from load-message params.
             m.mtp_mode = mtp_mode;
             m.mtp_k = mtp_k;
+
+            // `lora_adapter`: a weight-site adapter attached for the model's
+            // whole residency. Not attachable is logged loudly rather than
+            // failing the load: the model itself is fine.
+            if let Some(path) = msg
+                .get("params")
+                .and_then(|p| p.get("lora_adapter"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                let r = m.registered_backend.as_mut().and_then(|b| {
+                    b.backend.lora_attach(
+                        &mut daemon_state.gpu,
+                        std::path::Path::new(path),
+                        None,
+                        None,
+                    )
+                });
+                match r {
+                    Some(Ok(info)) => eprintln!("[hipfire-daemon] lora_adapter {path}: {info}"),
+                    Some(Err(e)) => {
+                        eprintln!("[hipfire-daemon] ERROR lora_adapter {path} NOT applied: {e}");
+                        tracing::error!("lora_adapter {path} not applied: {e}");
+                    }
+                    None => eprintln!(
+                        "[hipfire-daemon] ERROR lora_adapter {path} NOT applied: this model \
+                         takes no weight-site adapters"
+                    ),
+                }
+            }
             // Detect whether MTP weights are present in the loaded
             // model. DeepSeek V4: mtp_layer in weights. Qwen3.5/3.6
             // (arch 5/6): a bundled `-mq4+mtp.hfq` trailer or a

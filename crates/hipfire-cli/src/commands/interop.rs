@@ -241,7 +241,8 @@ enum LoraCommand {
     Export(LoraExportArgs),
     /// Merge an adapter into a base `.hfq`.
     Merge(LoraMergeArgs),
-    /// Convert an adapter between `.hfq` and `.json` forms.
+    /// Convert an adapter between `.hfq` and `.json` forms, or import an external
+    /// one (llama.cpp GGUF LoRA, PEFT adapter, projection-edit safetensors).
     Convert(LoraConvertArgs),
 }
 
@@ -285,12 +286,21 @@ pub struct LoraMergeArgs {
 
 #[derive(Debug, Args)]
 pub struct LoraConvertArgs {
-    /// Source adapter. (Spelled `--in`, matching the existing tool.)
+    /// Source adapter: a `.lora.{hfq,json}`, a llama.cpp `.gguf` LoRA, a PEFT
+    /// adapter directory, or a projection-edit `.safetensors`. (Spelled `--in`,
+    /// matching the existing tool.)
     #[arg(long = "in")]
     input: PathBuf,
     /// Destination adapter.
     #[arg(long)]
     out: PathBuf,
+    /// Base model the external adapter was trained on; its tensor names and
+    /// shapes resolve the adapter's targets. Required for GGUF / PEFT / edits.
+    #[arg(long)]
+    base: Option<PathBuf>,
+    /// Adapter id (defaults to the source's name).
+    #[arg(long)]
+    id: Option<String>,
 }
 
 pub fn run_lora(args: LoraArgs) -> anyhow::Result<()> {
@@ -327,6 +337,8 @@ pub fn run_lora(args: LoraArgs) -> anyhow::Result<()> {
                 vec![
                     ("--in", Some(a.input.display().to_string())),
                     ("--out", Some(a.out.display().to_string())),
+                    ("--base", a.base.map(|b| b.display().to_string())),
+                    ("--id", a.id),
                 ],
                 vec![],
             ),

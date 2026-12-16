@@ -559,6 +559,21 @@ pub static CONFIG_FIELDS: &[ConfigField] = &[
          silently rewritten; see DEPRECATED_KV_MODES."
     ),
     field!(
+        "lora_adapter",
+        ConfigType::String,
+        Requirement::Optional,
+        Some("\"\""),
+        GLOBAL_MODEL_RUNTIME,
+        ConfigMutability::LoadTime,
+        "Absolute path of a weight-site adapter (`.lora.hfq`, from `hipfire lora \
+         convert`) attached when the model loads, for its whole residency. Set it \
+         in a `model_overrides` entry: an adapter is specific to its base model. \
+         Empty attaches none. Supported on qwen4_exp (Qwen4 / Qwen3.8-Flash-Next) \
+         for attention o_proj, DeltaNet out_proj, shared-expert down and embedding \
+         targets; an adapter naming other weights is refused whole and the model \
+         loads without it (logged as an ERROR)."
+    ),
+    field!(
         "lmhead_twostage",
         ConfigType::String,
         Requirement::Optional,

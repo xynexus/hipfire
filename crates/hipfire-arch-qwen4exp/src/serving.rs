@@ -152,6 +152,11 @@ pub struct Qwen4ExpBackend {
     /// Every resident session. `state` / `history` / the scratch logits above are
     /// the ACTIVE session's slot; the rest are parked here (batching plan, P1).
     sessions: Sessions,
+    /// `[rows, max rank]` f32 scratch every attached LoRA site shares.
+    lora_t: Option<GpuTensor>,
+    /// Embedding deltas merged into `embed`: `(id, scale applied, [(a, b)])`,
+    /// kept so a scale change or detach can take them back out.
+    lora_embed: Vec<(String, f32, Vec<(Vec<f32>, Vec<f32>)>)>,
 }
 
 /// The session the single-session serving path runs in, and the one a slot falls
@@ -654,7 +659,262 @@ impl Qwen4ExpBackend {
                 active: Some((DEFAULT_SESSION.to_string(), None, 0)),
                 ..Sessions::default()
             },
+            lora_t: None,
+            lora_embed: Vec::new(),
         })
+    }
+
+    /// Attach an imported weight-site adapter (`hipfire lora convert`). Deltas
+    /// on `o_proj` / GDN `out_proj` / the shared expert's `down` run as runtime
+    /// sites after those projections; embedding deltas merge into the host
+    /// table (permanently: `detach_lora` cannot take those back). An adapter
+    /// naming any other weight is refused whole, before anything changes.
+    pub fn attach_lora(
+        &mut self,
+        gpu: &mut Gpu,
+        adapter: &hipfire_steer::lora::LoraAdapter,
+    ) -> Result<String, String> {
+        use crate::lora::{plan, upload_site, Site};
+        use crate::trunk_gpu::TokenMixer;
+        use hipfire_steer::lora::LoraTarget;
+        let embed_name = "model.language_model.embed_tokens.weight";
+        let (sites, embed) = plan(adapter, embed_name)?;
+        let (hidden, vocab) = (self.cfg.hidden, self.embed.len() / self.cfg.hidden.max(1));
+        // Validate every delta against the weight it lands on first.
+        let dims = |l: usize, s: Site| -> Option<(usize, usize)> {
+            let lw = self.weights.layers.get(l)?;
+            let w = match (s, &lw.mixer) {
+                (Site::AttnOut, TokenMixer::Qsa(q)) => &q.o_proj,
+                (Site::GdnOut, TokenMixer::Gdn(g)) => &g.out_proj,
+                (Site::SharedDown, _) => &lw.moe.shared_down,
+                (Site::PleKey, _) => &lw.ple.as_ref()?.key_proj,
+                (Site::PleValue, _) => &lw.ple.as_ref()?.value_proj,
+                (Site::ExpertDown(e), _) if e < self.cfg.moe.num_experts => {
+                    return Some((hidden, self.cfg.moe.intermediate));
+                }
+                (Site::ExpertGateUp(e), _) if e < self.cfg.moe.num_experts => {
+                    return Some((2 * self.cfg.moe.intermediate, hidden));
+                }
+                _ => return None,
+            };
+            Some((w.m, w.k))
+        };
+        for &(l, s, i) in &sites {
+            let d = &adapter.deltas[i];
+            let out_side = matches!(d.target, LoraTarget::WeightOut { .. });
+            let (m, k) = dims(l, s).ok_or_else(|| format!("lora: layer {l} has no {s:?}"))?;
+            let (din, dout) = (d.a[0].len(), d.b[0].len());
+            let want_in = if out_side { m } else { k };
+            if din != want_in
+                || dout != m
+                || d.a.iter().any(|v| v.len() != din)
+                || d.b.iter().any(|v| v.len() != dout)
+            {
+                return Err(format!(
+                    "lora: layer {l} {s:?}: delta {dout}x{din} does not fit the weight {m}x{k}"
+                ));
+            }
+        }
+        for &i in &embed {
+            let d = &adapter.deltas[i];
+            if d.a[0].len() != hidden || d.b[0].len() != vocab {
+                return Err(format!(
+                    "lora: embedding delta does not fit [{vocab}, {hidden}]"
+                ));
+            }
+        }
+        let rank = sites
+            .iter()
+            .map(|&(_, _, i)| adapter.deltas[i].rank())
+            .max()
+            .unwrap_or(0);
+        let mut touched = std::collections::BTreeSet::new();
+        let mut experts: std::collections::BTreeMap<usize, Vec<crate::lora::ExpertDelta>> =
+            Default::default();
+        for &(l, s, i) in &sites {
+            let d = &adapter.deltas[i];
+            let out_side = matches!(d.target, LoraTarget::WeightOut { .. });
+            match s {
+                Site::ExpertDown(e) | Site::ExpertGateUp(e) => {
+                    let gu = matches!(s, Site::ExpertGateUp(_));
+                    experts
+                        .entry(l)
+                        .or_default()
+                        .push((e, gu, &d.a, &d.b, out_side));
+                    continue;
+                }
+                _ => {}
+            }
+            let site = upload_site(gpu, &adapter.id, adapter.scale, &d.a, &d.b, out_side)
+                .map_err(|e| format!("lora: upload: {e:?}"))?;
+            let lw = &mut self.weights.layers[l];
+            match (s, &mut lw.mixer) {
+                (Site::AttnOut, TokenMixer::Qsa(q)) => q.lora.push(site),
+                (Site::GdnOut, TokenMixer::Gdn(g)) => g.lora.push(site),
+                (Site::SharedDown, _) => {
+                    lw.moe.lora.push(site);
+                    touched.insert(l);
+                }
+                (Site::PleKey, _) => lw.ple.as_mut().expect("validated").klora.push(site),
+                (Site::PleValue, _) => lw.ple.as_mut().expect("validated").vlora.push(site),
+                _ => unreachable!("validated above"),
+            }
+        }
+        for (l, ds) in &experts {
+            self.weights.layers[*l]
+                .moe
+                .elora
+                .attach(gpu, &adapter.id, adapter.scale, ds)
+                .map_err(|e| format!("lora: upload: {e:?}"))?;
+            touched.insert(*l);
+        }
+        for l in touched {
+            self.scratch.moe.drop_table(gpu, l);
+        }
+        self.rebuild_moe_tables(gpu);
+        if !embed.is_empty() {
+            let pairs: Vec<(Vec<f32>, Vec<f32>)> = embed
+                .iter()
+                .flat_map(|&i| {
+                    let d = &adapter.deltas[i];
+                    d.a.iter().cloned().zip(d.b.iter().cloned())
+                })
+                .collect();
+            merge_embed(&mut self.embed, hidden, &pairs, adapter.scale);
+            self.lora_embed
+                .push((adapter.id.clone(), adapter.scale, pairs));
+        }
+        self.rebind_lora_scratch(gpu, rank)?;
+        Ok(format!(
+            "lora {:?}: {} runtime sites, {} embedding deltas merged",
+            adapter.id,
+            sites.len(),
+            embed.len()
+        ))
+    }
+
+    /// Every site's deltas, mutable, for scale changes and removal.
+    fn lora_sites_mut(&mut self) -> Vec<&mut crate::lora::SiteLoras> {
+        use crate::trunk_gpu::TokenMixer;
+        let mut v = Vec::new();
+        for lw in &mut self.weights.layers {
+            match &mut lw.mixer {
+                TokenMixer::Qsa(q) => v.push(&mut q.lora),
+                TokenMixer::Gdn(g) => v.push(&mut g.lora),
+            }
+            v.push(&mut lw.moe.lora);
+            v.extend(lw.moe.elora.all_mut());
+            if let Some(p) = lw.ple.as_mut() {
+                v.push(&mut p.klora);
+                v.push(&mut p.vlora);
+            }
+        }
+        v
+    }
+
+    /// Set adapter `id`'s intensity (0 disables, 1 nominal). False if unknown.
+    pub fn set_lora_scale(&mut self, id: &str, scale: f32) -> bool {
+        let mut hit = false;
+        for s in self.lora_sites_mut() {
+            hit |= s.set_scale(id, scale);
+        }
+        let hidden = self.cfg.hidden;
+        for (eid, applied, pairs) in self.lora_embed.iter_mut().filter(|e| e.0 == id) {
+            let _ = eid;
+            merge_embed(&mut self.embed, hidden, pairs, scale - *applied);
+            *applied = scale;
+            hit = true;
+        }
+        hit
+    }
+
+    /// Remove adapter `id`: its runtime sites, and its embedding merge undone.
+    pub fn detach_lora(&mut self, gpu: &mut Gpu, id: &str) -> bool {
+        let mut hit = false;
+        let mut freed_shared = Vec::new();
+        for (l, lw) in self.weights.layers.iter_mut().enumerate() {
+            match &mut lw.mixer {
+                crate::trunk_gpu::TokenMixer::Qsa(q) => hit |= q.lora.remove(gpu, id),
+                crate::trunk_gpu::TokenMixer::Gdn(g) => hit |= g.lora.remove(gpu, id),
+            }
+            if let Some(p) = lw.ple.as_mut() {
+                hit |= p.klora.remove(gpu, id);
+                hit |= p.vlora.remove(gpu, id);
+            }
+            let shared = lw.moe.lora.remove(gpu, id);
+            let routed = lw.moe.elora.remove(gpu, id);
+            if shared || routed {
+                hit = true;
+                freed_shared.push(l);
+            }
+        }
+        let hidden = self.cfg.hidden;
+        let (gone, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.lora_embed)
+            .into_iter()
+            .partition(|e| e.0 == id);
+        self.lora_embed = keep;
+        for (_, applied, pairs) in gone {
+            merge_embed(&mut self.embed, hidden, &pairs, -applied);
+            hit = true;
+        }
+        for l in freed_shared {
+            self.scratch.moe.drop_table(gpu, l);
+        }
+        self.rebuild_moe_tables(gpu);
+        hit
+    }
+
+    /// Rebuild dropped expert tables now: traffic alone rebuilds one layer a
+    /// forward pass, leaving the layers on mixed routes for dozens of tokens.
+    fn rebuild_moe_tables(&mut self, gpu: &mut Gpu) {
+        if let Err(e) = crate::moe_gpu::build_all_moe_tables(
+            gpu,
+            &self.cfg,
+            &self.weights.layers,
+            &mut self.scratch.moe,
+        ) {
+            eprintln!("qwen4_exp: expert table rebuild after a LoRA change failed: {e:?}");
+        }
+    }
+
+    /// Attached adapter ids.
+    pub fn lora_ids(&mut self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .lora_sites_mut()
+            .iter()
+            .flat_map(|s| s.ids().map(String::from).collect::<Vec<_>>())
+            .collect();
+        ids.extend(self.lora_embed.iter().map(|e| e.0.clone()));
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
+    /// (Re)size the shared scratch for the largest rank and the largest row
+    /// count a forward hands one site (a prefill chunk), and point every site
+    /// at it.
+    fn rebind_lora_scratch(&mut self, gpu: &mut Gpu, rank: usize) -> Result<(), String> {
+        let rank = self
+            .lora_sites_mut()
+            .iter()
+            .map(|s| s.max_rank())
+            .max()
+            .unwrap_or(0)
+            .max(rank);
+        if rank == 0 {
+            return Ok(());
+        }
+        let rows = self.chunk_rows.max(512);
+        if let Some(t) = self.lora_t.take() {
+            let _ = gpu.free_tensor(t);
+        }
+        let (t, cap) =
+            crate::lora::scratch(gpu, rows, rank).map_err(|e| format!("lora scratch: {e:?}"))?;
+        for s in self.lora_sites_mut() {
+            s.bind_scratch(&t, cap);
+        }
+        self.lora_t = Some(t);
+        Ok(())
     }
 
     /// Host bytes the n-gram table would occupy if held resident.
@@ -759,6 +1019,8 @@ impl Qwen4ExpBackend {
             draft: _,
             kv_mode: _,
             sessions: _,
+            lora_t: _,
+            lora_embed: _,
         } = self;
         let resident;
         let streamed;
@@ -1586,6 +1848,48 @@ impl ServingBackend for Qwen4ExpBackend {
         Some(self)
     }
 
+    fn lora_attach(
+        &mut self,
+        gpu: &mut Gpu,
+        path: &std::path::Path,
+        id: Option<&str>,
+        scale: Option<f32>,
+    ) -> Option<Result<String, String>> {
+        let r = hipfire_lora_hfq::read_lora_any(path).and_then(|mut a| {
+            if let Some(id) = id {
+                a.id = id.to_string();
+            }
+            if let Some(s) = scale {
+                a.scale = s;
+            }
+            if self.lora_ids().contains(&a.id) {
+                return Err(format!("lora: adapter {:?} is already attached", a.id));
+            }
+            self.attach_lora(gpu, &a)
+        });
+        Some(r)
+    }
+
+    fn lora_set_scale(&mut self, id: &str, scale: f32) -> Option<bool> {
+        Some(self.set_lora_scale(id, scale))
+    }
+
+    fn lora_detach(&mut self, gpu: &mut Gpu, id: &str) -> Option<bool> {
+        Some(self.detach_lora(gpu, id))
+    }
+
+    fn lora_list(&mut self) -> Vec<(String, f32)> {
+        let mut v: Vec<(String, f32)> = self
+            .lora_sites_mut()
+            .iter()
+            .flat_map(|s| s.scales())
+            .collect();
+        v.extend(self.lora_embed.iter().map(|e| (e.0.clone(), e.1)));
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v.dedup_by(|a, b| a.0 == b.0);
+        v
+    }
+
     fn reset_session(&mut self, gpu: &mut Gpu, _session_id: &str) -> Result<(), String> {
         self.history.clear();
         self.mtp_reset();
@@ -1597,6 +1901,9 @@ impl ServingBackend for Qwen4ExpBackend {
     fn unload(self: Box<Self>, gpu: &mut Gpu) {
         let m = *self;
         m.weights.free(gpu);
+        if let Some(t) = m.lora_t {
+            let _ = gpu.free_tensor(t);
+        }
         m.state.free(gpu);
         for (_, p) in m.sessions.parked {
             p.state.free(gpu);
@@ -1678,6 +1985,19 @@ impl hipfire_runtime::kld_eval::ChunkScoredForward for BatchedScorer {
         self.0.prefill(gpu, tokens)?;
         gpu.download_f32(self.0.logits())
             .map_err(|e| format!("qwen4_exp final logits: {e:?}"))
+    }
+}
+
+/// `E[v, :] += scale · Σ_j b_j[v] · a_j` over the `(a [hidden], b [vocab])` pairs.
+fn merge_embed(embed: &mut [f32], hidden: usize, pairs: &[(Vec<f32>, Vec<f32>)], scale: f32) {
+    for (a, b) in pairs {
+        for (v, &bv) in b.iter().enumerate() {
+            if bv != 0.0 {
+                for (e, &av) in embed[v * hidden..(v + 1) * hidden].iter_mut().zip(a) {
+                    *e += scale * bv * av;
+                }
+            }
+        }
     }
 }
 
