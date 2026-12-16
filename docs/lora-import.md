@@ -49,3 +49,35 @@ hyper-connection mixers.
 Cost: the non-expert sites add two small kernels per projection. A layer with
 routed-expert deltas runs its MoE through the per-expert fallback, which is
 slower than the fused route.
+
+## Weight patches: an adapter at full speed
+
+A runtime adapter needs the plain input of every projection it edits, which the
+fused kernels never produce, so attaching one costs decode speed (Flash-Next
+58 -> 36 tok/s) whatever its rank. A **weight patch** has no run-time cost: the
+adapter is merged into the source weights offline, those tensors are requantized
+with the recipe that built the base, and the loader reads them in place of the
+base's. The model file does not change.
+
+    hipfire-quantize --input <base>.hfq --tensor-source <source>.hfa \
+      --patch-only --lora <adapter>.lora.hfq [--lora-scale 1.0] \
+      --format <base format> --tensor-format '<glob>=<format>' ... \
+      --output <Model>-<adapter>--patch.<quant>.hfq
+
+Then set `weight_patch` to the patch's absolute path in the model's
+`model_overrides` entry. A patch names the base it was built for (its
+`quantization_hash`) and the load fails if the model is any other file. Keep
+patches outside the models directory, so they are not listed as models.
+
+- The merge needs the source weights. Dequantized weights sit exactly on the
+  base's grid, so a change under half a step would round back to nothing.
+- Every tensor the adapter edits must match a `--tensor-format`; the run stops
+  otherwise. Use each tensor's own recipe, including its Hessian and outlier
+  settings. To prove the recipe, build once with `--lora-scale 0`: the tensors
+  must come out byte-identical to the base's.
+- Strength is fixed at build time, and one patch holds one combination. Use
+  `lora_adapter` to try an adapter out, and a patch to keep it. Do not set both
+  for the same adapter: it would apply twice.
+- `weight_patch_fidelity` (example in `hipfire-lora-hfq`) reports how much of
+  the requested change survived rounding.
+- Routed experts that load through the expert pager are refused for now.

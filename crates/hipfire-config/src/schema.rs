@@ -574,6 +574,20 @@ pub static CONFIG_FIELDS: &[ConfigField] = &[
          loads without it (logged as an ERROR)."
     ),
     field!(
+        "weight_patch",
+        ConfigType::String,
+        Requirement::Optional,
+        Some("\"\""),
+        GLOBAL_MODEL_RUNTIME,
+        ConfigMutability::LoadTime,
+        "Absolute path of a weight patch (from `hipfire-quantize --patch-only`) laid \
+         over the model file when it loads: the patch's tensors replace the model's, \
+         at no run-time cost and without changing the file. Set it in a \
+         `model_overrides` entry: a patch fits exactly one model file, and the load \
+         fails if it does not fit. Empty loads the model as stored. Do not also \
+         attach the same adapter through `lora_adapter`: it would apply twice."
+    ),
+    field!(
         "lmhead_twostage",
         ConfigType::String,
         Requirement::Optional,

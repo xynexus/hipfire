@@ -31,7 +31,7 @@ use axum::{
 };
 use hipfire_config::{HipfireConfig, LoadedConfig};
 use hipfire_generate::{GenerateTextRequest, GenerationSamplingPolicy};
-use tower_http::cors::{AllowOrigin, Any, CorsLayer};
+use tower_http::cors::{AllowHeaders, AllowOrigin, Any, CorsLayer};
 
 /// Build a CORS layer from the configured allowlist.
 ///
@@ -42,7 +42,11 @@ fn cors_layer(allowed_origins: &[String]) -> Option<CorsLayer> {
     if allowed_origins.is_empty() {
         return None;
     }
-    let base = CorsLayer::new().allow_methods(Any).allow_headers(Any);
+    // Echo the requested headers: a literal `*` does not cover `Authorization`
+    // (Fetch spec), so a browser app sending an API key would be blocked.
+    let base = CorsLayer::new()
+        .allow_methods(Any)
+        .allow_headers(AllowHeaders::mirror_request());
     if allowed_origins.iter().any(|origin| origin == "*") {
         return Some(base.allow_origin(Any));
     }
@@ -843,6 +847,28 @@ mod tests {
     #[test]
     fn cors_layer_disabled_when_no_origins() {
         assert!(cors_layer(&[]).is_none());
+    }
+
+    #[tokio::test]
+    async fn cors_preflight_names_the_authorization_header() {
+        use tower::ServiceExt;
+        let app = Router::new()
+            .route("/x", axum::routing::post(|| async {}))
+            .layer(cors_layer(&["*".to_string()]).unwrap());
+        let req = axum::http::Request::options("/x")
+            .header("origin", "https://app.example")
+            .header("access-control-request-method", "POST")
+            .header(
+                "access-control-request-headers",
+                "authorization,content-type",
+            )
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(
+            res.headers()["access-control-allow-headers"],
+            "authorization,content-type"
+        );
     }
 
     #[test]

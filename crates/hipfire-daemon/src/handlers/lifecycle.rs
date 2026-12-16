@@ -715,8 +715,14 @@ pub(crate) fn load(
         .get_vram_info()
         .ok()
         .map(|(free, _)| free);
+    let weight_patch = msg
+        .get("params")
+        .and_then(|p| p.get("weight_patch"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty());
     let load_result = load_model(
         path,
+        weight_patch,
         max_seq,
         requested_physical_cap,
         draft_path.as_deref(),

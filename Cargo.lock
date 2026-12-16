@@ -2352,6 +2352,7 @@ name = "hipfire-lora-hfq"
 version = "0.3.0"
 dependencies = [
  "hipfire-primitives",
+ "hipfire-quantize",
  "hipfire-runtime",
  "hipfire-steer",
  "serde",
