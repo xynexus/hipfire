@@ -284,17 +284,23 @@ fn vae_scalar_shift_norm_round_trips() {
     assert_eq!(data, vec![1.0, -3.0, 0.25]);
 }
 
+/// The Krea 2 checkpoint, which carries the Qwen-Image VAE, when it is installed.
+fn krea2_hfq() -> Option<HfqFile> {
+    let home = std::env::var_os("HOME")?;
+    let path = std::path::Path::new(&home).join(".hipfire/models/Krea-2-Turbo.source.hfq");
+    if !path.exists() {
+        eprintln!("skip: {} not present", path.display());
+        return None;
+    }
+    Some(HfqFile::open_index_only(&path).unwrap())
+}
+
 #[test]
 fn wan_qwen_image_vae_encode_decode_round_trips() {
     // The Qwen-Image (AutoencoderKLQwenImage) VAE encoder must reconstruct a
     // smooth image through encode -> decode. Skips when the Krea2 model (the
     // only Wan VAE on this host) is absent. Pure-CPU, no GPU needed.
-    let model = std::path::Path::new("/home/sadara/.hipfire/models/Krea2-Turbo.hfq");
-    if !model.exists() {
-        eprintln!("skip: Krea2-Turbo.hfq (Wan VAE) not present");
-        return;
-    }
-    let hfq = hipfire_runtime::hfq::HfqFile::open_index_only(model).unwrap();
+    let Some(hfq) = krea2_hfq() else { return };
     let metadata = parse_diffusion_metadata(&hfq.metadata_json).unwrap();
     let config = StableDiffusionConfig::from_hfq(&hfq, &metadata).unwrap();
     let encoder = NativeVaeEncoder::from_hfq(&hfq, &config.vae).expect("Wan VAE encoder builds");
@@ -356,12 +362,7 @@ fn wan_qwen_image_decoder_smooth_latent_is_smooth() {
     // to a SMOOTH image. If a benign latent decodes to high-frequency noise, the
     // decoder itself has a convention bug (which would explain the noisy render,
     // independent of the DiT). Pure-CPU. Skips when the model is absent.
-    let model = std::path::Path::new("/home/sadara/.hipfire/models/Krea2-Turbo.hfq");
-    if !model.exists() {
-        eprintln!("skip: Krea2-Turbo.hfq not present");
-        return;
-    }
-    let hfq = hipfire_runtime::hfq::HfqFile::open_index_only(model).unwrap();
+    let Some(hfq) = krea2_hfq() else { return };
     let metadata = parse_diffusion_metadata(&hfq.metadata_json).unwrap();
     let config = StableDiffusionConfig::from_hfq(&hfq, &metadata).unwrap();
     let decoder = NativeVaeDecoder::from_hfq(&hfq, &config.vae).unwrap();
@@ -461,12 +462,7 @@ fn wan_qwen_image_decoder_smooth_latent_is_smooth() {
 
 #[test]
 fn wan_qwen_image_decoder_resident_matches_cpu_reference_on_smooth_latent() {
-    let model = std::path::Path::new("/home/sadara/.hipfire/models/Krea2-Turbo.hfq");
-    if !model.exists() {
-        eprintln!("skip: Krea2-Turbo.hfq not present");
-        return;
-    }
-    let hfq = hipfire_runtime::hfq::HfqFile::open_index_only(model).unwrap();
+    let Some(hfq) = krea2_hfq() else { return };
     let metadata = parse_diffusion_metadata(&hfq.metadata_json).unwrap();
     let config = StableDiffusionConfig::from_hfq(&hfq, &metadata).unwrap();
     let decoder = NativeVaeDecoder::from_hfq(&hfq, &config.vae).unwrap();

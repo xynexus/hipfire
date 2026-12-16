@@ -1015,9 +1015,9 @@ pub(crate) struct NativeTransformerBlockModulation {
     family: TransformerDenoiserFamily,
     block_index: usize,
     hidden_width: usize,
-    img_mod_weight: Option<CpuTensor>,
+    img_mod_weight: Option<ResidentWeight>,
     img_mod_bias: Option<CpuTensor>,
-    txt_mod_weight: Option<CpuTensor>,
+    txt_mod_weight: Option<ResidentWeight>,
     txt_mod_bias: Option<CpuTensor>,
     scale_shift_table: Option<CpuTensor>,
 }
@@ -1077,15 +1077,15 @@ impl NativeTransformerBlockModulation {
             }
             TransformerDenoiserFamily::QwenImage | TransformerDenoiserFamily::Unknown => {
                 let img_mod_weight =
-                    cpu_tensor_from_hfq(hfq, &format!("{block_prefix}.img_mod.1.weight"))?;
+                    ResidentWeight::from_hfq(hfq, &format!("{block_prefix}.img_mod.1.weight"))?;
                 let img_mod_bias =
                     cpu_tensor_from_hfq(hfq, &format!("{block_prefix}.img_mod.1.bias"))?;
                 let txt_mod_weight =
-                    cpu_tensor_from_hfq(hfq, &format!("{block_prefix}.txt_mod.1.weight"))?;
+                    ResidentWeight::from_hfq(hfq, &format!("{block_prefix}.txt_mod.1.weight"))?;
                 let txt_mod_bias =
                     cpu_tensor_from_hfq(hfq, &format!("{block_prefix}.txt_mod.1.bias"))?;
-                let [img_rows, hidden_width] = shape2(&img_mod_weight)?;
-                let [txt_rows, txt_hidden_width] = shape2(&txt_mod_weight)?;
+                let [img_rows, hidden_width] = shape2_slice(img_mod_weight.shape())?;
+                let [txt_rows, txt_hidden_width] = shape2_slice(txt_mod_weight.shape())?;
                 if hidden_width == 0 || img_rows != hidden_width * 6 {
                     return Err(DiffusionError::InvalidMetadata(format!(
                         "Qwen transformer block {block_index} img_mod weight shape {:?} is not [6*hidden, hidden]",
@@ -1154,7 +1154,12 @@ impl NativeTransformerBlockModulation {
             DiffusionError::InvalidMetadata("Qwen transformer modulation bias is missing".into())
         })?;
         let activated = silu_with_runtime_context(timestep_embedding, runtime_context)?;
-        let projected = linear_with_runtime_context(&activated, weight, bias, runtime_context)?;
+        let projected = linear_optional_bias_resident_with_runtime_context(
+            &activated,
+            weight,
+            Some(bias),
+            runtime_context,
+        )?;
         split_modulation_chunks(projected, 6)
     }
 
@@ -1729,8 +1734,8 @@ pub(crate) struct NativeTransformerAttentionProjection {
 #[derive(Debug, Clone, PartialEq)]
 #[allow(dead_code)]
 pub(crate) struct RotaryFrequencies {
-    cos: CpuTensor,
-    sin: CpuTensor,
+    pub(crate) cos: CpuTensor,
+    pub(crate) sin: CpuTensor,
 }
 
 impl RotaryFrequencies {
@@ -2375,7 +2380,8 @@ impl NativeTransformerAttentionProjection {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
 pub(crate) enum TransformerFeedForwardActivation {
-    GeGlu,
+    /// Plain GELU (tanh form), no gate: Qwen-Image.
+    Gelu,
     SwiGlu,
     SiLuGlu,
 }
@@ -2466,7 +2472,7 @@ impl TransformerFeedForwardStream {
         })
     }
 
-    pub(crate) fn qwen_geglu_from_hfq(
+    pub(crate) fn qwen_gelu_from_hfq(
         hfq: &HfqFile,
         stream_label: &'static str,
         prefix: &str,
@@ -2475,17 +2481,10 @@ impl TransformerFeedForwardStream {
         let proj_bias = cpu_tensor_from_hfq(hfq, &format!("{prefix}.net.0.proj.bias"))?;
         let down_weight = ResidentWeight::from_hfq(hfq, &format!("{prefix}.net.2.weight"))?;
         let down_bias = cpu_tensor_from_hfq(hfq, &format!("{prefix}.net.2.bias"))?;
-        let [projected_width, hidden_width] = shape2_slice(proj_weight.shape())?;
-        if projected_width == 0 || projected_width % 2 != 0 {
+        let [inner_width, hidden_width] = shape2_slice(proj_weight.shape())?;
+        if proj_bias.shape.as_slice() != [inner_width] {
             return Err(DiffusionError::InvalidMetadata(format!(
-                "{stream_label} transformer GEGLU projection shape {:?} is not [2*inner, hidden]",
-                proj_weight.shape()
-            )));
-        }
-        let inner_width = projected_width / 2;
-        if proj_bias.shape.as_slice() != [projected_width] {
-            return Err(DiffusionError::InvalidMetadata(format!(
-                "{stream_label} transformer GEGLU projection bias shape {:?} != [{projected_width}]",
+                "{stream_label} transformer GELU projection bias shape {:?} != [{inner_width}]",
                 proj_bias.shape
             )));
         }
@@ -2498,7 +2497,7 @@ impl TransformerFeedForwardStream {
         )?;
         Ok(Self {
             stream_label,
-            activation: TransformerFeedForwardActivation::GeGlu,
+            activation: TransformerFeedForwardActivation::Gelu,
             hidden_width,
             inner_width,
             proj_weight: Some(proj_weight),
@@ -2574,15 +2573,15 @@ impl TransformerFeedForwardStream {
             )));
         }
         let activated = match self.activation {
-            TransformerFeedForwardActivation::GeGlu => {
+            TransformerFeedForwardActivation::Gelu => {
                 let proj_weight = self.proj_weight.as_ref().ok_or_else(|| {
                     DiffusionError::InvalidMetadata(
-                        "GEGLU transformer feed-forward projection weight is missing".into(),
+                        "GELU transformer feed-forward projection weight is missing".into(),
                     )
                 })?;
                 let proj_bias = self.proj_bias.as_ref().ok_or_else(|| {
                     DiffusionError::InvalidMetadata(
-                        "GEGLU transformer feed-forward projection bias is missing".into(),
+                        "GELU transformer feed-forward projection bias is missing".into(),
                     )
                 })?;
                 let projected = linear_3d_resident_with_runtime_context(
@@ -2591,7 +2590,7 @@ impl TransformerFeedForwardStream {
                     Some(proj_bias),
                     runtime_context,
                 )?;
-                geglu_gate_3d_with_runtime_context(&projected, runtime_context)?
+                gelu_tanh(projected)
             }
             TransformerFeedForwardActivation::SwiGlu => {
                 let up_weight = self.up_weight.as_ref().ok_or_else(|| {
@@ -2690,10 +2689,10 @@ impl TransformerFeedForwardStream {
         cache: &mut RocmWeightCache,
     ) -> DiffusionResult<hipfire_rdna::GpuTensor> {
         let activated = match self.activation {
-            TransformerFeedForwardActivation::GeGlu => {
+            TransformerFeedForwardActivation::Gelu => {
                 let proj_weight = self.proj_weight.as_ref().ok_or_else(|| {
                     DiffusionError::InvalidMetadata(
-                        "GEGLU feed-forward projection weight missing".into(),
+                        "GELU feed-forward projection weight missing".into(),
                     )
                 })?;
                 let projected = linear_resident_weight_resident(
@@ -2703,7 +2702,7 @@ impl TransformerFeedForwardStream {
                     proj_weight,
                     self.proj_bias.as_ref(),
                 )?;
-                let gated = geglu_gate_3d_resident(gpu, &projected)?;
+                let gated = activation_resident(gpu, &projected, "diffusion_gelu_tanh_f32")?;
                 free_resident(gpu, projected)?;
                 gated
             }
@@ -2824,12 +2823,12 @@ impl NativeTransformerFeedForward {
                 })
             }
             TransformerDenoiserFamily::QwenImage | TransformerDenoiserFamily::Unknown => {
-                let image = TransformerFeedForwardStream::qwen_geglu_from_hfq(
+                let image = TransformerFeedForwardStream::qwen_gelu_from_hfq(
                     hfq,
                     "image",
                     &format!("{block_prefix}.img_mlp"),
                 )?;
-                let text = TransformerFeedForwardStream::qwen_geglu_from_hfq(
+                let text = TransformerFeedForwardStream::qwen_gelu_from_hfq(
                     hfq,
                     "text",
                     &format!("{block_prefix}.txt_mlp"),
@@ -3979,6 +3978,63 @@ impl NativeTransformerDenoiser {
         let timestep_embedding = self
             .timestep_embedding
             .forward_with_runtime_context(timesteps, runtime_context)?;
+        // Every prompt is encoded without padding, so a batch that needs a key mask
+        // (text of different lengths) is the only case left to the host path.
+        let unmasked = text_attention_mask.is_none_or(|mask| mask.data.iter().all(|&m| m > 0.5));
+        if let (Some(_), true, Some(rotary)) = (
+            runtime_context.rocm_device_id(),
+            unmasked,
+            qwen_rotary.as_ref(),
+        ) {
+            let modulation = self
+                .blocks
+                .iter()
+                .map(|block| {
+                    let mut chunks = |stream| {
+                        block.modulation.qwen_image_modulation_with_runtime_context(
+                            &timestep_embedding,
+                            stream,
+                            runtime_context,
+                        )
+                    };
+                    Ok((
+                        chunks(TransformerModulationStream::Image)?,
+                        chunks(TransformerModulationStream::Text)?,
+                    ))
+                })
+                .collect::<DiffusionResult<Vec<_>>>()?;
+            image_hidden = runtime_context.with_rocm_gpu_weighted(|gpu, cache| {
+                let upload = |gpu: &mut hipfire_rdna::Gpu, tensor: &CpuTensor| {
+                    gpu.upload_f32(&tensor.data, &tensor.shape)
+                        .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))
+                };
+                let mut image = upload(gpu, &image_hidden)?;
+                let mut text = upload(gpu, &text_hidden)?;
+                for (block, (image_mod, text_mod)) in self.blocks.iter().zip(&modulation) {
+                    let image_mod = ResidentTransformerModulationChunks::upload(gpu, image_mod)?;
+                    let text_mod = ResidentTransformerModulationChunks::upload(gpu, text_mod)?;
+                    let (next_image, next_text) = block.forward_flux2_double_resident(
+                        &image, &text, &image_mod, &text_mod, rotary, gpu, cache,
+                    )?;
+                    free_resident(gpu, std::mem::replace(&mut image, next_image))?;
+                    free_resident(gpu, std::mem::replace(&mut text, next_text))?;
+                    image_mod.free(gpu)?;
+                    text_mod.free(gpu)?;
+                }
+                let output = download_resident(gpu, &image)?;
+                free_resident(gpu, image)?;
+                free_resident(gpu, text)?;
+                Ok(output)
+            })?;
+            return self.io.project_hidden_to_latents_with_runtime_context(
+                &image_hidden,
+                &timestep_embedding,
+                latents.batch,
+                latents.height,
+                latents.width,
+                runtime_context,
+            );
+        }
         for block in &self.blocks {
             let (next_image_hidden, next_text_hidden) = block.forward_qwen_with_runtime_context(
                 &image_hidden,
@@ -4522,6 +4578,16 @@ impl NativeTransformerDenoiser {
         }
         let grid_height = latents.height / self.io.patch_size;
         let grid_width = latents.width / self.io.patch_size;
+        if matches!(self.family, TransformerDenoiserFamily::QwenImage) {
+            return qwen_image_rotary_embeddings(
+                axes,
+                self.qwen_rope_theta,
+                self.blocks[0].attention.head_dim,
+                &[(grid_height, grid_width)],
+                text_seq_len,
+            )
+            .map(Some);
+        }
         let image_seq_len = grid_height.checked_mul(grid_width).ok_or_else(|| {
             DiffusionError::InvalidRequest("Qwen RoPE image token count overflow".to_string())
         })?;
@@ -4577,6 +4643,8 @@ impl DiffusionNoiseBackend for NativeTransformerDenoiser {
             latents,
             schedule,
             cfg_scale,
+            matches!(self.family, TransformerDenoiserFamily::QwenImage)
+                .then_some(self.io.patch_size),
             positive_embeddings,
             negative_embeddings,
             |sample, timesteps, encoder_states, attention_mask, _sdxl, runtime_context| {
@@ -4845,6 +4913,67 @@ pub(crate) fn qwen_rope_axes_from_transformer_config(
 }
 
 #[allow(dead_code)]
+/// Qwen-Image positions (diffusers `QwenEmbedRope`, `scale_rope=True`): image
+/// rows and columns count from the centre of the picture, each picture has its
+/// own frame index, and the text continues along the diagonal after the largest
+/// half-extent. An edit passes the output grid first, then its reference images.
+pub(crate) fn qwen_image_rotary_embeddings(
+    axes: &[usize],
+    theta: f32,
+    head_dim: usize,
+    grids: &[(usize, usize)],
+    text_seq_len: usize,
+) -> DiffusionResult<QwenRotaryEmbeddings> {
+    if axes.len() != 3 || axes.iter().sum::<usize>() != head_dim || head_dim % 2 != 0 {
+        return Err(DiffusionError::InvalidMetadata(format!(
+            "Qwen-Image RoPE axes {axes:?} are incompatible with head_dim {head_dim}"
+        )));
+    }
+    let freq_width = head_dim / 2;
+    let table = |positions: Vec<[isize; 3]>| {
+        let mut cos = CpuTensor::zeros(&[positions.len(), freq_width]);
+        let mut sin = cos.clone();
+        for (token, position) in positions.iter().enumerate() {
+            write_qwen_rope_token(
+                &mut cos.data,
+                &mut sin.data,
+                token,
+                freq_width,
+                axes,
+                theta,
+                position,
+            );
+        }
+        RotaryFrequencies { cos, sin }
+    };
+    let centred = |index: usize, extent: usize| index as isize - (extent - extent / 2) as isize;
+    let image = grids
+        .iter()
+        .enumerate()
+        .flat_map(|(frame, &(height, width))| {
+            (0..height * width).map(move |i| {
+                [
+                    frame as isize,
+                    centred(i / width, height),
+                    centred(i % width, width),
+                ]
+            })
+        })
+        .collect();
+    let start = grids
+        .iter()
+        .map(|&(height, width)| height.max(width) / 2)
+        .max()
+        .unwrap_or(0);
+    let text = (start..start + text_seq_len)
+        .map(|i| [i as isize; 3])
+        .collect();
+    Ok(QwenRotaryEmbeddings {
+        image: table(image),
+        text: table(text),
+    })
+}
+
 pub(crate) fn qwen_rotary_embeddings_for_grid(
     axes: &[usize],
     theta: f32,
@@ -5688,8 +5817,10 @@ pub(crate) struct Qwen3EncoderLayer {
     q_proj: ResidentWeight,
     k_proj: ResidentWeight,
     v_proj: ResidentWeight,
-    q_norm: Vec<f32>,
-    k_norm: Vec<f32>,
+    // Qwen3 normalizes q and k; Qwen2.5 has q/k/v biases instead.
+    qkv_bias: [Option<CpuTensor>; 3],
+    q_norm: Option<CpuTensor>,
+    k_norm: Option<CpuTensor>,
     o_proj: ResidentWeight,
     post_norm: Vec<f32>,
     gate_proj: ResidentWeight,
@@ -5707,8 +5838,13 @@ impl Qwen3EncoderLayer {
             q_proj: ResidentWeight::from_hfq(hfq, &format!("{prefix}.self_attn.q_proj.weight"))?,
             k_proj: ResidentWeight::from_hfq(hfq, &format!("{prefix}.self_attn.k_proj.weight"))?,
             v_proj: ResidentWeight::from_hfq(hfq, &format!("{prefix}.self_attn.v_proj.weight"))?,
-            q_norm: cpu_tensor_from_hfq(hfq, &format!("{prefix}.self_attn.q_norm.weight"))?.data,
-            k_norm: cpu_tensor_from_hfq(hfq, &format!("{prefix}.self_attn.k_norm.weight"))?.data,
+            qkv_bias: [
+                optional_tensor(hfq, &format!("{prefix}.self_attn.q_proj.bias"))?,
+                optional_tensor(hfq, &format!("{prefix}.self_attn.k_proj.bias"))?,
+                optional_tensor(hfq, &format!("{prefix}.self_attn.v_proj.bias"))?,
+            ],
+            q_norm: optional_tensor(hfq, &format!("{prefix}.self_attn.q_norm.weight"))?,
+            k_norm: optional_tensor(hfq, &format!("{prefix}.self_attn.k_norm.weight"))?,
             o_proj: ResidentWeight::from_hfq(hfq, &format!("{prefix}.self_attn.o_proj.weight"))?,
             post_norm: cpu_tensor_from_hfq(
                 hfq,
@@ -5745,32 +5881,19 @@ impl Qwen3EncoderLayer {
             Self::EPS,
             runtime_context,
         )?;
-        let mut q =
-            linear_3d_resident_with_runtime_context(&normed, &self.q_proj, None, runtime_context)?;
-        let mut k =
-            linear_3d_resident_with_runtime_context(&normed, &self.k_proj, None, runtime_context)?;
-        let v =
-            linear_3d_resident_with_runtime_context(&normed, &self.v_proj, None, runtime_context)?;
-        q = rms_norm_attention_heads_3d(
-            &q,
-            &CpuTensor {
-                shape: vec![head_dim],
-                data: self.q_norm.clone(),
-            },
-            heads,
-            head_dim,
-            Self::EPS,
-        )?;
-        k = rms_norm_attention_heads_3d(
-            &k,
-            &CpuTensor {
-                shape: vec![head_dim],
-                data: self.k_norm.clone(),
-            },
-            kv_heads,
-            head_dim,
-            Self::EPS,
-        )?;
+        let [q_bias, k_bias, v_bias] = &self.qkv_bias;
+        let mut project = |weight, bias: &Option<CpuTensor>| {
+            linear_3d_resident_with_runtime_context(&normed, weight, bias.as_ref(), runtime_context)
+        };
+        let mut q = project(&self.q_proj, q_bias)?;
+        let mut k = project(&self.k_proj, k_bias)?;
+        let v = project(&self.v_proj, v_bias)?;
+        if let Some(norm) = &self.q_norm {
+            q = rms_norm_attention_heads_3d(&q, norm, heads, head_dim, Self::EPS)?;
+        }
+        if let Some(norm) = &self.k_norm {
+            k = rms_norm_attention_heads_3d(&k, norm, kv_heads, head_dim, Self::EPS)?;
+        }
         q = apply_rope_halfsplit_3d(&q, cos, sin, heads, head_dim)?;
         k = apply_rope_halfsplit_3d(&k, cos, sin, kv_heads, head_dim)?;
         let k = repeat_kv_heads_3d(&k, heads, kv_heads, head_dim)?;
@@ -5849,8 +5972,11 @@ impl Qwen3EncoderLayer {
 #[derive(Debug, Clone, PartialEq)]
 #[allow(dead_code)]
 pub(crate) struct NativeQwen3TextEncoder {
-    embed_tokens: CpuTensor,
+    embed_tokens: ResidentWeight,
     layers: Vec<Qwen3EncoderLayer>,
+    /// Applied to the LAST layer's output only, as transformers does for
+    /// `hidden_states[-1]`.
+    final_norm: Option<CpuTensor>,
     heads: usize,
     kv_heads: usize,
     head_dim: usize,
@@ -5872,8 +5998,8 @@ impl NativeQwen3TextEncoder {
         if hfq.find_tensor_info(&embed_entry).is_none() {
             return Ok(None);
         }
-        let embed_tokens = cpu_tensor_from_hfq(hfq, &embed_entry)?;
-        let [_, hidden] = shape2(&embed_tokens)?;
+        let embed_tokens = ResidentWeight::from_hfq(hfq, &embed_entry)?;
+        let [_, hidden] = shape2_slice(embed_tokens.shape())?;
         let mut layers = Vec::new();
         let mut idx = 0;
         while hfq
@@ -5889,6 +6015,7 @@ impl NativeQwen3TextEncoder {
         Ok(Some(Self {
             embed_tokens,
             layers,
+            final_norm: optional_tensor(hfq, &format!("{prefix}.norm.weight"))?,
             heads,
             kv_heads,
             head_dim,
@@ -5931,14 +6058,8 @@ impl NativeQwen3TextEncoder {
         }
         let mut hidden = CpuTensor::zeros(&[1, seq, self.hidden]);
         for (pos, &token) in token_ids.iter().enumerate() {
-            let row = token as usize * self.hidden;
-            if row + self.hidden > self.embed_tokens.data.len() {
-                return Err(DiffusionError::InvalidRequest(format!(
-                    "token id {token} out of vocab range"
-                )));
-            }
             hidden.data[pos * self.hidden..(pos + 1) * self.hidden]
-                .copy_from_slice(&self.embed_tokens.data[row..row + self.hidden]);
+                .copy_from_slice(&self.embed_tokens.read_bf16_row(token as usize)?);
         }
         let (cos, sin) = rope_1d_cos_sin(seq, self.head_dim, self.rope_theta);
         let mut captured = Vec::with_capacity(select_layers.len());
@@ -5953,9 +6074,18 @@ impl NativeQwen3TextEncoder {
                 attention_mask,
                 runtime_context,
             )?;
-            if select_layers.contains(&(index + 1)) {
-                captured.push(hidden.clone());
+            if !select_layers.contains(&(index + 1)) {
+                continue;
             }
+            captured.push(match &self.final_norm {
+                Some(norm) if index + 1 == self.layers.len() => rms_norm_3d_with_runtime_context(
+                    &hidden,
+                    norm,
+                    Qwen3EncoderLayer::EPS,
+                    runtime_context,
+                )?,
+                _ => hidden.clone(),
+            });
         }
         Ok(captured)
     }
@@ -6062,7 +6192,8 @@ pub(crate) fn drop_leading_tokens(layer: &CpuTensor, drop: usize) -> DiffusionRe
 #[allow(dead_code)]
 pub(crate) struct Krea2TextConditioner {
     encoder: NativeQwen3TextEncoder,
-    fusion: NativeTextFusion,
+    /// `None` for Qwen-Image, which conditions on the last hidden state as is.
+    fusion: Option<NativeTextFusion>,
     select_layers: Vec<usize>,
 }
 
@@ -6076,7 +6207,7 @@ impl Krea2TextConditioner {
         encoder_kv_heads: usize,
         head_dim: usize,
         rope_theta: f32,
-        fusion_heads: usize,
+        fusion_heads: Option<usize>,
         select_layers: Vec<usize>,
     ) -> DiffusionResult<Option<Self>> {
         let Some(encoder) = NativeQwen3TextEncoder::from_hfq(
@@ -6090,8 +6221,14 @@ impl Krea2TextConditioner {
         else {
             return Ok(None);
         };
-        let Some(fusion) = NativeTextFusion::from_hfq(hfq, fusion_heads)? else {
-            return Ok(None);
+        let fusion = match fusion_heads {
+            Some(heads) => {
+                let Some(fusion) = NativeTextFusion::from_hfq(hfq, heads)? else {
+                    return Ok(None);
+                };
+                Some(fusion)
+            }
+            None => None,
         };
         Ok(Some(Self {
             encoder,
@@ -6128,9 +6265,14 @@ impl Krea2TextConditioner {
             let sel = self.select_layers.get(index).copied().unwrap_or(index);
             dump_debug_tensor(&format!("encoder_layer_{sel}"), layer);
         }
-        let fused = self
-            .fusion
-            .encode_from_layers_with_runtime_context(&layers, runtime_context)?;
+        let fused = match &self.fusion {
+            Some(fusion) => {
+                fusion.encode_from_layers_with_runtime_context(&layers, runtime_context)?
+            }
+            None => layers.into_iter().next_back().ok_or_else(|| {
+                DiffusionError::InvalidMetadata("text encoder captured no hidden state".into())
+            })?,
+        };
         dump_debug_tensor("text_fusion_out", &fused);
         Ok(fused)
     }

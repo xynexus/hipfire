@@ -467,13 +467,53 @@ fn diffusion_summary_matches_candidate(
         .is_some_and(|name| candidate == name)
 }
 
+/// `(steps, CFG scale, side in pixels)` a model is meant to be sampled with. A
+/// client that leaves them out gets these, not WebUI's SD 1.5 numbers: CFG 7
+/// burns out a distilled model, and 512x512 is a quarter of what most were
+/// trained at.
+fn sdapi_native_sampling(pipeline_class: &str, model_name: &str) -> Option<(u32, f64, u32)> {
+    let name = model_name.to_ascii_lowercase();
+    let distilled = name.contains("turbo") || name.contains("lightning");
+    Some(match pipeline_class {
+        "Krea2Pipeline" if distilled => (8, 1.0, 1024),
+        "Krea2Pipeline" => (28, 4.5, 1024),
+        "Flux2KleinPipeline" if name.contains("base") => (24, 4.0, 1024),
+        "Flux2KleinPipeline" => (4, 1.0, 1024),
+        "QwenImagePipeline" | "QwenImageEditPipeline" | "QwenImageEditPlusPipeline" => {
+            (24, 4.0, 1024)
+        }
+        class if class.starts_with("StableDiffusionXL") => (25, 5.0, 1024),
+        _ => return None,
+    })
+}
+
+fn sdapi_model_sampling(path: &Path) -> Option<(u32, f64, u32)> {
+    let summary = inspect_hfq(path).ok()?;
+    sdapi_native_sampling(&summary.pipeline_class, &summary.model_name)
+}
+
+fn sdapi_native_size(path: &Path) -> u32 {
+    sdapi_model_sampling(path).map_or(512, |(_, _, side)| side)
+}
+
+fn sdapi_apply_model_defaults(body: &mut SdGenerationRequest, path: &Path) {
+    if let Some((steps, cfg, _)) = sdapi_model_sampling(path) {
+        body.steps.get_or_insert(steps);
+        body.cfg_scale.get_or_insert(cfg);
+    }
+}
+
 async fn execute_hfq_diffusion_txt2img(
     state: SharedState,
     path: PathBuf,
     body: SdGenerationRequest,
 ) -> Response {
     let sdapi_options = state.sdapi_options.lock().await.clone();
-    let body = sdapi_apply_stored_generation_defaults(body, &sdapi_options);
+    let mut body = sdapi_apply_stored_generation_defaults(body, &sdapi_options);
+    sdapi_apply_model_defaults(&mut body, &path);
+    body.width
+        .get_or_insert(body.height.unwrap_or(sdapi_native_size(&path)));
+    body.height = body.height.or(body.width);
     let original_send_images = body.send_images.unwrap_or(true);
     let first_pass_body = match sdapi_txt2img_first_pass_body(&body) {
         Ok(body) => body,
@@ -764,7 +804,8 @@ async fn execute_hfq_diffusion_img2img(
     images_base64: Vec<String>,
 ) -> Response {
     let sdapi_options = state.sdapi_options.lock().await.clone();
-    let body = sdapi_apply_stored_generation_defaults(body, &sdapi_options);
+    let mut body = sdapi_apply_stored_generation_defaults(body, &sdapi_options);
+    sdapi_apply_model_defaults(&mut body, &path);
     let original_send_images = body.send_images.unwrap_or(true);
     let init_image = match decode_sd_init_images(&images_base64) {
         Ok(image) => image,
@@ -4844,6 +4885,22 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("script_args"));
+    }
+
+    #[test]
+    fn each_family_is_sampled_the_way_it_was_trained() {
+        assert_eq!(
+            sdapi_native_sampling("Krea2Pipeline", "Krea-2-Turbo"),
+            Some((8, 1.0, 1024))
+        );
+        assert_eq!(
+            sdapi_native_sampling("Flux2KleinPipeline", "FLUX.2-klein-base-4B"),
+            Some((24, 4.0, 1024))
+        );
+        assert_eq!(
+            sdapi_native_sampling("StableDiffusionPipeline", "sd-v1-5"),
+            None
+        );
     }
 
     #[test]

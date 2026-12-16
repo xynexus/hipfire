@@ -1116,7 +1116,6 @@ pub(crate) fn qwen_tiny_transformer_denoiser_tensors() -> Vec<HfqMemTensor> {
     let attn = format!("{block}.attn");
     let time = "transformer/tensors/time_text_embed.timestep_embedder";
     let identity2 = [1.0, 0.0, 0.0, 1.0];
-    let geglu_identity = [1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0];
     let silu_one = silu(1.0);
     let mut modulation_weight = vec![0.0f32; 12 * 2];
     modulation_weight[10 * 2] = silu_one.recip();
@@ -1164,10 +1163,10 @@ pub(crate) fn qwen_tiny_transformer_denoiser_tensors() -> Vec<HfqMemTensor> {
         f32_mem_tensor(&format!("{attn}.to_add_out.weight"), &[2, 2], &identity2),
         f32_mem_tensor(
             &format!("{block}.img_mlp.net.0.proj.weight"),
-            &[4, 2],
-            &geglu_identity,
+            &[2, 2],
+            &identity2,
         ),
-        f32_mem_tensor(&format!("{block}.img_mlp.net.0.proj.bias"), &[4], &[0.0; 4]),
+        f32_mem_tensor(&format!("{block}.img_mlp.net.0.proj.bias"), &[2], &[0.0; 2]),
         f32_mem_tensor(
             &format!("{block}.img_mlp.net.2.weight"),
             &[2, 2],
@@ -1176,10 +1175,10 @@ pub(crate) fn qwen_tiny_transformer_denoiser_tensors() -> Vec<HfqMemTensor> {
         f32_mem_tensor(&format!("{block}.img_mlp.net.2.bias"), &[2], &[0.0; 2]),
         f32_mem_tensor(
             &format!("{block}.txt_mlp.net.0.proj.weight"),
-            &[4, 2],
-            &geglu_identity,
+            &[2, 2],
+            &identity2,
         ),
-        f32_mem_tensor(&format!("{block}.txt_mlp.net.0.proj.bias"), &[4], &[0.0; 4]),
+        f32_mem_tensor(&format!("{block}.txt_mlp.net.0.proj.bias"), &[2], &[0.0; 2]),
         f32_mem_tensor(
             &format!("{block}.txt_mlp.net.2.weight"),
             &[2, 2],
@@ -1309,10 +1308,11 @@ pub(crate) fn qwen_block_expected_mlp_only(hidden: &CpuTensor) -> Vec<f32> {
     let inv_std = (var + 1e-6).sqrt().recip();
     let norm0 = (hidden.data[0] - mean) * inv_std;
     let norm1 = (hidden.data[1] - mean) * inv_std;
-    vec![
-        hidden.data[0] + norm0 * gelu(norm0),
-        hidden.data[1] + norm1 * gelu(norm1),
-    ]
+    let mlp = gelu_tanh(CpuTensor {
+        shape: vec![2],
+        data: vec![norm0, norm1],
+    });
+    vec![hidden.data[0] + mlp.data[0], hidden.data[1] + mlp.data[1]]
 }
 
 pub(crate) fn q4f16_g64_mem_tensor(name: &str, shape: &[u32], data: &[f32]) -> HfqMemTensor {

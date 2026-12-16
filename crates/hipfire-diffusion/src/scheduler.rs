@@ -677,7 +677,13 @@ impl DiffusionSchedule {
         // appended afterwards. Ending the ramp at 0 makes the model be evaluated
         // at timestep 0, where a flow-match DiT's velocity is ill-defined; the
         // step's dt is also 0, so `latent += velocity * 0` becomes 0 * inf = NaN.
-        let sigma_min_frac = 1.0 / train_timesteps as f32;
+        //
+        // Pipelines that stretch to a terminal sigma (Qwen-Image) pass their own
+        // ramp instead, linspace(1, 1/steps, steps).
+        let sigma_min_frac = match config.shift_terminal {
+            Some(_) => 1.0 / steps.max(1) as f32,
+            None => 1.0 / train_timesteps as f32,
+        };
         let mut sigmas = Vec::with_capacity(steps + 1);
         for idx in 0..steps {
             let frac = if steps == 1 {
@@ -1873,6 +1879,24 @@ mod flow_match_dynamic_tests {
             big.sigmas[1],
             base.sigmas[1]
         );
+    }
+
+    /// diffusers QwenImagePipeline, 4 steps at 1024x1024 (4096 tokens).
+    #[test]
+    fn flow_match_qwen_image_matches_the_reference_ramp() {
+        let mut config = dynamic_config();
+        config.max_image_seq_len = Some(8192);
+        config.max_shift = Some(0.9);
+        config.shift_terminal = Some(0.02);
+        let got =
+            DiffusionSchedule::flow_match_euler_with_image_seq_len(&config, 4, Some(4096)).unwrap();
+        for (got, want) in got
+            .sigmas
+            .iter()
+            .zip([1.000000, 0.766709, 0.455614, 0.020000, 0.000000])
+        {
+            assert!((got - want).abs() < 1e-4, "{got} != {want}");
+        }
     }
 
     #[test]

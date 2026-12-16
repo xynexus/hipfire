@@ -1850,7 +1850,7 @@ fn native_transformer_attention_runs_krea_image_self_attention() {
 }
 
 #[test]
-fn native_transformer_feed_forward_runs_qwen_image_and_text_geglu() {
+fn native_transformer_feed_forward_runs_qwen_image_and_text_gelu() {
     let dir = std::env::temp_dir().join(format!(
         "hipfire-qwen-transformer-ff-test-{}",
         std::process::id()
@@ -1859,8 +1859,8 @@ fn native_transformer_feed_forward_runs_qwen_image_and_text_geglu() {
     fs::create_dir_all(&dir).unwrap();
     let path = dir.join("qwen-transformer-ff.hfq");
     let block = "transformer/tensors/transformer_blocks.0";
-    let image_proj = [1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0];
-    let text_proj = [2.0, 0.0, 0.0, 2.0, 1.0, 0.0, 0.0, 1.0];
+    let image_proj = [1.0, 0.0, 0.0, 1.0];
+    let text_proj = [2.0, 0.0, 0.0, 2.0];
     let down = [1.0, 0.0, 0.0, 1.0];
     write_hfqm_package_mem(
         &path,
@@ -1869,25 +1869,25 @@ fn native_transformer_feed_forward_runs_qwen_image_and_text_geglu() {
         &[
             f32_mem_tensor(
                 &format!("{block}.img_mlp.net.0.proj.weight"),
-                &[4, 2],
+                &[2, 2],
                 &image_proj,
             ),
             f32_mem_tensor(
                 &format!("{block}.img_mlp.net.0.proj.bias"),
-                &[4],
-                &[0.0, 0.0, 0.0, 0.0],
+                &[2],
+                &[0.0, 0.0],
             ),
             f32_mem_tensor(&format!("{block}.img_mlp.net.2.weight"), &[2, 2], &down),
             f32_mem_tensor(&format!("{block}.img_mlp.net.2.bias"), &[2], &[0.5, -0.5]),
             f32_mem_tensor(
                 &format!("{block}.txt_mlp.net.0.proj.weight"),
-                &[4, 2],
+                &[2, 2],
                 &text_proj,
             ),
             f32_mem_tensor(
                 &format!("{block}.txt_mlp.net.0.proj.bias"),
-                &[4],
-                &[0.0, 0.0, 0.0, 0.0],
+                &[2],
+                &[0.0, 0.0],
             ),
             f32_mem_tensor(&format!("{block}.txt_mlp.net.2.weight"), &[2, 2], &down),
             f32_mem_tensor(&format!("{block}.txt_mlp.net.2.bias"), &[2], &[0.0, 0.25]),
@@ -1913,8 +1913,8 @@ fn native_transformer_feed_forward_runs_qwen_image_and_text_geglu() {
         .unwrap();
 
     assert_eq!(image.shape, vec![1, 1, 2]);
-    assert_f32_close(&image.data, &[gelu(1.0) + 0.5, 2.0 * gelu(2.0) - 0.5], 1e-6);
-    assert_f32_close(&text.data, &[2.0 * gelu(1.0), 4.0 * gelu(2.0) + 0.25], 1e-6);
+    assert_f32_close(&image.data, &[0.841192 + 0.5, 1.954598 - 0.5], 1e-6);
+    assert_f32_close(&text.data, &[1.954598, 3.999_929_8 + 0.25], 1e-5);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -2023,7 +2023,6 @@ fn native_transformer_block_runs_qwen_attention_and_mlp_residuals() {
     let block = "transformer/tensors/transformer_blocks.0";
     let attn = format!("{block}.attn");
     let identity2 = [1.0, 0.0, 0.0, 1.0];
-    let geglu_identity = [1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0];
     let silu_one = silu(1.0);
     let mut modulation_weight = vec![0.0f32; 12 * 2];
     modulation_weight[10 * 2] = silu_one.recip();
@@ -2051,10 +2050,10 @@ fn native_transformer_block_runs_qwen_attention_and_mlp_residuals() {
         f32_mem_tensor(&format!("{attn}.to_add_out.weight"), &[2, 2], &identity2),
         f32_mem_tensor(
             &format!("{block}.img_mlp.net.0.proj.weight"),
-            &[4, 2],
-            &geglu_identity,
+            &[2, 2],
+            &identity2,
         ),
-        f32_mem_tensor(&format!("{block}.img_mlp.net.0.proj.bias"), &[4], &[0.0; 4]),
+        f32_mem_tensor(&format!("{block}.img_mlp.net.0.proj.bias"), &[2], &[0.0; 2]),
         f32_mem_tensor(
             &format!("{block}.img_mlp.net.2.weight"),
             &[2, 2],
@@ -2063,10 +2062,10 @@ fn native_transformer_block_runs_qwen_attention_and_mlp_residuals() {
         f32_mem_tensor(&format!("{block}.img_mlp.net.2.bias"), &[2], &[0.0; 2]),
         f32_mem_tensor(
             &format!("{block}.txt_mlp.net.0.proj.weight"),
-            &[4, 2],
-            &geglu_identity,
+            &[2, 2],
+            &identity2,
         ),
-        f32_mem_tensor(&format!("{block}.txt_mlp.net.0.proj.bias"), &[4], &[0.0; 4]),
+        f32_mem_tensor(&format!("{block}.txt_mlp.net.0.proj.bias"), &[2], &[0.0; 2]),
         f32_mem_tensor(
             &format!("{block}.txt_mlp.net.2.weight"),
             &[2, 2],

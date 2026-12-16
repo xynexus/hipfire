@@ -241,6 +241,7 @@ pub fn import_diffusers_to_hfq(
         "Flux2KleinPipeline" | "SEFIInferencePipeline"
     );
     let is_sefi = class_name == "SEFIInferencePipeline";
+    let is_qwen_image = class_name.starts_with("QwenImage");
     let sefi = if is_sefi {
         Some(read_sefi_import_config(&source.join("sefi_config.yaml"))?)
     } else {
@@ -294,6 +295,8 @@ pub fn import_diffusers_to_hfq(
         },
         if is_flux2 {
             qwen3_text_tensor_name
+        } else if is_qwen_image {
+            qwen25_vl_tensor_name
         } else {
             identity_tensor_name
         },
@@ -385,6 +388,19 @@ pub fn import_diffusers_to_hfq(
             push_import_file_entry(&mut entries, &entry_name, QT_DIFFUSION_TOKENIZER, path)?;
             tokenizer_entries.push(entry_name);
         }
+    }
+    if is_qwen_image
+        && !tokenizer_dir.join("tokenizer.json").is_file()
+        && tokenizer_dir.join("merges.txt").is_file()
+    {
+        let entry_name = "tokenizer/tokenizer.json".to_string();
+        push_import_inline_entry(
+            &mut entries,
+            &entry_name,
+            QT_DIFFUSION_TOKENIZER,
+            bpe_tokenizer_json(&tokenizer_dir)?,
+        );
+        tokenizer_entries.push(entry_name);
     }
     for name in TOKENIZER_FILES {
         let path = source.join("tokenizer_2").join(name);
@@ -1508,6 +1524,46 @@ fn model_component_dir(source: &Path, model_index: &Value, component: &str) -> P
 
 fn flux2_transformer_tensor_name(name: &str) -> Option<String> {
     Some(name.strip_prefix("backbone.").unwrap_or(name).to_string())
+}
+
+/// Qwen2.5-VL: the text tower plus the vision tower an edit pipeline encodes its
+/// input image with. Only the generation head is dropped.
+fn qwen25_vl_tensor_name(name: &str) -> Option<String> {
+    if name.starts_with("visual.") {
+        return Some(name.to_string());
+    }
+    qwen3_text_tensor_name(name)
+}
+
+/// A `tokenizer.json` for a byte-level BPE tokenizer shipped only as
+/// `vocab.json` + `merges.txt` (Qwen-Image), which is all the runtime reads.
+fn bpe_tokenizer_json(dir: &Path) -> anyhow::Result<Vec<u8>> {
+    let vocab = read_json(dir.join("vocab.json"))?;
+    let merges: Vec<String> = fs::read_to_string(dir.join("merges.txt"))?
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with("#version"))
+        .map(str::to_string)
+        .collect();
+    let config = read_json(dir.join("tokenizer_config.json")).unwrap_or_else(|_| json!({}));
+    let added: Vec<Value> = config
+        .get("added_tokens_decoder")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .map(|(id, token)| {
+            Ok(json!({
+                "id": id.parse::<u32>()?,
+                "content": token["content"],
+                "special": token["special"],
+            }))
+        })
+        .collect::<anyhow::Result<_>>()?;
+    Ok(serde_json::to_vec(&json!({
+        "added_tokens": added,
+        "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false},
+        "decoder": {"type": "ByteLevel"},
+        "model": {"type": "BPE", "vocab": vocab, "merges": merges},
+    }))?)
 }
 
 fn qwen3_text_tensor_name(name: &str) -> Option<String> {

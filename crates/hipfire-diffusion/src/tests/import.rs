@@ -705,7 +705,7 @@ fn imports_qwen_image_edit_transformer_metadata_and_shards() {
     assert_eq!(summary.pipeline_class, "QwenImageEditPipeline");
     assert_eq!(metadata.pipeline.latent_channels, Some(16));
     assert_eq!(metadata.batch.max_batch, 2);
-    assert_eq!(metadata.tokenizer.entries.len(), 2);
+    assert_eq!(metadata.tokenizer.entries.len(), 3);
     assert_eq!(transformer.class_name, "QwenImageTransformer2DModel");
     assert_eq!(transformer.in_channels, Some(64));
     assert_eq!(transformer.out_channels, Some(16));

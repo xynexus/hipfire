@@ -1269,6 +1269,7 @@ impl NativeUnet2DConditionModel {
             latents,
             schedule,
             cfg_scale,
+            None,
             positive_embeddings,
             negative_embeddings,
             |sample,
