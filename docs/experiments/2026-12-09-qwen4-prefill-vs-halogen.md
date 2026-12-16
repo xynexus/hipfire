@@ -2491,3 +2491,26 @@ Proof wins 3/3 pairs, Qwen4 all three prompts; code differs in text, not a
 like-for-like pair. Flash-Next's code reply alternates between two greedy
 texts on HEAD alone (`ce094d` / `c657d8` across runs), so its two-variant
 output is pre-existing nondeterminism, not this change.
+
+## Merging continuous batching into deploy (2026-12-16), held back
+
+`feat/qwen4exp-continuous-batching` merged into the deploy branch (session
+slots, batched-decode plumbing). The tiny-affected gate passes (no covered paths
+changed). Served, on halo (Strix Halo gfx1151), pre-merge (A) vs merged (B),
+two Flash-Next pairs and one Qwen4 pair, `engine_compare` median of 3:
+
+| | A | B |
+|---|---|---|
+| Flash-Next pg8192 TTFT ms | 4671 / 4673 | 4973 / 4974 |
+| Flash-Next pg8192 decode tok/s | 47.5 / 48.1 | 49.1 / 49.1 |
+| Flash-Next pg512 TTFT ms | 608 / 445 | 492 / 539 |
+| Qwen4 pg512 TTFT ms | 195 | 251 |
+| Qwen4 pg512 decode tok/s | 105.7 | 81.8 |
+| Qwen4 pg8192 TTFT ms | 2335 | 2444 |
+
+Flash-Next 8K TTFT is +300 ms in both pairs, and its runs are tight on both
+sides (4659-4671 vs 4825-5086). Qwen4 short-prompt TTFT is +56 ms with all
+three runs on each side within 4 ms. Decode at 8K gains ~2-3%. Single-request
+greedy text under B is identical across reps (`ec822c` / `5196aa` / `41e006`);
+A's code prompt flips between two texts as noted above. Not deployed and not
+pushed until the TTFT cost is found.
