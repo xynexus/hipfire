@@ -22,6 +22,9 @@ pub struct PleWeights {
     pub norm_conv: GpuTensor,
     /// `[hc_count * hidden, kernel]`, depthwise
     pub conv_weight: GpuTensor,
+    /// LoRA deltas on `key_proj` / `value_proj`.
+    pub klora: crate::lora::SiteLoras,
+    pub vlora: crate::lora::SiteLoras,
 }
 
 pub struct PleScratch {
@@ -71,6 +74,8 @@ pub fn ple_step(
 ) -> HipResult<()> {
     weight_gemv(gpu, &w.key_proj, ngram_embed, &s.key)?;
     weight_gemv(gpu, &w.value_proj, ngram_embed, &s.value)?;
+    w.klora.apply(gpu, ngram_embed, &s.key, 1)?;
+    w.vlora.apply(gpu, ngram_embed, &s.value, 1)?;
     ple_tail(gpu, cfg, w, s, hidden_wide, &s.key, &s.value, out)
 }
 
@@ -202,7 +207,11 @@ impl PleWeights {
             norm_query,
             norm_conv,
             conv_weight,
+            klora,
+            vlora,
         } = self;
+        klora.free(gpu);
+        vlora.free(gpu);
         for t in [key_proj, value_proj] {
             let _ = gpu.free_tensor(t.buf);
         }

@@ -922,6 +922,7 @@ fn main() {
             g.upload_f32(&seeded(n, sd), &[n]).unwrap()
         };
         let w = GdnWeights {
+            lora: Default::default(),
             in_proj_qkv: mat(&mut gpu, d.qkv_dim(), cfg.hidden, 101),
             in_proj_z: mat(&mut gpu, d.z_dim(), cfg.hidden, 103),
             in_proj_a: mat(&mut gpu, d.value_heads, cfg.hidden, 105),

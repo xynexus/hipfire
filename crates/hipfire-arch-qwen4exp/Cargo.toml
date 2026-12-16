@@ -20,6 +20,9 @@ hipfire-rdna = { path = "../hipfire-rdna", features = ["deltanet"] }
 hipfire-runtime = { path = "../hipfire-runtime" }
 hipfire-state = { path = "../hipfire-state" }
 hipfire-quant-format = { path = "../hipfire-quant-format" }
+hipfire-steer = { path = "../hipfire-steer" }
+hipfire-lora-hfq = { path = "../hipfire-lora-hfq" }
+hipfire-primitives = { path = "../hipfire-primitives" }
 # Examples tokenize a real text corpus for calibration; teacher-forcing real
 # tokens is what keeps XtX full-rank (self-generated greedy text repeats).
 hipfire-model = { path = "../hipfire-model" }

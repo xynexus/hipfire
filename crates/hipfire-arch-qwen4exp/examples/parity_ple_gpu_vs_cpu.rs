@@ -88,6 +88,8 @@ fn main() {
         norm_query: gpu.upload_f32(&nq, &[width]).unwrap(),
         norm_conv: gpu.upload_f32(&nc, &[width]).unwrap(),
         conv_weight: gpu.upload_f32(&cw, &[width, n.conv_kernel]).unwrap(),
+        klora: Default::default(),
+        vlora: Default::default(),
     };
     let mut gs = PleScratch::new(&mut gpu, &cfg).unwrap();
     let mut cs = vec![0.0f32; cpu.width() * cpu.state_len()];

@@ -6706,6 +6706,27 @@ fn pack_qtip_real_tensors(
     );
 }
 
+/// Metadata of a `--patch-only` container: what it patches and how it was made,
+/// without the base's config, tokenizer and module table.
+fn patch_metadata(
+    base: &serde_json::Value,
+    lora: Option<(&str, f32)>,
+) -> Result<serde_json::Value, String> {
+    let base_hash = base["quantization_hash"]["value"]
+        .as_str()
+        .ok_or("--patch-only: --input has no quantization_hash to tie the patch to")?;
+    let mut m = serde_json::json!({
+        "hfq_format": base["hfq_format"],
+        "architecture": base["architecture"],
+        "tensor_format_overrides": base["tensor_format_overrides"],
+        "weight_patch": { "base_quantization_hash": base_hash },
+    });
+    if let Some((id, scale)) = lora {
+        m["weight_patch"]["lora"] = serde_json::json!({ "id": id, "scale": scale });
+    }
+    Ok(m)
+}
+
 fn run_hfq_source_pipeline(
     input: &Path,
     output: &Path,
@@ -6717,8 +6738,53 @@ fn run_hfq_source_pipeline(
     mixed_bpw_target: Option<f64>,
     tensor_source: Option<&Path>,
     copy_untargeted: bool,
+    lora: Option<(&Path, Option<f32>)>,
+    patch_only: bool,
 ) -> Result<(), String> {
     let hfq = HfqInputFile::open(input).map_err(|e| format!("open HFQ input: {e}"))?;
+    // `--lora`: merged into targeted tensors at source precision, below.
+    let lora = match lora {
+        None => None,
+        Some((path, scale)) => {
+            let f = HfqInputFile::open(path).map_err(|e| format!("open --lora: {e}"))?;
+            let mut ad = hipfire_quantize::lora_merge::parse(&f.metadata_json, |name| {
+                let t = f
+                    .tensors
+                    .iter()
+                    .find(|t| t.name == name)
+                    .ok_or_else(|| format!("--lora: no tensor {name}"))?;
+                let v = hfq_source_to_f32(name, t.quant_type, f.tensor_data(t).as_ref())?;
+                Ok((t.shape.clone(), v))
+            })?;
+            ad.scale = scale.unwrap_or(ad.scale);
+            // A delta on a tensor this run copies would be dropped in silence.
+            let have: std::collections::HashSet<&str> =
+                hfq.tensors.iter().map(|t| t.name.as_str()).collect();
+            let mut missed: Vec<&String> = ad
+                .edits
+                .keys()
+                .filter(|n| {
+                    !have.contains(n.as_str())
+                        || tensor_format_override(tensor_overrides, n).is_none()
+                })
+                .collect();
+            missed.sort();
+            if let Some(first) = missed.first() {
+                return Err(format!(
+                    "--lora edits {} tensors that no --tensor-format targets (or --input lacks), \
+                     e.g. {first}",
+                    missed.len()
+                ));
+            }
+            eprintln!(
+                "lora: \"{}\" at scale {}, {} tensors",
+                ad.id,
+                ad.scale,
+                ad.edits.len()
+            );
+            Some(ad)
+        }
+    };
     // `--tensor-source`: where TARGETED tensors are re-read from at source
     // precision. Without it a surgical pass can only re-encode tensors the .hfq
     // still holds unquantized, which excludes exactly the ones worth replacing —
@@ -7000,6 +7066,11 @@ fn run_hfq_source_pipeline(
         }
     }
 
+    if patch_only {
+        // A patch is its tensors plus the identity of the one base they fit.
+        metadata = patch_metadata(&metadata, lora.as_ref().map(|l| (l.id.as_str(), l.scale)))?;
+    }
+
     // QTIP stages its weights as BF16 and rewrites them after the loop; every
     // other format is free to recode as soon as a tensor exists.
     set_bf16_precompress(!matches!(
@@ -7029,11 +7100,14 @@ fn run_hfq_source_pipeline(
     let mut total_params = 0u64;
     let mut quantized_params = 0u64;
     for t in &hfq.tensors {
+        let tensor_override = tensor_format_override(tensor_overrides, &t.name);
+        if patch_only && tensor_override.is_none() {
+            continue;
+        }
         let raw = hfq.tensor_data(t);
         let raw = raw.as_ref();
         let n_elements = t.shape.iter().map(|&d| d as u64).product::<u64>();
         total_params += n_elements;
-        let tensor_override = tensor_format_override(tensor_overrides, &t.name);
         let tensor_format = tensor_override.map_or(format, |entry| entry.format);
         // Already-quantized tensors are COPIED, not re-quantized. There is no
         // path back to source precision, so the alternative is to refuse the
@@ -7201,6 +7275,20 @@ fn run_hfq_source_pipeline(
                 };
                 (src_bytes, qt)
             };
+            let (src_bytes, src_qt) = match lora.as_ref().and_then(|l| l.edits.get(&t.name)) {
+                None => (src_bytes, src_qt),
+                Some(edits) => {
+                    let [d_out, d_in] = src_shape[..] else {
+                        return Err(format!("--lora {}: shape {src_shape:?} is not 2-D", t.name));
+                    };
+                    let mut w = hfq_source_to_f32(&t.name, src_qt as u8, &src_bytes)?;
+                    let scale = lora.as_ref().map_or(1.0, |l| l.scale);
+                    hipfire_quantize::lora_merge::merge(&mut w, d_out, d_in, edits, scale)
+                        .map_err(|e| format!("--lora {}: {e}", t.name))?;
+                    let raw = w.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    (raw, QuantType::F32)
+                }
+            };
             let shape_u32: Vec<u32> = src_shape.iter().map(|d| *d as u32).collect();
             let (data, qt, group_size, label) = quantize_hfq_source_tensor(
                 &t.name,
@@ -7238,6 +7326,12 @@ fn run_hfq_source_pipeline(
                 maybe_spill(&mut hfq_tensors, output_spill, 2 * 1024 * 1024 * 1024);
             }
             continue;
+        }
+        if lora.as_ref().is_some_and(|l| l.edits.contains_key(&t.name)) {
+            return Err(format!(
+                "--lora {}: stored unquantized in --input; only quantized targets merge",
+                t.name
+            ));
         }
         if tensor_override.is_none() && (surgical || !is_source_precision) {
             eprintln!(
@@ -8600,6 +8694,11 @@ OPTIONS:
     --copy-untargeted          copy every tensor no --tensor-format glob matched, verbatim,
                                instead of applying --format to it. Use when REPAIRING an
                                artifact; omit to build a mixed one from a bf16 .hfq
+    --lora <PATH>              merge a converted adapter (`hipfire lora convert`) into the
+                               targeted tensors' source weights before encoding them
+    --lora-scale <F>           merge strength (default: the adapter's own scale)
+    --patch-only               write ONLY the targeted tensors, as a patch the runtime lays
+                               over --input at load (`weight_patch` setting)
     --include-vision           include vision-tower tensors (default: skipped)
     --vision-quant <FMT>       format for vision tensors when --include-vision is set
 
@@ -8804,7 +8903,19 @@ pub fn main() {
     }
     let tensor_source: Option<std::path::PathBuf> =
         arg_value(&args, "--tensor-source").map(std::path::PathBuf::from);
-    let copy_untargeted = args.iter().any(|a| a == "--copy-untargeted");
+    let patch_only = args.iter().any(|a| a == "--patch-only");
+    let copy_untargeted = patch_only || args.iter().any(|a| a == "--copy-untargeted");
+    let lora_path = arg_value(&args, "--lora").map(std::path::PathBuf::from);
+    let lora_scale = arg_value(&args, "--lora-scale").map(|s| {
+        s.parse::<f32>().unwrap_or_else(|_| {
+            eprintln!("error: --lora-scale {s:?} is not a number");
+            std::process::exit(2);
+        })
+    });
+    if (patch_only || lora_path.is_some()) && tensor_source.is_none() {
+        eprintln!("error: --patch-only and --lora need --tensor-source (the source weights)");
+        std::process::exit(2);
+    }
     let tensor_format_overrides = parse_tensor_format_overrides(&args).unwrap_or_else(|error| {
         eprintln!("error: {error}");
         std::process::exit(2);
@@ -10024,6 +10135,8 @@ pub fn main() {
                 mixed_bpw_target,
                 tensor_source.as_deref(),
                 copy_untargeted,
+                lora_path.as_deref().map(|p| (p, lora_scale)),
+                patch_only,
             ) {
                 eprintln!("HFQ input pipeline failed: {e}");
                 std::process::exit(2);

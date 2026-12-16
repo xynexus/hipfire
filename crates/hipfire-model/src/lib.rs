@@ -2910,6 +2910,12 @@ pub struct ModelLoadParams {
     /// `model_overrides` entry can turn a global value off.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lmhead_twostage: Option<String>,
+    /// `lora_adapter` as resolved for this model (absent: none).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lora_adapter: Option<String>,
+    /// `weight_patch` as resolved for this model (absent: none).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weight_patch: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub residency_mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3005,6 +3011,8 @@ impl ModelLoadParams {
         params.mtp_mode = non_empty_value(&config.mtp_mode);
         params.mtp_k = Some(config.mtp_k);
         params.lmhead_twostage = Some(config.lmhead_twostage.clone());
+        params.lora_adapter = non_empty_value(&config.lora_adapter);
+        params.weight_patch = non_empty_value(&config.weight_patch);
         params.residency_mode = non_empty_value(&config.model_residency_mode);
         params.module_vram_budget_bytes =
             (config.scheduler_vram_budget_bytes > 0).then_some(config.scheduler_vram_budget_bytes);

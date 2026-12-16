@@ -1066,6 +1066,7 @@ fn gdn_rows(
     if narrow
         && d.value_head_dim == 128
         && vh % 2 == 0
+        && w.lora.is_empty()
         && weight_gemm_takes_rotated_bf16(gpu, &w.out_proj, y, n, Some(16))
         && std::env::var("HIPFIRE_QWEN4EXP_GATE_ROT").as_deref() != Ok("0")
     {
@@ -1104,6 +1105,7 @@ fn gdn_rows(
         }
     }
     weight_gemm(gpu, &w.out_proj, &b.g_gated, y, n)?;
+    w.lora.apply(gpu, &b.g_gated, y, n)?;
     Ok(false)
 }
 
@@ -1161,6 +1163,7 @@ fn qsa_rows(
     // The gate writes o_proj's activation as the GEMM takes it (rotated,
     // bf16). `fused` implies every row is batched and head_dim 256.
     let gate_rot = fused
+        && w.lora.is_empty()
         && weight_gemm_takes_rotated_bf16(gpu, &w.o_proj, out, n, Some(16))
         && std::env::var("HIPFIRE_QWEN4EXP_GATE_ROT").as_deref() != Ok("0");
     if batched {
@@ -1371,6 +1374,7 @@ fn qsa_rows(
         return Err(HipError::new(0, "qsa_rows: o_proj left the bf16 route"));
     }
     weight_gemm(gpu, &w.o_proj, &b.q_gated, out, n)?;
+    w.lora.apply(gpu, &b.q_gated, out, n)?;
     Ok(false)
 }
 
@@ -1809,6 +1813,7 @@ fn moe_rows(
         // the down product unwidened into the gate. Same values as below.
         let (sg16, su16) = (bf16_view(&b.m_sg, n * smi), bf16_view(&b.m_su, n * smi));
         if smi % 256 == 0
+            && w.lora.is_empty()
             && std::env::var("HIPFIRE_QWEN4EXP_SHARED_BF16").as_deref() != Ok("0")
             && weight_gemm_takes_rotated_bf16(gpu, &w.shared_down, out, n, Some(16))
             && weight_gemm_rows_bf16_route(
@@ -1876,6 +1881,7 @@ fn moe_rows(
             &rows(&b.m_sinter, n, smi),
         )?;
         weight_gemm(gpu, &w.shared_down, &b.m_sinter, out, n)?;
+        w.lora.apply(gpu, &b.m_sinter, out, n)?;
         if gate {
             weight_gemm(gpu, &w.shared_expert_gate, x, &b.m_sgate, n)?;
         }
@@ -2072,12 +2078,14 @@ fn moe_rows(
         page_timing::timed(page_timing::Phase::ExpertGemv, || {
             lin(gpu, &gu, &xg, &gu_out)
         })?;
+        w.elora.apply_gate_up(gpu, e, &xg, &gu_out, cnt)?;
         // Contiguous halves per row, gate FIRST — same convention as decode.
         gpu.zaya_silu_mul_gate_up_f32(&inter, &gu_out, mi, cnt * mi)?;
         capture_routed_input(gpu, layer, e, "down_proj", &inter, cnt, mi);
         page_timing::timed(page_timing::Phase::ExpertGemv, || {
             lin(gpu, &dn, &inter, &eo)
         })?;
+        w.elora.apply_down(gpu, e, &inter, &eo, cnt)?;
         // Each row appears at most once per expert (top-k picks are distinct),
         // which is the scatter's no-atomics precondition.
         gpu.zaya_scatter_scaled_add_f32(out, &eo, &ids.buf, &sc, hidden, cnt * hidden)?;
@@ -2144,6 +2152,7 @@ fn moe_rows_grouped(
     let m = &cfg.moe;
     let (hidden, mi, k) = (cfg.hidden, m.intermediate, m.experts_per_tok);
     if !moe_grouped_enabled()
+        || !w.elora.is_empty()
         || !gpu.arch_caps.has_wmma_w32()
         || gpu.active_capture.is_some()
         || hidden % 256 != 0
@@ -2520,6 +2529,8 @@ pub fn prefill_chunk_into(
                 let r = (|| -> HipResult<()> {
                     weight_gemm(gpu, &pw.key_proj, &g_emb, &b.ple_key, n)?;
                     weight_gemm(gpu, &pw.value_proj, &g_emb, &b.ple_value, n)?;
+                    pw.klora.apply(gpu, &g_emb, &b.ple_key, n)?;
+                    pw.vlora.apply(gpu, &g_emb, &b.ple_value, n)?;
                     let snaps = ckpt.as_deref().map(|c| c.ple[l].as_ref());
                     // A checkpoint without a PLE slot for this layer keeps the per-row loop.
                     let ckpt_rows = snaps.is_none()

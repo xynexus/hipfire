@@ -380,6 +380,12 @@ pub struct MoeWeights {
     pub shared_up: WeightTensor,
     /// `[hidden, shared_mi]`
     pub shared_down: WeightTensor,
+    /// Imported LoRA deltas on `shared_down` (empty: none). Non-empty keeps the
+    /// shared expert out of the routed slot kernels, whose fused SwiGLU never
+    /// materialises the down projection's input.
+    pub lora: crate::lora::SiteLoras,
+    /// Routed-expert deltas; non-empty sends the layer down the per-expert paths.
+    pub elora: crate::lora::ExpertLoras,
     /// `[1, hidden]`
     pub shared_expert_gate: WeightTensor,
     /// `shared_gate` and `shared_up` as one Opus-4 weight `[2 * shared_mi,
@@ -824,6 +830,7 @@ pub(crate) fn shared_expert_rows(
     } else {
         weight_gemm(gpu, &w.shared_down, &inter, sh, n)?;
     }
+    w.lora.apply(gpu, &inter, sh, n)?;
     let Some(g) = g else { return Ok(()) };
     match n {
         1 => weight_gemv(gpu, &w.shared_expert_gate, &x, g),
@@ -946,6 +953,7 @@ pub(crate) fn ensure_moe_table(
         || ROUTING_TRACE.lock().unwrap().is_some()
         || k > 16
         || l >= s.tables.len()
+        || !w.elora.is_empty()
     {
         return Ok(false);
     }
@@ -1011,6 +1019,7 @@ pub(crate) fn ensure_moe_table(
                     && slot_fmt(&w.shared_gate, mi, hidden) == Some(gf)
                     && (slot_fmt(&w.shared_down, hidden, mi) == Some(df) || shared8)
                     && matches!(gf, GuFmt::Oq4 | GuFmt::Compact128(_))
+                    && w.lora.is_empty()
                     && std::env::var("HIPFIRE_QWEN4EXP_SHARED_SLOT").as_deref() != Ok("0") =>
             {
                 gu_ptrs.push(cat.buf.as_ptr() as u64);
@@ -1287,6 +1296,13 @@ fn moe_forward_slots(
         mi,
         hidden,
     )?;
+    let lora = !w.elora.is_empty();
+    if lora {
+        for (i, &e) in idx.iter().enumerate() {
+            let g = gu_out.sub_offset(i * 2 * mi, 2 * mi);
+            w.elora.apply_gate_up(gpu, e.max(0) as usize, x, &g, 1)?;
+        }
+    }
     // The FWHT signs index within each group and mi is a multiple of it, so
     // one rotation over all slots equals one per slot.
     let rot = s.slot_rot.sub_offset(0, n * mi);
@@ -1305,6 +1321,18 @@ fn moe_forward_slots(
         1,
         None,
     )?;
+    if lora {
+        // The slot kernels fuse SwiGLU into `down`; the deltas need it apart.
+        let inter = s.slot_inter.sub_offset(0, n * mi);
+        gpu.zaya_silu_mul_gate_up_f32(&inter, &gu_out, mi, n * mi)?;
+        for (i, &e) in idx.iter().enumerate() {
+            let (xi, yi) = (
+                inter.sub_offset(i * mi, mi),
+                eo.sub_offset(i * hidden, hidden),
+            );
+            w.elora.apply_down(gpu, e.max(0) as usize, &xi, &yi, 1)?;
+        }
+    }
     gpu.moe_combine_slots(out, &eo, &s.topk_w, hidden, n, Some(shared))?;
     Ok(true)
 }
@@ -1333,6 +1361,7 @@ fn moe_forward_per_expert(
             hipfire_runtime::weight_pager::page_timing::Phase::ExpertGemv,
             || weight_gemv(gpu, &gu, x, &s.gu),
         )?;
+        w.elora.apply_gate_up(gpu, e, x, &s.gu, 1)?;
         // Contiguous halves of the projection output, gate FIRST.
         let gate = s.gu.sub_offset(0, mi);
         let up = s.gu.sub_offset(mi, mi);
@@ -1342,6 +1371,7 @@ fn moe_forward_per_expert(
             hipfire_runtime::weight_pager::page_timing::Phase::ExpertGemv,
             || weight_gemv(gpu, &dn, &s.inter, &s.expert_out),
         )?;
+        w.elora.apply_down(gpu, e, &s.inter, &s.expert_out, 1)?;
         // The routing weight scales the expert's OUTPUT, after `down`.
         // Slot 0 overwrites; the rest accumulate. Saves a zero-fill pass.
         gpu.moe_accum_scaled(
@@ -1446,7 +1476,11 @@ impl MoeWeights {
             router_sg16,
             gate_up_tm,
             down_tm,
+            lora,
+            elora,
         } = self;
+        lora.free(gpu);
+        elora.free(gpu);
         gate_up.free(gpu);
         down.free(gpu);
         for t in [shared_gu, router_sg16, gate_up_tm, down_tm]
@@ -1592,4 +1626,17 @@ pub(crate) fn table_has_shared(s: &MoeScratch, layer: usize) -> bool {
     s.tables
         .get(layer)
         .is_some_and(|t| t.gu.is_some() && t.shared)
+}
+
+impl MoeScratch {
+    /// Forget layer `l`'s expert table so the next forward rebuilds it (an
+    /// adapter attached to the layer changes whether the shared expert folds).
+    pub(crate) fn drop_table(&mut self, gpu: &mut Gpu, l: usize) {
+        if let Some(t) = self.tables.get_mut(l) {
+            for b in [t.gu.take(), t.dn.take()].into_iter().flatten() {
+                let _ = gpu.free_tensor(b);
+            }
+            t.retry_in = 0;
+        }
+    }
 }

@@ -21,6 +21,7 @@ pub mod gdn;
 pub mod gdn_cpu;
 pub mod hc;
 pub mod hc_gpu;
+pub mod lora;
 pub mod moe;
 pub mod moe_gpu;
 pub mod mtp;

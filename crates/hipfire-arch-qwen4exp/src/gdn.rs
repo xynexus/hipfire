@@ -42,6 +42,8 @@ pub struct GdnWeights {
     pub norm_weight: GpuTensor,
     /// `[hidden, z_dim]`
     pub out_proj: WeightTensor,
+    /// Imported LoRA deltas on `out_proj` (empty: none).
+    pub lora: crate::lora::SiteLoras,
     /// `in_proj_a` over `in_proj_b` (`[2 * value_heads, hidden]`) when both are
     /// Oq8G256: decode runs them as one GEMV (see [`GdnWeights::fuse_ab`]).
     pub in_proj_ab: Option<WeightTensor>,
@@ -286,7 +288,8 @@ fn gdn_decode_finish(
         )?;
     }
 
-    weight_gemv(gpu, &w.out_proj, &s.gated, y)
+    weight_gemv(gpu, &w.out_proj, &s.gated, y)?;
+    w.lora.apply(gpu, &s.gated, y, 1)
 }
 
 // ── GPU teardown ────────────────────────────────────────────────────────────
@@ -396,7 +399,9 @@ impl GdnWeights {
             out_proj,
             in_proj_ab,
             in_proj_qkvz,
+            lora,
         } = self;
+        lora.free(gpu);
         // With the fused buffer, qkv and z are views into it.
         let (qkv, z) = match in_proj_qkvz {
             Some(_) => (None, None),

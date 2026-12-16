@@ -2647,6 +2647,8 @@ pub const SILU_SRC: &str = include_str!("../../../kernels/src/silu.hip");
 /// Fused SiLU(gate) * up: out[i] = silu(gate[i]) * up[i]
 /// Saves one kernel launch + one intermediate buffer.
 pub const SILU_MUL_SRC: &str = include_str!("../../../kernels/src/silu_mul.hip");
+/// Weight-site LoRA apply (`Y += s·B(A X)` over rows): bf16 factors, f32 rows.
+pub const LORA_SITES_SRC: &str = include_str!("../../../kernels/src/lora_sites.hip");
 
 /// Fused GeGLU: out[i] = gelu_tanh(gate[i]) * up[i]. Gemma-family gated MLP
 /// (`gelu_pytorch_tanh`); the GeGLU analogue of SILU_MUL_SRC.

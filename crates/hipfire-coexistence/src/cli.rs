@@ -6,7 +6,7 @@
 //! hipfire-coexistence lora export  --hfq <model.hfq> --data-dir <dir> \
 //!     [--limit N] [--strength S] [--no-orthogonalize] [--max-seq N] --out <adapter.lora.{hfq,json}>
 //! hipfire-coexistence lora merge   --hfq <base.hfq> --adapter <adapter.lora> --out <merged.hfq>
-//! hipfire-coexistence lora convert --in <adapter.lora.{hfq,json}> --out <adapter.lora.{hfq,json}>
+//! hipfire-coexistence lora convert --in <adapter.lora.{hfq,json}|adapter.gguf|peft-dir|edit.safetensors> [--base <model.hfq>] [--id ID] --out <adapter.lora.{hfq,json}>
 //! ```
 //!
 //! `export` derives a rank-1 abliteration adapter by capturing +/- residual means
@@ -123,7 +123,8 @@ fn usage() {
          lora export  --hfq <model.hfq> --data-dir <dir> [--limit N] [--strength S] \
          [--no-orthogonalize] [--max-seq N] --out <adapter.lora.{{hfq,json}}>\n\
          lora merge   --hfq <base.hfq> --adapter <adapter.lora> --out <merged.hfq>\n\
-         lora convert --in <adapter.lora.{{hfq,json}}> --out <adapter.lora.{{hfq,json}}>\n\
+         lora convert --in <adapter.lora.{{hfq,json}}|adapter.gguf|peft-dir|edit.safetensors> \
+         [--base <model.hfq>] [--id ID] --out <adapter.lora.{{hfq,json}}>\n\
          import gguf  --in <model.gguf> --out <model.hfq> --format <FMT> \
          [--no-kmap] [--kmap-dense] [--kmap-mode full|alt|typed] [--arch-id N]\n\
          import safetensors --input <hf_dir> --output <model.hfq> [--arch <family>]\n\
@@ -606,6 +607,28 @@ fn lora_convert(args: &[String]) -> Result<(), Box<dyn Error>> {
     let f = Flags::parse(args)?;
     let inp = PathBuf::from(f.req("in")?);
     let out = PathBuf::from(f.req("out")?);
+    // An external adapter (GGUF LoRA, PEFT, projection edit) is resolved
+    // against the base model it was trained on.
+    let external = inp.is_dir()
+        || matches!(
+            inp.extension().and_then(|e| e.to_str()),
+            Some("gguf" | "safetensors")
+        );
+    if external {
+        let base = f.get("base").ok_or(
+            "lora convert: importing a GGUF / PEFT / safetensors adapter needs \
+             --base <model.hfq> (factors are resolved against its tensors)",
+        )?;
+        let (adapter, index) =
+            hipfire_coexistence::lora_import::import_adapter(&inp, Path::new(base), f.get("id"))?;
+        eprint!(
+            "{}",
+            hipfire_coexistence::lora_import::report(&adapter, &index)
+        );
+        write_adapter_dispatch(&out, &adapter)?;
+        eprintln!("converted {} → {}", inp.display(), out.display());
+        return Ok(());
+    }
     let adapter = hipfire_lora_hfq::read_lora_any(&inp)?;
     write_adapter_dispatch(&out, &adapter)?;
     eprintln!(

@@ -26,6 +26,40 @@ pub(crate) fn load(daemon_state: &mut DaemonState, msg: &serde_json::Value) {
             return;
         }
     };
+    // Weight-site adapters (imported LoRAs) are applied by the model's own
+    // backend, not the residual steer stack.
+    if adapter
+        .deltas
+        .iter()
+        .any(|d| !matches!(d.target, hipfire_steer::lora::LoraTarget::Residual { .. }))
+    {
+        let gpu = &mut daemon_state.gpu;
+        let r = daemon_state
+            .model
+            .as_mut()
+            .and_then(|m| m.registered_backend.as_mut())
+            .and_then(|b| {
+                b.backend.lora_attach(
+                    gpu,
+                    std::path::Path::new(&path),
+                    id_override.as_deref(),
+                    scale_override,
+                )
+            });
+        match r {
+            Some(Ok(msg)) => {
+                eprintln!("[hipfire-daemon] {msg}");
+                daemon_state
+                    .out
+                    .emit(serde_json::json!({ "type": "lora_ok", "detail": msg }));
+            }
+            Some(Err(e)) => daemon_state.out.error(format!("lora_load: {e}")),
+            None => daemon_state.out.error(
+                "lora_load: the loaded model does not take weight-site adapters".to_string(),
+            ),
+        }
+        return;
+    }
     if let Some(new_id) = id_override {
         adapter.id = new_id;
     }
@@ -68,7 +102,13 @@ pub(crate) fn set_scale(daemon_state: &mut DaemonState, msg: &serde_json::Value)
             .error("lora_set_scale: missing 'id'/'scale'".to_string());
         return;
     };
-    if hipfire_steer::set_adapter_scale(&id, scale) {
+    let backend_hit = daemon_state
+        .model
+        .as_mut()
+        .and_then(|m| m.registered_backend.as_mut())
+        .and_then(|b| b.backend.lora_set_scale(&id, scale))
+        .unwrap_or(false);
+    if backend_hit || hipfire_steer::set_adapter_scale(&id, scale) {
         daemon_state
             .out
             .emit(serde_json::json!({ "type": "lora_ok" }));
@@ -86,7 +126,14 @@ pub(crate) fn unload(daemon_state: &mut DaemonState, msg: &serde_json::Value) {
             .error("lora_unload: missing 'id'".to_string());
         return;
     };
-    if hipfire_steer::unload_adapter(&id) {
+    let gpu = &mut daemon_state.gpu;
+    let backend_hit = daemon_state
+        .model
+        .as_mut()
+        .and_then(|m| m.registered_backend.as_mut())
+        .and_then(|b| b.backend.lora_detach(gpu, &id))
+        .unwrap_or(false);
+    if backend_hit || hipfire_steer::unload_adapter(&id) {
         daemon_state
             .out
             .emit(serde_json::json!({ "type": "lora_ok" }));
@@ -105,7 +152,15 @@ pub(crate) fn clear(daemon_state: &mut DaemonState) {
 }
 
 pub(crate) fn list(daemon_state: &mut DaemonState) {
-    let adapters: Vec<_> = hipfire_steer::loaded_adapters()
+    let mut all = hipfire_steer::loaded_adapters();
+    if let Some(b) = daemon_state
+        .model
+        .as_mut()
+        .and_then(|m| m.registered_backend.as_mut())
+    {
+        all.extend(b.backend.lora_list());
+    }
+    let adapters: Vec<_> = all
         .into_iter()
         .map(|(id, scale)| serde_json::json!({ "id": id, "scale": scale }))
         .collect();

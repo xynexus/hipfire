@@ -1263,4 +1263,79 @@ impl Gpu {
             )
         }
     }
+
+    /// Weight-site LoRA over `n` rows: `y[row] += scale · B(A·x[row])` with `a`
+    /// bf16 `[r, d_in]`, `b` bf16 `[d_out, r]`, f32 rows at `x_stride` /
+    /// `y_stride`. `t` (>= `n·r` f32) is caller-owned scratch, so the op does
+    /// not allocate and is capture-safe. `x` may alias `y` (output-side edit):
+    /// the down pass finishes before the up pass writes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn lora_rows(
+        &mut self,
+        a: &GpuTensor,
+        b: &GpuTensor,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        t: &GpuTensor,
+        [r, d_in, d_out]: [usize; 3],
+        n: usize,
+        [x_stride, y_stride]: [usize; 2],
+        scale: f32,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        // Small rank and X distinct from Y: one launch.
+        if r <= 8 && x.buf.as_ptr() != y.buf.as_ptr() {
+            self.ensure_kernel("lora_sites", kernels::LORA_SITES_SRC, "lora_fused_bf16")?;
+            let (ap, bp, xp, yp) = (
+                a.buf.as_ptr(),
+                b.buf.as_ptr(),
+                x.buf.as_ptr(),
+                y.buf.as_ptr(),
+            );
+            let (ri, di, doi, xs, ys) = (
+                r as i32,
+                d_in as i32,
+                d_out as i32,
+                x_stride as i32,
+                y_stride as i32,
+            );
+            return self.launch_kernargs(
+                "lora_fused_bf16",
+                [d_out.div_ceil(256) as u32, n as u32, 1],
+                [256, 1, 1],
+                0,
+                &kernargs![ptr ap, ptr bp, ptr xp, ptr yp, i32 ri, i32 di, i32 doi, i32 xs, i32 ys, f32 scale],
+            );
+        }
+        self.ensure_kernel("lora_sites", kernels::LORA_SITES_SRC, "lora_down_bf16")?;
+        self.ensure_kernel("lora_sites", kernels::LORA_SITES_SRC, "lora_up_add_bf16")?;
+        let (ap, bp, xp, yp, tp) = (
+            a.buf.as_ptr(),
+            b.buf.as_ptr(),
+            x.buf.as_ptr(),
+            y.buf.as_ptr(),
+            t.buf.as_ptr(),
+        );
+        let (ri, di, doi, xs, ys) = (
+            r as i32,
+            d_in as i32,
+            d_out as i32,
+            x_stride as i32,
+            y_stride as i32,
+        );
+        self.launch_kernargs(
+            "lora_down_bf16",
+            [r as u32, n as u32, 1],
+            [256, 1, 1],
+            0,
+            &kernargs![ptr ap, ptr xp, ptr tp, i32 ri, i32 di, i32 xs],
+        )?;
+        self.launch_kernargs(
+            "lora_up_add_bf16",
+            [d_out.div_ceil(256) as u32, n as u32, 1],
+            [256, 1, 1],
+            0,
+            &kernargs![ptr bp, ptr tp, ptr yp, i32 doi, i32 ri, i32 ys, f32 scale],
+        )
+    }
 }
