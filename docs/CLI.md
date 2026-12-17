@@ -1361,7 +1361,7 @@ Generate PNG images from init images with a diffusion .hfq artifact
 * `--batch-size <BATCH_SIZE>` — Batch size when a single prompt is supplied
 
   Default value: `1`
-* `--denoising-strength <DENOISING_STRENGTH>` — Img2img denoising strength in [0, 1]
+* `--denoising-strength <DENOISING_STRENGTH>` — Img2img denoising strength in [0, 1]. FLUX.2 edits the picture as the prompt says at 1
 
   Default value: `0.75`
 * `--rocm-device-id <ROCM_DEVICE_ID>` — Use ROCm for currently GPU-routed generation stages on this device id ROCm device to generate on. Omit to auto-detect (a single GPU is used silently; the first of several with a warning). The CPU reference oracle is opt-in via the HIPFIRE_DIFFUSION_CPU_REFERENCE environment variable

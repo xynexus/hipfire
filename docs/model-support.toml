@@ -1261,7 +1261,7 @@ sampler = "full"
 vae = "full"
 t2i = "full"
 quant = "bf16·q4f16·q8f16·hfq4/6·oq4·oq4+·oq4++·oq8"
-note = "Qwen3 text tower + SeFi dual-time denoise loop, flow-match Euler + DPM schedulers, shared VAE decode; variants Klein (5/20) and SeFi-2B (4/16); img2img + inpaint via the shared pipeline"
+note = "Qwen3 text tower + SeFi dual-time denoise loop, flow-match Euler + DPM schedulers, shared VAE decode; variants Klein (5/20) and SeFi-2B (4/16); img2img + inpaint via the shared pipeline. img2img at strength 1 edits by instruction, with the picture as reference tokens"
 
 [[diffusion]]
 ids = [17]

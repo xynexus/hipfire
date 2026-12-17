@@ -584,7 +584,7 @@ pub struct DiffusionImg2ImgArgs {
     /// Batch size when a single prompt is supplied
     #[arg(long, default_value_t = 1)]
     pub batch_size: usize,
-    /// Img2img denoising strength in [0, 1]
+    /// Img2img denoising strength in [0, 1]. FLUX.2 edits the picture as the prompt says at 1
     #[arg(long, default_value_t = 0.75)]
     pub denoising_strength: f32,
     /// Use ROCm for currently GPU-routed generation stages on this device id

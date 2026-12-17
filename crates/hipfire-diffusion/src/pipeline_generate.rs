@@ -365,12 +365,13 @@ impl DiffusionPipeline {
         )
     }
 
-    /// Change `request.init_image` as the prompt says (Qwen-Image-Edit). The whole
-    /// schedule runs from noise; the picture is context, so strength has no meaning.
+    /// Change `request.init_image` as the prompt says: Qwen-Image-Edit, whose prompt
+    /// encoder sees the picture too, and FLUX.2. The whole schedule runs from noise; the
+    /// picture is context, so strength has no meaning.
     fn generate_edit_inner(
         &self,
         request: DiffusionImg2ImgRequest,
-        vision: &qwen_vl_vision::QwenVlVision,
+        vision: Option<&qwen_vl_vision::QwenVlVision>,
         runtime_options: DiffusionGenerationRuntimeOptions,
         progress: Option<&mut dyn FnMut(DiffusionProgress) -> DiffusionResult<()>>,
     ) -> DiffusionResult<DiffusionBatchOutput> {
@@ -391,15 +392,20 @@ impl DiffusionPipeline {
             )
         })?;
         let mut context = DiffusionGenerationRuntimeContext::new(runtime_options);
-        let (width, height) =
-            edit_reference_size(request.init_image.width, request.init_image.height);
+        let (width, height) = (request.init_image.width, request.init_image.height);
+        let (width, height) = match vision {
+            Some(_) => edit_reference_size(width, height),
+            None => flux2_reference_size(width, height),
+        };
         let picture = resize_rgb_batch_smooth(
             &request.init_image,
             width,
             height,
             image::imageops::FilterType::Lanczos3,
         )?;
-        context.prompt_image = Some(vision.encode(&picture, &mut context)?);
+        if let Some(vision) = vision {
+            context.prompt_image = Some(vision.encode(&picture, &mut context)?);
+        }
         let picture = expand_rgb_batch_for_prompts(&picture, request.batch.prompts.len())?;
         let (latents, _) =
             encode_to_latents_with_runtime_context(encoder, &picture, None, &mut context)?;
@@ -609,7 +615,16 @@ impl DiffusionPipeline {
     ) -> DiffusionResult<DiffusionBatchOutput> {
         validate_img2img_request(&self.metadata, &request)?;
         let runtime = self.native_runtime()?;
-        if let Some(vision) = &runtime.vision {
+        // At full strength nothing of the picture is left in the noise, so for FLUX.2,
+        // which can look at one, that asks for an edit.
+        let edits = self.metadata.pipeline.class_name.starts_with("Flux2")
+            && runtime_options.rocm_device_id.is_some()
+            && request.denoising_strength >= 1.0
+            && request.refine_sigma.is_none()
+            && request.mask.is_none()
+            && request.init_image.batch == 1;
+        if runtime.vision.is_some() || edits {
+            let vision = runtime.vision.as_ref();
             return self.generate_edit_inner(request, vision, runtime_options, progress);
         }
         let mut runtime_context = DiffusionGenerationRuntimeContext::new(runtime_options);
@@ -949,6 +964,13 @@ impl DiffusionPipeline {
     }
 }
 
+/// At most a megapixel, in steps of 16: what FLUX.2 looks at.
+fn flux2_reference_size(width: usize, height: usize) -> (usize, usize) {
+    let scale = (1024.0 * 1024.0 / (width * height) as f64).sqrt().min(1.0);
+    let side = |pixels: usize| ((pixels as f64 * scale) as usize / 16).max(1) * 16;
+    (side(width), side(height))
+}
+
 /// One megapixel at the picture's aspect ratio, in steps of 32: what Qwen-Image-Edit
 /// was trained to look at, whatever size it is asked to produce.
 pub fn edit_reference_size(width: usize, height: usize) -> (usize, usize) {
@@ -963,4 +985,6 @@ pub fn edit_reference_size(width: usize, height: usize) -> (usize, usize) {
 fn edit_reference_is_a_megapixel_at_the_same_shape() {
     assert_eq!(edit_reference_size(4000, 3000), (1184, 896));
     assert_eq!(edit_reference_size(512, 512), (1024, 1024));
+    assert_eq!(flux2_reference_size(4000, 3000), (1168, 880));
+    assert_eq!(flux2_reference_size(520, 512), (512, 512));
 }
