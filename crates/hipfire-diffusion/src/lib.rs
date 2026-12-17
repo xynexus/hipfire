@@ -1586,7 +1586,7 @@ pub(crate) fn cpu_tensor_from_hfq(hfq: &HfqFile, name: &str) -> DiffusionResult<
 mod ltx;
 pub mod pause;
 mod quant_decode;
-pub use ltx::{LtxRuntime, VideoOutput, VideoProgress, VideoRequest};
+pub use ltx::{LtxRuntime, VideoOutput, VideoProgress, VideoRequest, AUDIO_RATE};
 mod qwen_vl_vision;
 use quant_decode::*;
 

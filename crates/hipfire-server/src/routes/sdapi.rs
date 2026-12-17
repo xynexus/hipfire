@@ -3289,7 +3289,7 @@ fn merge_generation_info(merged: &mut Value, next: Value) {
     }
 }
 
-fn decode_sd_init_images(images: &[String]) -> Result<RgbImageBatch, DiffusionError> {
+pub(super) fn decode_sd_init_images(images: &[String]) -> Result<RgbImageBatch, DiffusionError> {
     if images.is_empty() {
         return Err(DiffusionError::InvalidRequest(
             "img2img requires at least one init image".to_string(),

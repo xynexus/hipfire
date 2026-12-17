@@ -1379,6 +1379,7 @@ Generate an MP4 from a prompt with a video model (LTX-2)
 * `-m`, `--model <MODEL>` — Video .hfq artifact to run by name, shorthand, alias, or path
 * `-p`, `--prompt <PROMPT>` — What to show
 * `-o`, `--output <OUTPUT>` — Output MP4 path
+* `--image <IMAGE>` — Picture to start from; scaled to cover the frame and cropped
 * `--width <WIDTH>` — Width in pixels, a multiple of 32
 
   Default value: `768`

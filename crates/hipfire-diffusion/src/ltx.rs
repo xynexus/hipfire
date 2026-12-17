@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // hipfire — see LICENSE and NOTICE in the project root.
 
-//! LTX-2.3 text-to-video: the Gemma 3 prompt encoder, the text connectors, the
-//! joint video + audio transformer and the video decoder.
+//! LTX-2.3, video from a prompt and optionally its first frame: the Gemma 3 prompt
+//! encoder, the text connectors, the joint video + audio transformer, the video coder
+//! and the sound.
 //!
-//! The distilled checkpoint samples in eight Euler steps without guidance. The
-//! transformer denoises sound along with the picture; only the picture is decoded.
+//! The distilled checkpoint samples in eight Euler steps without guidance.
 //!
 //! Every tensor stays on the device between the prompt and the frames. Weights
 //! come and go by stage: the encoder's are freed before the transformer's load,
@@ -13,6 +13,9 @@
 
 use super::*;
 use hipfire_rdna::{Gpu, GpuTensor};
+
+mod audio;
+pub use audio::AUDIO_RATE;
 
 const EPS: f32 = 1e-6;
 const TEXT_TOKENS: usize = 1024;
@@ -35,6 +38,8 @@ pub struct VideoRequest {
     pub frames: usize,
     pub fps: f32,
     pub seed: i64,
+    /// What the first frame shows; scaled to cover the frame, the overhang cut off.
+    pub image: Option<RgbImageBatch>,
 }
 
 #[derive(Debug, Clone)]
@@ -44,6 +49,8 @@ pub struct VideoOutput {
     pub fps: f32,
     /// RGB8, frame after frame.
     pub rgb: Vec<u8>,
+    /// Interleaved stereo at [`AUDIO_RATE`].
+    pub sound: Vec<f32>,
 }
 
 impl VideoRequest {
@@ -407,17 +414,39 @@ fn modulation(table: &CpuTensor, rows: &[f32], out: &mut Vec<f32>) {
     out.extend(table.data.iter().zip(rows).map(|(a, b)| a + b));
 }
 
+/// The first `tokens` of `[1, all, width]`.
+fn head(tensor: &GpuTensor, tokens: usize) -> GpuTensor {
+    view_resident(tensor, 0, &[1, tokens, tensor.shape[2]])
+}
+
+/// Put `part` over the first tokens of `whole`; frees it.
+fn overwrite_head(gpu: &mut Gpu, whole: &GpuTensor, part: GpuTensor) -> DiffusionResult<()> {
+    let bytes = part.shape.iter().product::<usize>() * 4;
+    gpu.copy_d2d(&part, whole, bytes).map_err(backend)?;
+    free_resident(gpu, part)
+}
+
+/// Whether the table's row for timestep zero is to be used on the given tokens. The
+/// crossing between picture and sound has none.
+fn given_row(state: &Modality, index: usize) -> Option<usize> {
+    (state.given > 0 && index < rows::PROMPT).then_some(rows::GIVEN + index)
+}
+
 /// Root-mean-square norm without weights, then `x * (1 + scale) + shift`.
 fn modulated_norm(
     gpu: &mut Gpu,
     cache: &mut RocmWeightCache,
-    input: &GpuTensor,
-    ones: &CpuTensor,
-    shift_scale: [GpuTensor; 2],
+    state: &Modality,
+    table: &GpuTensor,
+    [shift, scale]: [usize; 2],
 ) -> DiffusionResult<GpuTensor> {
-    let normed = rms_norm_resident(gpu, cache, input, ones, EPS)?;
-    let [shift, scale] = shift_scale;
-    let output = modulate_3d_resident(gpu, &normed, &shift, &scale)?;
+    let normed = rms_norm_resident(gpu, cache, &state.hidden, state.ones, EPS)?;
+    let output = modulate_3d_resident(gpu, &normed, &row(table, shift), &row(table, scale))?;
+    if let (Some(shift), Some(scale)) = (given_row(state, shift), given_row(state, scale)) {
+        let part = head(&normed, state.given);
+        let part = modulate_3d_resident(gpu, &part, &row(table, shift), &row(table, scale))?;
+        overwrite_head(gpu, &output, part)?;
+    }
     free_resident(gpu, normed)?;
     Ok(output)
 }
@@ -425,13 +454,19 @@ fn modulated_norm(
 /// `state += update * gate`, freeing what it replaces.
 fn gated_add(
     gpu: &mut Gpu,
-    state: &mut GpuTensor,
+    state: &mut Modality,
     update: GpuTensor,
-    gate: GpuTensor,
+    table: &GpuTensor,
+    gate: usize,
 ) -> DiffusionResult<()> {
-    let next = gated_residual_3d_resident(gpu, state, &update, &gate)?;
+    let next = gated_residual_3d_resident(gpu, &state.hidden, &update, &row(table, gate))?;
+    if let Some(gate) = given_row(state, gate) {
+        let [old, part] = [&state.hidden, &update].map(|tensor| head(tensor, state.given));
+        let part = gated_residual_3d_resident(gpu, &old, &part, &row(table, gate))?;
+        overwrite_head(gpu, &next, part)?;
+    }
     free_resident(gpu, update)?;
-    free_resident(gpu, std::mem::replace(state, next))
+    free_resident(gpu, std::mem::replace(&mut state.hidden, next))
 }
 
 /// One modality's half of a transformer block.
@@ -457,6 +492,8 @@ mod rows {
     /// attention, then of video-to-sound, then the gate.
     pub const CROSS: usize = 11;
     pub const CROSS_GATE: usize = 15;
+    /// The rows before `PROMPT` once more, for tokens that are given.
+    pub const GIVEN: usize = 16;
 }
 
 impl Stream {
@@ -481,12 +518,15 @@ impl Stream {
 
     fn modulation(&self, gpu: &mut Gpu, step: &StepRows) -> DiffusionResult<GpuTensor> {
         let width = self.table.shape[1];
-        let mut data = Vec::with_capacity(16 * width);
+        let mut data = Vec::with_capacity(25 * width);
         modulation(&self.table, &step.main, &mut data);
         modulation(&self.prompt_table, &step.prompt, &mut data);
         let cross: Vec<f32> = step.cross.iter().chain(&step.gate).copied().collect();
         modulation(&self.cross_table, &cross, &mut data);
-        upload(gpu, &data, &[16, width])
+        if let Some([main, _]) = &step.given {
+            modulation(&self.table, main, &mut data);
+        }
+        upload(gpu, &data, &[data.len() / width, width])
     }
 
     fn attend_self_and_text(
@@ -496,15 +536,15 @@ impl Stream {
         state: &mut Modality,
         m: &GpuTensor,
     ) -> DiffusionResult<()> {
-        let at = [row(m, rows::SELF), row(m, rows::SELF + 1)];
-        let x = modulated_norm(gpu, cache, &state.hidden, state.ones, at)?;
+        let at = [rows::SELF, rows::SELF + 1];
+        let x = modulated_norm(gpu, cache, state, m, at)?;
         let ropes = Some([&state.rope, &state.rope]);
         let update = self.self_attention.forward(gpu, cache, &x, &x, ropes)?;
         free_resident(gpu, x)?;
-        gated_add(gpu, &mut state.hidden, update, row(m, rows::SELF + 2))?;
+        gated_add(gpu, state, update, m, rows::SELF + 2)?;
 
-        let at = [row(m, rows::TEXT), row(m, rows::TEXT + 1)];
-        let x = modulated_norm(gpu, cache, &state.hidden, state.ones, at)?;
+        let at = [rows::TEXT, rows::TEXT + 1];
+        let x = modulated_norm(gpu, cache, state, m, at)?;
         let text = modulate_3d_resident(
             gpu,
             &state.text,
@@ -514,7 +554,7 @@ impl Stream {
         let update = self.text_attention.forward(gpu, cache, &x, &text, None)?;
         free_resident(gpu, x)?;
         free_resident(gpu, text)?;
-        gated_add(gpu, &mut state.hidden, update, row(m, rows::TEXT + 2))
+        gated_add(gpu, state, update, m, rows::TEXT + 2)
     }
 
     fn feed(
@@ -524,21 +564,18 @@ impl Stream {
         state: &mut Modality,
         m: &GpuTensor,
     ) -> DiffusionResult<()> {
-        let at = [row(m, rows::FEED_FORWARD), row(m, rows::FEED_FORWARD + 1)];
-        let x = modulated_norm(gpu, cache, &state.hidden, state.ones, at)?;
+        let at = [rows::FEED_FORWARD, rows::FEED_FORWARD + 1];
+        let x = modulated_norm(gpu, cache, state, m, at)?;
         let update = self.feed_forward.consume(gpu, cache, x)?;
-        gated_add(
-            gpu,
-            &mut state.hidden,
-            update,
-            row(m, rows::FEED_FORWARD + 2),
-        )
+        gated_add(gpu, state, update, m, rows::FEED_FORWARD + 2)
     }
 }
 
 /// The activations of one modality on their way through the blocks.
 struct Modality<'a> {
     hidden: GpuTensor,
+    /// How many tokens, from the first, are given instead of sampled.
+    given: usize,
     text: GpuTensor,
     rope: Rope,
     cross_rope: Rope,
@@ -548,6 +585,8 @@ struct Modality<'a> {
 /// What a timestep contributes to every block of one modality.
 struct StepRows {
     main: Vec<f32>,
+    /// `main` and `embedding` at timestep zero, for tokens that are given.
+    given: Option<[Vec<f32>; 2]>,
     prompt: Vec<f32>,
     cross: Vec<f32>,
     gate: Vec<f32>,
@@ -596,13 +635,19 @@ impl Ends {
         gpu: &mut Gpu,
         cache: &mut RocmWeightCache,
         sigma: f32,
+        given: usize,
     ) -> DiffusionResult<StepRows> {
+        let given = match given {
+            0 => None,
+            _ => Some(self.main.forward(gpu, cache, 0.0)?),
+        };
         let [main, embedding] = self.main.forward(gpu, cache, sigma)?;
         let [prompt, _] = self.prompt.forward(gpu, cache, sigma)?;
         let [cross, _] = self.cross.forward(gpu, cache, sigma)?;
         let [gate, _] = self.gate.forward(gpu, cache, sigma)?;
         Ok(StepRows {
             main,
+            given,
             prompt,
             cross,
             gate,
@@ -614,21 +659,23 @@ impl Ends {
         &self,
         gpu: &mut Gpu,
         cache: &mut RocmWeightCache,
-        hidden: &GpuTensor,
+        state: &Modality,
         step: &StepRows,
     ) -> DiffusionResult<CpuTensor> {
         let width = self.output_table.shape[1];
-        let twice: Vec<f32> = step
-            .embedding
-            .iter()
-            .chain(&step.embedding)
-            .copied()
-            .collect();
-        let mut table = Vec::with_capacity(2 * width);
-        modulation(&self.output_table, &twice, &mut table);
-        let table = upload(gpu, &table, &[2, width])?;
-        let normed = layer_norm_no_affine_resident(gpu, hidden, EPS)?;
+        let given = step.given.as_ref().map(|[_, embedding]| embedding);
+        let mut table = Vec::with_capacity(4 * width);
+        for embedding in [Some(&step.embedding), given].into_iter().flatten() {
+            modulation(&self.output_table, &embedding.repeat(2), &mut table);
+        }
+        let table = upload(gpu, &table, &[table.len() / width, width])?;
+        let normed = layer_norm_no_affine_resident(gpu, &state.hidden, EPS)?;
         let x = modulate_3d_resident(gpu, &normed, &row(&table, 0), &row(&table, 1))?;
+        if state.given > 0 {
+            let part = head(&normed, state.given);
+            let part = modulate_3d_resident(gpu, &part, &row(&table, 2), &row(&table, 3))?;
+            overwrite_head(gpu, &x, part)?;
+        }
         free_resident(gpu, normed)?;
         free_resident(gpu, table)?;
         let output = self.output.consume(gpu, cache, x)?;
@@ -687,8 +734,10 @@ impl Transformer {
     ) -> DiffusionResult<[CpuTensor; 2]> {
         let ends = [&self.video, &self.audio];
         let steps = [
-            self.video.step_rows(gpu, cache, sigma)?,
-            self.audio.step_rows(gpu, cache, sigma)?,
+            self.video
+                .step_rows(gpu, cache, sigma, conditions[0].given)?,
+            self.audio
+                .step_rows(gpu, cache, sigma, conditions[1].given)?,
         ];
         for i in 0..2 {
             let x = upload(gpu, &latents[i].data, &latents[i].shape)?;
@@ -711,9 +760,7 @@ impl Transformer {
             for pair in 0..2 {
                 for i in 0..2 {
                     let at = rows::CROSS + 2 * pair;
-                    let shift_scale = [row(&tables[i], at + 1), row(&tables[i], at)];
-                    let from = &conditions[i];
-                    let x = modulated_norm(gpu, cache, &from.hidden, from.ones, shift_scale)?;
+                    let x = modulated_norm(gpu, cache, &conditions[i], &tables[i], [at + 1, at])?;
                     sides.push(x);
                 }
             }
@@ -724,8 +771,13 @@ impl Transformer {
                     block[i]
                         .cross_attention
                         .forward(gpu, cache, query, keys, Some(ropes))?;
-                let gate = row(&tables[i], rows::CROSS_GATE);
-                gated_add(gpu, &mut conditions[i].hidden, update, gate)?;
+                gated_add(
+                    gpu,
+                    &mut conditions[i],
+                    update,
+                    &tables[i],
+                    rows::CROSS_GATE,
+                )?;
             }
             for side in sides {
                 free_resident(gpu, side)?;
@@ -738,10 +790,8 @@ impl Transformer {
             }
         }
         Ok([
-            self.video
-                .finish(gpu, cache, &conditions[0].hidden, &steps[0])?,
-            self.audio
-                .finish(gpu, cache, &conditions[1].hidden, &steps[1])?,
+            self.video.finish(gpu, cache, &conditions[0], &steps[0])?,
+            self.audio.finish(gpu, cache, &conditions[1], &steps[1])?,
         ])
     }
 }
@@ -1110,8 +1160,214 @@ impl Conv3 {
 }
 
 #[derive(Debug, Clone)]
+struct Residual {
+    convs: [Conv3; 2],
+    ones: CpuTensor,
+}
+
+impl Residual {
+    fn load(hfq: &HfqFile, prefix: &str) -> DiffusionResult<Self> {
+        let first = Conv3::load(hfq, &format!("{prefix}.conv1"))?;
+        Ok(Self {
+            ones: ones(first.weight.shape[1] / 3),
+            convs: [first, Conv3::load(hfq, &format!("{prefix}.conv2"))?],
+        })
+    }
+
+    fn consume(
+        &self,
+        gpu: &mut Gpu,
+        cache: &mut RocmWeightCache,
+        x: GpuTensor,
+    ) -> DiffusionResult<GpuTensor> {
+        let active = norm_silu(gpu, cache, &x, &self.ones)?;
+        let update = self.convs[0].consume(gpu, cache, active)?;
+        let active = norm_silu(gpu, cache, &update, &self.ones)?;
+        free_resident(gpu, update)?;
+        let update = self.convs[1].consume(gpu, cache, active)?;
+        add(gpu, x, update)
+    }
+}
+
+/// The `[kind, options]` list the checkpoint describes its video coder with.
+fn vae_blocks(hfq: &HfqFile, which: &str) -> DiffusionResult<Vec<serde_json::Value>> {
+    let (_, config) = hfq
+        .tensor_data_vec("ltx/config.json")
+        .ok_or_else(|| DiffusionError::InvalidMetadata("no ltx/config.json".into()))?;
+    let config: serde_json::Value = serde_json::from_slice(&config)
+        .map_err(|e| DiffusionError::InvalidMetadata(e.to_string()))?;
+    config["vae"][which]
+        .as_array()
+        .cloned()
+        .ok_or_else(|| DiffusionError::InvalidMetadata(format!("no LTX {which}")))
+}
+
+#[derive(Debug, Clone)]
+enum EncoderBlock {
+    Residual(Residual),
+    /// Folds `stride` frames, rows and columns into channels.
+    Downsample(Conv3, [usize; 3]),
+}
+
+/// The video encoder, for one picture. Frames only look back, and before the first one
+/// is the first one again, so a still needs no time axis: where the encoder folds two
+/// frames into one, they are the same frame twice.
+#[derive(Debug, Clone)]
+struct ImageEncoder {
+    input: Conv3,
+    blocks: Vec<EncoderBlock>,
+    output: Conv3,
+    output_ones: CpuTensor,
+}
+
+impl ImageEncoder {
+    fn load(hfq: &HfqFile) -> DiffusionResult<Self> {
+        let root = "vae/tensors/encoder";
+        let mut blocks = Vec::new();
+        for (index, block) in vae_blocks(hfq, "encoder_blocks")?.iter().enumerate() {
+            let prefix = format!("{root}.down_blocks.{index}");
+            let stride = match block[0].as_str() {
+                Some("res_x") => {
+                    for layer in 0..block[1]["num_layers"].as_u64().unwrap_or(0) {
+                        let layer = Residual::load(hfq, &format!("{prefix}.res_blocks.{layer}"))?;
+                        blocks.push(EncoderBlock::Residual(layer));
+                    }
+                    continue;
+                }
+                Some("compress_space_res") => [1, 2, 2],
+                Some("compress_time_res") => [2, 1, 1],
+                Some("compress_all_res") => [2, 2, 2],
+                other => {
+                    return Err(DiffusionError::InvalidMetadata(format!(
+                        "unsupported LTX encoder block {other:?}"
+                    )))
+                }
+            };
+            let conv = Conv3::load(hfq, &format!("{prefix}.conv"))?;
+            blocks.push(EncoderBlock::Downsample(conv, stride));
+        }
+        let output = Conv3::load(hfq, &format!("{root}.conv_out"))?;
+        Ok(Self {
+            input: Conv3::load(hfq, &format!("{root}.conv_in"))?,
+            blocks,
+            output_ones: ones(output.weight.shape[1] / 3),
+            output,
+        })
+    }
+
+    /// The tokens of latent frame 0, scaled as the sampler has them.
+    fn encode(
+        &self,
+        gpu: &mut Gpu,
+        cache: &mut RocmWeightCache,
+        image: &RgbImageBatch,
+        decoder: &VideoDecoder,
+        request: &VideoRequest,
+    ) -> DiffusionResult<Vec<f32>> {
+        let pixels = cover(image, request.width, request.height)?;
+        let x = fold(&pixels, 4);
+        let x = upload(gpu, &x.data, &x.shape)?;
+        let mut x = self.input.consume(gpu, cache, x)?;
+        for block in &self.blocks {
+            x = match block {
+                EncoderBlock::Residual(block) => block.consume(gpu, cache, x)?,
+                EncoderBlock::Downsample(conv, [time, side, _]) => {
+                    let skip = twice(fold(&download_resident(gpu, &x)?, *side), *side, *time);
+                    let folded = conv.consume(gpu, cache, x)?;
+                    let mut out =
+                        twice(fold(&download_resident(gpu, &folded)?, *side), *side, *time);
+                    free_resident(gpu, folded)?;
+                    let plane = out.shape[2] * out.shape[3];
+                    let group = skip.shape[1] / out.shape[1];
+                    for (i, value) in out.data.iter_mut().enumerate() {
+                        let (channel, at) = (i / plane, i % plane);
+                        let sum: f32 = (channel * group..(channel + 1) * group)
+                            .map(|from| skip.data[from * plane + at])
+                            .sum();
+                        *value += sum / group as f32;
+                    }
+                    upload(gpu, &out.data, &out.shape)?
+                }
+            };
+        }
+        let active = norm_silu(gpu, cache, &x, &self.output_ones)?;
+        free_resident(gpu, x)?;
+        let output = self.output.consume(gpu, cache, active)?;
+        let latent = download_resident(gpu, &output)?;
+        free_resident(gpu, output)?;
+        // The last channel is a variance, which a still's encoding leaves out.
+        let cells = latent.shape[2] * latent.shape[3];
+        Ok((0..cells * LATENT_CHANNELS)
+            .map(|i| {
+                let (cell, channel) = (i / LATENT_CHANNELS, i % LATENT_CHANNELS);
+                (latent.data[channel * cells + cell] - decoder.mean[channel]) / decoder.std[channel]
+            })
+            .collect())
+    }
+}
+
+/// `[1, 3, height, width]` in -1..1: the picture scaled to cover the frame and cropped.
+fn cover(image: &RgbImageBatch, width: usize, height: usize) -> DiffusionResult<CpuTensor> {
+    if image.batch != 1 || image.width == 0 || image.height == 0 {
+        return Err(DiffusionError::InvalidRequest(
+            "a video starts from one picture".into(),
+        ));
+    }
+    let scale = (width as f64 / image.width as f64).max(height as f64 / image.height as f64);
+    let side = |from: usize, least: usize| ((from as f64 * scale).round() as usize).max(least);
+    let scaled = resize_rgb_batch_smooth(
+        image,
+        side(image.width, width),
+        side(image.height, height),
+        image::imageops::FilterType::Lanczos3,
+    )?;
+    let cropped = crop_rgb_batch_center(&scaled, width, height)?;
+    let mut pixels = CpuTensor::zeros(&[1, 3, height, width]);
+    for (i, value) in cropped.data.iter().enumerate() {
+        pixels.data[i % 3 * width * height + i / 3] = f32::from(*value) / 127.5 - 1.0;
+    }
+    Ok(pixels)
+}
+
+/// Folds `side` rows and columns of `[1, c, h, w]` into channels. The 4x4 patches of the
+/// picture have columns varying slowest, the later ones rows.
+fn fold(input: &CpuTensor, side: usize) -> CpuTensor {
+    let [_, channels, height, width] = input.shape[..] else {
+        unreachable!("a picture has four dimensions")
+    };
+    let (h, w) = (height / side, width / side);
+    let mut out = CpuTensor::zeros(&[1, channels * side * side, h, w]);
+    for (i, value) in input.data.iter().enumerate() {
+        let (x, y, c) = (i % width, i / width % height, i / width / height);
+        let (slow, fast) = match side {
+            4 => (x % side, y % side),
+            _ => (y % side, x % side),
+        };
+        let channel = (c * side + slow) * side + fast;
+        out.data[(channel * h + y / side) * w + x / side] = *value;
+    }
+    out
+}
+
+/// The channels `fold` made of each input channel, `times` over.
+fn twice(input: CpuTensor, side: usize, times: usize) -> CpuTensor {
+    let [_, channels, h, w] = input.shape[..] else {
+        unreachable!("folded")
+    };
+    let group = side * side * h * w;
+    CpuTensor {
+        shape: vec![1, channels * times, h, w],
+        data: input
+            .data
+            .chunks(group)
+            .flat_map(|chunk| chunk.repeat(times))
+            .collect(),
+    }
+}
+
+#[derive(Debug, Clone)]
 enum DecoderBlock {
-    Residual([Conv3; 2], CpuTensor),
+    Residual(Residual),
     /// Unfolds channels into `stride` times the frames, rows and columns.
     Upsample(Conv3, [usize; 3]),
 }
@@ -1138,14 +1394,7 @@ fn norm_silu(
 
 impl VideoDecoder {
     fn load(hfq: &HfqFile) -> DiffusionResult<Self> {
-        let (_, config) = hfq
-            .tensor_data_vec("ltx/config.json")
-            .ok_or_else(|| DiffusionError::InvalidMetadata("no ltx/config.json".into()))?;
-        let config: serde_json::Value = serde_json::from_slice(&config)
-            .map_err(|e| DiffusionError::InvalidMetadata(e.to_string()))?;
-        let described = config["vae"]["decoder_blocks"]
-            .as_array()
-            .ok_or_else(|| DiffusionError::InvalidMetadata("no LTX decoder blocks".into()))?;
+        let described = vae_blocks(hfq, "decoder_blocks")?;
         let root = "vae/tensors/decoder";
         let mut blocks = Vec::new();
         // The config lists the decoder from its output end.
@@ -1154,11 +1403,8 @@ impl VideoDecoder {
             let stride = match block[0].as_str() {
                 Some("res_x") => {
                     for layer in 0..block[1]["num_layers"].as_u64().unwrap_or(0) {
-                        let at = format!("{prefix}.res_blocks.{layer}");
-                        let first = Conv3::load(hfq, &format!("{at}.conv1"))?;
-                        let ones = ones(first.weight.shape[1] / 3);
-                        let second = Conv3::load(hfq, &format!("{at}.conv2"))?;
-                        blocks.push(DecoderBlock::Residual([first, second], ones));
+                        let layer = Residual::load(hfq, &format!("{prefix}.res_blocks.{layer}"))?;
+                        blocks.push(DecoderBlock::Residual(layer));
                     }
                     continue;
                 }
@@ -1213,14 +1459,7 @@ impl VideoDecoder {
             let done = index as f32 / self.blocks.len() as f32;
             report(gpu, progress, DECODING + (1.0 - DECODING) * done)?;
             x = match block {
-                DecoderBlock::Residual(convs, ones) => {
-                    let mut update = norm_silu(gpu, cache, &x, ones)?;
-                    update = convs[0].consume(gpu, cache, update)?;
-                    let active = norm_silu(gpu, cache, &update, ones)?;
-                    free_resident(gpu, update)?;
-                    let update = convs[1].consume(gpu, cache, active)?;
-                    add(gpu, x, update)?
-                }
+                DecoderBlock::Residual(block) => block.consume(gpu, cache, x)?,
                 DecoderBlock::Upsample(conv, stride) => {
                     let folded = conv.consume(gpu, cache, x)?;
                     let unfolded = unfold(gpu, &folded, *stride)?;
@@ -1289,6 +1528,8 @@ pub struct LtxRuntime {
     connectors: [Connector; 2],
     transformer: Transformer,
     decoder: VideoDecoder,
+    encoder: ImageEncoder,
+    audio: audio::AudioDecoder,
 }
 
 impl LtxRuntime {
@@ -1312,6 +1553,8 @@ impl LtxRuntime {
             ],
             transformer: Transformer::load(&hfq)?,
             decoder: VideoDecoder::load(&hfq)?,
+            encoder: ImageEncoder::load(&hfq)?,
+            audio: audio::AudioDecoder(path.as_ref().to_path_buf()),
         })
     }
 
@@ -1376,6 +1619,18 @@ impl LtxRuntime {
             shape: vec![1, data.len() / LATENT_CHANNELS, LATENT_CHANNELS],
             data: data.to_vec(),
         });
+        let given = match &request.image {
+            None => 0,
+            Some(image) => {
+                let first = context.with_rocm_gpu_weighted(|gpu, cache| {
+                    self.encoder
+                        .encode(gpu, cache, image, &self.decoder, request)
+                })?;
+                context.free_weights("vae/")?;
+                latents[0].data[..first.len()].copy_from_slice(&first);
+                first.len() / LATENT_CHANNELS
+            }
+        };
         dump_debug_tensor("ltx_latent_0_video", &latents[0]);
         dump_debug_tensor("ltx_latent_0_audio", &latents[1]);
         let mut conditions = context.with_rocm_gpu_weighted(|gpu, _| {
@@ -1385,6 +1640,7 @@ impl LtxRuntime {
             let video_time: Vec<f32> = video.iter().step_by(3).copied().collect();
             let mut modality = |ends, text, positions: &[f32], axes, time: &[f32], width| {
                 Ok::<_, DiffusionError>(Modality {
+                    given: if axes == 3 { given } else { 0 },
                     hidden: alloc_resident_f32(gpu, &[1])?,
                     text,
                     rope: Rope::upload(gpu, positions, axes, width)?,
@@ -1420,8 +1676,11 @@ impl LtxRuntime {
                     &mut within,
                 )
             })?;
-            for (latent, velocity) in latents.iter_mut().zip(&velocities) {
-                for (x, v) in latent.data.iter_mut().zip(&velocity.data) {
+            for (latent, velocity, given) in
+                [(0, given), (1, 0)].map(|(i, given)| (i, &velocities[i], given * LATENT_CHANNELS))
+            {
+                let sampled = latents[latent].data[given..].iter_mut();
+                for (x, v) in sampled.zip(&velocity.data[given..]) {
                     *x += (next - sigma) * v;
                 }
             }
@@ -1437,14 +1696,26 @@ impl LtxRuntime {
             Ok(())
         })?;
         context.free_weights("transformer/")?;
-        let rgb = context.with_rocm_gpu_weighted(|gpu, cache| {
-            self.decoder.decode(gpu, cache, &latents[0], size, progress)
+        let (sound, rgb) = context.with_rocm_gpu_weighted(|gpu, cache| {
+            let sound = self.audio.decode(gpu, cache, &latents[1], progress)?;
+            dump_debug_tensor(
+                "ltx_sound",
+                &CpuTensor {
+                    shape: vec![sound.len() / 2, 2],
+                    data: sound.clone(),
+                },
+            );
+            let rgb = self
+                .decoder
+                .decode(gpu, cache, &latents[0], size, progress)?;
+            Ok((sound, rgb))
         })?;
         Ok(VideoOutput {
             width: request.width,
             height: request.height,
             fps: request.fps,
             rgb,
+            sound,
         })
     }
 }
@@ -1468,6 +1739,28 @@ mod tests {
         assert_eq!((&cos[..3], &sin[..3]), (&[1.0; 3][..], &[0.0; 3][..]));
         assert!((sin[3] - 1.0).abs() < 1e-6, "axis 1 turns a quarter");
         assert!((sin[4] - std::f32::consts::FRAC_PI_4.sin()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn folding_a_picture_is_the_inverse_of_unpatchify() {
+        let rgb: Vec<u8> = (0..8 * 4 * 3).map(|i| i as u8 * 2).collect();
+        let image = RgbImageBatch {
+            batch: 1,
+            width: 8,
+            height: 4,
+            data: rgb.clone(),
+        };
+        let patches = fold(&cover(&image, 8, 4).unwrap(), 4);
+        assert_eq!(patches.shape, [1, 48, 1, 2]);
+        assert_eq!(unpatchify(&patches), rgb);
+        assert_eq!(cover(&image, 4, 4).unwrap().shape, [1, 3, 4, 4]);
+        // Two frames of one channel's four cells follow each other.
+        let x = CpuTensor {
+            shape: vec![1, 2, 2, 2],
+            data: (0..8).map(|v| v as f32).collect(),
+        };
+        let folded = twice(fold(&x, 2), 2, 2);
+        assert_eq!(folded.data[..8], [0.0, 1.0, 2.0, 3.0, 0.0, 1.0, 2.0, 3.0]);
     }
 
     #[test]
