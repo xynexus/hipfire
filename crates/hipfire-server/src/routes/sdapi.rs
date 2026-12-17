@@ -10,7 +10,7 @@ use hipfire_diffusion::{
     resize_rgb_batch_to_cover_nearest, CpuTensor, DiffusionBatchOutput, DiffusionBatchRequest,
     DiffusionError, DiffusionExternalConditioningBatch, DiffusionGenerationRuntimeOptions,
     DiffusionHfqInspection, DiffusionImg2ImgRequest, DiffusionImg2ImgResizeMode, DiffusionPipeline,
-    DiffusionProgress, DiffusionPrompt, RgbImageBatch,
+    DiffusionProgress, DiffusionPrompt, LtxRuntime, RgbImageBatch,
 };
 use hipfire_scheduler::{
     server_prefill_batch_enabled, SchedulerPolicyEnv, WorkloadClass, WorkloadResources,
@@ -464,7 +464,7 @@ fn diffusion_summary_matches_candidate(
         .path
         .file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| candidate == name)
+        .is_some_and(|name| candidate == name || name.strip_suffix(".hfq") == Some(candidate))
 }
 
 /// `(steps, CFG scale, side in pixels)` a model is meant to be sampled with. A
@@ -479,6 +479,7 @@ fn sdapi_native_sampling(pipeline_class: &str, model_name: &str) -> Option<(u32,
         "Krea2Pipeline" => (28, 4.5, 1024),
         "Flux2KleinPipeline" if name.contains("base") => (24, 4.0, 1024),
         "Flux2KleinPipeline" => (4, 1.0, 1024),
+        class if class.starts_with("QwenImage") && distilled => (8, 1.0, 1024),
         "QwenImagePipeline" | "QwenImageEditPipeline" | "QwenImageEditPlusPipeline" => {
             (24, 4.0, 1024)
         }
@@ -570,7 +571,8 @@ async fn execute_hfq_diffusion_txt2img(
     // `SdapiGeometryLimits` is `Copy`; capture it by value so the blocking
     // closure does not have to borrow `state` (which is used again later).
     let geometry_limits = state.sdapi_geometry_limits;
-    let output = run_on_gpu(&state, &body, move |gpu| {
+    let model_label = sd_requested_model(&body).unwrap_or_default();
+    let output = run_on_gpu(&state, &model_label, move |gpu| {
         let mut outputs = Vec::with_capacity(n_iter as usize);
         for iter in 0..n_iter {
             let iter_seed_offset = iter.saturating_mul(batch_size_for_body(&worker_body));
@@ -697,7 +699,7 @@ static IMAGE_JOB: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// An image job's claim on the GPU. With the batch runner active it holds one
 /// granted turn at a time and hands it over between sampler steps.
-struct ImageGpu {
+pub(crate) struct ImageGpu {
     state: SharedState,
     label: String,
     enqueued_at: u64,
@@ -741,7 +743,7 @@ impl ImageGpu {
     ///
     /// ponytail: strict priority, one step per turn at worst. Unbroken chat
     /// traffic stretches an image indefinitely; give it a share if that happens.
-    fn yield_if_wanted(&self) -> Result<(), DiffusionError> {
+    pub(crate) fn yield_if_wanted(&self) -> Result<(), DiffusionError> {
         let mut turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
         if !turn
             .as_ref()
@@ -765,15 +767,15 @@ impl ImageGpu {
 
 /// Run a diffusion job on a blocking thread, sharing the GPU with text through the
 /// batch runner when that is active.
-async fn run_on_gpu(
+pub(crate) async fn run_on_gpu<T: Send + 'static>(
     state: &SharedState,
-    body: &SdGenerationRequest,
-    job: impl FnOnce(&ImageGpu) -> Result<DiffusionBatchOutput, DiffusionError> + Send + 'static,
-) -> Result<DiffusionBatchOutput, DiffusionError> {
+    model: &str,
+    job: impl FnOnce(&ImageGpu) -> Result<T, DiffusionError> + Send + 'static,
+) -> Result<T, DiffusionError> {
     let alone = IMAGE_JOB.lock().await;
     let gpu = ImageGpu {
         state: state.clone(),
-        label: format!("image:{}", sd_requested_model(body).unwrap_or_default()),
+        label: format!("image:{model}"),
         enqueued_at: sdapi_now_ms(),
         turn: std::sync::Mutex::new(None),
     };
@@ -787,6 +789,9 @@ async fn run_on_gpu(
     // free the GPU under a job that is still running. Dropping a turn releases it.
     tokio::task::spawn_blocking(move || {
         let _alone = alone;
+        let gpu = std::sync::Arc::new(gpu);
+        let yielding = gpu.clone();
+        let _installed = hipfire_diffusion::pause::install(move || yielding.yield_if_wanted());
         job(&gpu)
     })
     .await
@@ -811,6 +816,17 @@ async fn execute_hfq_diffusion_img2img(
         Ok(image) => image,
         Err(error) => return diffusion_error_response(error),
     };
+    if inspect_hfq(&path).is_ok_and(|summary| summary.pipeline_class == "QwenImageEditPipeline") {
+        // An editing model runs its whole schedule, and works at a megapixel whatever the
+        // size of its picture.
+        body.denoising_strength = Some(1.0);
+        if body.width.is_none() && body.height.is_none() {
+            let (width, height) =
+                hipfire_diffusion::edit_reference_size(init_image.width, init_image.height);
+            body.width = Some(width as u32);
+            body.height = Some(height as u32);
+        }
+    }
     let target_dimensions = match sdapi_img2img_target_dimensions(&body, &init_image) {
         Ok(dimensions) => dimensions,
         Err(error) => return diffusion_error_response(error),
@@ -868,7 +884,8 @@ async fn execute_hfq_diffusion_img2img(
     // `SdapiGeometryLimits` is `Copy`; capture it by value so the blocking
     // closure does not have to borrow `state` (which is used again later).
     let geometry_limits = state.sdapi_geometry_limits;
-    let output = run_on_gpu(&state, &body, move |gpu| {
+    let model_label = sd_requested_model(&body).unwrap_or_default();
+    let output = run_on_gpu(&state, &model_label, move |gpu| {
         let mut outputs = Vec::with_capacity(n_iter as usize);
         for iter in 0..n_iter {
             let mut iter_batch = sd_request_to_diffusion_batch_request(
@@ -3335,7 +3352,7 @@ fn decode_sd_init_image(image: &str) -> Result<RgbImageBatch, DiffusionError> {
     })
 }
 
-fn diffusion_error_response(error: DiffusionError) -> Response {
+pub(crate) fn diffusion_error_response(error: DiffusionError) -> Response {
     let (status, error_type) = match error {
         DiffusionError::InvalidRequest(_) => (StatusCode::BAD_REQUEST, "invalid_request_error"),
         DiffusionError::InvalidMetadata(_) => (StatusCode::BAD_REQUEST, "invalid_model_error"),
@@ -4226,7 +4243,10 @@ pub async fn get_sd_models(State(state): State<SharedState>) -> Json<Value> {
             .into_iter()
             .filter_map(|inspection| {
                 let filename = inspection.summary.path.to_string_lossy().into_owned();
-                if !seen_filenames.insert(filename) {
+                // Video models answer at `/v1/videos`.
+                if inspection.summary.pipeline_class == LtxRuntime::PIPELINE_CLASS
+                    || !seen_filenames.insert(filename)
+                {
                     return None;
                 }
                 let runtime_kind = inspection
@@ -4241,32 +4261,6 @@ pub async fn get_sd_models(State(state): State<SharedState>) -> Json<Value> {
             }),
     );
 
-    models.extend(discover_diffusers_models().into_iter().map(|model| {
-        json!({
-            "title": model.title,
-            "model_name": model.model_name,
-            "hash": null,
-            "sha256": null,
-            "filename": model.path,
-            "config": model.pipeline_class,
-        })
-    }));
-
-    models.extend(
-        discover_diffusion_checkpoint_models(&state.models_dir)
-            .into_iter()
-            .map(|model| {
-                json!({
-                    "title": model.title,
-                    "model_name": model.model_name,
-                    "hash": null,
-                    "sha256": null,
-                    "filename": model.path,
-                    "config": model.pipeline_class,
-                })
-            }),
-    );
-
     Json(Value::Array(models))
 }
 
@@ -4275,9 +4269,11 @@ fn diffusion_hfq_model_json(
     runtime_kind: Option<String>,
     runtime_reason: Option<String>,
 ) -> Value {
+    // The file's name, which tells two quantizations of one model apart.
+    let name = model.path.file_stem().map(|stem| stem.to_string_lossy());
     json!({
-        "title": model.title,
-        "model_name": model.model_name,
+        "title": name,
+        "model_name": name,
         "hash": null,
         "sha256": null,
         "filename": model.path,
@@ -4478,7 +4474,7 @@ fn diffusion_backend_missing_response() -> Response {
         .into_response()
 }
 
-fn discover_diffusion_hfq_models(models_dir: &Path) -> Vec<DiffusionHfqInspection> {
+pub(crate) fn discover_diffusion_hfq_models(models_dir: &Path) -> Vec<DiffusionHfqInspection> {
     let mut models = list_local_models(models_dir)
         .into_iter()
         .filter_map(|path| inspect_hfq_with_runtime_support(path).ok())
@@ -7413,7 +7409,7 @@ mod tests {
             .unwrap_or_else(|| {
                 panic!("loaded model {hfq_path:?} missing from sd-models: {models:?}")
             });
-        assert_eq!(loaded["model_name"], "tiny-route");
+        assert_eq!(loaded["model_name"], "loaded-tiny-diffusion");
         assert_eq!(loaded["config"], "StableDiffusionPipeline");
         assert_eq!(loaded["max_batch"], 2);
         assert_eq!(loaded["weight_format"], "source");

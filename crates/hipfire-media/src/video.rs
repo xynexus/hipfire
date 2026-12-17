@@ -227,6 +227,43 @@ impl Drop for ScratchDir {
     }
 }
 
+/// Encode RGB8 frames, back to back in `rgb`, as an H.264 MP4 and return its bytes.
+/// Width and height must be even.
+pub fn encode_mp4(rgb: &[u8], width: usize, height: usize, fps: f32) -> Result<Vec<u8>, String> {
+    if width * height == 0 || rgb.is_empty() || rgb.len() % (width * height * 3) != 0 {
+        return Err(format!(
+            "hipfire-media: {} bytes are not whole {width}x{height} frames",
+            rgb.len()
+        ));
+    }
+    ensure_ffmpeg()?;
+    let scratch = ScratchDir::new()?;
+    let (raw, mp4) = (scratch.dir.join("frames.rgb"), scratch.dir.join("out.mp4"));
+    std::fs::write(&raw, rgb).map_err(|e| format!("hipfire-media: write frames: {e}"))?;
+    let out = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"])
+        .args(["-f", "rawvideo", "-pix_fmt", "rgb24"])
+        .args(["-s", &format!("{width}x{height}"), "-r", &fps.to_string()])
+        .arg("-i")
+        .arg(&raw)
+        .args(["-c:v", "libx264", "-crf", "17", "-pix_fmt", "yuv420p"])
+        // BT.709 is what players assume of an untagged HD file.
+        .args(["-vf", "scale=out_color_matrix=bt709:out_range=tv"])
+        .args(["-colorspace", "bt709", "-color_primaries", "bt709"])
+        .args(["-color_trc", "bt709", "-movflags", "+faststart"])
+        .arg(&mp4)
+        .output()
+        .map_err(|e| format!("hipfire-media: spawn ffmpeg: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "hipfire-media: ffmpeg failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    std::fs::read(&mp4).map_err(|e| format!("hipfire-media: read video: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -317,5 +354,28 @@ mod tests {
         }
         // Sampling down to 2 keeps endpoints.
         assert_eq!(decode_frames(&webm, 2).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn mp4_round_trips_frame_count_and_colour() {
+        if Command::new("ffmpeg").args(["-version"]).output().is_err() {
+            eprintln!("skipping: ffmpeg not on PATH");
+            return;
+        }
+        let rgb = [200u8, 60, 30].repeat(64 * 48 * 9);
+        let Ok(mp4) = encode_mp4(&rgb, 64, 48, 24.0) else {
+            eprintln!("skipping: ffmpeg cannot encode libx264");
+            return;
+        };
+        let scratch = ScratchDir::new().unwrap();
+        let path = scratch.dir.join("t.mp4");
+        std::fs::write(&path, mp4).unwrap();
+        let frames = decode_frames(&path, 0).unwrap();
+        assert_eq!(frames.len(), 9);
+        let pixel = image::load_from_memory(&frames[4]).unwrap().to_rgb8()[(20, 20)].0;
+        for (got, want) in pixel.iter().zip([200u8, 60, 30]) {
+            assert!(got.abs_diff(want) <= 6, "{pixel:?}");
+        }
+        assert!(encode_mp4(&rgb[1..], 64, 48, 24.0).is_err());
     }
 }

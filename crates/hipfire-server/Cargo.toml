@@ -45,6 +45,7 @@ hipfire-env = { path = "../hipfire-env" }
 hipfire-lock = { path = "../hipfire-lock" }
 hipfire-generate = { path = "../hipfire-generate" }
 hipfire-diffusion = { path = "../hipfire-diffusion" }
+hipfire-media = { path = "../hipfire-media" }
 hipfire-runtime = { path = "../hipfire-runtime", default-features = false }
 hipfire-model = { path = "../hipfire-model" }
 hipfire-arch-api = { path = "../hipfire-arch-api" }

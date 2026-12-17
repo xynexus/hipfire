@@ -1287,7 +1287,7 @@ sampler = "full"
 vae = "full"
 t2i = "full"
 quant = "bf16·q4f16·q8f16·hfq4/6·oq4·oq4+·oq4++·oq8"
-note = "Served end to end for text-to-image: Qwen2.5-VL language tower, true CFG with norm rescale, GPU Wan VAE, checked step by step against diffusers. Plain formats keep the per-block modulation at int8; int4 there turns the image to noise. Edit (image-conditioned) is not wired"
+note = "Served end to end for text-to-image: Qwen2.5-VL language tower, true CFG with norm rescale, GPU Wan VAE, checked step by step against diffusers. Plain formats keep the per-block modulation at int8; int4 there turns the image to noise. Qwen-Image-Edit runs from img2img: Qwen2.5-VL vision tower plus reference latents, checked against diffusers. oq6 fits next to a loaded Flash-Next"
 
 [[gate]]
 arch = 26

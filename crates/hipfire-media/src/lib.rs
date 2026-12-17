@@ -16,4 +16,4 @@
 
 mod video;
 
-pub use video::{decode_frames, is_video, sample_indices};
+pub use video::{decode_frames, encode_mp4, is_video, sample_indices};

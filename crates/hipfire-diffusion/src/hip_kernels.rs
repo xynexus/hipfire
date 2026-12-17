@@ -1261,32 +1261,29 @@ __device__ __forceinline__ unsigned swap_u32(unsigned x) {
     return __builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false);
 }
 
-extern "C" __global__ void diffusion_attention_to_f16(
-    const float* __restrict__ in, _Float16* __restrict__ out, int n
-) {
-    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) out[i] = (_Float16)in[i];
-}
-
-// [seq, hidden] f32 -> [hidden, seq'] f16, seq' = seq rounded up to 16.
-extern "C" __global__ void diffusion_attention_transpose_f16(
+// [batch, seq, hidden] f32 -> f16 tiles of 16 positions, contiguous per head, so a
+// wave reads whole cache lines: [batch, head, tile, position, dim] for queries and
+// keys, [batch, head, tile, dim, position] for values. Short tiles end in zeros.
+extern "C" __global__ void diffusion_attention_pack_f16(
     const float* __restrict__ in, _Float16* __restrict__ out,
-    int total, int batch, int seq, int seqp, int hidden
+    int total, int seq, int seqp, int hidden, int heads, int values
 ) {
-    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= total) return;
-    int s = i % seqp;
-    long r = i / seqp;
-    int d = r % hidden;
-    long b = r / hidden;
-    out[i] = s < seq ? (_Float16)in[(b * seq + s) * hidden + d] : (_Float16)0.0f;
+    // Threads follow the input's rows: across them, a 3072-wide input packs at a
+    // quarter of the speed.
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (unsigned)total) return;
+    const unsigned dims = hidden / heads, row = i / hidden, col = i % hidden;
+    const unsigned s = row % seqp, b = row / seqp, h = col / dims, d = col % dims;
+    const float x = s < seq ? in[((long)b * seq + s) * hidden + col] : 0.0f;
+    const unsigned at = values ? d * 16 + s % 16 : (s % 16) * dims + d;
+    out[(((long)b * heads + h) * seqp + (s & ~15u)) * dims + at] = (_Float16)x;
 }
 
 template <int NP, int ND>
 __device__ __forceinline__ void attention_body(
     const _Float16* __restrict__ q, const _Float16* __restrict__ k,
     const _Float16* __restrict__ vt, float* __restrict__ output,
-    int batch, int q_seq, int k_seq, int hidden, int heads
+    int batch, int q_seq, int k_seq, int hidden, int heads, int causal
 ) {
     const int tid = threadIdx.x & 31, t = tid & 15, hi = tid >> 4;
     const int gid = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
@@ -1299,9 +1296,10 @@ __device__ __forceinline__ void attention_body(
     const int b = bh / heads, head_off = (bh % heads) * NP * 16;
     const int seqp = (k_seq + 15) & ~15;
     const int qi = qt * 16 + t;
-    const _Float16* qrow = q + ((long)b * q_seq + min(qi, q_seq - 1)) * hidden + head_off;
-    const _Float16* vrow = vt + ((long)b * hidden + head_off + split * ND * 16 + t) * seqp;
-    const _Float16* kbase = k + (long)b * k_seq * hidden + head_off;
+    constexpr int DIMS = NP * 16;
+    const _Float16* qrow = q + ((long)bh * q_tiles * 16 + qi) * DIMS;
+    const _Float16* vrow = vt + (long)bh * seqp * DIMS + (split * ND * 16 + t) * 16;
+    const _Float16* kbase = k + ((long)bh * seqp + t) * DIMS;
     // Scores in log2 units, so the softmax is the native exp2.
     const float scale = 1.44269504f * rsqrtf((float)(NP * 16));
 
@@ -1316,8 +1314,11 @@ __device__ __forceinline__ void attention_body(
     for (int d = 0; d < ND; d++) acc[d] = (float8_t)(0.0f);
     float m = -INFINITY, l = 0.0f;
 
-    for (int k0 = 0; k0 < k_seq; k0 += 16) {
-        const _Float16* krow = kbase + (long)min(k0 + t, k_seq - 1) * hidden;
+    // A causal query sees its own position and those before it.
+    const int k_end = causal ? min(k_seq, qt * 16 + 16) : k_seq;
+    const int k_last = causal ? min(k_seq - 1, qi) : k_seq - 1;
+    for (int k0 = 0; k0 < k_end; k0 += 16) {
+        const _Float16* krow = kbase + (long)k0 * DIMS;
         float8_t s = (float8_t)(0.0f);
         #pragma unroll
         for (int c = 0; c < NP; c++) {
@@ -1329,7 +1330,7 @@ __device__ __forceinline__ void attention_body(
         float best = m;
         #pragma unroll
         for (int j = 0; j < 8; j++) {
-            s[j] = (k0 + 2 * j + hi < k_seq) ? s[j] * scale : -INFINITY;
+            s[j] = (k0 + 2 * j + hi <= k_last) ? s[j] * scale : -INFINITY;
             best = fmaxf(best, s[j]);
         }
         best = fmaxf(best, __uint_as_float(swap_u32(__float_as_uint(best))));
@@ -1361,7 +1362,7 @@ __device__ __forceinline__ void attention_body(
         #pragma unroll
         for (int d = 0; d < ND; d++) {
             acc[d] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
-                *(const half16_t*)(vrow + (long)d * 16 * seqp + k0), p.h, acc[d] * corr);
+                *(const half16_t*)(vrow + (long)k0 * DIMS + d * 256), p.h, acc[d] * corr);
         }
     }
 
@@ -1378,11 +1379,14 @@ __device__ __forceinline__ void attention_body(
 #define ATTENTION(HEAD_DIM, ND)                                                        \
 extern "C" __global__ void diffusion_attention_wmma_h##HEAD_DIM(                       \
     const _Float16* q, const _Float16* k, const _Float16* vt, float* output,           \
-    int batch, int q_seq, int k_seq, int hidden, int heads) {                          \
-    attention_body<HEAD_DIM / 16, ND>(q, k, vt, output, batch, q_seq, k_seq, hidden, heads); \
+    int batch, int q_seq, int k_seq, int hidden, int heads, int causal) {              \
+    attention_body<HEAD_DIM / 16, ND>(                                                 \
+        q, k, vt, output, batch, q_seq, k_seq, hidden, heads, causal);                 \
 }
 ATTENTION(64, 4)
+ATTENTION(80, 5)
 ATTENTION(128, 8)
+ATTENTION(256, 8)
 ATTENTION(384, 8)
 ATTENTION(512, 8)
 "#;
@@ -1958,5 +1962,74 @@ extern "C" __global__ void diffusion_rms_norm_nchw_f32(
         float v = input[base + (long)c * spatial] * inv * gamma[c];
         output[base + (long)c * spatial] = silu ? v / (1.0f + expf(-v)) : v;
     }
+}
+"#;
+
+/// LTX-2 video: see `ltx.rs`.
+pub(crate) const DIFFUSION_LTX_HIP_SRC: &str = r#"
+#include <hip/hip_runtime.h>
+
+#define ITEM(total) \
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x; \
+    if (i >= (unsigned)total) return
+
+// Rotate in place. A head's first half holds real parts, its second imaginary; the
+// table is [cos | sin][token][width / 2] with angles of its own for every head.
+extern "C" __global__ void diffusion_ltx_rope(
+    float* __restrict__ x, const float* __restrict__ table,
+    int total, int tokens, int width, int head_dim
+) {
+    ITEM(total);
+    const unsigned half = width / 2, quarter = head_dim / 2;
+    const unsigned token = i / half, col = i % half;
+    const unsigned at = token * width + col / quarter * head_dim + col % quarter;
+    const float c = table[i], s = table[(long)tokens * half + i];
+    const float re = x[at], im = x[at + quarter];
+    x[at] = re * c - im * s;
+    x[at + quarter] = im * c + re * s;
+}
+
+// x[token][head][..] *= 2 * sigmoid(gate[token][head])
+extern "C" __global__ void diffusion_ltx_head_gate(
+    float* __restrict__ x, const float* __restrict__ gate, int total, int width, int heads
+) {
+    ITEM(total);
+    const unsigned head = (i % width) / (width / heads);
+    x[i] *= 2.0f / (1.0f + expf(-gate[i / width * heads + head]));
+}
+
+extern "C" __global__ void diffusion_ltx_multiply(
+    float* __restrict__ x, const float* __restrict__ y, int total
+) {
+    ITEM(total);
+    x[i] *= y[i];
+}
+
+// out[t][3c + k] = in[start + t + k - 1][c], frames beyond the ends repeating.
+extern "C" __global__ void diffusion_ltx_stack_frames(
+    const float* __restrict__ in, float* __restrict__ out,
+    int total, int frames, int stacked, int pixels, int start
+) {
+    ITEM(total);
+    const unsigned pixel = i % pixels, rest = i / pixels;
+    const unsigned channel = rest % stacked;
+    const int t = start + (int)(rest / stacked) + (int)(channel % 3) - 1;
+    const long frame = min(max(t, 0), frames - 1);
+    out[i] = in[(frame * (stacked / 3) + channel / 3) * pixels + pixel];
+}
+
+// [t][c][st][sh][sw][h][w] -> [t * st + a][c][h * sh + b][w * sw + d], without the
+// first st - 1 frames. Sizes are the output's.
+extern "C" __global__ void diffusion_ltx_unfold(
+    const float* __restrict__ in, float* __restrict__ out,
+    int total, int channels, int height, int width, int st, int sh, int sw
+) {
+    ITEM(total);
+    const unsigned x = i % width, y = i / width % height;
+    const unsigned c = i / width / height % channels;
+    const unsigned t = i / width / height / channels + st - 1;
+    const unsigned fold = ((c * st + t % st) * sh + y % sh) * sw + x % sw;
+    const unsigned folds = channels * st * sh * sw, h = height / sh, w = width / sw;
+    out[i] = in[(((long)(t / st) * folds + fold) * h + y / sh) * w + x / sw];
 }
 "#;

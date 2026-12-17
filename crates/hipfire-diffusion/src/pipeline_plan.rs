@@ -177,10 +177,16 @@ impl DiffusionPipeline {
         let cfg_is_identity = classifier_free_guidance_is_identity(request.cfg_scale);
         let mut prompt_conds = Vec::with_capacity(request.prompts.len());
         let mut negative_conds = Vec::with_capacity(request.prompts.len());
+        let image = runtime_context.prompt_image.take();
+        let mut encode = |prompt: &str| {
+            match &image {
+                Some(image) => runtime.qwen_edit_conditioning(prompt, image, runtime_context),
+                None => runtime.krea2_conditioning_from_prompt(prompt, runtime_context),
+            }?
+            .ok_or_else(missing)
+        };
         for prompt in &request.prompts {
-            let cond = runtime
-                .krea2_conditioning_from_prompt(&prompt.prompt, runtime_context)?
-                .ok_or_else(missing)?;
+            let cond = encode(&prompt.prompt)?;
             if cfg_is_identity {
                 negative_conds.push(cond.clone());
             } else {
@@ -189,11 +195,7 @@ impl DiffusionPipeline {
                     "" => " ",
                     text => text,
                 };
-                negative_conds.push(
-                    runtime
-                        .krea2_conditioning_from_prompt(negative, runtime_context)?
-                        .ok_or_else(missing)?,
-                );
+                negative_conds.push(encode(negative)?);
             }
             prompt_conds.push(cond);
         }

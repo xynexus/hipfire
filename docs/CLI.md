@@ -68,6 +68,7 @@ This document contains the help content for the `hipfire` command-line program.
 * [`hipfire diffusion preflight`↴](#hipfire-diffusion-preflight)
 * [`hipfire diffusion txt2img`↴](#hipfire-diffusion-txt2img)
 * [`hipfire diffusion img2img`↴](#hipfire-diffusion-img2img)
+* [`hipfire diffusion txt2video`↴](#hipfire-diffusion-txt2video)
 * [`hipfire diffusion smoke`↴](#hipfire-diffusion-smoke)
 * [`hipfire diffusion quantize`↴](#hipfire-diffusion-quantize)
 * [`hipfire diffusion calibrate`↴](#hipfire-diffusion-calibrate)
@@ -1174,6 +1175,7 @@ The runtime accepts Q4F16_G64, f16, bf16, f32, Q8F16, Q4_K, HFQ4G128, HFQ4G256, 
 * `preflight` — Plan HIP diffusion buffers and optionally run a ROCm device preflight
 * `txt2img` — Generate PNG images directly from a diffusion .hfq artifact
 * `img2img` — Generate PNG images from init images with a diffusion .hfq artifact
+* `txt2video` — Generate an MP4 from a prompt with a video model (LTX-2)
 * `smoke` — Run an end-to-end diffusion admission smoke and validate output PNGs
 * `quantize` — Re-encode the weight tensors of a source .hfq into a packed quant format
 * `calibrate` — Run an activation-calibration pass and write a .calib.hfq sidecar
@@ -1202,6 +1204,9 @@ The importer extracts tensors from common Diffusers single-file and sharded safe
 
   Default value: `1`
 * `--metadata-only` — Import configs/tokenizers only and skip weight indexing for fast planning/inspection
+* `--text-encoder <TEXT_ENCODER>` — Text encoder directory, for checkpoints that ship without one (LTX: Gemma 3 12B)
+* `--lora <LORA>` — LoRA safetensors to merge into the transformer
+* `--scheduler-config <SCHEDULER_CONFIG>` — Scheduler config to use in place of the source's, as a distilled LoRA needs
 
 
 
@@ -1360,6 +1365,36 @@ Generate PNG images from init images with a diffusion .hfq artifact
 
   Default value: `0.75`
 * `--rocm-device-id <ROCM_DEVICE_ID>` — Use ROCm for currently GPU-routed generation stages on this device id ROCm device to generate on. Omit to auto-detect (a single GPU is used silently; the first of several with a warning). The CPU reference oracle is opt-in via the HIPFIRE_DIFFUSION_CPU_REFERENCE environment variable
+
+
+
+## `hipfire diffusion txt2video`
+
+Generate an MP4 from a prompt with a video model (LTX-2)
+
+**Usage:** `hipfire diffusion txt2video [OPTIONS] --model <MODEL> --prompt <PROMPT> --output <OUTPUT>`
+
+###### **Options:**
+
+* `-m`, `--model <MODEL>` — Video .hfq artifact to run by name, shorthand, alias, or path
+* `-p`, `--prompt <PROMPT>` — What to show
+* `-o`, `--output <OUTPUT>` — Output MP4 path
+* `--width <WIDTH>` — Width in pixels, a multiple of 32
+
+  Default value: `768`
+* `--height <HEIGHT>` — Height in pixels, a multiple of 32
+
+  Default value: `512`
+* `--frames <FRAMES>` — Number of frames, one above a multiple of 8
+
+  Default value: `121`
+* `--fps <FPS>` — Frames per second
+
+  Default value: `24`
+* `--seed <SEED>` — Seed
+
+  Default value: `1`
+* `--rocm-device-id <ROCM_DEVICE_ID>` — ROCm device to run on
 
 
 

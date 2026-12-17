@@ -12,3 +12,4 @@ pub mod sdapi;
 pub mod steer;
 pub mod train;
 pub mod training;
+pub mod videos;

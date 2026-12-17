@@ -225,7 +225,7 @@ Image/video denoiser families (keyed by their diffusion `arch_id`), graded on th
 
 - **flux2**: Qwen3 text tower + SeFi dual-time denoise loop, flow-match Euler + DPM schedulers, shared VAE decode; variants Klein (5/20) and SeFi-2B (4/16); img2img + inpaint via the shared pipeline
 - **krea2**: Served end to end: Qwen3-VL tower, text fusion, flow-match Euler, GPU Wan VAE. Krea-2-Turbo 1024x1024 at 8 steps in 57 s on gfx1151; plain oq8 matches bf16 by eye, oq4 changes small details
-- **qwen-image**: Served end to end for text-to-image: Qwen2.5-VL language tower, true CFG with norm rescale, GPU Wan VAE, checked step by step against diffusers. Plain formats keep the per-block modulation at int8; int4 there turns the image to noise. Edit (image-conditioned) is not wired
+- **qwen-image**: Served end to end for text-to-image: Qwen2.5-VL language tower, true CFG with norm rescale, GPU Wan VAE, checked step by step against diffusers. Plain formats keep the per-block modulation at int8; int4 there turns the image to noise. Qwen-Image-Edit runs from img2img: Qwen2.5-VL vision tower plus reference latents, checked against diffusers. oq6 fits next to a loaded Flash-Next
 
 ### Batched prefill: quant × gfx-class (derived)
 

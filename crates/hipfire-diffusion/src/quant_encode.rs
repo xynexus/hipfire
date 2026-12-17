@@ -1177,12 +1177,15 @@ fn is_resident_linear(name: &str, shape: &[u32]) -> bool {
 /// whatever the DiT gets: the encoder runs once per prompt, so its width costs
 /// memory, not time. Vision towers and CLIP load by other paths.
 fn is_text_encoder_linear(name: &str, shape: &[u32]) -> bool {
-    shape.len() == 2
-        && shape[1] % 256 == 0
-        && name.starts_with("text_encoder/")
+    // LTX runs a second small transformer over the encoder's states.
+    let connector = name.contains("_embeddings_connector.")
+        && RESIDENT_LINEAR_SUFFIXES.iter().any(|s| name.ends_with(s))
+        || name.ends_with("_aggregate_embed.weight");
+    let encoder = name.starts_with("text_encoder/")
         && name.contains("language_model.layers.")
         && (name.contains(".self_attn.") || name.contains(".mlp."))
-        && name.ends_with("_proj.weight")
+        && name.ends_with("_proj.weight");
+    shape.len() == 2 && shape[1] % 256 == 0 && (encoder || connector)
 }
 
 /// Qwen-Image's per-block modulation, a third of its parameters: int8 whatever

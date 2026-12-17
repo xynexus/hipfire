@@ -353,9 +353,70 @@ impl DiffusionPipeline {
         runtime_options: DiffusionGenerationRuntimeOptions,
         progress: Option<&mut dyn FnMut(DiffusionProgress) -> DiffusionResult<()>>,
     ) -> DiffusionResult<(DiffusionBatchOutput, LatentBatch)> {
+        if self.native_runtime()?.vision.is_some() {
+            return Err(DiffusionError::InvalidRequest(
+                "this model edits a picture: send one to img2img".to_string(),
+            ));
+        }
+        self.generate_batch_in_context(
+            request,
+            DiffusionGenerationRuntimeContext::new(runtime_options),
+            progress,
+        )
+    }
+
+    /// Change `request.init_image` as the prompt says (Qwen-Image-Edit). The whole
+    /// schedule runs from noise; the picture is context, so strength has no meaning.
+    fn generate_edit_inner(
+        &self,
+        request: DiffusionImg2ImgRequest,
+        vision: &qwen_vl_vision::QwenVlVision,
+        runtime_options: DiffusionGenerationRuntimeOptions,
+        progress: Option<&mut dyn FnMut(DiffusionProgress) -> DiffusionResult<()>>,
+    ) -> DiffusionResult<DiffusionBatchOutput> {
+        if request.mask.is_some() {
+            return Err(DiffusionError::InvalidRequest(
+                "this model edits by instruction and takes no mask".to_string(),
+            ));
+        }
+        if request.init_image.batch != 1 {
+            return Err(DiffusionError::InvalidRequest(
+                "this model edits one picture at a time".to_string(),
+            ));
+        }
+        let runtime = self.native_runtime()?;
+        let encoder = runtime.encoder.as_ref().ok_or_else(|| {
+            DiffusionError::BackendUnavailable(
+                "diffusion HFQ does not contain a usable native VAE encoder".to_string(),
+            )
+        })?;
+        let mut context = DiffusionGenerationRuntimeContext::new(runtime_options);
+        let (width, height) =
+            edit_reference_size(request.init_image.width, request.init_image.height);
+        let picture = resize_rgb_batch_smooth(
+            &request.init_image,
+            width,
+            height,
+            image::imageops::FilterType::Lanczos3,
+        )?;
+        context.prompt_image = Some(vision.encode(&picture, &mut context)?);
+        let picture = expand_rgb_batch_for_prompts(&picture, request.batch.prompts.len())?;
+        let (latents, _) =
+            encode_to_latents_with_runtime_context(encoder, &picture, None, &mut context)?;
+        context.reference = Some(latents);
+        Ok(self
+            .generate_batch_in_context(request.batch, context, progress)?
+            .0)
+    }
+
+    fn generate_batch_in_context(
+        &self,
+        request: DiffusionBatchRequest,
+        mut runtime_context: DiffusionGenerationRuntimeContext,
+        progress: Option<&mut dyn FnMut(DiffusionProgress) -> DiffusionResult<()>>,
+    ) -> DiffusionResult<(DiffusionBatchOutput, LatentBatch)> {
         validate_batch_request(&self.metadata, &request)?;
         let runtime = self.native_runtime()?;
-        let mut runtime_context = DiffusionGenerationRuntimeContext::new(runtime_options);
         let plan = self.prepare_run_plan_with_runtime_context(&request, &mut runtime_context)?;
         let positive_embeddings = plan
             .conditioning
@@ -548,6 +609,9 @@ impl DiffusionPipeline {
     ) -> DiffusionResult<DiffusionBatchOutput> {
         validate_img2img_request(&self.metadata, &request)?;
         let runtime = self.native_runtime()?;
+        if let Some(vision) = &runtime.vision {
+            return self.generate_edit_inner(request, vision, runtime_options, progress);
+        }
         let mut runtime_context = DiffusionGenerationRuntimeContext::new(runtime_options);
         let plan =
             self.prepare_run_plan_with_runtime_context(&request.batch, &mut runtime_context)?;
@@ -883,4 +947,20 @@ impl DiffusionPipeline {
         }
         Ok(DiffusionBatchOutput { images, info })
     }
+}
+
+/// One megapixel at the picture's aspect ratio, in steps of 32: what Qwen-Image-Edit
+/// was trained to look at, whatever size it is asked to produce.
+pub fn edit_reference_size(width: usize, height: usize) -> (usize, usize) {
+    let ratio = width as f64 / height as f64;
+    let side = |pixels: f64| ((pixels / 32.0).round_ties_even() as usize).max(1) * 32;
+    let wide = (1024.0 * 1024.0 * ratio).sqrt();
+    (side(wide), side(wide / ratio))
+}
+
+#[cfg(test)]
+#[test]
+fn edit_reference_is_a_megapixel_at_the_same_shape() {
+    assert_eq!(edit_reference_size(4000, 3000), (1184, 896));
+    assert_eq!(edit_reference_size(512, 512), (1024, 1024));
 }

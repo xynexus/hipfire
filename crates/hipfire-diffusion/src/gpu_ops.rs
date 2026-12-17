@@ -121,6 +121,7 @@ pub(crate) fn rgb_tensor_to_u8_hip_on_gpu(
     gpu.hip
         .free(output)
         .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
+    free_resident(gpu, input)?;
     Ok(RgbImageBatch {
         batch,
         width,
@@ -283,6 +284,7 @@ pub(crate) fn vae_moments_to_latents_hip_on_gpu(
     gpu.hip
         .free(output_gpu)
         .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
+    free_resident(gpu, moments_gpu)?;
     Ok(LatentBatch {
         batch,
         channels: latent_channels,
@@ -585,6 +587,9 @@ pub(crate) fn blend_latents_with_mask_hip_on_gpu(
     gpu.hip
         .free(output_gpu)
         .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
+    free_resident(gpu, generated_gpu)?;
+    free_resident(gpu, init_gpu)?;
+    free_resident(gpu, mask_gpu)?;
     Ok(LatentBatch {
         batch: generated.batch,
         channels: generated.channels,
@@ -703,6 +708,7 @@ pub(crate) fn scale_model_input_hip_on_gpu(
     gpu.hip
         .free(output_gpu)
         .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
+    free_resident(gpu, sample_gpu)?;
     Ok(output)
 }
 
@@ -759,6 +765,8 @@ pub(crate) fn cfg_guidance_hip_on_gpu(
     gpu.hip
         .free(output_gpu)
         .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
+    free_resident(gpu, negative_gpu)?;
+    free_resident(gpu, positive_gpu)?;
     Ok(output)
 }
 
@@ -813,6 +821,8 @@ pub(crate) fn tensor_add_hip_on_gpu(
     gpu.hip
         .free(output_gpu)
         .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
+    free_resident(gpu, a_gpu)?;
+    free_resident(gpu, b_gpu)?;
     Ok(CpuTensor {
         shape: a.shape.clone(),
         data,
@@ -867,6 +877,7 @@ pub(crate) fn maybe_center_unet_input_hip_on_gpu(
     gpu.hip
         .free(output_gpu)
         .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
+    free_resident(gpu, sample_gpu)?;
     Ok(CpuTensor {
         shape: sample.shape.clone(),
         data,
@@ -966,6 +977,8 @@ pub(crate) fn add_channel_bias_nchw_hip_on_gpu(
     gpu.hip
         .free(output_gpu)
         .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
+    free_resident(gpu, input_gpu)?;
+    free_resident(gpu, bias_gpu)?;
     Ok(CpuTensor {
         shape: input.shape.clone(),
         data,
@@ -1015,6 +1028,7 @@ pub(crate) fn nchw_to_bsc_hip_on_gpu(
     gpu.hip
         .free(output_gpu)
         .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
+    free_resident(gpu, input_gpu)?;
     Ok(CpuTensor {
         shape: output_shape.to_vec(),
         data,
@@ -1071,6 +1085,7 @@ pub(crate) fn bsc_to_nchw_hip_on_gpu(
     gpu.hip
         .free(output_gpu)
         .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
+    free_resident(gpu, input_gpu)?;
     Ok(CpuTensor {
         shape: output_shape.to_vec(),
         data,
@@ -1169,6 +1184,8 @@ pub(crate) fn concat_channels_nchw_hip_on_gpu(
     gpu.hip
         .free(output_gpu)
         .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
+    free_resident(gpu, a_gpu)?;
+    free_resident(gpu, b_gpu)?;
     Ok(CpuTensor {
         shape: output_shape.to_vec(),
         data,
@@ -1267,6 +1284,8 @@ pub(crate) fn concat_last_dim_hip_on_gpu(
     gpu.hip
         .free(output_gpu)
         .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
+    free_resident(gpu, a_gpu)?;
+    free_resident(gpu, b_gpu)?;
     Ok(CpuTensor {
         shape: output_shape.to_vec(),
         data,
@@ -1467,6 +1486,9 @@ pub(crate) fn group_norm_nchw_hip_on_gpu(
     gpu.hip
         .free(output_gpu)
         .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
+    free_resident(gpu, input_gpu)?;
+    free_resident(gpu, weight_gpu)?;
+    free_resident(gpu, bias_gpu)?;
     Ok(CpuTensor {
         shape: input.shape.clone(),
         data,
@@ -1520,6 +1542,7 @@ pub(crate) fn silu_hip_on_gpu(
     gpu.hip
         .free(output_gpu)
         .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
+    free_resident(gpu, input_gpu)?;
     Ok(CpuTensor {
         shape: input.shape.clone(),
         data,
@@ -1578,6 +1601,7 @@ pub(crate) fn leaky_relu_hip_on_gpu(
     gpu.hip
         .free(output_gpu)
         .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
+    free_resident(gpu, input_gpu)?;
     Ok(CpuTensor {
         shape: input.shape.clone(),
         data,
@@ -1633,6 +1657,7 @@ pub(crate) fn quick_gelu_hip_on_gpu(
     gpu.hip
         .free(output_gpu)
         .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
+    free_resident(gpu, input_gpu)?;
     Ok(CpuTensor {
         shape: input.shape.clone(),
         data,
@@ -1733,6 +1758,9 @@ pub(crate) fn clip_token_position_embeddings_hip_on_gpu(
     gpu.hip
         .free(output_gpu)
         .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
+    free_resident(gpu, token_embedding_gpu)?;
+    free_resident(gpu, position_embedding_gpu)?;
+    free_resident(gpu, tokens_gpu)?;
     Ok(CpuTensor {
         shape: output_shape.to_vec(),
         data,
@@ -1807,6 +1835,7 @@ pub(crate) fn upsample_nearest2d_nchw_hip_on_gpu(
     gpu.hip
         .free(output_gpu)
         .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
+    free_resident(gpu, input_gpu)?;
     Ok(CpuTensor {
         shape: output_shape.to_vec(),
         data,
@@ -1891,6 +1920,7 @@ pub(crate) fn pixel_unshuffle_nchw_hip_on_gpu(
     gpu.hip
         .free(output_gpu)
         .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
+    free_resident(gpu, input_gpu)?;
     Ok(CpuTensor {
         shape: output_shape.to_vec(),
         data,
@@ -2167,8 +2197,8 @@ pub(crate) fn linear_resident_weight_hip_on_gpu(
     if crate::quant_calib::calib_active() {
         crate::quant_calib::calib_observe_named(weight.name(), &input.data, rows, in_features);
     }
-    // Non-eligible dims / archs: decode once and use the CpuTensor linear.
-    if !(gpu.arch_caps.has_wmma_w32() && in_features % 16 == 0) {
+    // Non-eligible archs: decode once and use the CpuTensor linear.
+    if !gpu.arch_caps.has_wmma_w32() {
         return linear_optional_bias_hip_on_gpu(gpu, cache, input, &weight.decode()?, bias);
     }
     let output_shape = [rows, out_features];
@@ -2178,8 +2208,17 @@ pub(crate) fn linear_resident_weight_hip_on_gpu(
     }
     gpu.bind_thread()
         .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
+    // The resident weight is padded the same way.
+    let gemm_in = in_features.next_multiple_of(16);
+    let padded_input;
+    let input_data = if gemm_in == in_features {
+        &input.data
+    } else {
+        padded_input = pad_rows(&input.data, in_features, gemm_in);
+        &padded_input
+    };
     let input_gpu = gpu
-        .upload_f32(&input.data, &input.shape)
+        .upload_f32(input_data, &[rows, gemm_in])
         .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
     let output_gpu = gpu
         .alloc_tensor(&[rows, out_features], hipfire_rdna::DType::F32)
@@ -2187,14 +2226,14 @@ pub(crate) fn linear_resident_weight_hip_on_gpu(
     if !expand_multiply(gpu, cache, weight, &input_gpu, &output_gpu, rows)? {
         let weight_ptr = cache.resident_bf16_named(gpu, weight)?;
         let weight_bytes = out_features
-            .checked_mul(in_features)
+            .checked_mul(gemm_in)
             .and_then(|v| v.checked_mul(std::mem::size_of::<u16>()))
             .ok_or_else(|| {
                 DiffusionError::InvalidMetadata("linear weight size overflows".to_string())
             })?;
         let weight_view = hipfire_rdna::GpuTensor {
             buf: unsafe { hip_bridge::DeviceBuffer::from_raw(weight_ptr, weight_bytes) },
-            shape: vec![out_features, in_features],
+            shape: vec![out_features, gemm_in],
             dtype: hipfire_rdna::DType::BF16,
         };
         gpu.gemm_bf16_x_bf16_wmma(
@@ -2202,7 +2241,7 @@ pub(crate) fn linear_resident_weight_hip_on_gpu(
             &input_gpu,
             &output_gpu,
             out_features,
-            in_features,
+            gemm_in,
             rows,
         )
         .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
@@ -2792,6 +2831,9 @@ pub(crate) fn layer_norm_hip_on_gpu(
     gpu.hip
         .free(output_gpu)
         .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
+    free_resident(gpu, input_gpu)?;
+    free_resident(gpu, weight_gpu)?;
+    free_resident(gpu, bias_gpu)?;
     Ok(CpuTensor {
         shape: output_shape.to_vec(),
         data,
@@ -2848,6 +2890,7 @@ pub(crate) fn softmax_rows_hip_on_gpu(
     gpu.hip
         .free(output_gpu)
         .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
+    free_resident(gpu, input_gpu)?;
     Ok(CpuTensor {
         shape: input.shape.clone(),
         data,
@@ -2861,81 +2904,17 @@ pub(crate) fn scaled_dot_product_attention_hip_on_gpu(
     v: &CpuTensor,
     heads: usize,
 ) -> DiffusionResult<CpuTensor> {
-    let [batch, q_seq, hidden] = shape3(q)?;
-    let [k_batch, k_seq, k_hidden] = shape3(k)?;
-    let [v_batch, v_seq, v_hidden] = shape3(v)?;
-    if batch != k_batch || batch != v_batch || k_seq != v_seq || k_hidden != v_hidden {
-        return Err(DiffusionError::InvalidMetadata(format!(
-            "attention q/k/v shapes {:?}/{:?}/{:?} are incompatible",
-            q.shape, k.shape, v.shape
-        )));
+    let mut upload = |tensor: &CpuTensor| {
+        gpu.upload_f32(&tensor.data, &tensor.shape)
+            .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))
+    };
+    let (q, k, v) = (upload(q)?, upload(k)?, upload(v)?);
+    let attended = scaled_dot_product_attention_resident(gpu, &q, &k, &v, heads)?;
+    let output = download_resident(gpu, &attended)?;
+    for tensor in [q, k, v, attended] {
+        free_resident(gpu, tensor)?;
     }
-    if heads == 0 || hidden != k_hidden || hidden % heads != 0 {
-        return Err(DiffusionError::InvalidMetadata(format!(
-            "attention hidden size {hidden} is incompatible with key size {k_hidden} and heads {heads}"
-        )));
-    }
-    let head_dim = hidden / heads;
-    let output_shape = [batch, q_seq, hidden];
-    let output_elements = checked_shape_elements("SDPA output", &output_shape)?;
-    if output_elements == 0 {
-        return Ok(CpuTensor::zeros(&output_shape));
-    }
-    let output_bytes = output_elements
-        .checked_mul(std::mem::size_of::<f32>())
-        .ok_or_else(|| DiffusionError::InvalidMetadata("SDPA output size overflows".to_string()))?;
-    gpu.bind_thread()
-        .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
-    let q_gpu = gpu
-        .upload_f32(&q.data, &q.shape)
-        .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
-    let k_gpu = gpu
-        .upload_f32(&k.data, &k.shape)
-        .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
-    let v_gpu = gpu
-        .upload_f32(&v.data, &v.shape)
-        .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
-    let output_gpu = gpu
-        .hip
-        .malloc(output_bytes)
-        .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
-    let module_name = "diffusion_sdpa_3d_f32";
-    let function_name = "diffusion_sdpa_3d_f32";
-    let kernel_source = DIFFUSION_SDPA_HIP_SRC;
-    let mut kernargs = hip_bridge::KernargBlob::new();
-    kernargs.push_ptr(q_gpu.buf.as_ptr());
-    kernargs.push_ptr(k_gpu.buf.as_ptr());
-    kernargs.push_ptr(v_gpu.buf.as_ptr());
-    kernargs.push_ptr(output_gpu.as_ptr());
-    kernargs.push_i32(i32_kernel_dim("SDPA output elements", output_elements)?);
-    kernargs.push_i32(i32_kernel_dim("SDPA query sequence", q_seq)?);
-    kernargs.push_i32(i32_kernel_dim("SDPA key sequence", k_seq)?);
-    kernargs.push_i32(i32_kernel_dim("SDPA hidden size", hidden)?);
-    kernargs.push_i32(i32_kernel_dim("SDPA heads", heads)?);
-    kernargs.push_i32(i32_kernel_dim("SDPA head dim", head_dim)?);
-    kernargs.pad_to(16);
-    let grid = [((output_elements as u32).saturating_add(255)) / 256, 1, 1];
-    ensure_and_launch_diffusion_kernel(
-        gpu,
-        module_name,
-        kernel_source,
-        function_name,
-        grid,
-        [256, 1, 1],
-        0,
-        &mut kernargs,
-    )?;
-    gpu.hip
-        .device_synchronize()
-        .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
-    let data = download_f32_buffer(gpu, &output_gpu, output_elements)?;
-    gpu.hip
-        .free(output_gpu)
-        .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
-    Ok(CpuTensor {
-        shape: output_shape.to_vec(),
-        data,
-    })
+    Ok(output)
 }
 
 pub(crate) fn clip_causal_self_attention_hip_on_gpu(
@@ -2945,85 +2924,17 @@ pub(crate) fn clip_causal_self_attention_hip_on_gpu(
     v: &CpuTensor,
     n_heads: usize,
 ) -> DiffusionResult<CpuTensor> {
-    let (seq, hidden) = q.rows_cols()?;
-    if k.shape.as_slice() != [seq, hidden] || v.shape.as_slice() != [seq, hidden] {
-        return Err(DiffusionError::InvalidMetadata(format!(
-            "CLIP causal attention q/k/v shapes {:?}/{:?}/{:?} are incompatible",
-            q.shape, k.shape, v.shape
-        )));
+    let mut upload = |tensor: &CpuTensor| {
+        gpu.upload_f32(&tensor.data, &tensor.shape)
+            .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))
+    };
+    let (q, k, v) = (upload(q)?, upload(k)?, upload(v)?);
+    let attended = clip_causal_self_attention_resident(gpu, &q, &k, &v, n_heads)?;
+    let output = download_resident(gpu, &attended)?;
+    for tensor in [q, k, v, attended] {
+        free_resident(gpu, tensor)?;
     }
-    if n_heads == 0 || hidden % n_heads != 0 {
-        return Err(DiffusionError::InvalidMetadata(format!(
-            "CLIP hidden size {hidden} is not divisible by {n_heads} heads"
-        )));
-    }
-    let head_dim = hidden / n_heads;
-    let output_shape = [seq, hidden];
-    let output_elements = checked_shape_elements("CLIP causal attention output", &output_shape)?;
-    if output_elements == 0 {
-        return Ok(CpuTensor::zeros(&output_shape));
-    }
-    let output_bytes = output_elements
-        .checked_mul(std::mem::size_of::<f32>())
-        .ok_or_else(|| {
-            DiffusionError::InvalidMetadata(
-                "CLIP causal attention output size overflows".to_string(),
-            )
-        })?;
-    gpu.bind_thread()
-        .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
-    let q_gpu = gpu
-        .upload_f32(&q.data, &q.shape)
-        .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
-    let k_gpu = gpu
-        .upload_f32(&k.data, &k.shape)
-        .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
-    let v_gpu = gpu
-        .upload_f32(&v.data, &v.shape)
-        .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
-    let output_gpu = gpu
-        .hip
-        .malloc(output_bytes)
-        .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
-    let module_name = "diffusion_clip_causal_attention_f32";
-    let function_name = "diffusion_clip_causal_attention_f32";
-    let kernel_source = DIFFUSION_CLIP_CAUSAL_ATTENTION_HIP_SRC;
-    let mut kernargs = hip_bridge::KernargBlob::new();
-    kernargs.push_ptr(q_gpu.buf.as_ptr());
-    kernargs.push_ptr(k_gpu.buf.as_ptr());
-    kernargs.push_ptr(v_gpu.buf.as_ptr());
-    kernargs.push_ptr(output_gpu.as_ptr());
-    kernargs.push_i32(i32_kernel_dim(
-        "CLIP causal attention output elements",
-        output_elements,
-    )?);
-    kernargs.push_i32(i32_kernel_dim("CLIP causal attention sequence", seq)?);
-    kernargs.push_i32(i32_kernel_dim("CLIP causal attention hidden size", hidden)?);
-    kernargs.push_i32(i32_kernel_dim("CLIP causal attention heads", n_heads)?);
-    kernargs.push_i32(i32_kernel_dim("CLIP causal attention head dim", head_dim)?);
-    kernargs.pad_to(16);
-    let grid = [((output_elements as u32).saturating_add(255)) / 256, 1, 1];
-    ensure_and_launch_diffusion_kernel(
-        gpu,
-        module_name,
-        kernel_source,
-        function_name,
-        grid,
-        [256, 1, 1],
-        0,
-        &mut kernargs,
-    )?;
-    gpu.hip
-        .device_synchronize()
-        .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
-    let data = download_f32_buffer(gpu, &output_gpu, output_elements)?;
-    gpu.hip
-        .free(output_gpu)
-        .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
-    Ok(CpuTensor {
-        shape: output_shape.to_vec(),
-        data,
-    })
+    Ok(output)
 }
 
 pub(crate) fn geglu_gate_3d_hip_on_gpu(
@@ -3087,6 +2998,7 @@ pub(crate) fn geglu_gate_3d_hip_on_gpu(
     gpu.hip
         .free(output_gpu)
         .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
+    free_resident(gpu, input_gpu)?;
     Ok(CpuTensor {
         shape: output_shape.to_vec(),
         data,
@@ -3160,6 +3072,7 @@ pub(crate) fn timestep_embedding_hip_on_gpu(
     gpu.hip
         .free(output_gpu)
         .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
+    free_resident(gpu, timesteps_gpu)?;
     Ok(CpuTensor {
         shape: output_shape.to_vec(),
         data,
@@ -3253,6 +3166,8 @@ pub(crate) fn euler_step_hip_on_gpu(
     for chunk in raw.chunks_exact(std::mem::size_of::<f32>()) {
         output.push(f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
     }
+    free_resident(gpu, sample_gpu)?;
+    free_resident(gpu, model_output_gpu)?;
     Ok(output)
 }
 
@@ -3347,7 +3262,7 @@ pub(crate) fn resident_dims4(shape: &[usize], label: &str) -> DiffusionResult<[u
     }
 }
 
-fn resident_dims3(shape: &[usize], label: &str) -> DiffusionResult<[usize; 3]> {
+pub(crate) fn resident_dims3(shape: &[usize], label: &str) -> DiffusionResult<[usize; 3]> {
     match shape {
         [a, b, c] => Ok([*a, *b, *c]),
         _ => Err(DiffusionError::InvalidMetadata(format!(
@@ -4343,7 +4258,41 @@ pub(crate) fn linear_optional_bias_resident(
     Ok(output)
 }
 
-/// `head_dim` 64 or 512 attention with f16 WMMA products and f32 accumulation.
+/// Head sizes [`attention_wmma_resident`] has a kernel for: SDXL's UNet 64, the
+/// Qwen2.5-VL vision tower 80, the MMDiTs and language models 128, Gemma 3 12B 256, the
+/// Wan VAE 384, the Stable Diffusion VAE 512.
+fn has_wmma_attention(gpu: &hipfire_rdna::Gpu, head_dim: usize) -> bool {
+    gpu.arch_caps.has_wmma_w32() && matches!(head_dim, 64 | 80 | 128 | 256 | 384 | 512)
+}
+
+/// Causal attention of one `[seq, hidden]` sequence over its first `keys` positions.
+fn causal_attention_wmma_resident(
+    gpu: &mut hipfire_rdna::Gpu,
+    q: &hipfire_rdna::GpuTensor,
+    k: &hipfire_rdna::GpuTensor,
+    v: &hipfire_rdna::GpuTensor,
+    output: &hipfire_rdna::GpuTensor,
+    heads: usize,
+    keys: usize,
+) -> DiffusionResult<()> {
+    let one = |tensor: &hipfire_rdna::GpuTensor, rows: usize| hipfire_rdna::GpuTensor {
+        buf: unsafe { tensor.buf.alias() },
+        shape: vec![1, rows, tensor.shape[1]],
+        dtype: tensor.dtype,
+    };
+    let rows = q.shape[0];
+    attention_wmma_resident(
+        gpu,
+        &one(q, rows),
+        &one(k, keys),
+        &one(v, keys),
+        &one(output, rows),
+        heads,
+        true,
+    )
+}
+
+/// Attention with f16 WMMA products and f32 accumulation.
 fn attention_wmma_resident(
     gpu: &mut hipfire_rdna::Gpu,
     q: &hipfire_rdna::GpuTensor,
@@ -4351,61 +4300,47 @@ fn attention_wmma_resident(
     v: &hipfire_rdna::GpuTensor,
     output: &hipfire_rdna::GpuTensor,
     heads: usize,
+    causal: bool,
 ) -> DiffusionResult<()> {
     const MODULE: &str = "diffusion_attention_wmma";
     let [batch, q_seq, hidden] = resident_dims3(&q.shape, "SDPA query")?;
     let k_seq = k.shape[1];
-    let k_padded = k_seq.next_multiple_of(16);
     let head_dim = hidden / heads;
     let dim = |value: usize| i32_kernel_dim("attention", value);
-    let mut half = |elements: usize| {
-        gpu.alloc_tensor(&[elements], hipfire_rdna::DType::F16)
-            .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))
-    };
-    let q16 = half(batch * q_seq * hidden)?;
-    let k16 = half(batch * k_seq * hidden)?;
-    let vt16 = half(batch * hidden * k_padded)?;
-    for (src, dst) in [(q, &q16), (k, &k16)] {
-        let n = dst.shape[0];
+    let mut pack = |input: &hipfire_rdna::GpuTensor, values: bool| {
+        let seq = input.shape[1];
+        let padded = seq.next_multiple_of(16);
+        let total = batch * padded * hidden;
+        let packed = gpu
+            .alloc_tensor(&[total], hipfire_rdna::DType::F16)
+            .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
         let mut args = hip_bridge::KernargBlob::new();
-        args.push_ptr(src.buf.as_ptr());
-        args.push_ptr(dst.buf.as_ptr());
-        args.push_i32(dim(n)?);
+        args.push_ptr(input.buf.as_ptr());
+        args.push_ptr(packed.buf.as_ptr());
+        for value in [total, seq, padded, hidden, heads, values as usize] {
+            args.push_i32(dim(value)?);
+        }
         args.pad_to(16);
         ensure_and_launch_diffusion_kernel(
             gpu,
             MODULE,
             DIFFUSION_WMMA_ATTENTION_HIP_SRC,
-            "diffusion_attention_to_f16",
-            [dim(n.div_ceil(256))? as u32, 1, 1],
+            "diffusion_attention_pack_f16",
+            [dim(total.div_ceil(256))? as u32, 1, 1],
             [256, 1, 1],
             0,
             &mut args,
         )?;
-    }
-    let total = batch * hidden * k_padded;
-    let mut args = hip_bridge::KernargBlob::new();
-    args.push_ptr(v.buf.as_ptr());
-    args.push_ptr(vt16.buf.as_ptr());
-    for value in [total, batch, k_seq, k_padded, hidden] {
-        args.push_i32(dim(value)?);
-    }
-    args.pad_to(16);
-    ensure_and_launch_diffusion_kernel(
-        gpu,
-        MODULE,
-        DIFFUSION_WMMA_ATTENTION_HIP_SRC,
-        "diffusion_attention_transpose_f16",
-        [dim(total.div_ceil(256))? as u32, 1, 1],
-        [256, 1, 1],
-        0,
-        &mut args,
-    )?;
+        Ok::<_, DiffusionError>(packed)
+    };
+    let (q16, k16, vt16) = (pack(q, false)?, pack(k, false)?, pack(v, true)?);
 
     // Waves per query tile: the wide heads accumulate 128 dims per wave.
     let (name, split) = match head_dim {
         64 => ("diffusion_attention_wmma_h64", 1),
+        80 => ("diffusion_attention_wmma_h80", 1),
         128 => ("diffusion_attention_wmma_h128", 1),
+        256 => ("diffusion_attention_wmma_h256", 2),
         384 => ("diffusion_attention_wmma_h384", 3),
         _ => ("diffusion_attention_wmma_h512", 4),
     };
@@ -4414,7 +4349,7 @@ fn attention_wmma_resident(
     for tensor in [&q16, &k16, &vt16, output] {
         args.push_ptr(tensor.buf.as_ptr());
     }
-    for value in [batch, q_seq, k_seq, hidden, heads] {
+    for value in [batch, q_seq, k_seq, hidden, heads, causal as usize] {
         args.push_i32(dim(value)?);
     }
     args.pad_to(16);
@@ -4456,6 +4391,7 @@ pub(crate) fn scaled_dot_product_attention_resident(
             "attention hidden size {hidden} is incompatible with key size {k_hidden} and heads {heads}"
         )));
     }
+    pause::offer(gpu)?;
     let head_dim = hidden / heads;
     let output_shape = [batch, q_seq, hidden];
     let output_elements = checked_shape_elements("SDPA output", &output_shape)?;
@@ -4466,10 +4402,8 @@ pub(crate) fn scaled_dot_product_attention_resident(
         return Ok(output);
     }
 
-    // SDXL's head sizes (UNet 64, VAE mid-block 512) and the Wan VAE's 384 run on
-    // the matrix units.
-    if gpu.arch_caps.has_wmma_w32() && matches!(head_dim, 64 | 128 | 384 | 512) {
-        attention_wmma_resident(gpu, q, k, v, &output, heads)?;
+    if has_wmma_attention(gpu, head_dim) {
+        attention_wmma_resident(gpu, q, k, v, &output, heads, false)?;
         return Ok(output);
     }
 
@@ -5197,6 +5131,25 @@ pub(crate) fn concat_last_dim_3d_resident(
     Ok(output)
 }
 
+/// `elements` of `tensor` from `offset`, without owning them.
+pub(crate) fn view_resident(
+    tensor: &hipfire_rdna::GpuTensor,
+    offset: usize,
+    shape: &[usize],
+) -> hipfire_rdna::GpuTensor {
+    let bytes = shape.iter().product::<usize>() * 4;
+    hipfire_rdna::GpuTensor {
+        buf: unsafe {
+            hip_bridge::DeviceBuffer::from_raw(
+                tensor.buf.as_ptr().cast::<f32>().add(offset).cast(),
+                bytes,
+            )
+        },
+        shape: shape.to_vec(),
+        dtype: hipfire_rdna::DType::F32,
+    }
+}
+
 pub(crate) fn concat_sequence_3d_resident(
     gpu: &mut hipfire_rdna::Gpu,
     left: &hipfire_rdna::GpuTensor,
@@ -5337,11 +5290,22 @@ pub(crate) fn activation_resident(
     input: &hipfire_rdna::GpuTensor,
     function: &str,
 ) -> DiffusionResult<hipfire_rdna::GpuTensor> {
-    let elements = checked_shape_elements("activation input", &input.shape)?;
-    let n = i32_kernel_dim("activation elements", elements)?;
     gpu.bind_thread()
         .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
     let output = alloc_resident_f32(gpu, &input.shape)?;
+    activation_into(gpu, input, &output, function)?;
+    Ok(output)
+}
+
+/// As [`activation_resident`]; `output` may be `input`.
+pub(crate) fn activation_into(
+    gpu: &mut hipfire_rdna::Gpu,
+    input: &hipfire_rdna::GpuTensor,
+    output: &hipfire_rdna::GpuTensor,
+    function: &str,
+) -> DiffusionResult<()> {
+    let elements = checked_shape_elements("activation input", &input.shape)?;
+    let n = i32_kernel_dim("activation elements", elements)?;
     let mut kernargs = hip_bridge::KernargBlob::new();
     kernargs.push_ptr(input.buf.as_ptr());
     kernargs.push_ptr(output.buf.as_ptr());
@@ -5358,7 +5322,7 @@ pub(crate) fn activation_resident(
         0,
         &mut kernargs,
     )?;
-    Ok(output)
+    Ok(())
 }
 
 /// Device-resident CLIP causal self-attention over 2D `[seq, hidden]` q/k/v.
@@ -5394,6 +5358,10 @@ pub(crate) fn clip_causal_self_attention_resident(
     gpu.bind_thread()
         .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
     let output = alloc_resident_f32(gpu, &output_shape)?;
+    if has_wmma_attention(gpu, head_dim) {
+        causal_attention_wmma_resident(gpu, q, k, v, &output, n_heads, seq)?;
+        return Ok(output);
+    }
     let mut kernargs = hip_bridge::KernargBlob::new();
     kernargs.push_ptr(q.buf.as_ptr());
     kernargs.push_ptr(k.buf.as_ptr());
@@ -5460,6 +5428,10 @@ pub(crate) fn qwen3_masked_causal_self_attention_resident(
     gpu.bind_thread()
         .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
     let output = alloc_resident_f32(gpu, &output_shape)?;
+    if has_wmma_attention(gpu, head_dim) {
+        causal_attention_wmma_resident(gpu, q, k, v, &output, n_heads, valid_keys)?;
+        return Ok(output);
+    }
     let mut kernargs = hip_bridge::KernargBlob::new();
     kernargs.push_ptr(q.buf.as_ptr());
     kernargs.push_ptr(k.buf.as_ptr());
