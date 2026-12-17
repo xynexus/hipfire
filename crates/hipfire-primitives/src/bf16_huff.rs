@@ -121,9 +121,9 @@ const fn mant_off_v(n_chunks: usize, version: u8) -> usize {
 /// Zero bytes appended after the bitstream so [`peek32`] can always load 8
 /// bytes without a bounds test. A symbol needs at most 15 code bits + 8 literal
 /// bits, so an 8-byte window always covers the next symbol.
-const TAIL_PAD: usize = 8;
+pub(crate) const TAIL_PAD: usize = 8;
 
-struct BitWriter {
+pub(crate) struct BitWriter {
     buf: Vec<u8>,
     /// Bits not yet flushed, held in the low `nbits` positions.
     acc: u64,
@@ -131,7 +131,7 @@ struct BitWriter {
 }
 
 impl BitWriter {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             buf: Vec::new(),
             acc: 0,
@@ -147,7 +147,7 @@ impl BitWriter {
     /// stays under 8 between calls and `len <= 23`, so the accumulator can
     /// never overflow 64 bits.
     #[inline]
-    fn push(&mut self, code: u32, len: u8) {
+    pub(crate) fn push(&mut self, code: u32, len: u8) {
         self.acc = (self.acc << len) | (code as u64 & ((1u64 << len) - 1));
         self.nbits += len as u32;
         while self.nbits >= 8 {
@@ -156,7 +156,7 @@ impl BitWriter {
         }
     }
     /// Flush the partial byte and append the read-ahead padding.
-    fn finish(mut self) -> Vec<u8> {
+    pub(crate) fn finish(mut self) -> Vec<u8> {
         if self.nbits > 0 {
             self.buf.push((self.acc << (8 - self.nbits)) as u8);
         }
@@ -171,7 +171,7 @@ impl BitWriter {
 /// replaced was the single biggest cost in decode. Safe for any `pos` within
 /// the stream because the encoder appends [`TAIL_PAD`] bytes.
 #[inline(always)]
-fn peek32(bits: &[u8], pos: usize) -> u32 {
+pub(crate) fn peek32(bits: &[u8], pos: usize) -> u32 {
     let byte = pos / 8;
     let w = u64::from_be_bytes(bits[byte..byte + 8].try_into().unwrap());
     ((w << (pos % 8)) >> 32) as u32

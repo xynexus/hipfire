@@ -19,6 +19,17 @@
 //! the pieces covering it — so a tensor read decodes only its own pieces, not
 //! the shard.
 //!
+//! # Delta archives
+//!
+//! An archive packed against a base (`repack --base`) holds a fine-tune as
+//! what differs from the model it was tuned from. Its index names that base,
+//! and its pieces may use two more codecs, each recording where in the base
+//! the same tensor lives: `ref` — the piece is the base's bytes, nothing is
+//! stored — and `d16` — a [`delta16`](hipfire_primitives::delta16) residual
+//! against them. [`HfaArchive::open`] finds the base next to the delta and
+//! every read resolves through it, so a delta is consumed in place exactly
+//! like a full archive.
+//!
 //! The format is defined by `hipfire-coexistence`'s `repack.rs`; this is a
 //! reader for it. It deliberately lives here rather than there because
 //! `hipfire-coexistence` already depends on `hipfire-quantize`, so the
@@ -41,6 +52,9 @@ struct Piece {
     /// the reconstructed blob, which is what makes the offset map exact.
     len: u64,
     codec: String,
+    /// Delta codecs only: the base shard and blob offset holding the bytes
+    /// this piece is coded against.
+    base: Option<(String, u64)>,
 }
 
 #[derive(Debug, Clone)]
@@ -60,6 +74,10 @@ enum Entry {
 pub struct HfaArchive {
     path: PathBuf,
     entries: Vec<(String, Entry)>,
+    /// The archive a delta was packed against. `None` for a full archive.
+    base: Option<Box<HfaArchive>>,
+    /// File length and XXH3-64 of the index: what a delta records of its base.
+    identity: (u64, u64),
 }
 
 /// Cheap sniff: does this path name an HFAR archive? Used to decide whether
@@ -104,6 +122,36 @@ fn map_range(starts: &[u64], start: u64, end: u64) -> Vec<(usize, u64, u64)> {
     out
 }
 
+/// Expand one stored piece to its logical bytes.
+///
+/// `base_ref` and `base` matter only to the delta codecs, which are coded
+/// against a range of the base archive. Shared with `repack.rs` so restore and
+/// in-place reads cannot disagree about what a delta piece means.
+pub fn decode_stored(
+    codec: &str,
+    stored: Vec<u8>,
+    logical_len: u64,
+    base_ref: Option<(&str, u64)>,
+    base: Option<&HfaArchive>,
+) -> Result<Vec<u8>, String> {
+    match codec {
+        "ref" | "d16" | "lr16" => {
+            let (rel, off) = base_ref.ok_or("delta piece records no base location")?;
+            let base = base.ok_or("delta piece in an archive with no base")?;
+            let reference = base.read_blob_range(rel, off, off + logical_len)?;
+            match codec {
+                "ref" => Some(reference),
+                "d16" => hipfire_primitives::delta16::decode(&stored, &reference),
+                _ => hipfire_primitives::lowrank16::decode(&stored, &reference),
+            }
+            .ok_or_else(|| format!("corrupt {codec} piece"))
+        }
+        _ => {
+            decode_piece(codec, stored, logical_len).ok_or_else(|| format!("corrupt {codec} piece"))
+        }
+    }
+}
+
 fn decode_piece(codec: &str, stored: Vec<u8>, logical_len: u64) -> Option<Vec<u8>> {
     let out = match codec {
         // Parallel decode: serial `decode` measured ~140 MB/s on this box, which
@@ -128,6 +176,12 @@ fn decode_piece(codec: &str, stored: Vec<u8>, logical_len: u64) -> Option<Vec<u8
 
 impl HfaArchive {
     pub fn open(path: &Path) -> Result<Self, String> {
+        Self::open_with_base(path, None)
+    }
+
+    /// [`Self::open`], naming the base of a delta archive explicitly instead of
+    /// looking for it beside the delta. Ignored for a full archive.
+    pub fn open_with_base(path: &Path, base: Option<&Path>) -> Result<Self, String> {
         let mut f = File::open(path).map_err(|e| format!("hfa: open {}: {e}", path.display()))?;
         let mut magic = [0u8; 8];
         f.read_exact(&mut magic)
@@ -159,6 +213,11 @@ impl HfaArchive {
             .map_err(|e| format!("hfa: read index: {e}"))?;
         let index: serde_json::Value =
             serde_json::from_slice(&ib).map_err(|e| format!("hfa: parse index: {e}"))?;
+        let identity = (total, twox_hash::XxHash3_64::oneshot(&ib));
+        let base = match index.get("base") {
+            Some(b) => Some(Box::new(Self::open_base(path, b, base)?)),
+            None => None,
+        };
         let files = index
             .get("files")
             .and_then(|v| v.as_array())
@@ -216,6 +275,12 @@ impl HfaArchive {
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("raw")
                                 .to_string(),
+                            base: t.get("base").and_then(|b| {
+                                Some((
+                                    b.get("path")?.as_str()?.to_string(),
+                                    b.get("off")?.as_u64()?,
+                                ))
+                            }),
                         });
                         acc += len;
                     }
@@ -234,7 +299,63 @@ impl HfaArchive {
         Ok(Self {
             path: path.to_path_buf(),
             entries,
+            base,
+            identity,
         })
+    }
+
+    /// Open and identify the archive a delta's index names.
+    ///
+    /// The identity check is strict on purpose: a delta applied to anything
+    /// but the archive it was packed against decodes to plausible weights that
+    /// are simply wrong, and the in-place read path has no content hash to
+    /// catch that afterwards.
+    fn open_base(
+        delta: &Path,
+        desc: &serde_json::Value,
+        explicit: Option<&Path>,
+    ) -> Result<Self, String> {
+        let file = desc.get("file").and_then(|v| v.as_str()).unwrap_or("?");
+        let path = match explicit {
+            Some(p) => p.to_path_buf(),
+            None => delta.parent().unwrap_or(Path::new("")).join(file),
+        };
+        if !path.is_file() {
+            return Err(format!(
+                "{} is a delta archive and cannot be read without its base {file:?} \
+                 (looked for {}); put the base beside it or name it with --base",
+                delta.display(),
+                path.display()
+            ));
+        }
+        let base = Self::open(&path)?;
+        let want = (
+            desc.get("len").and_then(|v| v.as_u64()),
+            desc.get("index_xxh3").and_then(|v| v.as_u64()),
+        );
+        if want != (Some(base.identity.0), Some(base.identity.1)) {
+            return Err(format!(
+                "{} is not the archive {} was packed against",
+                path.display(),
+                delta.display()
+            ));
+        }
+        Ok(base)
+    }
+
+    /// The archive this one is a delta against, if it is one.
+    pub fn base(&self) -> Option<&HfaArchive> {
+        self.base.as_deref()
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// `(file length, XXH3-64 of the index)` — what a delta packed against
+    /// this archive records so it can refuse any other.
+    pub fn identity(&self) -> (u64, u64) {
+        self.identity
     }
 
     pub fn file_names(&self) -> impl Iterator<Item = &str> {
@@ -317,8 +438,9 @@ impl HfaArchive {
             let mut sb = vec![0u8; p.stored_len as usize];
             f.read_exact(&mut sb)
                 .map_err(|e| format!("hfa: read piece: {e}"))?;
-            let logical = decode_piece(&p.codec, sb, p.len)
-                .ok_or_else(|| format!("hfa: corrupt {} piece in {rel}", p.codec))?;
+            let base_ref = p.base.as_ref().map(|(r, o)| (r.as_str(), *o));
+            let logical = decode_stored(&p.codec, sb, p.len, base_ref, self.base())
+                .map_err(|e| format!("hfa: {e} in {rel}"))?;
             let lo = off_in_piece as usize;
             out.extend_from_slice(&logical[lo..lo + len as usize]);
         }
