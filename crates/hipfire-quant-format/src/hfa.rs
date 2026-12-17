@@ -504,6 +504,39 @@ impl HfaArchive {
         }
         Ok(map)
     }
+
+    /// For a delta archive: the tensors whose bytes are not all a reference to
+    /// the base, i.e. what the fine-tune changed (or added). Sorted.
+    pub fn changed_tensors(&self) -> Result<Vec<String>, String> {
+        if self.base.is_none() {
+            return Err("hfa: not a delta archive, so nothing is relative to a base".into());
+        }
+        let mut out = Vec::new();
+        for rel in self.safetensors_names() {
+            let Entry::Shard { pieces, starts, .. } = self.entry(&rel)? else {
+                continue;
+            };
+            let changed: Vec<(u64, u64)> = pieces
+                .iter()
+                .zip(starts.iter())
+                .filter(|(p, _)| p.codec != "ref")
+                .map(|(p, &s)| (s, s + p.len))
+                .collect();
+            let hdr = self.shard_header(&rel)?;
+            for (name, meta) in hdr.as_object().into_iter().flatten() {
+                let offs = meta.get("data_offsets").and_then(|v| v.as_array());
+                let Some([a, b]) = offs.map(|o| o.as_slice()) else {
+                    continue;
+                };
+                let (a, b) = (a.as_u64().unwrap_or(0), b.as_u64().unwrap_or(0));
+                if changed.iter().any(|&(s, e)| s < b && a < e) {
+                    out.push(name.clone());
+                }
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
 }
 
 #[cfg(test)]

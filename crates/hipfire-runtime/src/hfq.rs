@@ -1422,14 +1422,6 @@ impl HfqFile {
                     t.name, t.shape, self.tensors[idx].shape
                 ));
             }
-            // ponytail: the expert pager reads modules by offset from the base
-            // path; patched experts need a per-module file there first.
-            if paged.contains(t.name.as_str()) {
-                return Err(format!(
-                    "weight patch {at}: {} is a paged expert, which patches do not cover yet",
-                    t.name
-                ));
-            }
             // An AWQ-scaled weight and its scale are one value; replacing only
             // the weight would leave the runtime dividing by a stale scale.
             let stem = t.name.strip_suffix(".weight").unwrap_or(&t.name);
@@ -1443,6 +1435,18 @@ impl HfqFile {
             at_idx.push(idx);
         }
         let n = at_idx.len();
+        // The expert pager reads whole modules by offset from the base file, so it
+        // would page the base's bytes for a patched expert. Without the table,
+        // every arch loads its experts resident, through reads that follow the
+        // patch. ponytail: costs paging; a per-module file in the pager lifts it.
+        if patch
+            .tensors
+            .iter()
+            .any(|t| paged.contains(t.name.as_str()))
+        {
+            eprintln!("weight patch {at}: it replaces paged experts, so experts load resident");
+            self.modules.clear();
+        }
         let p = self.patches.len();
         for ((idx, t), packed) in at_idx.into_iter().zip(patch.tensors).zip(patch.bf16_packed) {
             self.tensors[idx] = t;

@@ -7072,11 +7072,15 @@ fn run_hfq_source_pipeline(
     }
 
     // QTIP stages its weights as BF16 and rewrites them after the loop; every
-    // other format is free to recode as soon as a tensor exists.
-    set_bf16_precompress(!matches!(
-        format,
-        HfqInputFormat::Qtip3 | HfqInputFormat::Qtip4
-    ));
+    // other format is free to recode as soon as a tensor exists. A `qtip3`/`qtip4`
+    // `--tensor-format` stages too, and the post-pass then touches only its tensors.
+    let is_qtip = |f: HfqInputFormat| matches!(f, HfqInputFormat::Qtip3 | HfqInputFormat::Qtip4);
+    let qtip_override = tensor_overrides
+        .iter()
+        .map(|o| o.format)
+        .find(|&f| is_qtip(f) && !is_qtip(format));
+    let qtip_run = is_qtip(format).then_some(format).or(qtip_override);
+    set_bf16_precompress(qtip_run.is_none());
     let mut early_bf16_stats = Bf16CompressStats::default();
     let mut compressed_upto = 0usize;
 
@@ -7089,7 +7093,7 @@ fn run_hfq_source_pipeline(
         .get()
         .map(|p| p.as_path())
         .unwrap_or_else(|| output.parent().unwrap_or(Path::new(".")));
-    let mut spill = if matches!(format, HfqInputFormat::Qtip3 | HfqInputFormat::Qtip4) {
+    let mut spill = if qtip_run.is_some() {
         None
     } else {
         Some(
@@ -7416,8 +7420,8 @@ fn run_hfq_source_pipeline(
     // Real QTIP-3 is a post-pass over the BF16-staged 2D weights, shared with
     // the HF/GGUF dispatch so a bf16 `.hfq` requantized to qtip3 is byte-
     // identical to quantizing the original safetensors with `--format qtip3`.
-    if matches!(format, HfqInputFormat::Qtip3 | HfqInputFormat::Qtip4) {
-        let bits = if format == HfqInputFormat::Qtip4 {
+    if let Some(qtip_format) = qtip_run {
+        let bits = if qtip_format == HfqInputFormat::Qtip4 {
             4
         } else {
             3
@@ -7436,8 +7440,37 @@ fn run_hfq_source_pipeline(
         };
         let qtip_s1 = gen_fwht_signs(42, 256);
         let qtip_s2 = gen_fwht_signs(1042, 256);
+        // Under an override, only the tensors it names: the rest of the staged
+        // BF16 (routers, gates) is source precision on purpose.
+        let mut staged: Vec<HfqTensor> = Vec::new();
+        let mut slots = Vec::new();
+        if qtip_override.is_some() {
+            for (i, t) in hfq_tensors.iter_mut().enumerate() {
+                let wants = tensor_format_override(tensor_overrides, &t.name)
+                    .is_some_and(|o| o.format == qtip_format);
+                if wants {
+                    slots.push(i);
+                    staged.push(std::mem::replace(
+                        t,
+                        HfqTensor {
+                            name: String::new(),
+                            quant_type: QuantType::BF16,
+                            shape: Vec::new(),
+                            group_size: 0,
+                            data: Vec::new(),
+                            spilled_len: 0,
+                        },
+                    ));
+                }
+            }
+        }
+        let target = if qtip_override.is_some() {
+            &mut staged
+        } else {
+            &mut hfq_tensors
+        };
         pack_qtip_real_tensors(
-            &mut hfq_tensors,
+            target,
             &qtip_cb,
             &qtip_s1,
             &qtip_s2,
@@ -7446,6 +7479,9 @@ fn run_hfq_source_pipeline(
             qtip_beam_width(),
             qtip_trellis_lm_head_enabled(),
         );
+        for (i, t) in slots.into_iter().zip(staged) {
+            hfq_tensors[i] = t;
+        }
         // Recount rewritten params: the post-pass changes quant types after the
         // per-tensor loop above bumped the counter for the BF16 staging.
         quantized_params = hfq_tensors
