@@ -102,6 +102,9 @@ pub enum DiffusionCommand {
     /// Generate PNG images from init images with a diffusion .hfq artifact
     #[command(name = "img2img", alias = "img2-img")]
     Img2Img(DiffusionImg2ImgArgs),
+    /// Generate an MP4 from a prompt with a video model (LTX-2)
+    #[command(name = "txt2video", alias = "txt2-video")]
+    Txt2Video(DiffusionTxt2VideoArgs),
     /// Run an end-to-end diffusion admission smoke and validate output PNGs
     Smoke(DiffusionSmokeArgs),
     /// Re-encode the weight tensors of a source .hfq into a packed quant format
@@ -236,6 +239,15 @@ pub struct DiffusionImportArgs {
     /// Import configs/tokenizers only and skip weight indexing for fast planning/inspection.
     #[arg(long)]
     pub metadata_only: bool,
+    /// Text encoder directory, for checkpoints that ship without one (LTX: Gemma 3 12B)
+    #[arg(long)]
+    pub text_encoder: Option<PathBuf>,
+    /// LoRA safetensors to merge into the transformer.
+    #[arg(long)]
+    pub lora: Option<PathBuf>,
+    /// Scheduler config to use in place of the source's, as a distilled LoRA needs.
+    #[arg(long)]
+    pub scheduler_config: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -282,6 +294,37 @@ pub struct DiffusionPreflightArgs {
     /// ROCm device id to initialize and preflight (omit for plan-only)
     #[arg(long, default_value_t = 0)]
     pub device_id: i32,
+}
+
+#[derive(Debug, Args)]
+pub struct DiffusionTxt2VideoArgs {
+    /// Video .hfq artifact to run by name, shorthand, alias, or path
+    #[arg(long, short)]
+    pub model: PathBuf,
+    /// What to show
+    #[arg(long, short)]
+    pub prompt: String,
+    /// Output MP4 path
+    #[arg(long, short)]
+    pub output: PathBuf,
+    /// Width in pixels, a multiple of 32
+    #[arg(long, default_value_t = 768)]
+    pub width: usize,
+    /// Height in pixels, a multiple of 32
+    #[arg(long, default_value_t = 512)]
+    pub height: usize,
+    /// Number of frames, one above a multiple of 8
+    #[arg(long, default_value_t = 121)]
+    pub frames: usize,
+    /// Frames per second
+    #[arg(long, default_value_t = 24.0)]
+    pub fps: f32,
+    /// Seed
+    #[arg(long, default_value_t = 1)]
+    pub seed: i64,
+    /// ROCm device to run on
+    #[arg(long)]
+    pub rocm_device_id: Option<i32>,
 }
 
 #[derive(Debug, Args)]
@@ -613,6 +656,9 @@ pub fn run(args: DiffusionArgs, loaded: LoadedConfig) -> anyhow::Result<()> {
                 model_name: args.model_name,
                 max_batch: args.max_batch,
                 metadata_only: args.metadata_only,
+                text_encoder: args.text_encoder,
+                lora: args.lora,
+                scheduler_config: args.scheduler_config,
             })?;
             let inspection = inspect_hfq_with_runtime_support(summary.path)?;
             println!(
@@ -624,6 +670,7 @@ pub fn run(args: DiffusionArgs, loaded: LoadedConfig) -> anyhow::Result<()> {
         DiffusionCommand::Preflight(args) => run_preflight(args, &loaded),
         DiffusionCommand::Txt2Img(args) => run_txt2img(args, &loaded),
         DiffusionCommand::Img2Img(args) => run_img2img(args, &loaded),
+        DiffusionCommand::Txt2Video(args) => run_txt2video(args, &loaded),
         DiffusionCommand::Smoke(args) => run_smoke(args, &loaded),
         DiffusionCommand::Quantize(args) => run_quantize(args),
         DiffusionCommand::Calibrate(args) => run_calibrate(args),
@@ -1056,6 +1103,41 @@ fn run_preflight(args: DiffusionPreflightArgs, loaded: &LoadedConfig) -> anyhow:
             "memory_plan": memory_plan,
             "rocm": rocm,
         }))?
+    );
+    Ok(())
+}
+
+fn run_txt2video(args: DiffusionTxt2VideoArgs, loaded: &LoadedConfig) -> anyhow::Result<()> {
+    let model = resolve_model_path(args.model, loaded);
+    let runtime = hipfire_diffusion::LtxRuntime::load(&model)?;
+    let start = Instant::now();
+    let mut next = 0.0;
+    let video = runtime.generate(
+        &hipfire_diffusion::VideoRequest {
+            prompt: args.prompt,
+            width: args.width,
+            height: args.height,
+            frames: args.frames,
+            fps: args.fps,
+            seed: args.seed,
+        },
+        resolve_runtime_options(args.rocm_device_id)?,
+        &mut |done| {
+            if done >= next {
+                let elapsed = start.elapsed().as_secs_f32();
+                eprintln!("{:.0}% at {elapsed:.1} s", done * 100.0);
+                next = done + 0.1;
+            }
+            Ok(())
+        },
+    )?;
+    let mp4 = hipfire_media::encode_mp4(&video.rgb, video.width, video.height, video.fps)
+        .map_err(anyhow::Error::msg)?;
+    std::fs::write(&args.output, mp4)?;
+    println!(
+        "{} in {:.1} s",
+        args.output.display(),
+        start.elapsed().as_secs_f32()
     );
     Ok(())
 }

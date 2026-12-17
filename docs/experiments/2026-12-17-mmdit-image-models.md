@@ -1,4 +1,4 @@
-# FLUX.2 klein, Krea 2 and Qwen-Image on gfx1151 (2026-12-17)
+# FLUX.2 klein, Krea 2, Qwen-Image and LTX-2.3 on gfx1151 (2026-12-17)
 
 System: Strix Halo, Radeon 8060S (gfx1151), 128 GB shared memory, ROCm 7.16,
 nothing else on the GPU. 1024x1024, one image, whole CLI run including load, text
@@ -35,7 +35,18 @@ small changes, gives Qwen-Image a different but clean picture, and darkens FLUX.
   and multiplied there, the route the LLM prefill uses. Krea 2 int8: 351 -> 104 s
   before the attention change. The activation also stays bf16.
 
-What is left in a Krea step is 71% GEMM, 29% attention.
+What was left in a Krea step was 71% GEMM, 29% attention.
+
+- **Attention again: the data layout was the limit, not the arithmetic.** Keys and
+  values are now packed per head into contiguous tiles of 16 positions before the
+  product. Kernel time: 4608 tokens 33.8 -> 13.7 ms, 9600 tokens 190 -> 49 ms. Tried
+  and dropped: fencing the loads into groups (slower), reloading the query (no
+  change), 32-bit instead of 64-bit division (no change). Packing by striding over
+  rows ran at 37 GB/s; reading rows in order and scattering the writes fixed it.
+
+Whole runs after this, nothing else on the GPU: Krea 2 Turbo int8 50 s (8 steps),
+FLUX.2 klein int8 139 s (24 steps, CFG 4), SDXL 44.6 s (25 steps), Qwen-Image int8
+212 s (24 steps, CFG 4).
 
 ## Memory
 
@@ -48,6 +59,59 @@ What is left in a Krea step is 71% GEMM, 29% attention.
 - The text encoder is freed after the prompt and the denoiser before the VAE
   (Qwen-Image int8: 33.8 -> 24.0 GB; the other two rows predate that last step).
 
+- 28 operations that upload their inputs never freed them, about 2.5 GB an image.
+- The feed-forward widened all tokens at once. It now takes 2048 at a time and
+  activates in place, and a block frees its inputs at their last use.
+- The expansion scratch stayed the size of the largest product so far. It is freed
+  between stages (LTX text encoder to transformer: 22.2 -> 20.1 GB peak).
+
+**Running out slowly is worse than failing.** Beside a 93 GB chat model about 20.6 GB
+is free. Near that limit the allocator empties its cache and goes back to the driver
+for every operation, and each allocation makes the kernel reclaim pages to find 2 MiB
+blocks: the machine swapped at 70 MB/s with 16 GB free and the GPU at 60%. A
+Qwen-Image-Edit step took 48 s there, and 25 s once the peak was lower.
+
+## Beside a loaded chat model
+
+Qwen3.8-Flash-Next resident throughout; chat runs at 57-59 tok/s during and after.
+
+| | Steps | Time |
+| --- | --- | --- |
+| Qwen-Image oq6 | 24, CFG 4 | 209 s |
+| Qwen-Image-Edit oq6 | 24, CFG 4 | 595 s, with three chats in between |
+| LTX-2.3 oq6, 768x512, 121 frames | 8 | 166 s |
+
+Image jobs used to give way to chat between steps only, so a chat during an edit
+waited 22 s for its first token. They now offer the GPU at every attention call:
+0.2 to 0.7 s, or 2.6 s if the image model is still loading.
+
+## Qwen-Image-Edit
+
+Vision tower, reference latents and prompt template follow diffusers. oq6 against the
+bf16 reference from the same noise, 12 steps, CFG 4: latent cosine 0.99997 after step
+1, 0.998 after 7, 0.989 after 12, and the two pictures look the same. Both are harsh,
+with blown contrast; that is the model at CFG 4, not this port.
+
+The image tokens of the prompt match only to 0.86. That is the tower amplifying
+rounding: the reference at bf16 against its own f32 gives 0.988, and the reference on
+our resized picture (one 8-bit level off at most) against its own gives 0.976.
+
+## Lightning LoRAs
+
+`diffusion import --lora <file> --scheduler-config <json>` merges a LoRA into the
+transformer before quantizing, so it costs nothing at run time. A LoRA that names a
+weight the model lacks is refused, not applied in part. With the 8-step Qwen-Image
+Lightning V2.0 (shift 3, no terminal shift, CFG 1) an oq6 image takes 41 s instead of
+about 210, and lettering stays clean. The server defaults to 8 steps and CFG 1 for
+Qwen-Image models with "lightning" in the name.
+
+## LTX-2.3 22B distilled
+
+Text to video, 8 steps without CFG. Gemma 3 12B and the connectors are int8, the
+transformer oq6. The sound stream is denoised, because the picture attends to it, but
+not decoded. 141 s alone: text 12, steps 11.4 each, decoding 38. Judged by eye on
+three clips; there is no numeric comparison with a reference yet.
+
 ## int4
 
 - The packer scaled each group by its largest value. It now uses the clip search the
@@ -57,6 +121,6 @@ What is left in a Krea step is 71% GEMM, 29% attention.
 
 ## Limits
 
-- One prompt and one seed per comparison, judged by eye.
+- One prompt and one seed per comparison, judged by eye, except where a cosine is given.
 - The route needs hipBLASLt and wave32 WMMA. Other targets keep the tiled kernels,
   or widen the weight to bf16 for text encoders.

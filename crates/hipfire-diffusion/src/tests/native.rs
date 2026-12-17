@@ -1300,6 +1300,9 @@ fn local_flux2_tiny_full_forward_matches_vendored_bfl_reference() {
         model_name: Some("FLUX.2-tiny".to_string()),
         max_batch: 1,
         metadata_only: false,
+        text_encoder: None,
+        lora: None,
+        scheduler_config: None,
     })
     .unwrap();
     let reference: serde_json::Value =
@@ -1502,6 +1505,9 @@ fn local_qwen3_selected_hidden_states_match_transformers_reference() {
         model_name: Some("FLUX.2-Qwen3-tiny".to_string()),
         max_batch: 1,
         metadata_only: false,
+        text_encoder: None,
+        lora: None,
+        scheduler_config: None,
     })
     .unwrap();
     let reference: serde_json::Value =

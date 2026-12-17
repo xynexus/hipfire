@@ -371,7 +371,8 @@ fn workload_class(method: &Method, path: &str) -> WorkloadClass {
     }
     if matches!(
         path,
-        "/sdapi/v1/txt2img"
+        "/v1/videos"
+            | "/sdapi/v1/txt2img"
             | "/sdapi/v1/img2img"
             | "/sdapi/v1/extra-single-image"
             | "/sdapi/v1/extra-batch-images"
@@ -424,7 +425,12 @@ fn required_scope(path: &str) -> Option<Scope> {
         path if path.starts_with("/sdapi/v1/create/") || path.starts_with("/sdapi/v1/train/") => {
             Some(Scope::Training)
         }
-        path if path.starts_with("/sdapi/") => Some(Scope::Images),
+        path if path.starts_with("/sdapi/")
+            || path == "/v1/videos"
+            || path.starts_with("/v1/videos/") =>
+        {
+            Some(Scope::Images)
+        }
         path if path.starts_with("/v1/") => Some(Scope::Text),
         _ => None,
     }

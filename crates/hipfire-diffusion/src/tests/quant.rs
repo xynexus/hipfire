@@ -750,6 +750,7 @@ fn wmma_attention_matches_cpu_reference() {
         (2usize, 37usize, 77usize, 3usize, 64usize),
         (1, 48, 48, 2, 64),
         (1, 5, 3, 1, 64),
+        (1, 70, 70, 2, 80),
         (1, 35, 50, 1, 512),
     ] {
         let hidden = heads * head_dim;
@@ -764,6 +765,35 @@ fn wmma_attention_matches_cpu_reference() {
             fill(k_seq, 1.7, 1.5),
             fill(k_seq, 2.9, 1.0),
         );
+        if batch == 1 && q_seq == k_seq {
+            let flat = |t: &CpuTensor| CpuTensor {
+                shape: vec![q_seq, hidden],
+                data: t.data.clone(),
+            };
+            let (q, k, v) = (flat(&q), flat(&k), flat(&v));
+            // The last three keys are padding.
+            let mask: Vec<bool> = (0..k_seq).map(|key| key + 3 < k_seq).collect();
+            for (cpu, hip) in [
+                (
+                    hipfire_cpu::clip_causal_self_attention(&q, &k, &v, heads).unwrap(),
+                    clip_causal_self_attention_hip_on_gpu(&mut gpu, &q, &k, &v, heads).unwrap(),
+                ),
+                (
+                    qwen3_causal_self_attention_with_key_mask(&q, &k, &v, heads, &mask).unwrap(),
+                    qwen3_masked_causal_self_attention_hip_on_gpu(
+                        &mut gpu, &q, &k, &v, heads, &mask,
+                    )
+                    .unwrap(),
+                ),
+            ] {
+                let off = hip.data.iter().zip(&cpu.data).map(|(h, c)| (h - c).abs());
+                let worst = off.fold(0.0f32, f32::max);
+                assert!(
+                    worst < 5e-3,
+                    "causal {q_seq} dim {head_dim}: max error {worst}"
+                );
+            }
+        }
         let cpu = scaled_dot_product_attention(&q, &k, &v, heads).unwrap();
         let up = |gpu: &mut hipfire_rdna::Gpu, t: &CpuTensor| gpu.upload_f32(&t.data, &t.shape);
         let (q, k, v) = (
@@ -800,4 +830,42 @@ fn lazy_weight_uploads_without_decoding() {
     assert_eq!(weight.data, [1.0, -2.0]);
     assert_eq!(std::ops::Deref::deref(&weight).shape, [1, 2, 1, 1]);
     assert!(weight.source().is_none());
+}
+
+/// Attention throughput by sequence length: `cargo test --release -- --ignored
+/// --nocapture attention_throughput`.
+#[test]
+#[ignore]
+fn attention_throughput() {
+    let mut gpu = hipfire_rdna::Gpu::init_with_device(0).unwrap();
+    for (batch, seq, heads, head_dim) in [
+        (1usize, 1024usize, 24usize, 128usize),
+        (1, 2048, 24, 128),
+        (1, 4608, 24, 128),
+        (1, 9600, 24, 128),
+        (2, 4096, 10, 64),
+        (1, 16384, 1, 512),
+    ] {
+        let hidden = heads * head_dim;
+        let data: Vec<f32> = (0..batch * seq * hidden)
+            .map(|i| (i as f32 * 0.7131).sin())
+            .collect();
+        let x = gpu.upload_f32(&data, &[batch, seq, hidden]).unwrap();
+        let mut best = f64::INFINITY;
+        for _ in 0..4 {
+            gpu.hip.device_synchronize().unwrap();
+            let start = std::time::Instant::now();
+            let out = scaled_dot_product_attention_resident(&mut gpu, &x, &x, &x, heads).unwrap();
+            gpu.hip.device_synchronize().unwrap();
+            best = best.min(start.elapsed().as_secs_f64());
+            gpu.free_tensor(out).unwrap();
+        }
+        let flops = 4.0 * (batch * seq * seq * hidden) as f64;
+        println!(
+            "batch {batch} seq {seq} heads {heads}x{head_dim}: {:.1} ms, {:.2} TFLOPS",
+            best * 1e3,
+            flops / best / 1e12
+        );
+        gpu.free_tensor(x).unwrap();
+    }
 }

@@ -1988,6 +1988,7 @@ dependencies = [
  "hipfire-generate",
  "hipfire-hfq-tooling",
  "hipfire-lock",
+ "hipfire-media",
  "hipfire-model",
  "hipfire-monitor",
  "hipfire-operator",
@@ -2190,6 +2191,7 @@ version = "0.3.0"
 dependencies = [
  "anyhow",
  "hipfire-diffusion",
+ "hipfire-primitives",
  "hipfire-runtime",
  "serde_json",
 ]
@@ -2586,6 +2588,7 @@ dependencies = [
  "hipfire-env",
  "hipfire-generate",
  "hipfire-lock",
+ "hipfire-media",
  "hipfire-model",
  "hipfire-operator",
  "hipfire-prompt",

@@ -598,11 +598,29 @@ impl RocmWeightCache {
             crate::gpu_ops::profile::add(counter, 1);
         }
         if !self.named_bf16.contains_key(&weight.name) {
-            let n: usize = weight.shape.iter().product();
+            // The WMMA GEMM reads whole 16-wide tiles of each row.
+            let (rows, width) = match weight.shape[..] {
+                [rows, width] if width % 16 != 0 => (rows, width),
+                _ => (1, 0),
+            };
+            let padded = |row: usize| {
+                if width == 0 {
+                    row
+                } else {
+                    row.next_multiple_of(16)
+                }
+            };
+            let n = match width {
+                0 => weight.shape.iter().product(),
+                _ => rows * padded(width),
+            };
             let bf16 = if weight.quant_type == QT_DIFFUSION_TENSOR_BF16 {
                 // Stream the bf16 bytes from disk, upload, drop — no persistent
                 // host copy alongside the device tensor (the UMA double-store).
-                let bytes = weight.read_bytes()?;
+                let mut bytes = weight.read_bytes()?;
+                if width != 0 {
+                    bytes = pad_rows(&bytes, width * 2, padded(width) * 2);
+                }
                 if bytes.len() != n * 2 {
                     return Err(DiffusionError::InvalidMetadata(format!(
                         "bf16 weight {:?} has {} bytes, expected {}",
@@ -612,15 +630,18 @@ impl RocmWeightCache {
                     )));
                 }
                 let mut tensor = gpu
-                    .upload_raw(&bytes, &weight.shape)
+                    .upload_raw(&bytes, &[n])
                     .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
                 tensor.dtype = hipfire_rdna::DType::BF16;
                 tensor
             } else {
                 // Non-bf16 source: decode to f32 transiently, cast to bf16, free.
-                let cpu = weight.decode()?;
+                let mut values = weight.decode()?.data;
+                if width != 0 {
+                    values = pad_rows(&values, width, padded(width));
+                }
                 let f32_tmp = gpu
-                    .upload_f32(&cpu.data, &cpu.shape)
+                    .upload_f32(&values, &[n])
                     .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
                 let bf16 = gpu
                     .alloc_tensor(&[n], hipfire_rdna::DType::BF16)
@@ -1030,7 +1051,20 @@ impl RocmWeightCache {
     }
 }
 
+/// Copy rows of `width` into rows of `padded`, zero-filled.
+fn pad_rows<T: Copy + Default>(data: &[T], width: usize, padded: usize) -> Vec<T> {
+    let mut out = vec![T::default(); data.len() / width * padded];
+    for (to, from) in out.chunks_exact_mut(padded).zip(data.chunks_exact(width)) {
+        to[..width].copy_from_slice(from);
+    }
+    out
+}
+
 struct DiffusionGenerationRuntimeContext {
+    /// Latents of the picture being edited, read by every denoiser step.
+    reference: Option<LatentBatch>,
+    /// The same picture as the text encoder sees it.
+    prompt_image: Option<qwen_vl_vision::VisionTokens>,
     options: DiffusionGenerationRuntimeOptions,
     rocm_gpu: Option<hipfire_rdna::Gpu>,
     rocm_gpu_init_count: usize,
@@ -1057,6 +1091,8 @@ impl Drop for DiffusionGenerationRuntimeContext {
 impl DiffusionGenerationRuntimeContext {
     fn new(options: DiffusionGenerationRuntimeOptions) -> Self {
         Self {
+            reference: None,
+            prompt_image: None,
             options,
             rocm_gpu: None,
             rocm_gpu_init_count: 0,
@@ -1082,6 +1118,8 @@ impl DiffusionGenerationRuntimeContext {
             }
         }
         if freed {
+            gpu.free_hipblaslt_scratch()
+                .map_err(|e| DiffusionError::BackendUnavailable(e.to_string()))?;
             gpu.drain_pool();
         }
         Ok(())
@@ -1545,7 +1583,11 @@ pub(crate) fn cpu_tensor_from_hfq(hfq: &HfqFile, name: &str) -> DiffusionResult<
     })
 }
 
+mod ltx;
+pub mod pause;
 mod quant_decode;
+pub use ltx::{LtxRuntime, VideoOutput, VideoProgress, VideoRequest};
+mod qwen_vl_vision;
 use quant_decode::*;
 
 mod quant_encode;
@@ -1991,6 +2033,8 @@ struct NativeDiffusionRuntime {
     flux2_text_conditioner: Option<Flux2TextConditioner>,
     // Qwen2 byte-level BPE tokenizer for the Krea2 prompt (from `tokenizer.json`).
     krea2_tokenizer: Option<hipfire_model::tokenizer::Tokenizer>,
+    /// Present for the Qwen-Image-Edit pipelines: their prompt includes the picture.
+    vision: Option<qwen_vl_vision::QwenVlVision>,
     flux2_tokenizer: Option<hipfire_model::tokenizer::Tokenizer>,
     flux2_text_max_length: usize,
 }
@@ -2031,6 +2075,11 @@ impl NativeDiffusionRuntime {
         } else {
             None
         };
+        let vision = if metadata.pipeline.class_name == "QwenImageEditPipeline" {
+            qwen_vl_vision::QwenVlVision::from_hfq(hfq, "text_encoder/tensors/visual")?
+        } else {
+            None
+        };
         let flux2_text_conditioner = if is_flux2 {
             Self::load_flux2_conditioner(hfq, metadata)?
         } else {
@@ -2055,6 +2104,7 @@ impl NativeDiffusionRuntime {
             text_conditioner,
             flux2_text_conditioner,
             krea2_tokenizer,
+            vision,
             flux2_tokenizer,
             flux2_text_max_length,
         })
@@ -2083,6 +2133,31 @@ impl NativeDiffusionRuntime {
         let mut token_ids = tokenizer.encode(&format!("{PREFIX}{prompt}"));
         token_ids.extend(tokenizer.encode(SUFFIX));
         self.krea2_conditioning_from_token_ids(&token_ids, drop_prefix, runtime_context)
+    }
+
+    /// Qwen-Image-Edit conditioning: the instruction with the picture in front.
+    fn qwen_edit_conditioning(
+        &self,
+        prompt: &str,
+        image: &qwen_vl_vision::VisionTokens,
+        runtime_context: &mut DiffusionGenerationRuntimeContext,
+    ) -> DiffusionResult<Option<CpuTensor>> {
+        let (Some(tokenizer), Some(conditioner)) = (&self.krea2_tokenizer, &self.text_conditioner)
+        else {
+            return Ok(None);
+        };
+        const SYSTEM: &str = "<|im_start|>system\nDescribe the key features of the input image (color, shape, size, texture, objects, background), then explain how the user's text instruction should alter or modify the image. Generate a new image that meets the user's requirements while maintaining consistency with the original input where appropriate.<|im_end|>\n<|im_start|>user\n";
+        const IMAGE_PAD: u32 = 151_655;
+        let mut token_ids = tokenizer.encode(SYSTEM);
+        let drop_prefix = token_ids.len();
+        token_ids.extend(tokenizer.encode("<|vision_start|>"));
+        token_ids.extend(std::iter::repeat_n(IMAGE_PAD, image.rows * image.cols));
+        token_ids.extend(tokenizer.encode(&format!(
+            "<|vision_end|>{prompt}<|im_end|>\n<|im_start|>assistant\n"
+        )));
+        conditioner
+            .conditioning_with_image(&token_ids, drop_prefix, Some(image), runtime_context)
+            .map(Some)
     }
 
     /// Krea2 conditioning for a tokenized prompt (`None` for non-Krea2 runtimes).
@@ -3833,6 +3908,7 @@ impl ClipEncoderLayer {
 mod cpu_ops;
 pub(crate) use cpu_ops::*;
 mod pipeline_generate;
+pub use pipeline_generate::edit_reference_size;
 mod pipeline_plan;
 mod pipeline_preflight;
 // CpuTensor + the pure CPU-reference tensor ops now live in the hipfire-cpu
@@ -4767,6 +4843,33 @@ fn expand_rgb_batch_for_prompts(
         batch: target_batch,
         width: image.width,
         height: image.height,
+        data,
+    })
+}
+
+/// Resize with a filter from the `image` crate.
+pub(crate) fn resize_rgb_batch_smooth(
+    image: &RgbImageBatch,
+    width: usize,
+    height: usize,
+    filter: image::imageops::FilterType,
+) -> DiffusionResult<RgbImageBatch> {
+    if (image.width, image.height) == (width, height) {
+        return Ok(image.clone());
+    }
+    let mut data = Vec::with_capacity(image.batch * width * height * 3);
+    for pixels in image.data.chunks_exact(image.width * image.height * 3) {
+        let source =
+            image::RgbImage::from_raw(image.width as u32, image.height as u32, pixels.to_vec())
+                .ok_or_else(|| DiffusionError::InvalidRequest("image size mismatch".into()))?;
+        data.extend(
+            image::imageops::resize(&source, width as u32, height as u32, filter).into_raw(),
+        );
+    }
+    Ok(RgbImageBatch {
+        batch: image.batch,
+        width,
+        height,
         data,
     })
 }

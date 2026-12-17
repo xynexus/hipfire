@@ -124,6 +124,9 @@ fn metadata_only_import_skips_weights_and_reports_non_runnable_artifact() {
         model_name: Some("qwen-image".into()),
         max_batch: 1,
         metadata_only: true,
+        text_encoder: None,
+        lora: None,
+        scheduler_config: None,
     })
     .unwrap();
     let hfq = HfqFile::open_index_only(&output).unwrap();
@@ -387,6 +390,7 @@ fn diffusion_pipeline_generate_batch_returns_sdapi_png_images_with_test_backend(
             text_conditioner: None,
             flux2_text_conditioner: None,
             krea2_tokenizer: None,
+            vision: None,
             flux2_tokenizer: None,
             flux2_text_max_length: 512,
         }),
@@ -938,6 +942,7 @@ fn diffusion_pipeline_passes_sdxl_conditioning_to_noise_backend() {
             text_conditioner: None,
             flux2_text_conditioner: None,
             krea2_tokenizer: None,
+            vision: None,
             flux2_tokenizer: None,
             flux2_text_max_length: 512,
         }),

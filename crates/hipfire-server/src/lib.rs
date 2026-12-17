@@ -207,6 +207,12 @@ pub fn build_router(state: SharedState, cors_allowed_origins: &[String]) -> Rout
         .route("/v1/embeddings", post(routes::embeddings::post_embeddings))
         .route("/v1/rerank", post(routes::embeddings::post_rerank))
         .route("/v1/responses", post(routes::responses::post_responses))
+        .route("/v1/videos", post(routes::videos::create_video))
+        .route("/v1/videos/{id}", get(routes::videos::get_video))
+        .route(
+            "/v1/videos/{id}/content",
+            get(routes::videos::get_video_content),
+        )
         .route("/sdapi/v1/txt2img", post(routes::sdapi::post_txt2img))
         .route("/sdapi/v1/img2img", post(routes::sdapi::post_img2img))
         .route(
