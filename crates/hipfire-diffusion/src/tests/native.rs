@@ -1222,8 +1222,24 @@ fn krea2_rope_grid_uses_flux_zero_based_coordinates() {
 }
 
 #[test]
+fn flux2_rope_puts_the_edited_picture_ten_steps_away() {
+    let rope = |reference| {
+        flux2_rotary_embeddings_for_grid(&[2, 2, 2, 2], 2000.0, 8, 2, 2, reference, 3).unwrap()
+    };
+    let (plain, edit) = (rope(None), rope(Some((1, 2))));
+    let (plain, edit) = (plain.image.sin_data(), edit.image.sin_data());
+    assert_eq!(edit.len(), 6 * 4);
+    assert_eq!(&edit[..4 * 4], plain);
+    // Its second token: time 10, row 0, column 1.
+    let expected = [10f32.sin(), 0.0, 1f32.sin(), 0.0];
+    for (got, want) in edit[5 * 4..].iter().zip(expected) {
+        assert!((got - want).abs() < 1e-5, "{got} {want}");
+    }
+}
+
+#[test]
 fn flux2_rope_uses_spatial_image_axes_and_text_sequence_axis() {
-    let rotary = flux2_rotary_embeddings_for_grid(&[2, 2, 2, 2], 2000.0, 8, 2, 2, 3).unwrap();
+    let rotary = flux2_rotary_embeddings_for_grid(&[2, 2, 2, 2], 2000.0, 8, 2, 2, None, 3).unwrap();
     let freq_width = 4;
     let image_sin = rotary.image.sin_data();
     let text_sin = rotary.text.sin_data();

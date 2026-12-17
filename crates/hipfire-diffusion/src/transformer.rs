@@ -4335,6 +4335,7 @@ impl NativeTransformerDenoiser {
             self.blocks[0].attention.head_dim,
             latents.height / self.io.patch_size,
             latents.width / self.io.patch_size,
+            None,
             text_seq,
         )?;
         let timestep_embedding = if let Some(texture_timesteps) = texture_timesteps {
@@ -4480,7 +4481,7 @@ impl NativeTransformerDenoiser {
                 "FLUX.2 resident timestep batch does not match latent batch".into(),
             ));
         }
-        let image_hidden = self
+        let mut image_hidden = self
             .io
             .project_latents_to_hidden_with_runtime_context(latents, runtime_context)?;
         let text_hidden = self
@@ -4501,12 +4502,34 @@ impl NativeTransformerDenoiser {
         let axes = self.qwen_rope_axes.as_deref().ok_or_else(|| {
             DiffusionError::InvalidMetadata("FLUX.2 requires axes_dims_rope".into())
         })?;
+        // The edited picture's tokens follow the noisy ones; only the latter come out.
+        let image_seq = shape3(&image_hidden)?[1];
+        let reference = runtime_context.reference.clone();
+        if let Some(reference) = &reference {
+            let reference = self
+                .io
+                .project_latents_to_hidden_with_runtime_context(reference, runtime_context)?;
+            // Guidance runs both prompts as one batch.
+            let times = latents.batch / reference.shape[0].max(1);
+            let reference = CpuTensor {
+                shape: vec![
+                    reference.shape[0] * times,
+                    reference.shape[1],
+                    reference.shape[2],
+                ],
+                data: reference.data.repeat(times),
+            };
+            image_hidden = concat_sequence_3d(&image_hidden, &reference)?;
+        }
         let rotary = flux2_rotary_embeddings_for_grid(
             axes,
             self.qwen_rope_theta,
             self.blocks[0].attention.head_dim,
             latents.height / self.io.patch_size,
             latents.width / self.io.patch_size,
+            reference
+                .as_ref()
+                .map(|r| (r.height / self.io.patch_size, r.width / self.io.patch_size)),
             text_seq,
         )?;
         let timestep_embedding = if let Some(texture_timesteps) = texture_timesteps {
@@ -4534,7 +4557,6 @@ impl NativeTransformerDenoiser {
         )?;
         let single_mod = modulation.single_chunks(&timestep_embedding, runtime_context)?;
         let joint_rotary = combined_joint_rotary(&rotary)?;
-        let image_seq = shape3(&image_hidden)?[1];
         let image_hidden = runtime_context.with_rocm_gpu_weighted(|gpu, cache| {
             let mut image = gpu
                 .upload_f32(&image_hidden.data, &image_hidden.shape)
@@ -5122,6 +5144,7 @@ pub(crate) fn flux2_rotary_embeddings_for_grid(
     head_dim: usize,
     height: usize,
     width: usize,
+    reference: Option<(usize, usize)>,
     text_seq_len: usize,
 ) -> DiffusionResult<QwenRotaryEmbeddings> {
     if axes.len() != 4 || height == 0 || width == 0 || text_seq_len == 0 {
@@ -5143,24 +5166,27 @@ pub(crate) fn flux2_rotary_embeddings_for_grid(
         )));
     }
     let freq_width = head_dim / 2;
-    let image_seq_len = height.checked_mul(width).ok_or_else(|| {
-        DiffusionError::InvalidRequest("FLUX.2 RoPE image size overflow".to_string())
-    })?;
-    let mut image_cos = CpuTensor::zeros(&[image_seq_len, freq_width]);
-    let mut image_sin = CpuTensor::zeros(&[image_seq_len, freq_width]);
-    for y in 0..height {
-        for x in 0..width {
-            let token = y * width + x;
-            write_qwen_rope_token(
-                &mut image_cos.data,
-                &mut image_sin.data,
-                token,
-                freq_width,
-                axes,
-                theta,
-                &[0, y as isize, x as isize, 0],
-            );
-        }
+    // A picture to edit sits ten steps away on the first axis.
+    let grids = [Some((0, height, width)), reference.map(|(h, w)| (10, h, w))];
+    let positions: Vec<[isize; 4]> = grids
+        .into_iter()
+        .flatten()
+        .flat_map(|(t, height, width)| {
+            (0..height * width).map(move |i| [t, (i / width) as isize, (i % width) as isize, 0])
+        })
+        .collect();
+    let mut image_cos = CpuTensor::zeros(&[positions.len(), freq_width]);
+    let mut image_sin = CpuTensor::zeros(&[positions.len(), freq_width]);
+    for (token, position) in positions.iter().enumerate() {
+        write_qwen_rope_token(
+            &mut image_cos.data,
+            &mut image_sin.data,
+            token,
+            freq_width,
+            axes,
+            theta,
+            position,
+        );
     }
     let mut text_cos = CpuTensor::zeros(&[text_seq_len, freq_width]);
     let mut text_sin = CpuTensor::zeros(&[text_seq_len, freq_width]);

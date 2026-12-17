@@ -142,6 +142,15 @@ line, and FLUX.2 163-221 s. Two causes:
 In the service after both: SDXL 44 s, FLUX.2 137 s. A chat that arrives during an image
 has its first token in 0.2-0.55 s.
 
+## Editing with FLUX.2 klein
+
+img2img at `denoising_strength` 1 now edits by instruction: the picture's latents follow
+the noisy ones as tokens, ten steps away on the first rope axis. At full strength
+nothing of the picture is left in the noise, so plain img2img has no use for that value.
+Lower strengths work as before. Two edits (snow on everything; a blue and white striped
+tower) changed what was asked and nothing else, judged by eye. 270 s at 1024x1024 with
+24 steps and CFG 4, about twice a plain image, beside a loaded chat model.
+
 ## int4
 
 - The packer scaled each group by its largest value. It now uses the clip search the
