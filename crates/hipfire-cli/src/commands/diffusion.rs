@@ -307,6 +307,9 @@ pub struct DiffusionTxt2VideoArgs {
     /// Output MP4 path
     #[arg(long, short)]
     pub output: PathBuf,
+    /// Picture to start from; scaled to cover the frame and cropped
+    #[arg(long)]
+    pub image: Option<PathBuf>,
     /// Width in pixels, a multiple of 32
     #[arg(long, default_value_t = 768)]
     pub width: usize,
@@ -1120,6 +1123,7 @@ fn run_txt2video(args: DiffusionTxt2VideoArgs, loaded: &LoadedConfig) -> anyhow:
             frames: args.frames,
             fps: args.fps,
             seed: args.seed,
+            image: args.image.as_deref().map(load_rgb_image).transpose()?,
         },
         resolve_runtime_options(args.rocm_device_id)?,
         &mut |done| {
@@ -1131,8 +1135,15 @@ fn run_txt2video(args: DiffusionTxt2VideoArgs, loaded: &LoadedConfig) -> anyhow:
             Ok(())
         },
     )?;
-    let mp4 = hipfire_media::encode_mp4(&video.rgb, video.width, video.height, video.fps)
-        .map_err(anyhow::Error::msg)?;
+    let mp4 = hipfire_media::encode_mp4(
+        &video.rgb,
+        video.width,
+        video.height,
+        video.fps,
+        &video.sound,
+        hipfire_diffusion::AUDIO_RATE,
+    )
+    .map_err(anyhow::Error::msg)?;
     std::fs::write(&args.output, mp4)?;
     println!(
         "{} in {:.1} s",

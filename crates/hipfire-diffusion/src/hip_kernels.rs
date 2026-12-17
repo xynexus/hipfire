@@ -2032,4 +2032,80 @@ extern "C" __global__ void diffusion_ltx_unfold(
     const unsigned folds = channels * st * sh * sw, h = height / sh, w = width / sw;
     out[i] = in[(((long)(t / st) * folds + fold) * h + y / sh) * w + x / sw];
 }
+
+// Zeros around; `above` and `left` of them before the first row and column.
+extern "C" __global__ void diffusion_ltx_conv(
+    const float* __restrict__ in, const float* __restrict__ w,
+    const float* __restrict__ bias, float* __restrict__ out,
+    int total, int channels, int in_height, int height, int width,
+    int kh, int kw, int dilation, int above, int left
+) {
+    ITEM(total);
+    const int x = i % width, y = i / width % height, o = i / width / height;
+    float sum = bias[o];
+    const float* k = w + (long)o * channels * kh * kw;
+    for (int c = 0; c < channels; ++c) {
+        const float* plane = in + (long)c * in_height * width;
+        for (int a = 0; a < kh; ++a) {
+            const int row = y + a - above;
+            for (int b = 0; b < kw; ++b, ++k) {
+                const int col = x + b * dilation - left;
+                if (row >= 0 && row < in_height && col >= 0 && col < width)
+                    sum += plane[row * width + col] * *k;
+            }
+        }
+    }
+    out[i] = sum;
+}
+
+// Transposed convolution along the width; w is [in][out][kernel].
+extern "C" __global__ void diffusion_ltx_upsample(
+    const float* __restrict__ in, const float* __restrict__ w,
+    const float* __restrict__ bias, float* __restrict__ out,
+    int total, int channels, int outputs, int width, int kernel, int rate, int pad
+) {
+    ITEM(total);
+    const int o = i / (width * rate), at = i % (width * rate) + pad;
+    const int first = max(0, (at - kernel + rate) / rate), last = min(width - 1, at / rate);
+    float sum = bias[o];
+    for (int c = 0; c < channels; ++c)
+        for (int s = first; s <= last; ++s)
+            sum += in[(long)c * width + s] * w[((long)c * outputs + o) * kernel + at - s * rate];
+    out[i] = sum;
+}
+
+// Twice the rate, x + sin^2(alpha x) * beta, and back, each through 12 taps.
+extern "C" __global__ void diffusion_ltx_snake(
+    const float* __restrict__ in, const float* __restrict__ alpha,
+    const float* __restrict__ beta, const float* __restrict__ up,
+    const float* __restrict__ down, float* __restrict__ out, int total, int width
+) {
+    ITEM(total);
+    const int t = i % width, c = i / width;
+    const float* row = in + (long)c * width;
+    float sum = 0;
+    for (int k = 0; k < 12; ++k) {
+        const int at = min(max(2 * t + k - 5, 0), 2 * width - 1) + 15;
+        float x = 0;
+        for (int s = (at - 10) / 2; s <= at / 2; ++s)
+            x += row[min(max(s - 5, 0), width - 1)] * up[at - 2 * s];
+        x *= 2;
+        const float wave = sinf(x * alpha[c]);
+        sum += down[k] * (x + wave * wave * beta[c]);
+    }
+    out[i] = sum;
+}
+
+extern "C" __global__ void diffusion_ltx_double(
+    const float* __restrict__ in, float* __restrict__ out, int total, int height, int width
+) {
+    ITEM(total);
+    const unsigned x = i % (2 * width), y = i / (2 * width);
+    out[i] = in[((long)(y / (2 * height)) * height + y % (2 * height) / 2) * width + x / 2];
+}
+
+extern "C" __global__ void diffusion_ltx_divide(float* x, int total, int by) {
+    ITEM(total);
+    x[i] /= by;
+}
 "#;

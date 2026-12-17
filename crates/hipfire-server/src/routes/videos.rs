@@ -17,7 +17,9 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 
-use super::sdapi::{diffusion_error_response, discover_diffusion_hfq_models, run_on_gpu};
+use super::sdapi::{
+    decode_sd_init_images, diffusion_error_response, discover_diffusion_hfq_models, run_on_gpu,
+};
 use crate::state::SharedState;
 
 const KEPT: usize = 16;
@@ -40,6 +42,9 @@ pub struct CreateVideo {
     pub fps: Option<f32>,
     #[serde(default)]
     pub seed: Option<i64>,
+    /// The first frame, in base64 or as a data URL.
+    #[serde(default, alias = "input_reference")]
+    pub image: Option<String>,
 }
 
 impl CreateVideo {
@@ -73,7 +78,13 @@ impl CreateVideo {
                 "{width}x{height} for {frames} frames is too large; ask for less of either"
             ));
         }
+        let image = self.image.clone().filter(|image| !image.is_empty());
+        let image = image
+            .map(|image| decode_sd_init_images(&[image]))
+            .transpose()
+            .map_err(|error| error.to_string())?;
         Ok(VideoRequest {
+            image,
             prompt: self.prompt.clone(),
             width,
             height,
@@ -214,8 +225,15 @@ pub async fn create_video(
                 set_outcome(&running, Outcome::Running(done.max(0.001)));
                 gpu.yield_if_wanted()
             })?;
-            hipfire_media::encode_mp4(&video.rgb, video.width, video.height, video.fps)
-                .map_err(DiffusionError::Io)
+            hipfire_media::encode_mp4(
+                &video.rgb,
+                video.width,
+                video.height,
+                video.fps,
+                &video.sound,
+                hipfire_diffusion::AUDIO_RATE,
+            )
+            .map_err(DiffusionError::Io)
         })
         .await;
         set_outcome(

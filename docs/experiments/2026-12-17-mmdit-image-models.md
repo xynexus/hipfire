@@ -102,15 +102,45 @@ our resized picture (one 8-bit level off at most) against its own gives 0.976.
 transformer before quantizing, so it costs nothing at run time. A LoRA that names a
 weight the model lacks is refused, not applied in part. With the 8-step Qwen-Image
 Lightning V2.0 (shift 3, no terminal shift, CFG 1) an oq6 image takes 41 s instead of
-about 210, and lettering stays clean. The server defaults to 8 steps and CFG 1 for
+about 210, and lettering stays clean. An edit with the Edit Lightning LoRA takes 137 s
+beside a loaded chat model instead of 595, and the picture is nearly the same one. The server defaults to 8 steps and CFG 1 for
 Qwen-Image models with "lightning" in the name.
 
 ## LTX-2.3 22B distilled
 
 Text to video, 8 steps without CFG. Gemma 3 12B and the connectors are int8, the
-transformer oq6. The sound stream is denoised, because the picture attends to it, but
-not decoded. 141 s alone: text 12, steps 11.4 each, decoding 38. Judged by eye on
-three clips; there is no numeric comparison with a reference yet.
+transformer oq6. 141 s alone for 768x512x121: text 12, steps 11.4 each, decoding 38.
+The picture is judged by eye on three clips; it has no numeric comparison with a
+reference yet.
+
+The sound is decoded to 48 kHz stereo: the mel decoder and the first vocoder (16 kHz),
+then the second vocoder, which adds the upper band to a resampled copy. Against
+diffusers at f32 on the CPU, from the same latents: cosine 1.0, largest difference of a
+sample 0.0013 at RMS 0.18 (3 s clip). The kernels are plain f32 loops.
+
+A picture can be given as the first frame (`image` in the API, `--image`). Its tokens
+keep timestep zero and are not sampled; the crossing between picture and sound uses the
+sampled timestep for all tokens, as the reference does for 2.3. A single frame makes
+the causal video encoder a 2-D network, so it reuses the decoder's layers. The first frame comes
+back at 33 dB from the picture, after H.264. A 4 s clip takes 143 s beside the chat model.
+
+## Serving overhead
+
+In the service, next to the chat model, SDXL took 67-80 s against 46 s from the command
+line, and FLUX.2 163-221 s. Two causes:
+
+- The pause hook emptied the GPU's queue at every attention, which left the GPU idle a
+  third of the time on SDXL's short kernels. Pauses are now about 200 ms of GPU work
+  apart, by adapting how many attentions to skip; a limit in host time would let a
+  large model queue a whole step.
+- The buffer pool gave back every buffer of a size class that was too small for a
+  request. Steps that mix sizes then allocated them anew each time, and near the memory
+  limit the kernel swaps to make 2 MiB pages. It now looks for one that fits and gives
+  back at most one. Swapping in an SDXL run fell from 1.9-2.9 GB to 0.6-0.9 GB; same
+  image.
+
+In the service after both: SDXL 44 s, FLUX.2 137 s. A chat that arrives during an image
+has its first token in 0.2-0.55 s.
 
 ## int4
 

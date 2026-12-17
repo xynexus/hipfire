@@ -228,8 +228,16 @@ impl Drop for ScratchDir {
 }
 
 /// Encode RGB8 frames, back to back in `rgb`, as an H.264 MP4 and return its bytes.
-/// Width and height must be even.
-pub fn encode_mp4(rgb: &[u8], width: usize, height: usize, fps: f32) -> Result<Vec<u8>, String> {
+/// Width and height must be even. `sound` is interleaved stereo at `rate` samples a
+/// second, or empty.
+pub fn encode_mp4(
+    rgb: &[u8],
+    width: usize,
+    height: usize,
+    fps: f32,
+    sound: &[f32],
+    rate: u32,
+) -> Result<Vec<u8>, String> {
     if width * height == 0 || rgb.is_empty() || rgb.len() % (width * height * 3) != 0 {
         return Err(format!(
             "hipfire-media: {} bytes are not whole {width}x{height} frames",
@@ -240,12 +248,23 @@ pub fn encode_mp4(rgb: &[u8], width: usize, height: usize, fps: f32) -> Result<V
     let scratch = ScratchDir::new()?;
     let (raw, mp4) = (scratch.dir.join("frames.rgb"), scratch.dir.join("out.mp4"));
     std::fs::write(&raw, rgb).map_err(|e| format!("hipfire-media: write frames: {e}"))?;
-    let out = Command::new("ffmpeg")
+    let mut ffmpeg = Command::new("ffmpeg");
+    ffmpeg
         .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"])
         .args(["-f", "rawvideo", "-pix_fmt", "rgb24"])
         .args(["-s", &format!("{width}x{height}"), "-r", &fps.to_string()])
         .arg("-i")
-        .arg(&raw)
+        .arg(&raw);
+    if !sound.is_empty() {
+        let pcm = scratch.dir.join("sound.f32");
+        let bytes: Vec<u8> = sound.iter().flat_map(|s| s.to_le_bytes()).collect();
+        std::fs::write(&pcm, bytes).map_err(|e| format!("hipfire-media: write sound: {e}"))?;
+        ffmpeg
+            .args(["-f", "f32le", "-ar", &rate.to_string(), "-ac", "2", "-i"])
+            .arg(&pcm)
+            .args(["-c:a", "aac", "-b:a", "192k"]);
+    }
+    let out = ffmpeg
         .args(["-c:v", "libx264", "-crf", "17", "-pix_fmt", "yuv420p"])
         // BT.709 is what players assume of an untagged HD file.
         .args(["-vf", "scale=out_color_matrix=bt709:out_range=tv"])
@@ -363,7 +382,7 @@ mod tests {
             return;
         }
         let rgb = [200u8, 60, 30].repeat(64 * 48 * 9);
-        let Ok(mp4) = encode_mp4(&rgb, 64, 48, 24.0) else {
+        let Ok(mp4) = encode_mp4(&rgb, 64, 48, 24.0, &[0.1; 960], 48_000) else {
             eprintln!("skipping: ffmpeg cannot encode libx264");
             return;
         };
@@ -376,6 +395,6 @@ mod tests {
         for (got, want) in pixel.iter().zip([200u8, 60, 30]) {
             assert!(got.abs_diff(want) <= 6, "{pixel:?}");
         }
-        assert!(encode_mp4(&rgb[1..], 64, 48, 24.0).is_err());
+        assert!(encode_mp4(&rgb[1..], 64, 48, 24.0, &[], 1).is_err());
     }
 }
