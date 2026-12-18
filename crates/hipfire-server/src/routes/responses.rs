@@ -769,7 +769,12 @@ async fn stream_responses(
             let (mut n_tokens, mut finish_reason, mut done_json) =
                 (0u32, "stop".to_string(), Value::Null);
             loop {
-                match batch_rx.recv().await {
+                // Select on the client too: queued, no token arrives to notice it.
+                let event = tokio::select! {
+                    e = batch_rx.recv() => e,
+                    _ = tx.closed() => return,
+                };
+                match event {
                     Some(crate::batch_runner::BatchEvent::Token(t)) => {
                         if tx.is_closed() {
                             // Dropping the receiver ends the session in the runner.

@@ -110,6 +110,42 @@ fn batch_envelope_ok() -> bool {
     !hierarchical && !dflash && !pp_multi
 }
 
+/// A queued request's event stream. Dropping it (the client went away) withdraws
+/// the request from the scheduler queue and the inbox, so an abandoned request is
+/// neither counted as queued nor prefilled when its turn comes. Once the runner
+/// has taken it, both are no-ops and the runner's `is_closed` check stops it.
+pub struct BatchRx {
+    rx: tokio::sync::mpsc::UnboundedReceiver<BatchEvent>,
+    state: SharedState,
+    id: String,
+}
+
+impl BatchRx {
+    pub fn new(
+        rx: tokio::sync::mpsc::UnboundedReceiver<BatchEvent>,
+        state: SharedState,
+        id: String,
+    ) -> Self {
+        Self { rx, state, id }
+    }
+
+    pub async fn recv(&mut self) -> Option<BatchEvent> {
+        self.rx.recv().await
+    }
+}
+
+impl Drop for BatchRx {
+    fn drop(&mut self) {
+        let (state, id) = (self.state.clone(), std::mem::take(&mut self.id));
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                state.work_scheduler.lock().await.cancel_pending(&id);
+                state.batch_inbox.lock().await.remove(&id);
+            });
+        }
+    }
+}
+
 /// One event delivered from the batch runner back to a waiting request task.
 #[derive(Clone, Debug)]
 pub enum BatchEvent {
@@ -3932,6 +3968,40 @@ mod tests {
             events(&mut rx).as_slice(),
             [BatchEvent::Error(FailKind::Unavailable, _)]
         ));
+    }
+
+    // A client that leaves while its request is queued takes the request with it:
+    // nothing is left in the scheduler queue or the inbox to be prefilled later.
+    #[tokio::test]
+    async fn dropping_a_queued_receiver_withdraws_it() {
+        let state = crate::state::AppState::new(hipfire_config::HipfireConfig::default());
+        let (p, rx) = pending("gone");
+        state
+            .batch_inbox
+            .lock()
+            .await
+            .insert("gone".into(), ScheduledJob::Text(p));
+        let w = hipfire_scheduler::WorkloadSpec::microbatchable(
+            "gone".to_string(),
+            hipfire_scheduler::WorkloadClass::TokenPrefill,
+            64,
+            now_ms(),
+            hipfire_scheduler::WorkloadResources::default(),
+            "w".to_string(),
+            8,
+        );
+        state.work_scheduler.lock().await.enqueue(w).unwrap();
+        drop(BatchRx::new(rx, state.clone(), "gone".into()));
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert!(state.batch_inbox.lock().await.is_empty());
+        assert!(state
+            .work_scheduler
+            .lock()
+            .await
+            .next_batch(now_ms())
+            .is_none());
     }
 
     // One session the worker could not prefill fails alone, with its reason; the

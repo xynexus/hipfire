@@ -2594,13 +2594,7 @@ pub(crate) async fn submit_batch_job(
     req_id: &str,
     request_max_tokens: u32,
     owner: WorkloadOwner,
-) -> Result<
-    (
-        RequestGenerationControls,
-        tokio::sync::mpsc::UnboundedReceiver<crate::batch_runner::BatchEvent>,
-    ),
-    String,
-> {
+) -> Result<(RequestGenerationControls, crate::batch_runner::BatchRx), String> {
     let (controls, sampling) = {
         let cfg = state.config.lock().await;
         let resolved = cfg.resolve_for_model(model_arg);
@@ -2711,7 +2705,10 @@ pub(crate) async fn submit_batch_job(
         return Err(format!("scheduler admission: {e}"));
     }
     state.prefill_notify.notify_waiters();
-    Ok((controls, rx))
+    Ok((
+        controls,
+        crate::batch_runner::BatchRx::new(rx, state.clone(), req_id.to_string()),
+    ))
 }
 
 /// The `DoneEvent` for a request the batch runner served. The runner counts
@@ -3333,7 +3330,12 @@ async fn stream_chat(
             let (mut n_tokens, mut finish_reason, mut done_json) =
                 (0u32, "stop".to_string(), Value::Null);
             loop {
-                match rx.recv().await {
+                // Select on the client too: queued, no token arrives to notice it.
+                let event = tokio::select! {
+                    e = rx.recv() => e,
+                    _ = tx.closed() => return,
+                };
+                match event {
                     Some(crate::batch_runner::BatchEvent::Token(t)) => {
                         if tx.is_closed() {
                             state.batch_inbox.lock().await.remove(&req_id);
