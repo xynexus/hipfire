@@ -2616,8 +2616,9 @@ async fn submit_batch_job(
             );
             hipfire_generate::BatchSampling {
                 temperature: p.temperature as f32,
-                top_p: p.top_p.unwrap_or(1.0) as f32,
-                top_k: p.top_k.unwrap_or(0),
+                // Unset stays unset: the daemon fills the legacy defaults.
+                top_p: body.top_p.map(|v| v as f32),
+                top_k: p.top_k,
                 repeat_penalty: p.repeat_penalty.unwrap_or(1.0) as f32,
                 presence_penalty: body.presence_penalty.unwrap_or(0.0).max(0.0) as f32,
                 frequency_penalty: body.frequency_penalty.unwrap_or(0.0).max(0.0) as f32,

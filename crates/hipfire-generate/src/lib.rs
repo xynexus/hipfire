@@ -677,8 +677,10 @@ pub struct GenerateBatchDecodeSession {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 pub struct BatchSampling {
     pub temperature: f32,
-    pub top_p: f32,
-    pub top_k: usize,
+    /// `None`: the daemon's default, as on the legacy path (the model's
+    /// sampler profile, else 0.8 / 20).
+    pub top_p: Option<f32>,
+    pub top_k: Option<usize>,
     pub repeat_penalty: f32,
     pub presence_penalty: f32,
     pub frequency_penalty: f32,

@@ -580,8 +580,51 @@ pub fn decode_step(
         .ok_or("no registered backend")?;
     let t0 = Instant::now();
     // Sampler scratch, only when a session samples. The penalty window is the
-    // legacy path's 128 tokens.
+    // legacy path's 128 tokens; unset top_p / top_k take the legacy defaults.
     const WINDOW: usize = 128;
+    let profile = m
+        .registered_backend
+        .as_ref()
+        .map(|b| b.profile.sampler.clone());
+    let default_top_p = profile.as_ref().and_then(|s| s.top_p).unwrap_or(0.8);
+    let default_top_k = profile.as_ref().and_then(|s| s.top_k).unwrap_or(20);
+    let resolved: Vec<Option<(f32, f32, usize)>> = envelope
+        .sessions
+        .iter()
+        .map(|s| {
+            s.sampling.map(|sp| {
+                (
+                    sp.temperature,
+                    sp.top_p.unwrap_or(default_top_p),
+                    sp.top_k.unwrap_or(default_top_k),
+                )
+            })
+        })
+        .collect();
+    // The two-stage lm_head masks every row outside its shortlist, sized from
+    // this; the legacy path sets it per request. Here the forward serves every
+    // session, so it gets the most permissive (greedy when none samples).
+    // ponytail: the first token's logits came from prefill, under the previous
+    // policy.
+    let lm = resolved.iter().flatten().fold(
+        hipfire_runtime::llama::LmheadSampling {
+            temperature: 0.0,
+            top_k: 1,
+            top_p: 0.0,
+            needs_full_logits: false,
+        },
+        |mut a, &(t, p, k)| {
+            a.temperature = a.temperature.max(t);
+            a.top_p = a.top_p.max(p);
+            a.top_k = if k == 0 || a.top_k == 0 {
+                0
+            } else {
+                a.top_k.max(k)
+            };
+            a
+        },
+    );
+    hipfire_runtime::llama::set_lmhead_sampling(lm);
     let scratch = if envelope.sessions.iter().any(|s| s.sampling.is_some()) {
         Some((
             gpu.alloc_owned(&[2], hipfire_rdna::DType::F32)
@@ -627,12 +670,16 @@ pub fn decode_step(
                 let logits = bb
                     .session_logits(sid)
                     .ok_or_else(|| format!("decode session {sid} has no logits"))?;
-                let sampled = match (&session.sampling, &scratch) {
-                    (Some(sp), Some((sample_buf, repeat_buf))) => {
+                let sampled = match (&session.sampling, &scratch, resolved[i]) {
+                    (
+                        Some(sp),
+                        Some((sample_buf, repeat_buf)),
+                        Some((temperature, top_p, top_k)),
+                    ) => {
                         let cfg = hipfire_runtime::sampler::SamplerConfig {
-                            temperature: sp.temperature,
-                            top_p: sp.top_p,
-                            top_k: sp.top_k,
+                            temperature,
+                            top_p,
+                            top_k,
                             repeat_penalty: sp.repeat_penalty,
                             repeat_window: WINDOW,
                             presence_penalty: sp.presence_penalty,
@@ -683,7 +730,15 @@ pub fn decode_step(
         let room = batch_backend_ref(m)?
             .session_kv_capacity(&envelope.sessions[0].session_id)
             .is_some_and(|cap| envelope.sessions[0].logical_position + committed[0].len() < cap);
-        if !(lone && !o.stop && room && batch_backend_ref(m)?.last_step_free()) {
+        // A lone session also runs on through steps that cost a forward, up to
+        // LONE_RUN tokens a call: each return to the server costs ~5 ms, which
+        // was 11% of greedy and 23% of sampled decode (fewer drafts accepted,
+        // so more returns). A request arriving meanwhile waits for the call.
+        // ponytail: fixed run length; end the run early on a waiter if 8
+        // tokens (~100 ms) of join latency ever matters.
+        const LONE_RUN: usize = 8;
+        let more = batch_backend_ref(m)?.last_step_free() || committed[0].len() < LONE_RUN;
+        if !(lone && !o.stop && room && more) {
             break;
         }
     }

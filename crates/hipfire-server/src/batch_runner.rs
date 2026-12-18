@@ -3390,8 +3390,8 @@ mod tests {
                 ignore_eos: true,
                 sampling: Some(hipfire_generate::BatchSampling {
                     temperature: 0.85,
-                    top_p: 0.95,
-                    top_k: 0,
+                    top_p: Some(0.95),
+                    top_k: None,
                     repeat_penalty: 1.05,
                     presence_penalty: 0.0,
                     frequency_penalty: 0.0,
