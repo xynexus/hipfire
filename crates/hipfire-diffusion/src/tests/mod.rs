@@ -123,19 +123,19 @@ pub(crate) fn zero_clip_layer(hidden: usize) -> ClipEncoderLayer {
     };
     let norm_bias = bias.clone();
     ClipEncoderLayer {
-        q_proj_weight: square.clone(),
+        q_proj_weight: square.clone().into(),
         q_proj_bias: bias.clone(),
-        k_proj_weight: square.clone(),
+        k_proj_weight: square.clone().into(),
         k_proj_bias: bias.clone(),
-        v_proj_weight: square.clone(),
+        v_proj_weight: square.clone().into(),
         v_proj_bias: bias.clone(),
-        out_proj_weight: square.clone(),
+        out_proj_weight: square.clone().into(),
         out_proj_bias: bias.clone(),
         layer_norm1_weight: norm_weight.clone(),
         layer_norm1_bias: norm_bias.clone(),
-        fc1_weight: square.clone(),
+        fc1_weight: square.clone().into(),
         fc1_bias: bias.clone(),
-        fc2_weight: square,
+        fc2_weight: square.into(),
         fc2_bias: bias,
         layer_norm2_weight: norm_weight,
         layer_norm2_bias: norm_bias,
@@ -307,6 +307,7 @@ pub(crate) fn tiny_runtime_config() -> StableDiffusionConfig {
             num_attention_heads: Some(1),
             max_position_embeddings: Some(4),
             vocab_size: Some(4),
+            hidden_act: None,
         },
         text_encoder_2: None,
         unet: UnetConfig {
@@ -985,6 +986,8 @@ pub(crate) fn tiny_txt2img_test_pipeline(
         hidden_size: 2,
         max_length: 4,
         n_heads: 1,
+        penultimate: false,
+        gelu: false,
     };
     DiffusionPipeline {
         summary: summarize_hfq(Path::new("/tmp/tiny-runtime.hfq"), &metadata),
@@ -1002,6 +1005,7 @@ pub(crate) fn tiny_txt2img_test_pipeline(
             text_conditioner: None,
             flux2_text_conditioner: None,
             krea2_tokenizer: None,
+            vision: None,
             flux2_tokenizer: None,
             flux2_text_max_length: 512,
         }),
@@ -1065,6 +1069,8 @@ pub(crate) fn tiny_inpaint_test_pipeline(
         hidden_size: 2,
         max_length: 4,
         n_heads: 1,
+        penultimate: false,
+        gelu: false,
     };
     let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let pipeline = DiffusionPipeline {
@@ -1085,6 +1091,7 @@ pub(crate) fn tiny_inpaint_test_pipeline(
             text_conditioner: None,
             flux2_text_conditioner: None,
             krea2_tokenizer: None,
+            vision: None,
             flux2_tokenizer: None,
             flux2_text_max_length: 512,
         }),
@@ -1111,7 +1118,6 @@ pub(crate) fn qwen_tiny_transformer_denoiser_tensors() -> Vec<HfqMemTensor> {
     let attn = format!("{block}.attn");
     let time = "transformer/tensors/time_text_embed.timestep_embedder";
     let identity2 = [1.0, 0.0, 0.0, 1.0];
-    let geglu_identity = [1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0];
     let silu_one = silu(1.0);
     let mut modulation_weight = vec![0.0f32; 12 * 2];
     modulation_weight[10 * 2] = silu_one.recip();
@@ -1159,10 +1165,10 @@ pub(crate) fn qwen_tiny_transformer_denoiser_tensors() -> Vec<HfqMemTensor> {
         f32_mem_tensor(&format!("{attn}.to_add_out.weight"), &[2, 2], &identity2),
         f32_mem_tensor(
             &format!("{block}.img_mlp.net.0.proj.weight"),
-            &[4, 2],
-            &geglu_identity,
+            &[2, 2],
+            &identity2,
         ),
-        f32_mem_tensor(&format!("{block}.img_mlp.net.0.proj.bias"), &[4], &[0.0; 4]),
+        f32_mem_tensor(&format!("{block}.img_mlp.net.0.proj.bias"), &[2], &[0.0; 2]),
         f32_mem_tensor(
             &format!("{block}.img_mlp.net.2.weight"),
             &[2, 2],
@@ -1171,10 +1177,10 @@ pub(crate) fn qwen_tiny_transformer_denoiser_tensors() -> Vec<HfqMemTensor> {
         f32_mem_tensor(&format!("{block}.img_mlp.net.2.bias"), &[2], &[0.0; 2]),
         f32_mem_tensor(
             &format!("{block}.txt_mlp.net.0.proj.weight"),
-            &[4, 2],
-            &geglu_identity,
+            &[2, 2],
+            &identity2,
         ),
-        f32_mem_tensor(&format!("{block}.txt_mlp.net.0.proj.bias"), &[4], &[0.0; 4]),
+        f32_mem_tensor(&format!("{block}.txt_mlp.net.0.proj.bias"), &[2], &[0.0; 2]),
         f32_mem_tensor(
             &format!("{block}.txt_mlp.net.2.weight"),
             &[2, 2],
@@ -1304,10 +1310,11 @@ pub(crate) fn qwen_block_expected_mlp_only(hidden: &CpuTensor) -> Vec<f32> {
     let inv_std = (var + 1e-6).sqrt().recip();
     let norm0 = (hidden.data[0] - mean) * inv_std;
     let norm1 = (hidden.data[1] - mean) * inv_std;
-    vec![
-        hidden.data[0] + norm0 * gelu(norm0),
-        hidden.data[1] + norm1 * gelu(norm1),
-    ]
+    let mlp = gelu_tanh(CpuTensor {
+        shape: vec![2],
+        data: vec![norm0, norm1],
+    });
+    vec![hidden.data[0] + mlp.data[0], hidden.data[1] + mlp.data[1]]
 }
 
 pub(crate) fn q4f16_g64_mem_tensor(name: &str, shape: &[u32], data: &[f32]) -> HfqMemTensor {

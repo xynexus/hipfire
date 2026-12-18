@@ -78,6 +78,9 @@ impl DiffusionPipeline {
         let latent_shape = latent_shape_for_request(&self.config, request)?;
         let conditioning =
             self.prepare_conditioning_batch_with_runtime_context(request, runtime_context)?;
+        // The encoders are done for this request, and their memory is better spent
+        // on the denoiser: 4 to 8 GB beside a loaded LLM.
+        runtime_context.free_weights("text_encoder/")?;
         let seeds = request
             .prompts
             .iter()
@@ -174,18 +177,25 @@ impl DiffusionPipeline {
         let cfg_is_identity = classifier_free_guidance_is_identity(request.cfg_scale);
         let mut prompt_conds = Vec::with_capacity(request.prompts.len());
         let mut negative_conds = Vec::with_capacity(request.prompts.len());
+        let image = runtime_context.prompt_image.take();
+        let mut encode = |prompt: &str| {
+            match &image {
+                Some(image) => runtime.qwen_edit_conditioning(prompt, image, runtime_context),
+                None => runtime.krea2_conditioning_from_prompt(prompt, runtime_context),
+            }?
+            .ok_or_else(missing)
+        };
         for prompt in &request.prompts {
-            let cond = runtime
-                .krea2_conditioning_from_prompt(&prompt.prompt, runtime_context)?
-                .ok_or_else(missing)?;
+            let cond = encode(&prompt.prompt)?;
             if cfg_is_identity {
                 negative_conds.push(cond.clone());
             } else {
-                negative_conds.push(
-                    runtime
-                        .krea2_conditioning_from_prompt(&prompt.negative_prompt, runtime_context)?
-                        .ok_or_else(missing)?,
-                );
+                // The reference pipelines' empty negative prompt is one space.
+                let negative = match prompt.negative_prompt.as_str() {
+                    "" => " ",
+                    text => text,
+                };
+                negative_conds.push(encode(negative)?);
             }
             prompt_conds.push(cond);
         }

@@ -977,6 +977,10 @@ pub struct HfqFile {
     /// Lazy rather than built in each constructor: `HfqFile` has four, and a
     /// consumer that never touches the trait should not pay for it.
     ms_infos: std::cell::OnceCell<Vec<TensorInfo>>,
+    /// Weight patches laid over this file ([`Self::apply_patch`]), and the
+    /// patch each replaced tensor (by index) is now read from.
+    patches: Vec<File>,
+    patched: HashMap<usize, usize>,
 }
 
 /// Keep GPU-decodable recodings packed in RAM instead of expanding them at load.
@@ -1211,6 +1215,8 @@ impl HfqFile {
         let bf16_packed = expand_bf16_index(&mut tensors);
         Ok(Self {
             ms_infos: std::cell::OnceCell::new(),
+            patches: Vec::new(),
+            patched: HashMap::new(),
             _file: file,
             path: path.to_path_buf(),
             arch_id,
@@ -1357,6 +1363,8 @@ impl HfqFile {
         let file = File::open(dir.join("config.json"))?;
         Ok(Self {
             ms_infos: std::cell::OnceCell::new(),
+            patches: Vec::new(),
+            patched: HashMap::new(),
             _file: file,
             path: dir.to_path_buf(),
             arch_id,
@@ -1372,6 +1380,89 @@ impl HfqFile {
             tensors,
             st_locs,
         })
+    }
+
+    /// Lay a weight patch (`hipfire-quantize --patch-only`) over this file: each
+    /// tensor it holds replaces the base's of the same name for every later
+    /// read. Nothing on disk changes. Returns how many tensors were replaced.
+    ///
+    /// Refused whole, leaving the file as it was, unless the patch names this
+    /// exact base and every tensor can be replaced.
+    pub fn apply_patch(&mut self, path: &Path) -> Result<usize, String> {
+        let at = path.display();
+        let patch = Self::open(path).map_err(|e| format!("weight patch {at}: {e}"))?;
+        let json = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap_or_default();
+        let (pm, bm) = (json(&patch.metadata_json), json(&self.metadata_json));
+        let want = pm["weight_patch"]["base_quantization_hash"]
+            .as_str()
+            .ok_or_else(|| format!("{at} is not a weight patch"))?;
+        let have = bm["quantization_hash"]["value"].as_str().unwrap_or("none");
+        if want != have {
+            return Err(format!(
+                "weight patch {at} was built for a base with hash {want}; this model is {have}"
+            ));
+        }
+        if self.st_source.is_some() {
+            return Err(format!("weight patch {at}: the base is not an .hfq file"));
+        }
+        let paged: std::collections::HashSet<&str> = self
+            .modules
+            .iter()
+            .flat_map(|m| m.tensors.iter().map(|t| t.name.as_str()))
+            .collect();
+        let mut at_idx = Vec::with_capacity(patch.tensors.len());
+        for t in &patch.tensors {
+            let idx = *self
+                .tensor_map
+                .get(&t.name)
+                .ok_or_else(|| format!("weight patch {at}: the model has no tensor {}", t.name))?;
+            if self.tensors[idx].shape != t.shape {
+                return Err(format!(
+                    "weight patch {at}: {} is {:?}, the model's is {:?}",
+                    t.name, t.shape, self.tensors[idx].shape
+                ));
+            }
+            // An AWQ-scaled weight and its scale are one value; replacing only
+            // the weight would leave the runtime dividing by a stale scale.
+            let stem = t.name.strip_suffix(".weight").unwrap_or(&t.name);
+            let scale = format!("{stem}.awq_scale.weight");
+            if self.tensor_map.contains_key(&scale) && !patch.tensor_map.contains_key(&scale) {
+                return Err(format!(
+                    "weight patch {at}: {} comes without {scale}",
+                    t.name
+                ));
+            }
+            at_idx.push(idx);
+        }
+        let n = at_idx.len();
+        // The expert pager reads whole modules by offset from the base file, so it
+        // would page the base's bytes for a patched expert. Without the table,
+        // every arch loads its experts resident, through reads that follow the
+        // patch. ponytail: costs paging; a per-module file in the pager lifts it.
+        if patch
+            .tensors
+            .iter()
+            .any(|t| paged.contains(t.name.as_str()))
+        {
+            eprintln!("weight patch {at}: it replaces paged experts, so experts load resident");
+            self.modules.clear();
+        }
+        let p = self.patches.len();
+        for ((idx, t), packed) in at_idx.into_iter().zip(patch.tensors).zip(patch.bf16_packed) {
+            self.tensors[idx] = t;
+            self.bf16_packed[idx] = packed;
+            self.patched.insert(idx, p);
+        }
+        self.patches.push(patch._file);
+        self.ms_infos = std::cell::OnceCell::new();
+        Ok(n)
+    }
+
+    /// The file tensor `idx` is read from: this one, or the patch over it.
+    fn file_of(&self, idx: usize) -> &File {
+        self.patched
+            .get(&idx)
+            .map_or(&self._file, |&p| &self.patches[p])
     }
 
     /// Drop the mmap to free the virtual address mapping. After this call,
@@ -1640,7 +1731,7 @@ impl HfqFile {
             }
             return Some((info, self.pread_buf.borrow()));
         }
-        let fd = self._file.as_raw_fd();
+        let fd = self.file_of(idx).as_raw_fd();
         // Read the physical extent — compressed for a BF16L3 tensor, whose
         // `info.data_size` already advertises the expanded length.
         let (phys_off, phys_len) = self.physical_range(idx);
@@ -1723,7 +1814,7 @@ impl HfqFile {
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
-            let fd = self._file.as_raw_fd();
+            let fd = self.file_of(idx).as_raw_fd();
             // Physical extent: compressed for BF16L3, whose `info.data_size`
             // already advertises the expanded length.
             let (phys_off, phys_len) = self.physical_range(idx);
@@ -1787,7 +1878,7 @@ impl HfqFile {
         let mut lo = usize::MAX;
         let mut hi = 0usize;
         for (i, t) in self.tensors.iter().enumerate() {
-            if t.name.contains(&needle) {
+            if t.name.contains(&needle) && !self.patched.contains_key(&i) {
                 // Physical extent: a BF16L3 tensor's file range is its
                 // compressed length, not the expanded `data_size`. Using the
                 // latter would over-cover and evict the next tensor's pages.
@@ -1835,7 +1926,7 @@ impl HfqFile {
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
-            let fd = self._file.as_raw_fd();
+            let fd = self.file_of(idx).as_raw_fd();
             let (phys_off, _) = self.physical_range(idx);
             let start = phys_off + offset;
             let mut buf = vec![0u8; len];
@@ -1893,27 +1984,7 @@ impl HfqFile {
         len: usize,
     ) -> Option<impl FnOnce() -> Option<Vec<u8>> + Send + 'static> {
         use std::os::unix::io::AsRawFd;
-        if self.st_source.is_some() || len == 0 {
-            return None;
-        }
-        // (file offset, size) per name: `&self` is not Sync, a raw fd is.
-        let mut at = Vec::with_capacity(names.len());
-        for n in names {
-            let idx = self.resolve_idx(n)?;
-            if self.bf16_packed[idx].is_some() {
-                return None;
-            }
-            at.push((self.tensors[idx].data_offset, self.tensors[idx].data_size));
-        }
-        let mut offs = Vec::with_capacity(ranges.len());
-        for &(i, o) in ranges {
-            let (base, size) = *at.get(i as usize)?;
-            if o.checked_add(len)? > size {
-                return None;
-            }
-            offs.push((base + o) as libc::off_t);
-        }
-        let file = self._file.try_clone().ok()?;
+        let (file, offs) = self.resolve_byte_ranges(names, ranges, len)?;
         Some(move || {
             let fd = file.as_raw_fd();
             let mut out = vec![0u8; offs.len() * len];
@@ -1961,6 +2032,68 @@ impl HfqFile {
         })
     }
 
+    /// `ranges` resolved to absolute file offsets, plus a file handle a thread
+    /// can own: `&self` is not Sync, a cloned file is.
+    #[cfg(unix)]
+    fn resolve_byte_ranges(
+        &self,
+        names: &[String],
+        ranges: &[(u32, usize)],
+        len: usize,
+    ) -> Option<(std::fs::File, Vec<libc::off_t>)> {
+        if self.st_source.is_some() || len == 0 {
+            return None;
+        }
+        let mut at = Vec::with_capacity(names.len());
+        for n in names {
+            let idx = self.resolve_idx(n)?;
+            // One handle serves every range, so a patched tensor reads alone.
+            if self.bf16_packed[idx].is_some() || self.patched.contains_key(&idx) {
+                return None;
+            }
+            at.push((self.tensors[idx].data_offset, self.tensors[idx].data_size));
+        }
+        let mut offs = Vec::with_capacity(ranges.len());
+        for &(i, o) in ranges {
+            let (base, size) = *at.get(i as usize)?;
+            if o.checked_add(len)? > size {
+                return None;
+            }
+            offs.push((base + o) as libc::off_t);
+        }
+        Some((self._file.try_clone().ok()?, offs))
+    }
+
+    /// Only the WILLNEED hints of [`Self::tensor_byte_ranges`], issued from a
+    /// detached thread: the serving thread hinted a decode step's n-gram rows
+    /// itself, between enqueueing the step and blocking on its result. False
+    /// when the ranges do not resolve (the caller hints in place).
+    #[cfg(unix)]
+    pub fn tensor_byte_ranges_prefetch_detached(
+        &self,
+        names: &[String],
+        ranges: &[(u32, usize)],
+        len: usize,
+    ) -> bool {
+        use std::os::unix::io::AsRawFd;
+        let Some((file, offs)) = self.resolve_byte_ranges(names, ranges, len) else {
+            return false;
+        };
+        std::thread::spawn(move || {
+            for o in offs {
+                unsafe {
+                    libc::posix_fadvise(
+                        file.as_raw_fd(),
+                        o,
+                        len as libc::off_t,
+                        libc::POSIX_FADV_WILLNEED,
+                    );
+                }
+            }
+        });
+        true
+    }
+
     /// Ask the kernel to start reading `[offset, offset + len)` of `name` into
     /// the page cache (`POSIX_FADV_WILLNEED`), without waiting. Issued for many
     /// small ranges before reading them with [`Self::tensor_byte_range`], the
@@ -1979,7 +2112,7 @@ impl HfqFile {
             let (phys_off, _) = self.physical_range(idx);
             unsafe {
                 libc::posix_fadvise(
-                    self._file.as_raw_fd(),
+                    self.file_of(idx).as_raw_fd(),
                     (phys_off + offset) as libc::off_t,
                     len as libc::off_t,
                     libc::POSIX_FADV_WILLNEED,
@@ -2024,7 +2157,9 @@ impl HfqFile {
     /// computes overlapping ranges for a perfectly well-formed file and blames
     /// the artifact. That is exactly what `compose_hfq` did.
     pub fn physical_extent(&self, name: &str) -> Option<(usize, usize)> {
-        self.resolve_idx(name).map(|i| self.physical_range(i))
+        self.resolve_idx(name)
+            .filter(|i| !self.patched.contains_key(i))
+            .map(|i| self.physical_range(i))
     }
 
     pub fn is_bf16_expanded(&self, name: &str) -> bool {
@@ -2123,7 +2258,8 @@ impl HfqFile {
         // slab loader's raw file→GPU copy cannot do. Fall back to the
         // per-tensor path for the whole file rather than silently uploading
         // compressed bytes tagged as BF16.
-        self.st_source.is_none() && !self.has_bf16_expanded()
+        // Nor can it follow a patched tensor into the patch's file.
+        self.st_source.is_none() && !self.has_bf16_expanded() && self.patched.is_empty()
     }
 
     pub fn modules(&self) -> &[HfqModuleRecord] {
@@ -3970,6 +4106,87 @@ pub fn load_weights_paroquant_llama(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weight_patch_replaces_tensors_and_refuses_the_wrong_base() {
+        let dir = std::env::temp_dir().join(format!("hfq_patch_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, meta: &str, ts: &[(&str, u8, Vec<u32>, Vec<u8>)]| {
+            let ts: Vec<HfqMemTensor> = ts
+                .iter()
+                .map(|(n, qt, shape, data)| HfqMemTensor {
+                    name: n.to_string(),
+                    quant_type: *qt,
+                    shape: shape.clone(),
+                    group_size: 0,
+                    data: data.clone(),
+                })
+                .collect();
+            let p = dir.join(name);
+            write_hfqm_package_mem(&p, 26, meta, &ts).unwrap();
+            p
+        };
+        let base = file(
+            "base.hfq",
+            r#"{"quantization_hash":{"value":"aa"}}"#,
+            &[
+                ("x.weight", 2, vec![2], vec![1; 8]),
+                ("y.weight", 2, vec![2], vec![2; 8]),
+                ("y.awq_scale.weight", 1, vec![2], vec![3; 4]),
+            ],
+        );
+        let ok = r#"{"weight_patch":{"base_quantization_hash":"aa"}}"#;
+        // A different stored format, so the index entry must come along too.
+        let patch = file("p.hfq", ok, &[("x.weight", 16, vec![2], vec![9; 4])]);
+        let mut h = HfqFile::open(&base).unwrap();
+        assert_eq!(h.apply_patch(&patch).unwrap(), 1);
+        let (info, bytes) = h.tensor_data_vec("x.weight").unwrap();
+        assert_eq!((info.quant_type, bytes), (16, vec![9; 4]));
+        assert_eq!(&*h.tensor_data_pread("x.weight").unwrap().1, &vec![9u8; 4]);
+        assert_eq!(h.tensor_byte_range("x.weight", 1, 2).unwrap(), [9, 9]);
+        assert!(h.physical_extent("x.weight").is_none() && !h.supports_slab_load());
+        assert_eq!(h.tensor_data_vec("y.weight").unwrap().1, vec![2; 8]);
+
+        for (name, meta, ts, why) in [
+            (
+                "base2.hfq",
+                r#"{"weight_patch":{"base_quantization_hash":"bb"}}"#,
+                ("x.weight", 16, vec![2], vec![9; 4]),
+                "built for a base",
+            ),
+            (
+                "plain.hfq",
+                "{}",
+                ("x.weight", 16, vec![2], vec![9; 4]),
+                "not a weight patch",
+            ),
+            (
+                "name.hfq",
+                ok,
+                ("z.weight", 16, vec![2], vec![9; 4]),
+                "no tensor",
+            ),
+            (
+                "shape.hfq",
+                ok,
+                ("x.weight", 16, vec![1], vec![9; 2]),
+                "the model's is",
+            ),
+            (
+                "awq.hfq",
+                ok,
+                ("y.weight", 16, vec![2], vec![9; 4]),
+                "comes without",
+            ),
+        ] {
+            let p = file(name, meta, &[ts]);
+            let mut h = HfqFile::open(&base).unwrap();
+            let e = h.apply_patch(&p).unwrap_err();
+            assert!(e.contains(why), "{name}: {e}");
+            assert_eq!(h.tensor_data_vec("x.weight").unwrap().1, vec![1; 8]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// `impl ModelSource for HfqFile` returned `None` from `tensor_data` and
     /// `tensor_info` for years, with a comment saying the trait was "primarily

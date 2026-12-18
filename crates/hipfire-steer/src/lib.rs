@@ -534,8 +534,20 @@ pub fn load_lora_adapter_for(key: &SteerKey, adapter: &lora::LoraAdapter) -> Res
     if adapter.deltas.is_empty() {
         return Err("load_lora_adapter: adapter has no deltas".to_string());
     }
+    if let Some(d) = adapter
+        .deltas
+        .iter()
+        .find(|d| !matches!(d.target, LoraTarget::Residual { .. }))
+    {
+        return Err(format!(
+            "load_lora_adapter: {:?} is a weight-site delta; the steer stack applies \
+             residual targets only (weight-site adapters are applied by the arch)",
+            d.target
+        ));
+    }
     let layer = |t: &LoraTarget| match t {
         LoraTarget::Residual { layer } => *layer,
+        _ => unreachable!("weight-site targets rejected above"),
     };
     let max_layer = adapter
         .deltas

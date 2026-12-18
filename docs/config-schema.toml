@@ -132,6 +132,17 @@ secret = false
 restart_impact = "none"
 
 [[field]]
+key = "default_image_model"
+type = "string"
+requirement = "optional"
+scopes = ["global", "runtime"]
+mutability = "load_time"
+owner = "hipfire-config"
+description = "Diffusion model the /sdapi/v1 image routes use when neither the request nor the client's sd_model_checkpoint option names one. Independent of default_model, which serves chat."
+secret = false
+restart_impact = "none"
+
+[[field]]
 key = "default_model"
 type = "string"
 requirement = "optional"
@@ -324,6 +335,18 @@ description = "GiB the load check leaves free for the rest of the system. Enough
 secret = false
 restart_impact = "none"
 env = ["HIPFIRE_LOAD_MEM_RESERVE_GIB"]
+
+[[field]]
+key = "lora_adapter"
+type = "string"
+requirement = "optional"
+default = "\"\""
+scopes = ["global", "model", "runtime"]
+mutability = "load_time"
+owner = "hipfire-config"
+description = "Absolute path of a weight-site adapter (`.lora.hfq`, from `hipfire lora convert`) attached when the model loads, for its whole residency. Set it in a `model_overrides` entry: an adapter is specific to its base model. Empty attaches none. Supported on qwen4_exp (Qwen4 / Qwen3.8-Flash-Next) for attention o_proj, DeltaNet out_proj, shared-expert down and embedding targets; an adapter naming other weights is refused whole and the model loads without it (logged as an ERROR)."
+secret = false
+restart_impact = "none"
 
 [[field]]
 key = "max_resident_workers"
@@ -1122,5 +1145,17 @@ scopes = ["global", "runtime"]
 mutability = "static"
 owner = "hipfire-config"
 description = "Explicit acknowledgement required before off or optional API authentication may bind to a non-loopback address."
+secret = false
+restart_impact = "none"
+
+[[field]]
+key = "weight_patch"
+type = "string"
+requirement = "optional"
+default = "\"\""
+scopes = ["global", "model", "runtime"]
+mutability = "load_time"
+owner = "hipfire-config"
+description = "Absolute path of a weight patch (from `hipfire-quantize --patch-only`) laid over the model file when it loads: the patch's tensors replace the model's, at no run-time cost and without changing the file. Set it in a `model_overrides` entry: a patch fits exactly one model file, and the load fails if it does not fit. Empty loads the model as stored. Do not also attach the same adapter through `lora_adapter`: it would apply twice."
 secret = false
 restart_impact = "none"

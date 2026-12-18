@@ -18,4 +18,6 @@
 pub mod bf16_huff;
 pub mod bf16_lut3;
 pub mod conv;
+pub mod delta16;
 pub mod fwht;
+pub mod lowrank16;

@@ -836,8 +836,10 @@ impl Gpu {
             Some("gemm_oqc128_moe_tiles_f16_wmma_q_o3") => "gemm_oqc128_moe_tiles_f16_wmma_qgu_o3",
             _ => return Ok(false),
         };
+        // A group must fit in a workgroup's columns: with 8 waves (128) there
+        // is no FWHT-256 kernel, and the caller rotates separately.
         let func = match group {
-            256 => format!("{base}_r"),
+            256 if moe_tiles_q_rows() / 2 >= 256 => format!("{base}_r"),
             128 => format!("{base}_r128"),
             _ => return Ok(false),
         };
@@ -865,8 +867,12 @@ impl Gpu {
         )?;
         self.launch_kernargs(
             &func,
-            [(m / 2).div_ceil(256) as u32, n_tiles as u32, 1],
-            [512, 1, 1],
+            [
+                (m / 2).div_ceil(moe_tiles_q_rows() / 2) as u32,
+                n_tiles as u32,
+                1,
+            ],
+            [moe_tiles_q_rows() as u32, 1, 1],
             0,
             &kernargs![ptr tiles.buf.as_ptr(), ptr x16.buf.as_ptr(), ptr rows.buf.as_ptr(),
                        ptr y16.buf.as_ptr(), i32 m as i32, i32 k as i32, ptr s1, ptr s2,
@@ -908,6 +914,61 @@ impl Gpu {
             [32, 1, 1],
             0,
             &kernargs![ptr src.buf.as_ptr(), ptr dst.buf.as_ptr(), i32 m as i32, i32 k as i32],
+        )
+    }
+
+    /// Repack one row-major Oq4G256 down expert `[m, k]` tile-major
+    /// ([`moe_tm_dn_bytes`] bytes at `dst`), for [`Self::moe_tm_dn`].
+    pub fn moe_tm_pack_dn(
+        &mut self,
+        src: &GpuTensor,
+        dst: &GpuTensor,
+        m: usize,
+        k: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        let func = "moe_tm_pack_oq4_dn";
+        self.ensure_kernel(
+            "gemm_moe_tm_f16_wmma",
+            kernels::GEMM_MOE_TM_F16_WMMA_SRC,
+            func,
+        )?;
+        self.launch_kernargs(
+            func,
+            [(m / 64) as u32, (k / 32 + k / 256 + 1) as u32, 1],
+            [32, 1, 1],
+            0,
+            &kernargs![ptr src.buf.as_ptr(), ptr dst.buf.as_ptr(), i32 m as i32, i32 k as i32],
+        )
+    }
+
+    /// The routed down projection over tile-major copies
+    /// ([`Self::moe_tm_pack_dn`]): `y16` `[rows, m]` f16 in `x16`'s sorted row
+    /// order, entries of up to [`MOE_TM_DN_ROWS`] rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_tm_dn(
+        &mut self,
+        tiles: &GpuTensor,
+        n_tiles: usize,
+        x16: &GpuTensor,
+        y16: &GpuTensor,
+        m: usize,
+        k: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        let func = "gemm_moe_tm_dn";
+        self.ensure_kernel(
+            "gemm_moe_tm_f16_wmma",
+            kernels::GEMM_MOE_TM_F16_WMMA_SRC,
+            func,
+        )?;
+        self.launch_kernargs(
+            func,
+            [m.div_ceil(512) as u32, n_tiles as u32, 1],
+            [256, 1, 1],
+            0,
+            &kernargs![ptr tiles.buf.as_ptr(), ptr x16.buf.as_ptr(), ptr y16.buf.as_ptr(),
+                       i32 m as i32, i32 k as i32],
         )
     }
 
@@ -1146,14 +1207,25 @@ fn moe_tiles_q(m: usize) -> bool {
     m % 32 == 0 && std::env::var("HIPFIRE_MOE_TILES_Q").as_deref() != Ok("0")
 }
 
-/// Weight rows a `_q` workgroup covers, and its thread count: 16 waves x 2
+/// Weight rows a `_q` workgroup covers, and its thread count: 8 waves x 2
 /// tiles of 16 (`GMT_QW` in the kernel).
 fn moe_tiles_q_rows() -> usize {
-    512
+    256
 }
 
 /// Token rows a tile-table entry covers for [`Gpu::moe_tm_gu_swiglu_rot`].
 pub const MOE_TM_ROWS: usize = 48;
+/// Rows an entry of [`Gpu::moe_tm_dn`] covers (`TM_DN_T` token tiles).
+pub const MOE_TM_DN_ROWS: usize = 64;
+
+/// Bytes of one Oq4G256 down expert `[m, k]` as [`Gpu::moe_tm_pack_dn`] packs
+/// it, or `None` where [`Gpu::moe_tm_dn`] does not run.
+pub fn moe_tm_dn_bytes(weights: MoeTileWeights, m: usize, k: usize) -> Option<usize> {
+    if m % 64 != 0 || k % 256 != 0 || !matches!(weights, MoeTileWeights::Oq4G256) {
+        return None;
+    }
+    Some(m / 64 * (k / 32 * 1024 + (k / 256 + 1) * 256))
+}
 
 /// Bytes of one expert's tile-major gate_up copy ([`Gpu::moe_tm_pack`]), or
 /// `None` where there is no kernel for it. `group`: the down projection's FWHT.

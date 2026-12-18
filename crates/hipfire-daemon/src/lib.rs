@@ -307,8 +307,7 @@ fn causal_lm_yes_no_rerank(
     let tokenizer = m
         .tokenizer
         .as_ref()
-        .ok_or_else(|| "rerank: loaded model has no tokenizer".to_string())?
-        .clone();
+        .ok_or_else(|| "rerank: loaded model has no tokenizer".to_string())?;
     // Two slots can hold a Qwen3/LLaMA model: the factory-assembled `registered_backend`
     // and the older typed `llama_backend`. Which one is populated depends on the load
     // path, not on the model, so both are accepted — checking only the first reports

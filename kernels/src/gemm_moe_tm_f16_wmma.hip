@@ -117,13 +117,16 @@ __device__ __forceinline__ void tm_rot(
 }
 
 // RO (128 or 256): the FWHT group Y is rotated in.
-template <int RO, int ESC>
+// DN: the down projection instead. X rows are already in sorted order (no
+// gather), and Y [rows, M] f16 takes the scaled products as they are: no
+// SwiGLU, no rotation.
+template <int RO, int ESC, int DN = 0, int TT = TM_T>
 __device__ __forceinline__ void tm_body(
     const unsigned long long* __restrict__ tiles, const _Float16* __restrict__ X,
     const int* __restrict__ rows, float* __restrict__ Y, int M, int K,
     const float* __restrict__ s1, const float* __restrict__ s2
 ) {
-    __shared__ _Float16 xs[2][48 * TM_XS];
+    __shared__ _Float16 xs[2][16 * TT * TM_XS];
     const int tid = threadIdx.x, wave = tid >> 5, lane32 = tid & 31, lane = tid & 15, half = lane32 >> 4;
     const uint8_t* W = (const uint8_t*)tiles
         + (long long)(tiles[2 * blockIdx.y] - (unsigned long long)tiles);
@@ -138,21 +141,21 @@ __device__ __forceinline__ void tm_body(
     const uint8_t* nib = W + (long long)q * ns * ST + lane32 * 32;
     const uint8_t* side = W + (long long)quads * ns * ST + (long long)q * ((K >> SG) + 1) * 256 + half * 32;
 
-    // Staging: thread t moves uint4s 3t .. 3t + 2 of the [48][16] per group.
-    const tm_u4* xp[3];
-    int xd[3];
+    // Staging: thread t moves uint4s TT t .. TT t + TT - 1 of the [16 TT][16] per group.
+    const tm_u4* xp[TT];
+    int xd[TT];
     #pragma unroll
-    for (int i = 0; i < 3; ++i) {
-        const int u = 3 * tid + i, r = u >> 4, c = (u & 15) * 8;
+    for (int i = 0; i < TT; ++i) {
+        const int u = TT * tid + i, r = u >> 4, c = (u & 15) * 8;
         const int sr = row0 + (r < nrows ? r : nrows - 1);
-        xp[i] = (const tm_u4*)(X + (long long)rows[sr] * K + c);
+        xp[i] = (const tm_u4*)(X + (long long)(DN ? sr : rows[sr]) * K + c);
         xd[i] = r * TM_XS + c;
     }
-    tm_u4 pre[3];
+    tm_u4 pre[TT];
     #pragma unroll
-    for (int i = 0; i < 3; ++i) *(tm_u4*)(&xs[0][xd[i]]) = xp[i][0];
+    for (int i = 0; i < TT; ++i) *(tm_u4*)(&xs[0][xd[i]]) = xp[i][0];
     #pragma unroll
-    for (int i = 0; i < 3; ++i) pre[i] = xp[i][ng > 1 ? 16 : 0];
+    for (int i = 0; i < TT; ++i) pre[i] = xp[i][ng > 1 ? 16 : 0];
 
     if (!live) {
         // A wave past the last quad only stages tokens for the others.
@@ -160,19 +163,20 @@ __device__ __forceinline__ void tm_body(
             __syncthreads();
             const int gx = g + 2 < ng ? g + 2 : ng - 1;
             #pragma unroll
-            for (int i = 0; i < 3; ++i) {
+            for (int i = 0; i < TT; ++i) {
                 *(tm_u4*)(&xs[(g + 1) & 1][xd[i]]) = pre[i];
                 pre[i] = xp[i][gx * 16];
             }
         }
+        if (DN) return;
         tm_rot<RO>((float*)&xs[0][0], Y, s1, s2, M / 2, row0, nrows, ntt, wave, false, [](int, tm_f8*) {});
         return;
     }
-    tm_f8 acc[4][TM_T];
+    tm_f8 acc[4][TT];
     #pragma unroll
     for (int w = 0; w < 4; ++w)
         #pragma unroll
-        for (int t = 0; t < TM_T; ++t) acc[w][t] = (tm_f8){0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        for (int t = 0; t < TT; ++t) acc[w][t] = (tm_f8){0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     tm_u4 na = ((const tm_u4*)nib)[0], nb = ((const tm_u4*)nib)[1];
     const int eo = 1024 - lane32 * 28;  // a lane's escapes, from its nibbles
     uint32_t ne = ESC ? *(const uint32_t*)(nib + eo) : 0;
@@ -181,17 +185,17 @@ __device__ __forceinline__ void tm_body(
         __syncthreads();
         // Everyone is done with group g - 1: its buffer takes group g + 1.
         #pragma unroll
-        for (int i = 0; i < 3; ++i) *(tm_u4*)(&xs[(g + 1) & 1][xd[i]]) = pre[i];
+        for (int i = 0; i < TT; ++i) *(tm_u4*)(&xs[(g + 1) & 1][xd[i]]) = pre[i];
         const int gx = g + 2 < ng ? g + 2 : ng - 1;
         #pragma unroll
-        for (int i = 0; i < 3; ++i) pre[i] = xp[i][gx * 16];
+        for (int i = 0; i < TT; ++i) pre[i] = xp[i][gx * 16];
         const _Float16* buf = xs[g & 1];
         if ((ESC || (g & 1) == 0) && g > 0) {
             #pragma unroll
             for (int w = 0; w < 4; ++w) {
                 const tm_f8 ra = *(const tm_f8*)(side + (g >> (SG - 7)) * 256 + w * 64);
                 #pragma unroll
-                for (int t = 0; t < TM_T; ++t)
+                for (int t = 0; t < TT; ++t)
                     acc[w][t] *= ra;
             }
         }
@@ -227,7 +231,7 @@ __device__ __forceinline__ void tm_body(
                     wo[w] = (tm_u8){d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]};
                 }
                 #pragma unroll
-                for (int t = 0; t < TM_T; ++t) {
+                for (int t = 0; t < TT; ++t) {
                     if (t < ntt) {
                         const tm_u8 x = *(const tm_u8*)(buf + (t * 16 + lane) * TM_XS + (s * 2 + h) * 16);
                         #pragma unroll
@@ -241,6 +245,35 @@ __device__ __forceinline__ void tm_body(
     tm_f8 sc[4];
     #pragma unroll
     for (int w = 0; w < 4; ++w) sc[w] = *(const tm_f8*)(side + (K >> SG) * 256 + w * 64);
+    if (DN) {
+        // Lane pairs (l, l ^ 16) hold the even and odd rows of a tile for the
+        // same token: swap, then each lane stores 8 consecutive columns.
+        #pragma unroll
+        for (int t = 0; t < TT; ++t) {
+            const int r = t * 16 + lane;
+            if (t >= ntt) break;
+            #pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                float o[8], p[8];
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    o[j] = acc[w][t][j] * sc[w][j];
+                    p[j] = __uint_as_float(tm_swap(__float_as_uint(o[j])));
+                }
+                uint32_t pk[4];
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float lo = half ? p[4 + i] : o[i], hi = half ? o[4 + i] : p[i];
+                    pk[i] = (uint32_t)__builtin_bit_cast(uint16_t, (_Float16)lo)
+                        | ((uint32_t)__builtin_bit_cast(uint16_t, (_Float16)hi) << 16);
+                }
+                if (r < nrows)
+                    *(tm_u4*)((_Float16*)Y + (long long)(row0 + r) * M + q * 64 + w * 16 + half * 8) =
+                        (tm_u4){pk[0], pk[1], pk[2], pk[3]};
+            }
+        }
+        return;
+    }
     tm_rot<RO>((float*)&xs[0][0], Y, s1, s2, M / 2, row0, nrows, ntt, wave, true,
         [&](int t, tm_f8* o) __attribute__((always_inline)) {
             #pragma unroll
@@ -265,18 +298,30 @@ TM_GUR(gemm_moe_tm_gu_r128, 128, 0)
 TM_GUR(gemm_moe_tm_gu_esc_r, 256, 1)
 TM_GUR(gemm_moe_tm_gu_esc_r128, 128, 1)
 
+#ifndef TM_DN_T
+#define TM_DN_T 4
+#endif
+// Down projection over a tile-major Oq4G256 copy (moe_tm_pack_oq4_dn): Y [rows,
+// M] f16 in X's sorted row order. Grid: [ceil(M / 512), n_tiles]. Block: [256].
+__launch_bounds__(256) __attribute__((amdgpu_num_vgpr(192)))
+extern "C" __global__ void gemm_moe_tm_dn(
+    const unsigned long long* __restrict__ tiles, const _Float16* __restrict__ X,
+    _Float16* __restrict__ Y, int M, int K
+) { tm_body<256, 0, 1, TM_DN_T>(tiles, X, nullptr, (float*)Y, M, K, nullptr, nullptr); }
+
 // Row-major expert (Oq4G256, or compact Opus G128 with NOUT overlay entries)
 // -> the layout above. An overlay value becomes its row's escape in that
 // 16-column step, at f16-high-byte precision (3 significant bits); a step's
 // further entries take the nearer of the escape and +-7.
-template <int NOUT>
+// DN: plain row order (the down projection) and exact f32 scales.
+template <int NOUT, int DN = 0>
 __device__ __forceinline__ void tm_pack_body(const uint8_t* src, uint8_t* dst, int M, int K) {
     constexpr int SS = NOUT ? 2 + 2 * NOUT : 4, SG = NOUT ? 7 : 8, ST = NOUT ? 1152 : 1024;
     const int quads = M >> 6, ns = K >> 5, ng = K >> SG;
     const int q = blockIdx.x, st = blockIdx.y, lane = threadIdx.x;
     const uint8_t* side = src + (long long)M * (K / 2);
     auto row = [&](int t, int r) {
-        return (t & 1) * (M / 2) + (q * 2 + (t >> 1)) * 16 + r;
+        return DN ? q * 64 + t * 16 + r : (t & 1) * (M / 2) + (q * 2 + (t >> 1)) * 16 + r;
     };
     if (st < ns) {
         uint8_t* out = dst + ((long long)q * ns + st) * ST;
@@ -322,7 +367,8 @@ __device__ __forceinline__ void tm_pack_body(const uint8_t* src, uint8_t* dst, i
     float* out = (float*)(dst + (long long)quads * ns * ST + ((long long)q * (ng + 1) + g) * 256);
     auto scale = [&](int r, int gi) -> float {
         const uint8_t* rec = side + ((long long)r * ng + gi) * SS;
-        return NOUT ? (float)*(const _Float16*)rec : (float)(_Float16)*(const float*)rec;
+        return NOUT ? (float)*(const _Float16*)rec
+            : DN ? *(const float*)rec : (float)(_Float16)*(const float*)rec;
     };
     for (int i = 0; i < 2; ++i) {
         const int at = i * 32 + lane, t = at >> 4, h = (at >> 3) & 1, j = at & 7;
@@ -337,11 +383,12 @@ __device__ __forceinline__ void tm_pack_body(const uint8_t* src, uint8_t* dst, i
         out[at] = g == ng ? cur : prev / cur;
     }
 }
-#define TM_PACK(NAME, NOUT) \
+#define TM_PACK(NAME, NOUT, DN) \
 __launch_bounds__(32) \
 extern "C" __global__ void NAME(const uint8_t* src, uint8_t* dst, int M, int K) { \
-    tm_pack_body<NOUT>(src, dst, M, K); \
+    tm_pack_body<NOUT, DN>(src, dst, M, K); \
 }
-TM_PACK(moe_tm_pack_oq4, 0)
-TM_PACK(moe_tm_pack_o1, 1)
-TM_PACK(moe_tm_pack_o3, 3)
+TM_PACK(moe_tm_pack_oq4, 0, 0)
+TM_PACK(moe_tm_pack_o1, 1, 0)
+TM_PACK(moe_tm_pack_o3, 3, 0)
+TM_PACK(moe_tm_pack_oq4_dn, 0, 1)

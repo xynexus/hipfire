@@ -184,7 +184,7 @@ pub enum ScheduledJob {
     Text(PendingRequest),
     /// A single embedding request. Short; runs to completion (no parking yet).
     Embed(EmbedJob),
-    /// A txt2img/img2img diffusion job (the restart-from-seed preemptible path).
+    /// A txt2img/img2img diffusion job; pauses between sampler steps for text.
     Image(ImageJob),
     /// A steering/abliteration control op (capture session / apply / clear),
     /// routed through the runner so it shares the one GPU arbiter.
@@ -1865,6 +1865,11 @@ async fn batch_runner_loop(state: SharedState) {
                 // flag when a strictly-higher-priority workload appears; it polls
                 // the scheduler, not the engine, so holding the engine cannot
                 // deadlock the yield path.
+                //
+                // A caller waiting on the engine goes first, as for a text batch.
+                while state.engine_wanted() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
                 let engine = state.engine.lock().await.take();
                 let preempt = Arc::new(AtomicBool::new(false));
                 let (release_tx, release_rx) = oneshot::channel();
@@ -1890,8 +1895,8 @@ async fn batch_runner_loop(state: SharedState) {
 }
 
 /// Spawn the sampler-step preempt watcher: set `preempt` once a strictly-higher-
-/// priority workload is queued. The min-quantum step floor is enforced by the
-/// route's diffusion callback, so the watcher only signals intent.
+/// priority workload is queued, or a caller is waiting for the engine (a chat does
+/// that before it queues). The route hands its turn over after the current step.
 fn spawn_preempt_watcher(
     state: &SharedState,
     preempt: Arc<AtomicBool>,
@@ -1906,7 +1911,7 @@ fn spawn_preempt_watcher(
                 .lock()
                 .await
                 .peek_next_priority(now_ms());
-            if waiter.is_some_and(|top| top < running_priority) {
+            if state.engine_wanted() || waiter.is_some_and(|top| top < running_priority) {
                 preempt.store(true, Ordering::SeqCst);
                 break;
             }
@@ -1915,7 +1920,7 @@ fn spawn_preempt_watcher(
 }
 
 /// What one runner iteration executes. A text batch is park/resume-capable; an
-/// embed batch runs to completion; an image is restart-from-seed preemptible.
+/// embed batch runs to completion; an image pauses between sampler steps.
 enum Dispatch {
     Text {
         batch: Vec<PendingRequest>,
@@ -3422,15 +3427,6 @@ mod tests {
                 decodes: Vec::new(),
                 released: Vec::new(),
             }
-        }
-
-        fn ids(request: &serde_json::Value) -> Vec<String> {
-            request["sessions"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|s| s["id"].as_str().map(str::to_string))
-                .collect()
         }
     }
 

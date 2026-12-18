@@ -231,6 +231,8 @@ impl DiffusionPipeline {
                     source.clone()
                 };
                 let images = if request.send_images {
+                    // The decoder needs several GB of its own at 1024x1024.
+                    runtime_context.free_weights("transformer/")?;
                     let (rgb, image_runtime_kind) = decode_to_rgb8_with_runtime_context(
                         runtime.decoder.as_ref(),
                         &decode_latents,
@@ -314,6 +316,8 @@ impl DiffusionPipeline {
             full_latents
         };
         let images = if request.send_images {
+            // The decoder needs several GB of its own at 1024x1024.
+            runtime_context.free_weights("transformer/")?;
             let (rgb, image_runtime_kind) = decode_to_rgb8_with_runtime_context(
                 runtime.decoder.as_ref(),
                 &decode_latents,
@@ -349,9 +353,76 @@ impl DiffusionPipeline {
         runtime_options: DiffusionGenerationRuntimeOptions,
         progress: Option<&mut dyn FnMut(DiffusionProgress) -> DiffusionResult<()>>,
     ) -> DiffusionResult<(DiffusionBatchOutput, LatentBatch)> {
+        if self.native_runtime()?.vision.is_some() {
+            return Err(DiffusionError::InvalidRequest(
+                "this model edits a picture: send one to img2img".to_string(),
+            ));
+        }
+        self.generate_batch_in_context(
+            request,
+            DiffusionGenerationRuntimeContext::new(runtime_options),
+            progress,
+        )
+    }
+
+    /// Change `request.init_image` as the prompt says: Qwen-Image-Edit, whose prompt
+    /// encoder sees the picture too, and FLUX.2. The whole schedule runs from noise; the
+    /// picture is context, so strength has no meaning.
+    fn generate_edit_inner(
+        &self,
+        request: DiffusionImg2ImgRequest,
+        vision: Option<&qwen_vl_vision::QwenVlVision>,
+        runtime_options: DiffusionGenerationRuntimeOptions,
+        progress: Option<&mut dyn FnMut(DiffusionProgress) -> DiffusionResult<()>>,
+    ) -> DiffusionResult<DiffusionBatchOutput> {
+        if request.mask.is_some() {
+            return Err(DiffusionError::InvalidRequest(
+                "this model edits by instruction and takes no mask".to_string(),
+            ));
+        }
+        if request.init_image.batch != 1 {
+            return Err(DiffusionError::InvalidRequest(
+                "this model edits one picture at a time".to_string(),
+            ));
+        }
+        let runtime = self.native_runtime()?;
+        let encoder = runtime.encoder.as_ref().ok_or_else(|| {
+            DiffusionError::BackendUnavailable(
+                "diffusion HFQ does not contain a usable native VAE encoder".to_string(),
+            )
+        })?;
+        let mut context = DiffusionGenerationRuntimeContext::new(runtime_options);
+        let (width, height) = (request.init_image.width, request.init_image.height);
+        let (width, height) = match vision {
+            Some(_) => edit_reference_size(width, height),
+            None => flux2_reference_size(width, height),
+        };
+        let picture = resize_rgb_batch_smooth(
+            &request.init_image,
+            width,
+            height,
+            image::imageops::FilterType::Lanczos3,
+        )?;
+        if let Some(vision) = vision {
+            context.prompt_image = Some(vision.encode(&picture, &mut context)?);
+        }
+        let picture = expand_rgb_batch_for_prompts(&picture, request.batch.prompts.len())?;
+        let (latents, _) =
+            encode_to_latents_with_runtime_context(encoder, &picture, None, &mut context)?;
+        context.reference = Some(latents);
+        Ok(self
+            .generate_batch_in_context(request.batch, context, progress)?
+            .0)
+    }
+
+    fn generate_batch_in_context(
+        &self,
+        request: DiffusionBatchRequest,
+        mut runtime_context: DiffusionGenerationRuntimeContext,
+        progress: Option<&mut dyn FnMut(DiffusionProgress) -> DiffusionResult<()>>,
+    ) -> DiffusionResult<(DiffusionBatchOutput, LatentBatch)> {
         validate_batch_request(&self.metadata, &request)?;
         let runtime = self.native_runtime()?;
-        let mut runtime_context = DiffusionGenerationRuntimeContext::new(runtime_options);
         let plan = self.prepare_run_plan_with_runtime_context(&request, &mut runtime_context)?;
         let positive_embeddings = plan
             .conditioning
@@ -471,6 +542,8 @@ impl DiffusionPipeline {
         let mut generation_runtime_kind =
             merge_runtime_kind(runtime.kind, denoise_output.runtime_kind);
         let images = if request.send_images {
+            // The decoder needs several GB of its own at 1024x1024.
+            runtime_context.free_weights("transformer/")?;
             let (rgb, image_runtime_kind) = decode_to_rgb8_with_runtime_context(
                 runtime.decoder.as_ref(),
                 &latents,
@@ -542,6 +615,18 @@ impl DiffusionPipeline {
     ) -> DiffusionResult<DiffusionBatchOutput> {
         validate_img2img_request(&self.metadata, &request)?;
         let runtime = self.native_runtime()?;
+        // At full strength nothing of the picture is left in the noise, so for FLUX.2,
+        // which can look at one, that asks for an edit.
+        let edits = self.metadata.pipeline.class_name.starts_with("Flux2")
+            && runtime_options.rocm_device_id.is_some()
+            && request.denoising_strength >= 1.0
+            && request.refine_sigma.is_none()
+            && request.mask.is_none()
+            && request.init_image.batch == 1;
+        if runtime.vision.is_some() || edits {
+            let vision = runtime.vision.as_ref();
+            return self.generate_edit_inner(request, vision, runtime_options, progress);
+        }
         let mut runtime_context = DiffusionGenerationRuntimeContext::new(runtime_options);
         let plan =
             self.prepare_run_plan_with_runtime_context(&request.batch, &mut runtime_context)?;
@@ -825,6 +910,8 @@ impl DiffusionPipeline {
             false
         };
         let images = if request.batch.send_images {
+            // The decoder needs several GB of its own at 1024x1024.
+            runtime_context.free_weights("transformer/")?;
             let (rgb, image_runtime_kind) = decode_to_rgb8_with_runtime_context(
                 runtime.decoder.as_ref(),
                 &latents,
@@ -875,4 +962,29 @@ impl DiffusionPipeline {
         }
         Ok(DiffusionBatchOutput { images, info })
     }
+}
+
+/// At most a megapixel, in steps of 16: what FLUX.2 looks at.
+fn flux2_reference_size(width: usize, height: usize) -> (usize, usize) {
+    let scale = (1024.0 * 1024.0 / (width * height) as f64).sqrt().min(1.0);
+    let side = |pixels: usize| ((pixels as f64 * scale) as usize / 16).max(1) * 16;
+    (side(width), side(height))
+}
+
+/// One megapixel at the picture's aspect ratio, in steps of 32: what Qwen-Image-Edit
+/// was trained to look at, whatever size it is asked to produce.
+pub fn edit_reference_size(width: usize, height: usize) -> (usize, usize) {
+    let ratio = width as f64 / height as f64;
+    let side = |pixels: f64| ((pixels / 32.0).round_ties_even() as usize).max(1) * 32;
+    let wide = (1024.0 * 1024.0 * ratio).sqrt();
+    (side(wide), side(wide / ratio))
+}
+
+#[cfg(test)]
+#[test]
+fn edit_reference_is_a_megapixel_at_the_same_shape() {
+    assert_eq!(edit_reference_size(4000, 3000), (1184, 896));
+    assert_eq!(edit_reference_size(512, 512), (1024, 1024));
+    assert_eq!(flux2_reference_size(4000, 3000), (1168, 880));
+    assert_eq!(flux2_reference_size(520, 512), (512, 512));
 }

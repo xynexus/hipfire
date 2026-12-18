@@ -1066,6 +1066,7 @@ fn gdn_rows(
     if narrow
         && d.value_head_dim == 128
         && vh % 2 == 0
+        && w.lora.is_empty()
         && weight_gemm_takes_rotated_bf16(gpu, &w.out_proj, y, n, Some(16))
         && std::env::var("HIPFIRE_QWEN4EXP_GATE_ROT").as_deref() != Ok("0")
     {
@@ -1104,6 +1105,7 @@ fn gdn_rows(
         }
     }
     weight_gemm(gpu, &w.out_proj, &b.g_gated, y, n)?;
+    w.lora.apply(gpu, &b.g_gated, y, n)?;
     Ok(false)
 }
 
@@ -1161,6 +1163,7 @@ fn qsa_rows(
     // The gate writes o_proj's activation as the GEMM takes it (rotated,
     // bf16). `fused` implies every row is batched and head_dim 256.
     let gate_rot = fused
+        && w.lora.is_empty()
         && weight_gemm_takes_rotated_bf16(gpu, &w.o_proj, out, n, Some(16))
         && std::env::var("HIPFIRE_QWEN4EXP_GATE_ROT").as_deref() != Ok("0");
     if batched {
@@ -1371,6 +1374,7 @@ fn qsa_rows(
         return Err(HipError::new(0, "qsa_rows: o_proj left the bf16 route"));
     }
     weight_gemm(gpu, &w.o_proj, &b.q_gated, out, n)?;
+    w.lora.apply(gpu, &b.q_gated, out, n)?;
     Ok(false)
 }
 
@@ -1809,6 +1813,7 @@ fn moe_rows(
         // the down product unwidened into the gate. Same values as below.
         let (sg16, su16) = (bf16_view(&b.m_sg, n * smi), bf16_view(&b.m_su, n * smi));
         if smi % 256 == 0
+            && w.lora.is_empty()
             && std::env::var("HIPFIRE_QWEN4EXP_SHARED_BF16").as_deref() != Ok("0")
             && weight_gemm_takes_rotated_bf16(gpu, &w.shared_down, out, n, Some(16))
             && weight_gemm_rows_bf16_route(
@@ -1876,6 +1881,7 @@ fn moe_rows(
             &rows(&b.m_sinter, n, smi),
         )?;
         weight_gemm(gpu, &w.shared_down, &b.m_sinter, out, n)?;
+        w.lora.apply(gpu, &b.m_sinter, out, n)?;
         if gate {
             weight_gemm(gpu, &w.shared_expert_gate, x, &b.m_sgate, n)?;
         }
@@ -2072,12 +2078,14 @@ fn moe_rows(
         page_timing::timed(page_timing::Phase::ExpertGemv, || {
             lin(gpu, &gu, &xg, &gu_out)
         })?;
+        w.elora.apply_gate_up(gpu, e, &xg, &gu_out, cnt)?;
         // Contiguous halves per row, gate FIRST — same convention as decode.
         gpu.zaya_silu_mul_gate_up_f32(&inter, &gu_out, mi, cnt * mi)?;
         capture_routed_input(gpu, layer, e, "down_proj", &inter, cnt, mi);
         page_timing::timed(page_timing::Phase::ExpertGemv, || {
             lin(gpu, &dn, &inter, &eo)
         })?;
+        w.elora.apply_down(gpu, e, &inter, &eo, cnt)?;
         // Each row appears at most once per expert (top-k picks are distinct),
         // which is the scatter's no-atomics precondition.
         gpu.zaya_scatter_scaled_add_f32(out, &eo, &ids.buf, &sc, hidden, cnt * hidden)?;
@@ -2144,6 +2152,7 @@ fn moe_rows_grouped(
     let m = &cfg.moe;
     let (hidden, mi, k) = (cfg.hidden, m.intermediate, m.experts_per_tok);
     if !moe_grouped_enabled()
+        || !w.elora.is_empty()
         || !gpu.arch_caps.has_wmma_w32()
         || gpu.active_capture.is_some()
         || hidden % 256 != 0
@@ -2186,6 +2195,11 @@ fn moe_rows_grouped(
             hipfire_rdna::moe_tm_bytes(tw(gf), 2 * mi, hidden, df.fwht())?,
         ))
     });
+    // The layer's tile-major down copies (Oq4G256 down only), and the bytes of each.
+    let tm_dn = w
+        .down_tm
+        .as_ref()
+        .and_then(|t| Some((t, hipfire_rdna::moe_tm_dn_bytes(tw(df), hidden, mi)?)));
     // Tile tables and the (token, slot) -> sorted-row map.
     let total = n * k;
     let mut t_gu: Vec<u64> = Vec::new();
@@ -2197,7 +2211,10 @@ fn moe_rows_grouped(
             Some(_) => hipfire_rdna::MOE_TM_ROWS,
             None => hipfire_rdna::moe_tile_rows(tw(gf), 2 * mi, hidden),
         },
-        hipfire_rdna::moe_tile_rows(tw(df), hidden, mi),
+        match tm_dn {
+            Some(_) => hipfire_rdna::MOE_TM_DN_ROWS,
+            None => hipfire_rdna::moe_tile_rows(tw(df), hidden, mi),
+        },
     );
     for (&(e, start, cnt), (gu, dn)) in spans.iter().zip(&pairs) {
         let gu_at = match tm {
@@ -2208,9 +2225,13 @@ fn moe_rows_grouped(
             let meta = (start + r) as u64 | (((cnt - r).min(gu_rows) as u64) << 32);
             t_gu.extend([gu_at, meta]);
         }
+        let dn_at = match tm_dn {
+            Some((t, bytes)) => t.buf.as_ptr() as u64 + (e * bytes) as u64,
+            None => dn.buf.buf.as_ptr() as u64,
+        };
         for r in (0..cnt).step_by(dn_rows) {
             let meta = (start + r) as u64 | (((cnt - r).min(dn_rows) as u64) << 32);
-            t_dn.extend([dn.buf.buf.as_ptr() as u64, meta]);
+            t_dn.extend([dn_at, meta]);
         }
     }
     let (n_tiles, n_tiles_dn) = (t_gu.len() / 2, t_dn.len() / 2);
@@ -2334,8 +2355,12 @@ fn moe_rows_grouped(
     let eo = rows(&b.m_eo, total, hidden);
     // f16 expert outputs where the kernel writes them: the combine sums them
     // in f32.
-    let eo_h =
-        gpu.gemm_moe_tiles_f16_wmma_yh(tw(df), &m_tiles_dn, n_tiles_dn, &i16, &eo, hidden, mi)?;
+    let eo_h = if tm_dn.is_some() {
+        gpu.moe_tm_dn(&m_tiles_dn, n_tiles_dn, &i16, &eo, hidden, mi)?;
+        true
+    } else {
+        gpu.gemm_moe_tiles_f16_wmma_yh(tw(df), &m_tiles_dn, n_tiles_dn, &i16, &eo, hidden, mi)?
+    };
     if !eo_h {
         gpu.gemm_moe_tiles_f16_wmma(tw(df), &m_tiles_dn, n_tiles_dn, &i16, &eo, hidden, mi)?;
     }
@@ -2504,6 +2529,8 @@ pub fn prefill_chunk_into(
                 let r = (|| -> HipResult<()> {
                     weight_gemm(gpu, &pw.key_proj, &g_emb, &b.ple_key, n)?;
                     weight_gemm(gpu, &pw.value_proj, &g_emb, &b.ple_value, n)?;
+                    pw.klora.apply(gpu, &g_emb, &b.ple_key, n)?;
+                    pw.vlora.apply(gpu, &g_emb, &b.ple_value, n)?;
                     let snaps = ckpt.as_deref().map(|c| c.ple[l].as_ref());
                     // A checkpoint without a PLE slot for this layer keeps the per-row loop.
                     let ckpt_rows = snaps.is_none()
@@ -2870,8 +2897,48 @@ impl Row0Checkpoint {
 /// position's OUTPUT. So the prompt (and a speculative step that was accepted
 /// without the head drafting from it) only needs fuse → attn read → K/V/indexer
 /// write. `trunk_wide` is `[n, width]`, `embeds` the `n` next-token embeddings.
+///
+/// Runs in pieces of `hb.rows()` rows (entries are per position), so `hb` can
+/// be far smaller than a prefill chunk.
 #[allow(clippy::too_many_arguments)]
 pub fn mtp_cache_rows(
+    gpu: &mut Gpu,
+    cfg: &Qwen4ExpConfig,
+    head: &crate::mtp_gpu::MtpWeightsGpu,
+    hb: &BatchScratch,
+    cache: &mut QsaCache,
+    trunk_wide: &GpuTensor,
+    embeds: &[f32],
+    pos0: usize,
+    n: usize,
+    fusion: crate::mtp::Fusion,
+) -> HipResult<()> {
+    let (hidden, width) = (cfg.hidden, cfg.gated_residual.count * cfg.hidden);
+    if n == 0 || embeds.len() < n * hidden {
+        return Err(HipError::new(0, "qwen4_exp mtp_cache_rows: bad row count"));
+    }
+    let mut i = 0;
+    while i < n {
+        let m = (n - i).min(hb.rows);
+        mtp_cache_piece(
+            gpu,
+            cfg,
+            head,
+            hb,
+            cache,
+            &trunk_wide.sub_offset(i * width, m * width),
+            &embeds[i * hidden..(i + m) * hidden],
+            pos0 + i,
+            m,
+            fusion,
+        )?;
+        i += m;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mtp_cache_piece(
     gpu: &mut Gpu,
     cfg: &Qwen4ExpConfig,
     head: &crate::mtp_gpu::MtpWeightsGpu,
@@ -2886,9 +2953,6 @@ pub fn mtp_cache_rows(
     let (hidden, hc) = (cfg.hidden, cfg.gated_residual.count);
     let width = hc * hidden;
     let eps = cfg.rms_norm_eps;
-    if n == 0 || n > hb.rows {
-        return Err(HipError::new(0, "qwen4_exp mtp_cache_rows: bad row count"));
-    }
     // Same arithmetic as `mtp_gpu::fuse_inputs`, batched: `fc_hidden` runs on
     // each of the n*hc streams (one GEMM over [n*hc, hidden]), `fc_embedding`
     // once per row, and the embedding projection is added per `fusion`.

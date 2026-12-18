@@ -10,7 +10,8 @@ use super::*;
 pub struct Transformer2DModel {
     pub norm: GroupNormLayer,
     pub proj_in: Conv2dLayer,
-    pub block: BasicTransformerBlock,
+    /// One block on SD 1.x; SDXL stacks up to ten per attention stage.
+    pub blocks: Vec<BasicTransformerBlock>,
     pub proj_out: Conv2dLayer,
 }
 
@@ -22,6 +23,19 @@ impl Transformer2DModel {
         norm_groups: usize,
         norm_eps: f32,
     ) -> DiffusionResult<Self> {
+        let mut blocks = Vec::new();
+        loop {
+            let block = format!("{prefix}.transformer_blocks.{}", blocks.len());
+            // Block 0 is mandatory, so let its loader report what is missing.
+            if !blocks.is_empty()
+                && hfq
+                    .find_tensor_info(&format!("{block}.norm1.weight"))
+                    .is_none()
+            {
+                break;
+            }
+            blocks.push(BasicTransformerBlock::from_hfq(hfq, &block, heads)?);
+        }
         Ok(Self {
             norm: GroupNormLayer::from_hfq(
                 hfq,
@@ -30,23 +44,9 @@ impl Transformer2DModel {
                 norm_groups,
                 norm_eps,
             )?,
-            proj_in: Conv2dLayer::from_hfq(
-                hfq,
-                &format!("{prefix}.proj_in.weight"),
-                Some(&format!("{prefix}.proj_in.bias")),
-                0,
-            )?,
-            block: BasicTransformerBlock::from_hfq(
-                hfq,
-                &format!("{prefix}.transformer_blocks.0"),
-                heads,
-            )?,
-            proj_out: Conv2dLayer::from_hfq(
-                hfq,
-                &format!("{prefix}.proj_out.weight"),
-                Some(&format!("{prefix}.proj_out.bias")),
-                0,
-            )?,
+            proj_in: pointwise_projection_from_hfq(hfq, &format!("{prefix}.proj_in"))?,
+            blocks,
+            proj_out: pointwise_projection_from_hfq(hfq, &format!("{prefix}.proj_out"))?,
         })
     }
 
@@ -86,10 +86,11 @@ impl Transformer2DModel {
             .proj_in
             .forward_with_runtime_context(&hidden, runtime_context)?;
         let [batch, channels, height, width] = shape4(&hidden)?;
-        let hidden = nchw_to_bsc_with_runtime_context(&hidden, runtime_context)?;
-        let hidden =
-            self.block
-                .forward_with_runtime_context(&hidden, encoder_states, runtime_context)?;
+        let mut hidden = nchw_to_bsc_with_runtime_context(&hidden, runtime_context)?;
+        for block in &self.blocks {
+            hidden =
+                block.forward_with_runtime_context(&hidden, encoder_states, runtime_context)?;
+        }
         let hidden = bsc_to_nchw_with_runtime_context(
             &hidden,
             batch,
@@ -124,12 +125,12 @@ impl Transformer2DModel {
                 )))
             }
         };
-        let bsc = nchw_to_bsc_resident(gpu, &projected)?;
+        let mut blocked = nchw_to_bsc_resident(gpu, &projected)?;
         free_resident(gpu, projected)?;
-        let blocked = self
-            .block
-            .forward_resident(&bsc, encoder_states, gpu, cache)?;
-        free_resident(gpu, bsc)?;
+        for block in &self.blocks {
+            let next = block.forward_resident(&blocked, encoder_states, gpu, cache)?;
+            free_resident(gpu, std::mem::replace(&mut blocked, next))?;
+        }
         let nchw = bsc_to_nchw_resident(gpu, &blocked, batch, channels, height, width)?;
         free_resident(gpu, blocked)?;
         let proj_out = self.proj_out.forward_resident(&nchw, gpu, cache)?;
@@ -138,6 +139,19 @@ impl Transformer2DModel {
         free_resident(gpu, proj_out)?;
         Ok(out)
     }
+}
+
+/// `proj_in`/`proj_out`: a 1x1 convolution on SD 1.x, a linear layer on SDXL
+/// (`use_linear_projection`). Same arithmetic, so view the matrix as 1x1.
+fn pointwise_projection_from_hfq(hfq: &HfqFile, prefix: &str) -> DiffusionResult<Conv2dLayer> {
+    let mut layer = Conv2dLayer::from_hfq(
+        hfq,
+        &format!("{prefix}.weight"),
+        Some(&format!("{prefix}.bias")),
+        0,
+    )?;
+    layer.weight = layer.weight.into_pointwise();
+    Ok(layer)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1255,6 +1269,7 @@ impl NativeUnet2DConditionModel {
             latents,
             schedule,
             cfg_scale,
+            None,
             positive_embeddings,
             negative_embeddings,
             |sample,

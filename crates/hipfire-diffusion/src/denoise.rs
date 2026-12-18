@@ -216,6 +216,7 @@ pub(crate) fn denoise_latents_with_cfg_progress_and_runtime_options(
         latents,
         schedule,
         cfg_scale,
+        None,
         positive_embeddings,
         negative_embeddings,
         predict_noise,
@@ -371,6 +372,7 @@ pub(crate) fn denoise_latents_with_cfg_progress_and_runtime_context(
     mut latents: LatentBatch,
     schedule: &DiffusionSchedule,
     cfg_scale: f32,
+    guidance_norm_patch: Option<usize>,
     positive_embeddings: &CpuTensor,
     negative_embeddings: &CpuTensor,
     mut predict_noise: impl FnMut(
@@ -479,7 +481,8 @@ pub(crate) fn denoise_latents_with_cfg_progress_and_runtime_context(
             && negative_sdxl_conditioning.is_none()
             && masks_batchable
             && conditioning_batchable;
-        let guided = if cfg_is_identity {
+        let mut positive_kept = None;
+        let mut guided = if cfg_is_identity {
             let positive_pred = predict_noise(
                 &model_sample,
                 &timesteps,
@@ -509,6 +512,7 @@ pub(crate) fn denoise_latents_with_cfg_progress_and_runtime_context(
             )?;
             let (prediction_shape, positive_pred, negative_pred) =
                 batched_cfg_prediction_slices(&latents, &batched_pred)?;
+            positive_kept = guidance_norm_patch.map(|_| positive_pred.to_vec());
             let (guided, guidance_runtime_kind) = cfg_guidance_slices_with_runtime_context(
                 prediction_shape,
                 negative_pred,
@@ -537,6 +541,7 @@ pub(crate) fn denoise_latents_with_cfg_progress_and_runtime_context(
                 runtime_context,
             )?;
             validate_noise_prediction(&latents, &negative_pred)?;
+            positive_kept = guidance_norm_patch.map(|_| positive_pred.data.clone());
             let (guided, guidance_runtime_kind) = cfg_guidance_with_runtime_context(
                 &negative_pred,
                 &positive_pred,
@@ -546,6 +551,9 @@ pub(crate) fn denoise_latents_with_cfg_progress_and_runtime_context(
             runtime_kind = merge_runtime_kind(runtime_kind, guidance_runtime_kind);
             guided
         };
+        if let (Some(patch), Some(positive)) = (guidance_norm_patch, positive_kept) {
+            restore_guidance_norm(&mut guided, &positive, patch)?;
+        }
         dump_denoise_trace_tensor(
             &format!("velocity_{:03}", step + 1),
             &[
@@ -624,6 +632,39 @@ pub(crate) fn denoise_latents_with_cfg_progress_and_runtime_context(
         latents,
         runtime_kind,
     })
+}
+
+/// Scale every `patch`x`patch` token of a guided prediction back to the length
+/// of its conditional prediction (Qwen-Image's `true_cfg_scale`): guidance then
+/// turns the prediction without over-saturating it.
+pub(crate) fn restore_guidance_norm(
+    guided: &mut CpuTensor,
+    positive: &[f32],
+    patch: usize,
+) -> DiffusionResult<()> {
+    let [batch, channels, height, width] = shape4(guided)?;
+    for b in 0..batch {
+        for (y, x) in (0..height)
+            .step_by(patch)
+            .flat_map(|y| (0..width).step_by(patch).map(move |x| (y, x)))
+        {
+            let token = || {
+                (0..channels).flat_map(move |c| {
+                    (y..(y + patch).min(height)).flat_map(move |row| {
+                        let start = ((b * channels + c) * height + row) * width;
+                        start + x..start + (x + patch).min(width)
+                    })
+                })
+            };
+            let want: f32 = token().map(|i| positive[i] * positive[i]).sum();
+            let have: f32 = token().map(|i| guided.data[i] * guided.data[i]).sum();
+            if have > 0.0 {
+                let scale = (want / have).sqrt();
+                token().for_each(|i| guided.data[i] *= scale);
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_conditioning_for_latents(

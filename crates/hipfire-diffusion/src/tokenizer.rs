@@ -94,6 +94,11 @@ impl ClipTokenizer {
         tokens
     }
 
+    /// SDXL's second tokenizer pads with `!` (id 0), not the end token.
+    pub(crate) fn pad_with_bang(&mut self) {
+        self.pad_token = self.vocab.get("!").copied().unwrap_or(0);
+    }
+
     pub fn end_token_id(&self) -> u32 {
         self.end_token
     }

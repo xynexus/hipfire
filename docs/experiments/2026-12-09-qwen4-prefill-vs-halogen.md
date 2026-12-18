@@ -1872,3 +1872,645 @@ Flash-Next is slower on every pair (~0.7%): the second launch and the cold
 entries' lost overlap with the hot ones cost more than the 4-tile kernel saves
 on them (the bench's 0.13 ms a layer was on the cold set ALONE). Qwen4 takes
 its tile-major copies and barely touches this kernel. Not landed.
+
+### Prefill chunk 6144 / 8192 (2026-12-14), rejected
+
+`PREFILL_CHUNK` is 4096. Served paired A/B, TTFT ms (pg8192 / pg2048), 3 reps:
+
+| model | 4096 | 6144 | 8192 |
+|---|---|---|---|
+| Flash-Next | 4750 4737 4738 / 1253 1252 1249 | 4854 4857 — / 1278 1281 — | 5031 5004 5029 / 1284 1280 1280 |
+| Qwen4 | 2341 2344 2350 / 576 572 573 | 2430 2434 2437 / 576 576 576 | 2325 2320 2323 / 575 576 575 |
+
+Flash-Next loses on every pair at both sizes (8192: +5.8% at 8K; even 2K, which
+fits one chunk either way, is +2.3%, so the larger scratch itself costs —
+allocation without 2 MiB pages, see the late-alloc note). Qwen4 gains ~0.9% at
+8K with 8192 and loses 3.8% with 6144 (an uneven 6144+2048 split). A per-model
+default for a 22 ms Qwen4-only win is not worth the special case. Not landed.
+
+### Keeping all of Flash-Next's bf16 trunk copies (2026-12-14), parked
+
+A per-request split of the 10.6K-token trace showed ~190 ms of `*_dequant_bf16`
+kernels (the hipBLASLt route expanding trunk weights each chunk). With the model
+warmed, the default 18 GiB headroom already keeps the 110 largest copies (4.7 GB)
+and drops 404 small ones (2.4 GB); the trace had been taken before they were
+kept. Headroom 12 GB (debug override, keeps all 514, 7.1 GB), served paired
+TTFT ms (pg8192 / pg2048):
+
+| | default 18 GiB | 12 GiB |
+|---|---|---|
+| 1 | 4731 / 1252 | 4728 / 1240 |
+| 2 | 4752 / 1250 | 4728 / 1244 |
+| 3 | 4741 / 1255 | 4742 / 1245 |
+
+2K wins 3/3 (~0.7%), 8K 2/3 (~0.2%); host MemAvailable 29 -> 27 GB. Same
+values, so quality-neutral. Not landed: it trades 2.4 GB of host headroom for
+~10 ms, a policy call left to the operator.
+
+### Flash-Next sparse attention, 4 rows a workgroup (2026-12-14), rejected
+
+`attention_qsa_prefill_sparse12` gives a wave 1 row x 12 heads (4 of 16 WMMA
+rows idle) and reads each selected 16-key tile once a row. Variant: a
+workgroup owns 4 rows x 12 heads = 3 full WMMA tiles over the union of the 4
+rows' selected blocks; each wave reads only its 64 of 256 dims of K and V,
+partial scores are summed through double-buffered LDS (one barrier a tile),
+each wave multiplies P into its 64 output dims. Correct (max |diff| vs the
+16-row kernel <= 5.1e-6), 256 VGPRs + 80 B spill. `bench_attn_splitk_rows`
+SPARSE at 24/2 heads, ms (current / 4-row):
+
+| prefix, rows | current | 4-row |
+|---|---|---|
+| 6144, 2048 | 8.1-8.5 | 16.3 |
+| 8192, 4096 | 18.6-19.4 | 33.7 |
+| 10620, 2428 | 11.5-11.7 | 22.3 |
+| 32768, 4096 | 28.4-28.7 | 60.8 |
+
+About 2x slower everywhere: per tile it does 24 WMMAs a wave against 32, so
+the union of 4 rows' 512-block selections must be ~2.5x one row's tiles. The
+selections of neighbouring rows overlap too little for a shared walk to pay;
+reading K/V once a row is not this kernel's bound.
+
+### 27B prefill at 10.6K: where the time goes, and a GQA-shared attention tile (2026-12-14), rejected
+
+rocprofv3, stdin daemon, 27B oq4.25++ kvarn4 + DFlash draft, bf16 copies kept
+(492, 48.6 GB). Busy ms, 2589-token / 10605-token request:
+
+| kernel | 2.6K | 10.6K | beyond linear |
+|---|---|---|---|
+| hipBLASLt MT96x128x64 (projections) | 3099 | 12791 | +99 |
+| attention_qsa_prefill_wmma (dense, 24/4 heads) | 75 | 1407 | +1102 |
+| gdn_chunk_wmma_c16_w8 | 79 | 328 | +3 |
+| everything else | ~333 | ~1444 | ~0 |
+
+The GEMMs are 80% and linear; the only superlinear term is attention, ~17
+TFLOPS in `bench_attn_splitk_rows` PREFILL (24/4 heads: 2589 4.8-5.1 ms, 8192
+47.2-47.4, 10605 83.5-84.0).
+
+Variant `attention_qsa_prefill_gqa6`: a workgroup owns 8 rows x the 6 heads
+of one KV head (48 WMMA rows), each wave 64 of the 256 dims, partial scores
+summed through LDS, so a K/V tile is read once for 48 rows instead of 16.
+Correct (max |diff| <= 1.0e-4) but 1.5-1.7x slower: 2589 8.4-8.5 ms, 4096
+19.9-20.3 (vs 11.7-11.8), 8192 75.4-76.6, 10605 128.5-129.3. Cutting K/V
+traffic 3x did not help; the softmax every wave now repeats for all 48 rows
+did hurt. The dense kernel is bound by its per-tile softmax and rescale (VALU
+and DPP), not by K/V reads; the levers there are fewer softmax steps per key
+(32-key steps, lazy rescale), not sharing loads.
+
+### Lazy softmax rescale in prefill attention (2026-12-14), rejected
+
+Two changes in `attention_qsa_prefill_wmma.hip`, behind a compile-time switch:
+keep the running row max unless a new tile raises it by more than 8 (in log2
+units), so most tiles skip the O and l rescale; and skip the causal mask build
+for tiles that lie wholly below the diagonal. Applied to the dense kernel and
+to the sparse `as_body` kernels.
+
+Kernel bench (`bench_attn_splitk_rows`, two separately built binaries, since
+the kernel source is embedded at build): dense PREFILL 24/4 heads won 12 of 12
+pairs, 2589 ~4.98 -> ~4.52 ms, 8192 ~45.7 -> ~42.1, 10605 82.7 -> 76.3; max
+|diff| ~1.2e-4, no non-finite values. Sparse: Qwen4 shape -2.4%, Flash-Next
+shapes neutral.
+
+Served, TTFT ms, two pairs per model, fresh service per arm (base -> lazy):
+
+| model | pg8192 | pg2048 |
+|---|---|---|
+| 27B oq4.25++ | 12043 -> 12128, 12029 -> 12091 | 2795 -> 2836, 2796 -> 2843 |
+| Qwen4 oq4 | 2347 -> 2348, 2351 -> 2344 | 571 -> 576, 571 -> 574 |
+| Flash-Next oq4.5 | 4747 -> 4745, 4742 -> 4743 | 1250 -> 1247, 1249 -> 1251 |
+
+27B loses all four pairs (+0.6% at 8K, +1.5% at 2K) and Qwen4 loses both 2K
+pairs. The 2K loss (~45 ms) is larger than all of 27B's attention time at that
+length (~75 ms busy, of which the bench says lazy saves ~8%), so the slowdown
+is not in the attention math itself; the likeliest cause is the larger
+kernel's register or occupancy cost in the served shapes, which the isolated
+bench does not reproduce. A kernel-bench win in this file needs a served check
+before it counts.
+
+### Qwen4 at 10.6K: where the time goes; tile-major down copies (2026-12-14), landed
+
+rocprofv3, stdin daemon, deployed Qwen4 oq4 (kvarn8, MTP), 10620-token
+prompt, busy 3852 ms:
+
+| stage | ms |
+|---|---|
+| hipBLASLt trunk GEMMs (bf16 + f16) | ~1460 |
+| routed gate_up (tile-major, `gemm_moe_tm_gu_esc_r`) | 547 |
+| hyper-connection read / inject / input map (`hc_*`) | ~600 |
+| routed down (`gemm_oq4_moe_tiles_f16_wmma_q_h`) | 328 |
+| sparse attention | 314 |
+| DeltaNet chunk + gate | ~210 |
+
+The `hc_*` kernels move 73-84% of peak bandwidth (input map 160 MB a 4096-row
+call in 0.88 ms; the routed-combine read ~340 MB in 1.76 ms), so they have
+little left to give. The routed GEMMs ran at ~26 (gate_up) and ~22 (down)
+TFLOPS against halogen's ~35.
+
+Down had no tile-major path. `gemm_moe_tm_dn` is the tile-major gate_up
+kernel's main loop (a wave owns four 16-row weight tiles) with the token rows
+read in sorted order (no gather) and a plain f16 epilogue; `TT` token tiles is
+now a template parameter. Its copy (`moe_tm_pack_oq4_dn`) keeps row order and
+exact f32 scales (the gate_up Oq4 pack rounds scales to f16). Built at idle
+after every layer's gate_up copy, same headroom rule: Qwen4 5.6 GB, 40 layers.
+Oq4G256 down only, so Flash-Next (compact G128 down, and no room for gate_up
+copies) is unaffected.
+
+`bench_moe_tm_dn`, 32768 rows x [2048 x 512], ms (shipped / tile-major):
+synthetic routing 2.49 / 2.13 at 4 token tiles (2.17 at 3, 2.42 at 5, 2.38 at
+2); the 8K trace's real counts, layer 0 2.52 / 2.20, layer 20 2.44 / 2.12.
+Max |diff| 1-2e-3 of 2.3.
+
+Served, TTFT ms, three pairs, `HIPFIRE_QWEN4EXP_TM_DN=0` vs on:
+
+| | pg8192 | pg2048 | pg512 |
+|---|---|---|---|
+| off | 2352 / 2352 / 2351 | 576 / 573 / 571 | 194 / 198 / 196 |
+| on | 2316 / 2324 / 2313 | 561 / 563 / 563 | 193 / 192 / 193 |
+
+Every pair wins: -1.4% at 8K, -2% at 2K. wt2 KLD (24 x 2048, tuner off):
+0.061335 off, 0.061331 on; top token 89.68% / 89.54%, PPL 6.442 / 6.456.
+
+### hipBLASLt workspace for split-K solutions (2026-12-14), rejected
+
+The wrapper offers hipBLASLt no workspace, so its heuristic never lists
+split-K (GSU) solutions. The hypothesis: the low-TFLOPS trunk shapes of the
+Qwen4 10.6K trace (m 256 k 8192 at 26 TFLOPS, m 8192 k 256 at 29, m 512 k
+2048) leave the GPU short of tiles and split-K would fill it. A 64 MiB
+workspace was plumbed through the plan preference and `matmul`, and every
+candidate of each shape timed (`bench_hblt_shape`, 4096 rows, best
+candidate, ms, no workspace / 64 MiB):
+
+| m x k | none | 64 MiB |
+|---|---|---|
+| 256 x 8192 bf16 | 0.660 | 0.681 |
+| 512 x 2048 bf16 | 0.228 | 0.232 |
+| 8192 x 256 f16 | 0.609 | 0.609 |
+| 32 x 2048 bf16 | 0.043 | 0.037 |
+| 2048 x 512 bf16 | 0.248 | 0.252 |
+
+Nothing the heuristic adds with a workspace beats what it lists without one;
+the only gain is 6 us on the m 32 GEMM (~1 ms a 10K prompt). Reverted.
+
+The same runs seemed to show m 2048 k 512 at 10 TFLOPS for any row count not
+the first one timed. That is the bench: `tune` sets the pick of one plan
+only, and later row counts start on the heuristic's first candidate, which
+is 3x slow for this shape (the case `tune_class` exists for). With
+`tune_class` at 4096 rows, 3996 and 4059 rows keep the tuned solution (35.7
+TFLOPS), so served tail chunks are not affected.
+
+### Fusing the hyper-connection mix_up GEMM with the stream mean (2026-12-14), parked
+
+Each Qwen4 hc read ends in the mix_up GEMM (Q8_0 [8192, 256] through
+hipBLASLt, f16 out, 0.59 ms at 4096 rows) and `hc_input_map_norm_sig_hh`,
+which reads that f16 pre-sigmoid mix back with the f16 streams (0.88 ms at
+4096 rows; 80 calls a 4096-row chunk). One WMMA kernel computing
+`inv * sum_s sigmoid(W_s . z) * st_s * scale_s * (1 + w_s)` straight into
+`x_out` drops the 16 KB/row mix write and read; projected ~0.8 ms a call.
+
+Correct (max |diff| 1e-4 of 1.4 against the two-kernel path at 4096, 2428 and
+517 rows; wt2 KLD 0.061331 -> 0.061722, PPL 6.456 -> 6.453, top token 89.54%
+-> 89.66%, inside the routing-perturbation range), but not fast. Microbench,
+ms, two kernels / fused:
+
+| variant | 4096 rows | 2428 rows |
+|---|---|---|
+| wave = 16 cols x 4 streams x 4 token tiles, block 8 waves (128 cols x 64 tokens), z f16 in LDS | 1.54 / 1.44 | 0.95 / 0.87 |
+| same, staging loads batched, epilogue prefetched, k loop unrolled | 1.52 / 1.33 | 0.96 / 0.87 |
+| same, grid token-major (blocks in flight share one weight slice) | - / 6.1 | - / 2.5 |
+| z f16 from global, block 4 waves (32 cols x 128 tokens) | 1.53 / 2.07 | 0.96 / 1.34 |
+
+Served (3 pairs, TTFT ms, off / on): pg8192 2320 / 2319, 2327 / 2313, 2320 /
+2321; pg2048 568 / 562, 568 / 563, 566 / 559; pg512 neutral. About -5 ms at
+2K, nothing at 8K.
+
+Why: with k = 256 the GEMM is traffic-bound, not compute-bound. A wave must
+hold all four streams of its columns for the in-lane stream sum, so a block
+spans 4x the weight rows per output column, and the tiling re-reads the 4 MB
+weight and the z rows far more often than hipBLASLt does: ~416 MB a 4096-row
+call against ~356 MB for GEMM + map, both moving at ~300 GB/s effective.
+Stubbing out the k loop, the staging or the epilogue one at a time each left
+~1.3 ms, consistent with a shared traffic bound rather than one slow phase.
+The token-major grid points every block in flight at the same lines and
+serializes on a few L2 channels (6 ms). A win would need a tiling whose
+weight + z re-reads come under ~250 MB, e.g. a stream-split sum through LDS
+with a much larger token tile per block.
+
+### Routed-combine read with every expert gather in flight (2026-12-14), rejected
+
+`hc_norm_read_rows_sh_rc` (the hc read that also applies the shared gate and
+adds the k routed expert rows) runs ~1.75 ms per 4096 rows at ~190 GB/s. Its
+`for j < k` loop loads `inv[j]` and then expert row j, one dependent round trip
+per slot; the variant loaded all slots' indices, then all k gathers, then ran
+the same fmaf chain in slot order (bit-identical). Served, HEAD / variant, TTFT
+ms, 3 pairs (pg8192 / pg2048 / pg512):
+
+| | Qwen4 | Flash-Next |
+|---|---|---|
+| 1 | 2320/566/194 vs 2320/567/193 | 4753/1256/507 vs 4770/1258/475 |
+| 2 | 2342/572/192 vs 2324/571/194 | 4761/1250/471 vs 4768/1257/474 |
+| 3 | 2325/567/195 vs 2350/572/194 | 4760/1258/472 vs 4765/1259/476 |
+
+Noise on Qwen4, Flash-Next 8K slower in all three pairs. With 256-thread
+blocks, one row each, occupancy already hides the gathers' latency. Reverted.
+
+### MTP head scratch capped at 512 rows (2026-12-14), landed
+
+Every `BatchScratch` buffer is f32 and sized per routed row: 250,021 floats a
+row on Flash-Next, 4.1 GB at the 4096-row prefill chunk. The MTP head held a
+second full-chunk scratch only for its prompt-cache pass, so Flash-Next paid
+8.2 GB of scratch and the loader's bf16 weight copies (kept only while host
+headroom allows) fell to 110 of 514. `mtp_cache_rows` now runs in pieces of
+the head scratch's rows (entries are per position, so pieces are exact), and
+that scratch is capped at 512 rows. Served, HEAD / change, 3 pairs, TTFT ms
+(pg8192 / pg2048 / pg512), decode tok/s at pg2048,512:
+
+| | 512-row cap | 2048-row cap |
+|---|---|---|
+| Flash-Next 8K | 4763/4758/4768 vs 4777/4782/4743 | 4787/4757/4761 vs 4741/4751/4758 |
+| Flash-Next 2K | ~1257 vs ~1245, -10 x3 | 1259/1257/1257 vs 1243/1251/1247 |
+| Flash-Next 512 | ~474 vs ~457, -17 x3 | 484/478/473 vs 463/462/461 |
+| Flash-Next bf16 copies | 110 vs 514 | 110 vs 341 |
+| Qwen4 TTFT | neutral (2320/565/194 vs 2319/566/192) | 2K +1..+5 x3 |
+| Qwen4 decode | 98.9/99.5/104.4 vs 97.1/97.6/99.7 | 106.0/93.6/96.9 vs 98.6/101.3/103.1 |
+
+Qwen4 decode swings ~94-106 run to run either way; it keeps its 467 copies
+regardless. 512 rows frees the most and keeps Qwen4's 2K prompt neutral (a
+2048-row cap still splits a templated "2048-token" prompt into two pieces).
+
+### Flash-Next prefill chunk 8192 after the MTP scratch cap (2026-12-14), rejected
+
+Retried `HIPFIRE_QWEN4EXP_PREFILL_CHUNK=8192` once the head's scratch no longer
+doubled the 4.1 GB one. Served, 3 pairs, TTFT ms, 4096 vs 8192:
+
+| | pg8192 | pg16384 | pg2048 (of pg2048,512) | bf16 copies |
+|---|---|---|---|---|
+| 1 | 4755 vs 5023 | 9819 vs 10644 | 1289 vs 1255 | 514 vs 94 |
+| 2 | 4754 vs 5008 | 9796 vs 10569 | 1252 vs 1263 | 514 vs 94 |
+| 3 | 4739 vs 5010 | 9867 vs 10482 | 1251 vs 1296 | 514 vs 94 |
+
+8192 is 5-8% slower: its 8.2 GB scratch leaves room for only 94 of 514 bf16
+weight copies, and re-expanding the rest every prefill costs more than the
+larger routed-expert batches save. A larger chunk needs a smaller scratch
+first (it is all f32, 250,021 floats a row). Decode at pg2048,512 read
+49.0/53.6/53.5 vs 61.5/61.1/60.9 tok/s, checked separately below.
+
+The decode difference did not hold. Re-run with decode tests first
+(pg2048,512 then pg8192,512), 4096 vs 8192, tok/s: 2K 49.2/53.4/53.3 vs
+50.3/48.2/44.7, 8K 44.3/44.4/44.2 vs 44.1/44.1/44.2. The 61 tok/s appeared
+only when pg2048,512 followed a 16K-token request in the 8192 arm, an
+ordering effect, not a chunk-size one. On Qwen4, which keeps its copies
+either way, 8192 gained only ~0.9% at 8K (earlier entry), so aliasing the
+scratch's phase buffers (DeltaNet ~57K, attention ~40K, MoE ~92K floats a
+row on Flash-Next, never live at once) to afford 8192 chunks is not worth
+building for the chunk size alone.
+
+### Where Flash-Next's 8192-row chunk loses, and tuning every trunk GEMM (2026-12-14), rejected
+
+Kernel traces (stdin daemon, all 514 copies kept in both, 2.6K + 10.6K
+requests), ms per 1K tokens, chunk 4096 vs 8192: trunk hipBLASLt 263 vs 316,
+routed gate_up 152 vs 144, routed down 77 vs 74, attention 63 vs 66. The
+routed GEMMs gain only ~5% from twice the rows; the loss is hipBLASLt, whose
+problems over `TUNE_MAX_FLOP` (24 GFLOP, so every big Flash-Next trunk GEMM)
+skip tuning and take the heuristic's first candidate (MT128x64x64 at 8192 rows
+where 4096 rows get MT96x128x64). Per routed row our gate_up costs 0.28 us at a
+2593-row chunk and 0.24 at 4096, halogen's 0.17 at 14K in one chunk (its
+q4moe6: ~8000 256-thread workgroups, 64-column x 128-row tiles; ours: 16-wave
+workgroups of 256 columns, the third of 640 half idle) -- its lead is mostly
+the kernel, not the chunk size.
+
+Temporary override raising the cap (every class tuned, the tuning runs placed
+in a warm-up request), stdin prefill ms, 2.6K / 10.6K, two runs each:
+
+| | 2.6K | 10.6K |
+|---|---|---|
+| 4096, default | 1477 1517 | 6434 6431 |
+| 4096, all tuned | 1475 1517 | 6402 6418 |
+| 8192, all tuned | 1471 1518 | 6631 6711 |
+
+Tuning moves 4096 by noise (the heuristic's first pick is right there) and
+recovers part of 8192's loss, not enough. Reverted.
+
+### Routed tile GEMMs at 8 waves a workgroup (2026-12-14), landed
+
+`gemm_moe_tiles_f16_wmma` ran 16-wave workgroups of 256 output columns, so
+Flash-Next's 640-wide gate_up left its third workgroup half idle. At 8 waves
+(128 columns) 640 splits evenly and there are twice as many workgroups.
+Accumulation precision is unchanged; only the staging row sums split
+differently. The FWHT-256 epilogue needs 16 waves, so its instantiations are
+built only at 16, and the rotated launcher falls back to a separate rotate at 8.
+
+`bench_moe_tiles` on real routing, 16 vs 8 waves, ms: Flash-Next gate_up 7.60
+vs 7.37, down 3.52 vs 3.26; Qwen4 gate_up 5.45 vs 5.31, down 2.74 vs 2.70.
+
+Flash-Next `--oq4.5` wt2 KLD vs the bf16 teacher (24 x 2048): mean 0.0696 vs
+0.0715, p99 0.1340 vs 0.1336, PPL 3.739 vs 3.724, argmax 0.9030 vs 0.9027.
+Mixed directions, read as routing noise.
+
+Served A/B, 3 alternating reps, TTFT ms 8K / 2K / 512 and decode tok/s at 2K:
+
+| | 8K | 2K | 512 | decode |
+|---|---|---|---|---|
+| Flash-Next, 16 waves | 4751 4759 4752 | 1242 1244 1242 | 455 460 458 | 48.5 |
+| Flash-Next, 8 waves | 4642 4643 4650 | 1215 1212 1215 | 443 441 443 | 50.5 |
+| Qwen4, 16 waves | 2328 2325 2325 | 569 566 566 | 196 197 194 | noisy |
+| Qwen4, 8 waves | 2314 2320 2314 | 562 565 564 | 192 195 193 | noisy |
+
+Flash-Next gains 2-3% at every length; Qwen4 gains ~0.5%, 3/3 pairs.
+
+### Tile-major gate_up for Flash-Next: what it is worth, what it would cost (2026-12-14), not pursued yet
+
+After the 8-wave change, `bench_moe_tm` (Flash-Next shape, 512 x [1280 x
+2560], o3 overlays, synthetic routing, two runs): shipped `_q` 8.71 / 8.44 ms,
+tile-major 6.56 / 6.47, identical outputs. At the routed gate_up's ~21% share
+of Flash-Next prefill, that is ~5% of TTFT.
+
+Qwen4 gets tile-major gate_up as idle-time copies; Flash-Next never does,
+because the copies are all-or-nothing and need every layer's ~0.95 GB plus the
+18 GB headroom. A temporary override (per-layer copies, 8 GB headroom) showed
+why: after the 514 bf16 trunk copies Flash-Next has ~10.5 GB free, so only 2
+of 47 layers fit, and the stdin A/B (2.6K / 10.6K prefill, two loads each arm)
+could not separate them: 1435 1483 / 6148 6273 vs 1446 1484 / 6160 6289.
+Reverted.
+
+Getting the gain on Flash-Next therefore needs the experts STORED tile-major
+(a loader repack, since the tile-major form is ~5.5% larger than compact G128,
+about +2.4 GB on Flash-Next's gate_up), and every gate_up reader moved to that
+layout: the decode and verify slot kernels, the cold tail and the CPU oracle.
+The +2.4 GB would come out of the bf16 trunk copies (~1/3 of them), giving
+back part of the ~5%.
+
+### Flash-Next GDN out_proj as 4-bit trellis (2026-12-15), in progress
+
+Decode is Flash-Next's largest gap (MTP round ~45 ms vs halogen's ~34 at
+the same tokens per round), and decode is bytes per token. The deployed
+`--oq4.5` file still stores the 36 GDN `linear_attn.out_proj` weights
+([2560, 6144]) as Oq8G256, 544 MB in all. Re-encoding them as `qtip4-real`
+with LDLQ halves that.
+
+Recipe: fresh trunk Hessians (`calibrate_qwen4exp`, `HIPFIRE_CALIB_SET=trunk8`,
+131072 tokens of `calib-multi-8m.txt` as 32 x 4096), then `hipfire-quantize
+--input <deployed oq4.5> --copy-untargeted --tensor-format
+'model.language_model.layers.*.linear_attn.out_proj.weight=qtip4-real' --ldlq
+--hessian <trunk8>`. Only out_proj changes; the file is 279 MB smaller.
+
+wt2 KLD vs the bf16 teacher (24 x 2048, kvarn4, same daemon both arms):
+
+| | mean KLD | p99 | PPL | argmax |
+|---|---|---|---|---|
+| deployed `--oq4.5` | 0.0715 | 0.1336 | 3.724 | 0.9027 |
+| out_proj trellis | 0.0768 | 0.1488 | 3.739 | 0.8994 |
+
++0.0053 mean KLD. The `--oq4` build that tied halogen 0.21.0 sat at 0.0881,
+so this stays well inside the quality halogen is compared at.
+
+Served A/B, fresh restart per arm, 3 alternating reps, TTFT ms and 2K->512
+decode (MTP on):
+
+| | 8K | 2K | 512 | decode |
+|---|---|---|---|---|
+| deployed | 4678 4644 4678 | 1214 1221 1217 | 441 444 442 | 46.6 48.0 47.8 |
+| out_proj trellis | 4646 4686 4658 | 1215 1207 1210 | 441 441 443 | 47.9 58.6 58.4 |
+
+Prefill is unchanged. The 2K decode jump is not the bytes: greedy text
+differs between the two files, so MTP acceptance differs. A second A/B split
+the two effects, decode tok/s for 512 tokens, 2 reps:
+
+| | code | proof | prose |
+|---|---|---|---|
+| deployed, MTP off | 36.0 36.2 | 36.5 36.7 | 36.7 36.8 |
+| out_proj trellis, MTP off | 37.5 38.1 | 38.0 38.5 | 38.0 38.2 |
+| deployed, MTP on | 49.3 45.9 | 53.5 53.5 | 46.4 46.5 |
+| out_proj trellis, MTP on | 46.4 46.1 | 55.0 54.9 | 48.8 48.8 |
+
+Plain decode gains 4.3%, which is the bytes. With MTP the mean gain is only
+1.7%. The likely cause is the verify forward: the trellis rows kernel
+(`gemv_qtip4g256_rows_v2_N`) stages the x rows in LDS as f16 with 25%
+padding, so at K = 6144 it fits only 2-3 rows. Verify chains of 4-8 rows
+fall back to `gemv_qtip4g256_lut_rows`, which runs trellis weights at
+40-90 GB/s. Next step: a verify kernel that fits K = 6144 at 4-8 rows.
+
+Follow-up, same day. The K-chunked verify kernel landed (718449d53):
+`bench_qtip4_rows_kchunk` puts it at 61/83 us for 2560x6144 at 4/8 rows,
+against 171/271 for the LUT fallback, max diff 5e-4. Served, it is within
+noise: old vs new binary on the out_proj-trellis file, proof 54.5/56.0 vs
+55.9/57.1 and prose 48.8/49.5 vs 46.9/47.6. Qwen4 is identical (same greedy
+text, same speed). An earlier "code" column is dropped from all these tables:
+it is the first request after a restart, and its decode-time kernels are
+still cold. The same Qwen4 text ran at 66 then 94 tok/s.
+
+A rocprofv3 trace of one 256-token MTP decode (out_proj-trellis file, proof
+prompt, 55.5 tok/s) shows why the kernel barely moves the served number.
+Verify is mostly 2 rows: 5628 `rows_v2_2` calls against 2436 for 3-8 rows.
+In the decode window (4.7 s) the GPU is busy 3.96 s:
+
+| | ms |
+|---|---|
+| routed expert slot GEMV/GEMM (oqc128 slots, o3 + o1) | 1555 |
+| trellis trunk GEMV rows (2-8 rows) | 742 |
+| hc mixup + read split | 243 |
+| idle, gaps under 5 us (146K launches) | 327 |
+| idle, host round trip per round (argmax -> copy) | 356 |
+
+So ~15% of decode is idle: about half launch gaps, and half the host sync
+after each draft/verify argmax. Flash-Next decode has no hipGraph capture.
+
+Deployed: the out_proj-trellis file is now the default Flash-Next model
+(`Qwen3.8-Flash-Next-180B--outq4.oq4.5`, same per-model settings). The
+previous file stays on disk and returns with one `default_model` line.
+
+#### Draft-step host gap: n-gram prefetch and active wait (2026-12-15)
+
+The trace's ~1 ms gap after each draft step's argmax sits where the serving
+thread hints the step's n-gram rows WILLNEED, then blocks on the token read.
+Turning the prefetch off costs ~4% (proof 55.9/56.5 -> 53.9/54.6, prose
+46.9/47.1 -> 44.2/45.2), so the hints are needed. Moving them to a detached
+thread with its own file handle (`HfqFile::tensor_byte_ranges_prefetch_detached`)
+is a sub-noise gain with identical text, 3 alternating reps: proof 56.9 56.9
+57.1 -> 57.3 57.2 57.2, prose 47.5 47.5 47.6 -> 47.5 47.9 47.8, code mixed.
+Landed.
+
+`ROC_ACTIVE_WAIT_TIMEOUT=2000` (spin before the interrupt wait on GPU
+completion) changes nothing: 49.4 57.2 47.9 vs 49.4 57.2 47.7, three pairs
+all within 0.2. The gap is not interrupt wake-up latency. Not pursued.
+
+Pinned host tap for the draft step (draft token's embedding row written by
+the host into pinned memory, argmax written there by the kernel, one event
+wait instead of a synchronous upload + download per draft): neutral, 3
+alternating reps, copies vs tap: code 49.2 49.3 49.4 vs 49.3 49.6 49.4,
+proof 57.2 57.2 57.3 vs 57.0 57.3 57.3, prose 47.8 47.8 47.7 vs 47.8 47.8
+47.9. Not landed. The per-draft gap is the chain itself: the host needs each
+draft token before it can enqueue the next step. Removing it means a
+device-side chain (embedding gather from a device token id, the tau gate
+applied after the fact), which needs a device copy of the embedding table
+(~1.3 GB bf16) out of the bf16-copy headroom. Bound: the ~7% of decode the
+trace shows as host round trips.
+
+Verify n-gram rows on reader threads (the background `start()` job prefill
+chunks use, for verifies of up to 8 rows too, instead of the blocking gather
+at the PLE layer): slightly worse, 3/3 pairs on every prompt, HEAD vs job:
+code 49.5 49.3 49.4 vs 49.2 49.2 49.1, proof 57.4 57.2 57.1 vs 57.0 57.0
+57.0, prose 48.0 47.8 47.8 vs 47.6 47.7 47.6. Reverted.
+
+#### Flash-Next MTP chain cutoff 0.85 -> 0.9 (2026-12-15), landed
+
+Splitting the decode trace per round: ~100 verifies for 256 tokens (2.6
+tokens each), ~40 ms busy a round, nearly all of it the verify forward; a
+draft step is ~0.5 ms. The verify's cost grows with its rows (the routed
+experts scale with the distinct experts touched), so how many drafts a
+round carries is the knob. The cutoff (tau, `HIPFIRE_QWEN4EXP_MTP_TAU`) was
+last swept 12-06 at 0.75/0.8/0.85, rising with tau, before the trunk went
+trellis. Greedy output does not depend on it. Served, 2 reps each:
+
+| tau | code | proof | prose | held-out hmean (8 prompts) |
+|---|---|---|---|---|
+| 0.85 (was stock) | 49.2 49.2 | 57.1 57.1 | 47.8 47.6 | 62.91 62.87 |
+| 0.875 | 54.4 51.9 | 56.1 56.2 | 47.5 47.6 | 64.02 64.22 |
+| 0.9 | 56.1 55.3 56.1 56.0 | 57.7 57.6 57.6 57.6 | 47.8 47.7 47.8 47.7 | 63.61 63.81 |
+| 0.95 | 50.2 50.3 | 54.4 54.4 | 46.9 47.2 | |
+
+0.9 is best over all 11 prompts (code +14%, held-out +1.3%) and becomes the
+stock cutoff. Qwen4's sidecar carries its own (0.75), so only Flash-Next
+moves.
+
+## Qwen4 MTP chain cutoff sweep (2026-12-15), kept at the sidecar's 0.75
+
+Same served protocol as the Flash-Next sweep (512-token greedy decode, warm
+prompt first, arms interleaved, two passes; tok/s, the two passes agree to 0.4):
+
+| cutoff | code | proof | prose | hmean |
+|---|---|---|---|---|
+| 0.65 | 93.0 | 101.9 | 75.5 | 88.7 |
+| 0.75 (sidecar) | 92.4 | 109.0 | 74.0 | 89.6 |
+| 0.85 | 88.8 | 106.3 | 78.9 | 90.0 |
+| 0.9 | 88.8 | 102.4 | 80.0 | 89.5 |
+
+A higher cutoff trades code and proof for prose. Net it is +0.5% at best, inside
+what a different prompt mix would flip, so the head keeps its own 0.75. Unlike
+Flash-Next, Qwen4's trunk verify rows did not get more expensive, so the
+optimum did not move.
+
+## Routed gate_up with two gate/up pairs a wave (2026-12-15), rejected
+
+Hypothesis: the tile-major gate_up kernel beats the shipped `_qgu_o3` one on
+Flash-Next by ~25% because a staged token operand feeds four WMMAs there (four
+weight tiles a wave) and only two here, so the shipped kernel is bound by LDS
+token reads. Test: the `_q` body generalised to two gate/up tile pairs a wave
+(4 waves of 32 columns, the 128-row entry split over grid z), bit-identical
+output.
+
+`bench_moe_tiles GU=72 FUSED=1`, ms, 2K tokens (20480 rows) / 8K tokens
+(81920 rows), two runs each:
+
+| kernel | 2K | 8K |
+|---|---|---|
+| shipped (1 pair, 8 token tiles) | 8.08 / 8.24 | 19.81 / 19.80 |
+| 2 pairs, 4 token tiles (228 B/lane spill, 3 waves/SIMD) | 12.89 / 12.92 | — |
+| 2 pairs, 2 token tiles (no spill, 6 waves/SIMD) | 18.64 / 18.67 | 38.77 / 38.89 |
+
+The no-spill form doubles the work per token tile on the weight side and
+takes 2.3x as long: the compact o3 dequant (nibbles, f16 scale, three overlay
+patches a 16-column step) is what bounds this kernel, and the shipped design --
+each dequantized weight tile serves eight token tiles -- is the right one for
+the format. The tile-major kernel's lead is its pre-transformed operand layout
+(cheap dequant), not its register blocking; Flash-Next only gets it from
+tile-major STORAGE (see "Tile-major gate_up for Flash-Next" above). Reverted.
+
+## Flash-Next tile-major gate_up as the ONLY copy: decode check (2026-12-15), not pursued
+
+Storing Flash-Next's gate_up tile-major (the earlier section's plan) means
+decode and verify read that layout too. The tile-major kernel itself would do
+for them: `bench_moe_tm SHAPE=512,1280,2560 O3=1`, 10 experts (`COUNTS`, and
+`TOKENS` at most the row count -- the bench's gather otherwise reads past X
+and faults in the shipped kernel, a bench artefact):
+
+| rows | shipped `_qgu_o3_r128` | tile-major |
+|---|---|---|
+| 10 (1 each, decode) | 0.133 ms | 0.076 ms |
+| 80 (8 each, verify) | 0.139 ms | 0.081 ms |
+| 640 | 3.88 ms | 3.08 ms |
+| 20480 | 8.26 ms | 6.02 ms |
+
+But those small cases are cache-warm (10 experts, 19 MB, inside the 32 MB last
+level). The decode slot kernels are already at the bandwidth ceiling cold
+(`bench_moe_slots_bw`, compact o3 gate_up, 10 random experts: 79.7 us, 231
+GB/s; `bench_moe_slots_rows_wmma` verify: 203-206 GB/s), and the tile-major
+form is ~5.5% more bytes. Net: ~5% prefill TTFT, a few % slower decode
+gate_up, a KLD cost (Qwen4's analogue 0.0586 -> 0.0612), plus a loader repack,
+a GPU-side tile-table builder for decode, and a CPU oracle. Not pursued.
+
+For the quality budget: the halogen-matched `--oq4` file (KLD 0.0881) has an
+8-bit trunk (qt 35) and plain Oq4G256 gate_up; `--outq4.oq4.5` (0.0768) has the
+4-bit trellis trunk and compact G128 o3 gate_up -- most of its quality margin is
+the gate_up format, so that is the last place to spend it.
+
+## Flash-Next verify round cost by draft count, re-measured (2026-12-15)
+
+Served `--outq4.oq4.5`, tau forced to 0.3 so rounds of every width occur,
+`HIPFIRE_QWEN4EXP_MTP_LOG` wall time between consecutive verifies (host + GPU,
+four 512-token prompts, 655 rounds), median ms:
+
+| drafts (verify rows - 1) | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
+|---|---|---|---|---|---|---|---|
+| rounds | 130 | 39 | 38 | 39 | 37 | 23 | 344 |
+| ms | 36.6 | 45.0 | 52.0 | 60.8 | 67.2 | 72.9 | 76.1 |
+
+An extra draft now costs ~7 ms (draft step + verify row), down from ~13 ms on
+12-06 and close to halogen's ~6 ms. What remains is the base: ~29 ms for a round
+extrapolated to zero drafts against halogen's ~22 ms (code: 4.25 tokens in
+43.7 ms a round). That base is per-token work, not the speculation: the
+dependency-bound idle between small kernels (graph replay already shown not to
+help, 2026-12-03) and the trunk/expert bytes. Closing it means fusing kernels
+across the layer, not tuning the MTP loop.
+
+## Two-stage lm_head top-K threshold on the device (2026-12-15), landed
+
+`gpu_topk` (the shortlist step of the two-stage lm_head, run for every MTP draft
+step and every verify row on Flash-Next) synchronised the device and downloaded
+the 4096-bin histogram to pick its threshold on the host, and issued five
+fills and three allocations a call. Now a one-wave `lmhead_coarse_tau` kernel
+scans the bins and leaves the threshold in device memory for the compact pass:
+no host round trip, two fills and one allocation. The shortlist is capped at
+2 kk + 512; the scan stops before a bin that would overflow it (the top bin
+always stands), so every kept key is above every dropped one and the coarse
+argmax is always in. zaya's private copy of the same function now calls the
+shared one.
+
+A first version freed the stats right after queueing the passes; the pool
+handed them to the next row's call, whose zeroing raced the compact. The
+stats now share the returned idx allocation. (`verify_lmhead_twostage`'s GPU
+reference GEMV gave NaN on its synthetic weights; it now uses a CPU reference:
+recall@1 64/64 at top-K 32 and 256.)
+
+Served, three alternating pairs, decode tok/s (code / proof / prose):
+
+| | Flash-Next | Qwen4 (one pair) |
+|---|---|---|
+| HEAD | 55.7-56.4 / 57.8-57.9 / 47.5-48.0 | 92.6 / 109.2 / 74.1 |
+| device threshold | 55.9 / 58.1-58.3 / 47.5-48.2 | 93.5 / 110.6 / 74.7 |
+
+Proof wins 3/3 pairs, Qwen4 all three prompts; code differs in text, not a
+like-for-like pair. Flash-Next's code reply alternates between two greedy
+texts on HEAD alone (`ce094d` / `c657d8` across runs), so its two-variant
+output is pre-existing nondeterminism, not this change.
+
+## Merging continuous batching into deploy (2026-12-16), held back
+
+`feat/qwen4exp-continuous-batching` merged into the deploy branch (session
+slots, batched-decode plumbing). The tiny-affected gate passes (no covered paths
+changed). Served, on halo (Strix Halo gfx1151), pre-merge (A) vs merged (B),
+two Flash-Next pairs and one Qwen4 pair, `engine_compare` median of 3:
+
+| | A | B |
+|---|---|---|
+| Flash-Next pg8192 TTFT ms | 4671 / 4673 | 4973 / 4974 |
+| Flash-Next pg8192 decode tok/s | 47.5 / 48.1 | 49.1 / 49.1 |
+| Flash-Next pg512 TTFT ms | 608 / 445 | 492 / 539 |
+| Qwen4 pg512 TTFT ms | 195 | 251 |
+| Qwen4 pg512 decode tok/s | 105.7 | 81.8 |
+| Qwen4 pg8192 TTFT ms | 2335 | 2444 |
+
+Flash-Next 8K TTFT is +300 ms in both pairs, and its runs are tight on both
+sides (4659-4671 vs 4825-5086). Qwen4 short-prompt TTFT is +56 ms with all
+three runs on each side within 4 ms. Decode at 8K gains ~2-3%. Single-request
+greedy text under B is identical across reps (`ec822c` / `5196aa` / `41e006`);
+A's code prompt flips between two texts as noted above. Not deployed and not
+pushed until the TTFT cost is found.

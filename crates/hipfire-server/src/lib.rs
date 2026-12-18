@@ -31,7 +31,7 @@ use axum::{
 };
 use hipfire_config::{HipfireConfig, LoadedConfig};
 use hipfire_generate::{GenerateTextRequest, GenerationSamplingPolicy};
-use tower_http::cors::{AllowOrigin, Any, CorsLayer};
+use tower_http::cors::{AllowHeaders, AllowOrigin, Any, CorsLayer};
 
 /// Build a CORS layer from the configured allowlist.
 ///
@@ -42,7 +42,11 @@ fn cors_layer(allowed_origins: &[String]) -> Option<CorsLayer> {
     if allowed_origins.is_empty() {
         return None;
     }
-    let base = CorsLayer::new().allow_methods(Any).allow_headers(Any);
+    // Echo the requested headers: a literal `*` does not cover `Authorization`
+    // (Fetch spec), so a browser app sending an API key would be blocked.
+    let base = CorsLayer::new()
+        .allow_methods(Any)
+        .allow_headers(AllowHeaders::mirror_request());
     if allowed_origins.iter().any(|origin| origin == "*") {
         return Some(base.allow_origin(Any));
     }
@@ -207,6 +211,12 @@ pub fn build_router(state: SharedState, cors_allowed_origins: &[String]) -> Rout
         .route("/v1/embeddings", post(routes::embeddings::post_embeddings))
         .route("/v1/rerank", post(routes::embeddings::post_rerank))
         .route("/v1/responses", post(routes::responses::post_responses))
+        .route("/v1/videos", post(routes::videos::create_video))
+        .route("/v1/videos/{id}", get(routes::videos::get_video))
+        .route(
+            "/v1/videos/{id}/content",
+            get(routes::videos::get_video_content),
+        )
         .route("/sdapi/v1/txt2img", post(routes::sdapi::post_txt2img))
         .route("/sdapi/v1/img2img", post(routes::sdapi::post_img2img))
         .route(
@@ -319,7 +329,11 @@ pub fn build_router(state: SharedState, cors_allowed_origins: &[String]) -> Rout
         Some(cors) => router.layer(cors),
         None => router,
     };
-    router.with_state(state)
+    // axum's default is 2 MB; a 1024x1024 PNG as base64 is already more, and an
+    // img2img request carries one per input plus a mask.
+    router
+        .layer(axum::extract::DefaultBodyLimit::max(64 << 20))
+        .with_state(state)
 }
 
 pub async fn serve(config: HipfireConfig) -> anyhow::Result<()> {
@@ -843,6 +857,28 @@ mod tests {
     #[test]
     fn cors_layer_disabled_when_no_origins() {
         assert!(cors_layer(&[]).is_none());
+    }
+
+    #[tokio::test]
+    async fn cors_preflight_names_the_authorization_header() {
+        use tower::ServiceExt;
+        let app = Router::new()
+            .route("/x", axum::routing::post(|| async {}))
+            .layer(cors_layer(&["*".to_string()]).unwrap());
+        let req = axum::http::Request::options("/x")
+            .header("origin", "https://app.example")
+            .header("access-control-request-method", "POST")
+            .header(
+                "access-control-request-headers",
+                "authorization,content-type",
+            )
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(
+            res.headers()["access-control-allow-headers"],
+            "authorization,content-type"
+        );
     }
 
     #[test]

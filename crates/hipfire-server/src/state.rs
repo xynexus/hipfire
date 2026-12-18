@@ -55,6 +55,8 @@ pub struct SdapiProgressState {
     pub sampling_step: usize,
     pub sampling_steps: usize,
     pub current_image: Option<String>,
+    /// A client has asked for a preview image since the last one was decoded.
+    pub preview_wanted: bool,
     pub textinfo: Option<String>,
     pub started_at_unix_secs: Option<u64>,
     pub completed_at_unix_secs: Option<u64>,

@@ -677,7 +677,13 @@ impl DiffusionSchedule {
         // appended afterwards. Ending the ramp at 0 makes the model be evaluated
         // at timestep 0, where a flow-match DiT's velocity is ill-defined; the
         // step's dt is also 0, so `latent += velocity * 0` becomes 0 * inf = NaN.
-        let sigma_min_frac = 1.0 / train_timesteps as f32;
+        //
+        // Pipelines that stretch to a terminal sigma (Qwen-Image) pass their own
+        // ramp instead, linspace(1, 1/steps, steps).
+        let sigma_min_frac = match config.shift_terminal {
+            Some(_) => 1.0 / steps.max(1) as f32,
+            None => 1.0 / train_timesteps as f32,
+        };
         let mut sigmas = Vec::with_capacity(steps + 1);
         for idx in 0..steps {
             let frac = if steps == 1 {
@@ -887,13 +893,19 @@ impl DiffusionSchedule {
             }
             return Ok(());
         }
-        if let Some(timestep) = self.train_timesteps.get(step).copied() {
-            let alpha = self.scheduler_alpha(timestep)?;
-            let sigma = self.scheduler_sigma(timestep)?;
-            for (latent, noise) in latents.data.iter_mut().zip(noise) {
-                *latent = *latent * alpha + *noise * sigma;
+        // DDIM and DPM-Solver step latents of unit variance, `alpha*x0 + sigma*n`.
+        // Euler integrates `x0 + sigma*n` and divides by sqrt(1 + sigma^2) itself,
+        // so the first form leaves it far too little noise at high sigma (grey
+        // blur from denoising strength ~0.5 up).
+        if self.solver != SchedulerSolver::Euler {
+            if let Some(timestep) = self.train_timesteps.get(step).copied() {
+                let alpha = self.scheduler_alpha(timestep)?;
+                let sigma = self.scheduler_sigma(timestep)?;
+                for (latent, noise) in latents.data.iter_mut().zip(noise) {
+                    *latent = *latent * alpha + *noise * sigma;
+                }
+                return Ok(());
             }
-            return Ok(());
         }
         let sigma = *self.sigmas.get(step).ok_or_else(|| {
             DiffusionError::InvalidRequest(format!("missing sigma for step {step}"))
@@ -1753,6 +1765,34 @@ mod flow_match_dynamic_tests {
         }
     }
 
+    /// A configured Euler schedule also carries `train_timesteps`; it must still
+    /// get the additive form its step integrates.
+    #[test]
+    fn configured_euler_noise_is_additive() {
+        let config = SchedulerConfig {
+            class_name: "EulerDiscreteScheduler".into(),
+            beta_start: Some(0.00085),
+            beta_end: Some(0.012),
+            num_train_timesteps: Some(1000),
+            ..SchedulerConfig::default()
+        };
+        let sched = DiffusionSchedule::from_config_with_image_seq_len(&config, 20, None).unwrap();
+        assert!(!sched.train_timesteps.is_empty());
+        let sigma = sched.sigmas[5];
+        assert!(sigma > 1.0);
+        let mut latents = LatentBatch {
+            batch: 1,
+            channels: 1,
+            height: 1,
+            width: 2,
+            data: vec![1.0, 1.0],
+        };
+        sched
+            .add_noise_to_latents(&mut latents, &[1.0, 0.0], 5)
+            .unwrap();
+        assert_eq!(latents.data, [1.0 + sigma, 1.0]);
+    }
+
     #[test]
     fn initial_noise_scaling_inverts_and_is_a_noop_for_flow_match() {
         let euler = DiffusionSchedule::from_config_with_image_seq_len(
@@ -1839,6 +1879,24 @@ mod flow_match_dynamic_tests {
             big.sigmas[1],
             base.sigmas[1]
         );
+    }
+
+    /// diffusers QwenImagePipeline, 4 steps at 1024x1024 (4096 tokens).
+    #[test]
+    fn flow_match_qwen_image_matches_the_reference_ramp() {
+        let mut config = dynamic_config();
+        config.max_image_seq_len = Some(8192);
+        config.max_shift = Some(0.9);
+        config.shift_terminal = Some(0.02);
+        let got =
+            DiffusionSchedule::flow_match_euler_with_image_seq_len(&config, 4, Some(4096)).unwrap();
+        for (got, want) in got
+            .sigmas
+            .iter()
+            .zip([1.000000, 0.766709, 0.455614, 0.020000, 0.000000])
+        {
+            assert!((got - want).abs() < 1e-4, "{got} != {want}");
+        }
     }
 
     #[test]

@@ -33,6 +33,8 @@ pub struct QsaWeights {
     /// `[ix_head_dim]` each
     pub ix_q_norm: GpuTensor,
     pub ix_k_norm: GpuTensor,
+    /// Imported LoRA deltas on `o_proj` (empty: none).
+    pub lora: crate::lora::SiteLoras,
 }
 
 /// Per-sequence cache and scratch. `max_seq` bounds the whole thing.
@@ -691,7 +693,8 @@ pub fn qsa_decode_step(
         gpu.free_tensor(pos_buf)?;
     }
     r?;
-    weight_gemv(gpu, &w.o_proj, &s.gated, out)
+    weight_gemv(gpu, &w.o_proj, &s.gated, out)?;
+    w.lora.apply(gpu, &s.gated, out, 1)
 }
 
 /// Block selection, gather, and attention for ONE query row, leaving the gated
@@ -838,7 +841,9 @@ impl QsaWeights {
             ix_qk_proj,
             ix_q_norm,
             ix_k_norm,
+            lora,
         } = self;
+        lora.free(gpu);
         for t in [q_proj, k_proj, v_proj, o_proj, ix_qk_proj] {
             let _ = gpu.free_tensor(t.buf);
         }

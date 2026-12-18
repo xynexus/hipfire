@@ -572,6 +572,7 @@ impl TrunkWeights {
                 let la = format!("{lp}.linear_attn");
                 TokenMixer::Gdn(
                     GdnWeights {
+                        lora: Default::default(),
                         in_proj_qkv: load_linear(
                             gpu,
                             w,
@@ -627,6 +628,7 @@ impl TrunkWeights {
                 let sa = format!("{lp}.self_attn");
                 let (nh, nkv, hd) = (cfg.n_heads, cfg.n_kv_heads, cfg.head_dim);
                 TokenMixer::Qsa(QsaWeights {
+                    lora: Default::default(),
                     q_proj: load_linear(
                         gpu,
                         w,
@@ -652,6 +654,8 @@ impl TrunkWeights {
             };
             let mp = format!("{lp}.mlp");
             let moe = MoeWeights {
+                lora: Default::default(),
+                elora: Default::default(),
                 router: load_linear(gpu, w, &format!("{mp}.gate.weight"), m.num_experts, hidden)?,
                 gate_up: stack_experts(
                     gpu,
@@ -707,6 +711,7 @@ impl TrunkWeights {
                 router_sg: None,
                 router_sg16: None,
                 gate_up_tm: None,
+                down_tm: None,
             }
             .fuse_shared(gpu)?;
             let ple = match cfg.ngram.as_ref().filter(|n| n.layer_idx == l) {
@@ -737,6 +742,8 @@ impl TrunkWeights {
                             width,
                             n.conv_kernel,
                         )?,
+                        klora: Default::default(),
+                        vlora: Default::default(),
                     })
                 }
                 None => None,
@@ -1070,6 +1077,7 @@ pub fn upload_mtp_head(
         attn_hc: hcw(gpu, &format!("{lp}.attn_hyper_connection"), true)?,
         mlp_hc: hcw(gpu, &format!("{lp}.mlp_hyper_connection"), true)?,
         qsa: QsaWeights {
+            lora: Default::default(),
             q_proj: load_linear(gpu, w, &format!("{sa}.q_proj.weight"), nh * hd * 2, hidden)?,
             k_proj: load_linear(gpu, w, &format!("{sa}.k_proj.weight"), nkv * hd, hidden)?,
             v_proj: load_linear(gpu, w, &format!("{sa}.v_proj.weight"), nkv * hd, hidden)?,
@@ -1087,6 +1095,8 @@ pub fn upload_mtp_head(
             ix_k_norm: up1(gpu, w, &format!("{sa}.indexer.k_layernorm.weight"))?,
         },
         moe: MoeWeights {
+            lora: Default::default(),
+            elora: Default::default(),
             router: load_linear(gpu, w, &format!("{mp}.gate.weight"), m.num_experts, hidden)?,
             gate_up: stack_experts(
                 gpu,
@@ -1142,6 +1152,7 @@ pub fn upload_mtp_head(
             router_sg: None,
             router_sg16: None,
             gate_up_tm: None,
+            down_tm: None,
         }
         .fuse_shared(gpu)?,
         mixer: hcw(gpu, "mtp.hyper_connection_mixer", false)?,

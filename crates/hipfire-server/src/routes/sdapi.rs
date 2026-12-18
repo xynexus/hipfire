@@ -10,7 +10,7 @@ use hipfire_diffusion::{
     resize_rgb_batch_to_cover_nearest, CpuTensor, DiffusionBatchOutput, DiffusionBatchRequest,
     DiffusionError, DiffusionExternalConditioningBatch, DiffusionGenerationRuntimeOptions,
     DiffusionHfqInspection, DiffusionImg2ImgRequest, DiffusionImg2ImgResizeMode, DiffusionPipeline,
-    DiffusionProgress, DiffusionPrompt, RgbImageBatch,
+    DiffusionProgress, DiffusionPrompt, LtxRuntime, RgbImageBatch,
 };
 use hipfire_scheduler::{
     server_prefill_batch_enabled, SchedulerPolicyEnv, WorkloadClass, WorkloadResources,
@@ -23,12 +23,12 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::batch_runner::{ImageJob, ScheduledJob};
-use crate::model::discovery::{find_model, list_local_models, local_llm_registry};
+use crate::batch_runner::{ImageJob, ImageTurn, ScheduledJob};
+use crate::model::discovery::{find_model, list_local_models};
 use crate::routes::chat::{execute_blocking_chat, ChatMessage, ChatRequest};
 use crate::state::{SdapiProgressState, SharedState};
 
@@ -399,10 +399,7 @@ async fn resolve_diffusion_hfq_for_request(
 ) -> Option<PathBuf> {
     let candidate = match requested_model.filter(|model| !model.is_empty()) {
         Some(model) => Some(model.to_string()),
-        None => {
-            let cfg = state.config.lock().await;
-            cfg.default_model.clone()
-        }
+        None => selected_checkpoint(state).await,
     }?;
     resolve_diffusion_hfq_candidate(
         &candidate,
@@ -410,6 +407,29 @@ async fn resolve_diffusion_hfq_for_request(
         state.models_network_dir.as_deref(),
     )
 }
+
+/// The image model in force when a request names none: the client's
+/// `sd_model_checkpoint` option, else `default_image_model`, else
+/// `default_model` (a server started on a diffusion artifact sets only that).
+async fn selected_checkpoint(state: &SharedState) -> Option<String> {
+    let stored = state
+        .sdapi_options
+        .lock()
+        .await
+        .get(SD_CHECKPOINT)
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if stored.is_some() {
+        return stored;
+    }
+    let cfg = state.config.lock().await;
+    cfg.default_image_model
+        .clone()
+        .or_else(|| cfg.default_model.clone())
+}
+
+/// WebUI's option key for the loaded checkpoint.
+const SD_CHECKPOINT: &str = "sd_model_checkpoint";
 
 pub(crate) fn resolve_diffusion_hfq_candidate(
     candidate: &str,
@@ -444,7 +464,44 @@ fn diffusion_summary_matches_candidate(
         .path
         .file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| candidate == name)
+        .is_some_and(|name| candidate == name || name.strip_suffix(".hfq") == Some(candidate))
+}
+
+/// `(steps, CFG scale, side in pixels)` a model is meant to be sampled with. A
+/// client that leaves them out gets these, not WebUI's SD 1.5 numbers: CFG 7
+/// burns out a distilled model, and 512x512 is a quarter of what most were
+/// trained at.
+fn sdapi_native_sampling(pipeline_class: &str, model_name: &str) -> Option<(u32, f64, u32)> {
+    let name = model_name.to_ascii_lowercase();
+    let distilled = name.contains("turbo") || name.contains("lightning");
+    Some(match pipeline_class {
+        "Krea2Pipeline" if distilled => (8, 1.0, 1024),
+        "Krea2Pipeline" => (28, 4.5, 1024),
+        "Flux2KleinPipeline" if name.contains("base") => (24, 4.0, 1024),
+        "Flux2KleinPipeline" => (4, 1.0, 1024),
+        class if class.starts_with("QwenImage") && distilled => (8, 1.0, 1024),
+        "QwenImagePipeline" | "QwenImageEditPipeline" | "QwenImageEditPlusPipeline" => {
+            (24, 4.0, 1024)
+        }
+        class if class.starts_with("StableDiffusionXL") => (25, 5.0, 1024),
+        _ => return None,
+    })
+}
+
+fn sdapi_model_sampling(path: &Path) -> Option<(u32, f64, u32)> {
+    let summary = inspect_hfq(path).ok()?;
+    sdapi_native_sampling(&summary.pipeline_class, &summary.model_name)
+}
+
+fn sdapi_native_size(path: &Path) -> u32 {
+    sdapi_model_sampling(path).map_or(512, |(_, _, side)| side)
+}
+
+fn sdapi_apply_model_defaults(body: &mut SdGenerationRequest, path: &Path) {
+    if let Some((steps, cfg, _)) = sdapi_model_sampling(path) {
+        body.steps.get_or_insert(steps);
+        body.cfg_scale.get_or_insert(cfg);
+    }
 }
 
 async fn execute_hfq_diffusion_txt2img(
@@ -453,7 +510,11 @@ async fn execute_hfq_diffusion_txt2img(
     body: SdGenerationRequest,
 ) -> Response {
     let sdapi_options = state.sdapi_options.lock().await.clone();
-    let body = sdapi_apply_stored_generation_defaults(body, &sdapi_options);
+    let mut body = sdapi_apply_stored_generation_defaults(body, &sdapi_options);
+    sdapi_apply_model_defaults(&mut body, &path);
+    body.width
+        .get_or_insert(body.height.unwrap_or(sdapi_native_size(&path)));
+    body.height = body.height.or(body.width);
     let original_send_images = body.send_images.unwrap_or(true);
     let first_pass_body = match sdapi_txt2img_first_pass_body(&body) {
         Ok(body) => body,
@@ -510,16 +571,8 @@ async fn execute_hfq_diffusion_txt2img(
     // `SdapiGeometryLimits` is `Copy`; capture it by value so the blocking
     // closure does not have to borrow `state` (which is used again later).
     let geometry_limits = state.sdapi_geometry_limits;
-    // Minimum sampler steps a generation runs before a preempt flag is honoured
-    // (anti-thrash floor; shared with text decode's min-quantum).
-    let preempt_min = crate::batch_runner::min_quantum() as usize;
-    // The whole diffusion run as a re-runnable, deterministic closure. `Fn` (not
-    // `FnOnce`) so a preempted job restarts from the same seed → byte-identical
-    // output. `preempt_flag` is checked each sampler step inside the progress
-    // callbacks; when set past `preempt_min` the run aborts with `Interrupted`.
-    let run: Arc<
-        dyn Fn(Arc<AtomicBool>) -> Result<DiffusionBatchOutput, DiffusionError> + Send + Sync,
-    > = Arc::new(move |preempt_flag: Arc<AtomicBool>| {
+    let model_label = sd_requested_model(&body).unwrap_or_default();
+    let output = run_on_gpu(&state, &model_label, move |gpu| {
         let mut outputs = Vec::with_capacity(n_iter as usize);
         for iter in 0..n_iter {
             let iter_seed_offset = iter.saturating_mul(batch_size_for_body(&worker_body));
@@ -535,11 +588,7 @@ async fn execute_hfq_diffusion_txt2img(
             let base_step_offset = iter as usize * iteration_steps;
             let total_steps = iteration_steps * n_iter as usize;
             let mut progress = |progress: DiffusionProgress| {
-                if preempt_flag.load(Ordering::Relaxed) && progress.completed_steps >= preempt_min {
-                    return Err(DiffusionError::Interrupted(
-                        "preempted by higher-priority workload".to_string(),
-                    ));
-                }
+                gpu.yield_if_wanted()?;
                 let progress = DiffusionProgress {
                     completed_steps: base_step_offset.saturating_add(progress.completed_steps),
                     total_steps,
@@ -550,7 +599,8 @@ async fn execute_hfq_diffusion_txt2img(
                     first_pass_pipeline.as_ref(),
                     runtime_options,
                     &progress,
-                )?;
+                    &worker_progress_state,
+                );
                 update_sdapi_progress(&worker_progress_state, progress, current_image)
             };
             let first_output = first_pass_pipeline
@@ -591,11 +641,7 @@ async fn execute_hfq_diffusion_txt2img(
             let highres_step_offset =
                 base_step_offset.saturating_add(first_output_steps(&worker_first_pass_body));
             let mut progress = |progress: DiffusionProgress| {
-                if preempt_flag.load(Ordering::Relaxed) && progress.completed_steps >= preempt_min {
-                    return Err(DiffusionError::Interrupted(
-                        "preempted by higher-priority workload".to_string(),
-                    ));
-                }
+                gpu.yield_if_wanted()?;
                 let progress = DiffusionProgress {
                     completed_steps: highres_step_offset.saturating_add(progress.completed_steps),
                     total_steps,
@@ -606,7 +652,8 @@ async fn execute_hfq_diffusion_txt2img(
                     highres_pipeline.as_ref(),
                     runtime_options,
                     &progress,
-                )?;
+                    &worker_progress_state,
+                );
                 update_sdapi_progress(&worker_progress_state, progress, current_image)
             };
             let mut highres_output = highres_pipeline
@@ -627,130 +674,8 @@ async fn execute_hfq_diffusion_txt2img(
             outputs.push(highres_output);
         }
         merge_diffusion_outputs(outputs)
-    });
-
-    // Route through the runner (the single GPU arbiter) when active so image
-    // generation time-slices with text/embed by priority and yields at
-    // sampler-step boundaries (restart-from-seed). Kill switch off
-    // (HIPFIRE_SERVER_PREFILL_BATCH=0) falls back to the legacy direct
-    // spawn_blocking path, which never contends with the scheduler.
-    let output = if server_prefill_batch_enabled(&SchedulerPolicyEnv::from_pairs(std::env::vars()))
-        && state
-            .batch_runner_active
-            .load(std::sync::atomic::Ordering::Relaxed)
-    {
-        // Background priority: numerically above interactive text (default 64),
-        // so a chat request preempts a running image but not vice versa. Keep one
-        // enqueue timestamp across restarts so aging accumulates and repeated
-        // preemption eventually lets the image win (no restart livelock).
-        let enqueued_at = sdapi_now_ms();
-        let priority = 128u8;
-        let label = format!("image:{}", sd_requested_model(&body).unwrap_or_default());
-        // Validation hook (`HIPFIRE_IMAGE_TEST_PREEMPT_MS`): fire the real preempt
-        // flag on a timer, first attempt only, to exercise the interrupt +
-        // restart-from-seed path without a concurrent daemon preemptor (which OOMs
-        // the diffusion on tiny-dedicated-VRAM APUs). Unset in normal operation.
-        let mut test_preempt_ms = std::env::var("HIPFIRE_IMAGE_TEST_PREEMPT_MS")
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok());
-        // Request a GPU turn from the runner, run the diffusion HERE (the route's
-        // own spawn_blocking — the proven execution path), release the turn, and
-        // restart from the same seed if preempted mid-sampling (byte-identical).
-        // Forward-progress cap. `aging_ms` is 0 where the scheduler is built
-        // (server/src/state.rs), so `next_seed`'s aged-oldest override is dead and
-        // a priority-128 image is never seeded while sub-128 work is queued. Even
-        // when it does win a turn, the abort-and-restart below discards ALL
-        // progress, so under traffic whose inter-arrival gap is shorter than a full
-        // sampling run the image never finishes.
-        //
-        // Raising `aging_ms` does NOT fix that — a freshly-arrived priority-64 chat
-        // still preempts, and once the image ages it wins every turn and starves
-        // the text instead. So bound the restarts: after this many consecutive
-        // preemptions, run to completion uninterruptibly. One image run is bounded
-        // work; unbounded restarts are not.
-        let max_restarts: usize = std::env::var("HIPFIRE_IMAGE_MAX_PREEMPT_RESTARTS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(3);
-        let mut restarts: usize = 0;
-        loop {
-            let req_id = uuid::Uuid::new_v4().to_string();
-            let (grant_tx, grant_rx) = tokio::sync::oneshot::channel();
-            state.batch_inbox.lock().await.insert(
-                req_id.clone(),
-                ScheduledJob::Image(ImageJob {
-                    grant: grant_tx,
-                    priority,
-                }),
-            );
-            let workload = WorkloadSpec::microbatchable(
-                req_id.clone(),
-                WorkloadClass::ImageGeneration,
-                priority,
-                enqueued_at,
-                WorkloadResources::default(),
-                label.clone(),
-                1,
-            );
-            if let Err(error) = state.work_scheduler.lock().await.enqueue(workload) {
-                state.batch_inbox.lock().await.remove(&req_id);
-                break Err(DiffusionError::Io(format!("scheduler admission: {error}")));
-            }
-            state.prefill_notify.notify_waiters();
-            let turn = match grant_rx.await {
-                Ok(turn) => turn,
-                Err(_) => break Err(DiffusionError::Io("image turn dropped".to_string())),
-            };
-            if let Some(ms) = test_preempt_ms.take() {
-                let f = turn.preempt.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
-                    f.store(true, std::sync::atomic::Ordering::SeqCst);
-                });
-            }
-            // Past the cap, hand the sampler a flag nothing sets, so this attempt
-            // cannot be aborted and the request is guaranteed to terminate.
-            let give_up_preemption = restarts >= max_restarts;
-            if give_up_preemption {
-                tracing::warn!(
-                    "image job preempted {restarts}x; running to completion \
-                     uninterruptibly to guarantee forward progress"
-                );
-            }
-            let flag = if give_up_preemption {
-                Arc::new(AtomicBool::new(false))
-            } else {
-                turn.preempt.clone()
-            };
-            let run_once = run.clone();
-            let out = match tokio::task::spawn_blocking(move || run_once(flag)).await {
-                Ok(result) => result,
-                Err(error) => Err(DiffusionError::Io(format!(
-                    "diffusion worker task failed: {error}"
-                ))),
-            };
-            // Release the GPU turn so the runner can dispatch the next workload
-            // (e.g. the higher-priority text that preempted us).
-            let _ = turn.release.send(());
-            match out {
-                Err(DiffusionError::Interrupted(_)) => {
-                    state.batch_telemetry.lock().await.image_preemptions += 1;
-                    restarts += 1;
-                    // Loop: re-request a turn and re-run from the same seed. The
-                    // cap above stops this from repeating forever.
-                    continue;
-                }
-                other => break other,
-            }
-        }
-    } else {
-        match tokio::task::spawn_blocking(move || run(Arc::new(AtomicBool::new(false)))).await {
-            Ok(result) => result,
-            Err(error) => Err(DiffusionError::Io(format!(
-                "diffusion worker task failed: {error}"
-            ))),
-        }
-    };
+    })
+    .await;
     let current_image = output
         .as_ref()
         .ok()
@@ -768,6 +693,115 @@ async fn execute_hfq_diffusion_txt2img(
     }
 }
 
+/// Image jobs run one at a time: a paused job keeps its weights on the device, so
+/// letting a second start in the gap would hold two image models at once.
+static IMAGE_JOB: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// An image job's claim on the GPU. With the batch runner active it holds one
+/// granted turn at a time and hands it over between sampler steps.
+pub(crate) struct ImageGpu {
+    state: SharedState,
+    label: String,
+    enqueued_at: u64,
+    turn: std::sync::Mutex<Option<ImageTurn>>,
+}
+
+impl ImageGpu {
+    async fn request_turn(&self) -> Result<ImageTurn, DiffusionError> {
+        // Below interactive text (default 64), so chat goes first, not vice versa.
+        const PRIORITY: u8 = 128;
+        let req_id = uuid::Uuid::new_v4().to_string();
+        let (grant, granted) = tokio::sync::oneshot::channel();
+        self.state.batch_inbox.lock().await.insert(
+            req_id.clone(),
+            ScheduledJob::Image(ImageJob {
+                grant,
+                priority: PRIORITY,
+            }),
+        );
+        let workload = WorkloadSpec::microbatchable(
+            req_id.clone(),
+            WorkloadClass::ImageGeneration,
+            PRIORITY,
+            self.enqueued_at,
+            WorkloadResources::default(),
+            self.label.clone(),
+            1,
+        );
+        if let Err(error) = self.state.work_scheduler.lock().await.enqueue(workload) {
+            self.state.batch_inbox.lock().await.remove(&req_id);
+            return Err(DiffusionError::Io(format!("scheduler admission: {error}")));
+        }
+        self.state.prefill_notify.notify_waiters();
+        granted
+            .await
+            .map_err(|_| DiffusionError::Io("image turn dropped".to_string()))
+    }
+
+    /// Between sampler steps: if text is waiting, give it the GPU and block until
+    /// it is our turn again. Latents and weights stay put, so nothing is redone.
+    ///
+    /// ponytail: strict priority, one step per turn at worst. Unbroken chat
+    /// traffic stretches an image indefinitely; give it a share if that happens.
+    pub(crate) fn yield_if_wanted(&self) -> Result<(), DiffusionError> {
+        let mut turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
+        if !turn
+            .as_ref()
+            .is_some_and(|turn| turn.preempt.load(Ordering::SeqCst))
+        {
+            return Ok(());
+        }
+        if let Some(turn) = turn.take() {
+            let _ = turn.release.send(());
+        }
+        // A chat waits for the engine before it queues its prefill; asking again at
+        // once would win the gap between the two.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        *turn = Some(tokio::runtime::Handle::current().block_on(async {
+            self.state.batch_telemetry.lock().await.image_preemptions += 1;
+            self.request_turn().await
+        })?);
+        Ok(())
+    }
+}
+
+/// Run a diffusion job on a blocking thread, sharing the GPU with text through the
+/// batch runner when that is active.
+pub(crate) async fn run_on_gpu<T: Send + 'static>(
+    state: &SharedState,
+    model: &str,
+    job: impl FnOnce(&ImageGpu) -> Result<T, DiffusionError> + Send + 'static,
+) -> Result<T, DiffusionError> {
+    let alone = IMAGE_JOB.lock().await;
+    let gpu = ImageGpu {
+        state: state.clone(),
+        label: format!("image:{model}"),
+        enqueued_at: sdapi_now_ms(),
+        turn: std::sync::Mutex::new(None),
+    };
+    if server_prefill_batch_enabled(&SchedulerPolicyEnv::from_pairs(std::env::vars()))
+        && state.batch_runner_active.load(Ordering::Relaxed)
+    {
+        let turn = gpu.request_turn().await?;
+        *gpu.turn.lock().unwrap() = Some(turn);
+    }
+    // The thread owns the turn and the guard, so a disconnecting client cannot
+    // free the GPU under a job that is still running. Dropping a turn releases it.
+    tokio::task::spawn_blocking(move || {
+        let _alone = alone;
+        let gpu = std::sync::Arc::new(gpu);
+        let yielding = gpu.clone();
+        let _installed = hipfire_diffusion::pause::install(move || yielding.yield_if_wanted());
+        job(&gpu)
+    })
+    .await
+    .unwrap_or_else(|error| {
+        Err(DiffusionError::Io(format!(
+            "diffusion worker task failed: {error}"
+        )))
+    })
+}
+
 async fn execute_hfq_diffusion_img2img(
     state: SharedState,
     path: PathBuf,
@@ -775,12 +809,24 @@ async fn execute_hfq_diffusion_img2img(
     images_base64: Vec<String>,
 ) -> Response {
     let sdapi_options = state.sdapi_options.lock().await.clone();
-    let body = sdapi_apply_stored_generation_defaults(body, &sdapi_options);
+    let mut body = sdapi_apply_stored_generation_defaults(body, &sdapi_options);
+    sdapi_apply_model_defaults(&mut body, &path);
     let original_send_images = body.send_images.unwrap_or(true);
     let init_image = match decode_sd_init_images(&images_base64) {
         Ok(image) => image,
         Err(error) => return diffusion_error_response(error),
     };
+    if inspect_hfq(&path).is_ok_and(|summary| summary.pipeline_class == "QwenImageEditPipeline") {
+        // An editing model runs its whole schedule, and works at a megapixel whatever the
+        // size of its picture.
+        body.denoising_strength = Some(1.0);
+        if body.width.is_none() && body.height.is_none() {
+            let (width, height) =
+                hipfire_diffusion::edit_reference_size(init_image.width, init_image.height);
+            body.width = Some(width as u32);
+            body.height = Some(height as u32);
+        }
+    }
     let target_dimensions = match sdapi_img2img_target_dimensions(&body, &init_image) {
         Ok(dimensions) => dimensions,
         Err(error) => return diffusion_error_response(error),
@@ -838,7 +884,8 @@ async fn execute_hfq_diffusion_img2img(
     // `SdapiGeometryLimits` is `Copy`; capture it by value so the blocking
     // closure does not have to borrow `state` (which is used again later).
     let geometry_limits = state.sdapi_geometry_limits;
-    let output = match tokio::task::spawn_blocking(move || {
+    let model_label = sd_requested_model(&body).unwrap_or_default();
+    let output = run_on_gpu(&state, &model_label, move |gpu| {
         let mut outputs = Vec::with_capacity(n_iter as usize);
         for iter in 0..n_iter {
             let mut iter_batch = sd_request_to_diffusion_batch_request(
@@ -862,6 +909,7 @@ async fn execute_hfq_diffusion_img2img(
             let step_offset = iter as usize * sdapi_img2img_denoise_steps(&worker_body);
             let total_steps = sdapi_img2img_denoise_steps(&worker_body) * n_iter as usize;
             let mut progress = |progress: DiffusionProgress| {
+                gpu.yield_if_wanted()?;
                 let progress = DiffusionProgress {
                     completed_steps: step_offset.saturating_add(progress.completed_steps),
                     total_steps,
@@ -872,7 +920,8 @@ async fn execute_hfq_diffusion_img2img(
                     pipeline.as_ref(),
                     runtime_options,
                     &progress,
-                )?;
+                    &worker_progress_state,
+                );
                 update_sdapi_progress(&worker_progress_state, progress, current_image)
             };
             outputs.push(
@@ -885,13 +934,7 @@ async fn execute_hfq_diffusion_img2img(
         }
         merge_diffusion_outputs(outputs)
     })
-    .await
-    {
-        Ok(result) => result,
-        Err(error) => Err(DiffusionError::Io(format!(
-            "diffusion worker task failed: {error}"
-        ))),
-    };
+    .await;
     let current_image = output
         .as_ref()
         .ok()
@@ -3246,7 +3289,7 @@ fn merge_generation_info(merged: &mut Value, next: Value) {
     }
 }
 
-fn decode_sd_init_images(images: &[String]) -> Result<RgbImageBatch, DiffusionError> {
+pub(super) fn decode_sd_init_images(images: &[String]) -> Result<RgbImageBatch, DiffusionError> {
     if images.is_empty() {
         return Err(DiffusionError::InvalidRequest(
             "img2img requires at least one init image".to_string(),
@@ -3309,7 +3352,7 @@ fn decode_sd_init_image(image: &str) -> Result<RgbImageBatch, DiffusionError> {
     })
 }
 
-fn diffusion_error_response(error: DiffusionError) -> Response {
+pub(crate) fn diffusion_error_response(error: DiffusionError) -> Response {
     let (status, error_type) = match error {
         DiffusionError::InvalidRequest(_) => (StatusCode::BAD_REQUEST, "invalid_request_error"),
         DiffusionError::InvalidMetadata(_) => (StatusCode::BAD_REQUEST, "invalid_model_error"),
@@ -3427,6 +3470,7 @@ fn start_sdapi_progress(
             sampling_step: 0,
             sampling_steps,
             current_image: None,
+            preview_wanted: false,
             textinfo: Some(format!("{mode} running")),
             started_at_unix_secs: Some(sdapi_now_secs()),
             completed_at_unix_secs: None,
@@ -3434,19 +3478,31 @@ fn start_sdapi_progress(
     }
 }
 
+/// WebUI's `show_progress_every_n_steps` default. A preview is a whole VAE decode
+/// with its own weight upload, costing about as much as two sampler steps.
+const PREVIEW_EVERY_N_STEPS: usize = 10;
+
+/// Decode a live preview when one is due and a client is polling for it. A failed
+/// preview is logged, never fatal: the image itself is still on its way.
 fn sdapi_preview_image_from_progress(
     pipeline: &DiffusionPipeline,
     runtime_options: DiffusionGenerationRuntimeOptions,
     event: &DiffusionProgress,
-) -> Result<Option<String>, DiffusionError> {
-    event
-        .preview_latents
-        .as_ref()
-        .map(|latents| {
-            pipeline
-                .decode_preview_latents_png_base64_with_runtime_options(latents, runtime_options)
-        })
-        .transpose()
+    progress_state: &std::sync::Mutex<SdapiProgressState>,
+) -> Option<String> {
+    let latents = event.preview_latents.as_ref()?;
+    if event.completed_steps % PREVIEW_EVERY_N_STEPS != 0
+        || event.completed_steps >= event.total_steps
+    {
+        return None;
+    }
+    if !std::mem::take(&mut progress_state.lock().ok()?.preview_wanted) {
+        return None;
+    }
+    pipeline
+        .decode_preview_latents_png_base64_with_runtime_options(latents, runtime_options)
+        .inspect_err(|error| tracing::warn!("live preview skipped: {error}"))
+        .ok()
 }
 
 fn update_sdapi_progress(
@@ -3951,16 +4007,19 @@ async fn sdapi_progress_response(state: SharedState, skip_current_image: bool) -
     let progress = state
         .sdapi_progress
         .lock()
-        .map(|progress| progress.clone())
+        .map(|mut progress| {
+            progress.preview_wanted |= !skip_current_image;
+            progress.clone()
+        })
         .unwrap_or_default();
     Json(sdapi_progress_json(&progress, skip_current_image))
 }
 
 pub async fn get_options(State(state): State<SharedState>) -> Json<Value> {
-    let cfg = state.config.lock().await;
+    let checkpoint = selected_checkpoint(&state).await;
     let options = state.sdapi_options.lock().await;
     Json(sdapi_options_json(
-        cfg.default_model.clone(),
+        checkpoint,
         &state.sdapi_output_root,
         &options,
     ))
@@ -4010,28 +4069,27 @@ pub async fn post_options(
     State(state): State<SharedState>,
     Json(body): Json<Value>,
 ) -> Json<Value> {
-    let mut cfg = state.config.lock().await;
     if let Some(settings) = body.as_object() {
         let mut options = state.sdapi_options.lock().await;
-        if let Some(checkpoint) = settings.get("sd_model_checkpoint") {
-            cfg.default_model = match checkpoint {
-                Value::String(model) if !model.is_empty() => Some(model.clone()),
-                Value::Null => None,
-                _ => cfg.default_model.clone(),
-            };
-        }
         for (key, value) in settings {
-            if key != "sd_model_checkpoint" {
+            if key != SD_CHECKPOINT {
                 options.insert(key.clone(), value.clone());
+                continue;
+            }
+            // Selects the image model only: `default_model` is what chat
+            // requests without a model use, and no image client should move it.
+            match value {
+                Value::String(model) if !model.is_empty() => {
+                    options.insert(key.clone(), value.clone());
+                }
+                Value::Null => {
+                    options.remove(key);
+                }
+                _ => {}
             }
         }
     }
-    let options = state.sdapi_options.lock().await;
-    Json(sdapi_options_json(
-        cfg.default_model.clone(),
-        &state.sdapi_output_root,
-        &options,
-    ))
+    get_options(State(state)).await
 }
 
 pub async fn get_memory() -> Json<Value> {
@@ -4185,7 +4243,10 @@ pub async fn get_sd_models(State(state): State<SharedState>) -> Json<Value> {
             .into_iter()
             .filter_map(|inspection| {
                 let filename = inspection.summary.path.to_string_lossy().into_owned();
-                if !seen_filenames.insert(filename) {
+                // Video models answer at `/v1/videos`.
+                if inspection.summary.pipeline_class == LtxRuntime::PIPELINE_CLASS
+                    || !seen_filenames.insert(filename)
+                {
                     return None;
                 }
                 let runtime_kind = inspection
@@ -4200,47 +4261,6 @@ pub async fn get_sd_models(State(state): State<SharedState>) -> Json<Value> {
             }),
     );
 
-    models.extend(discover_diffusers_models().into_iter().map(|model| {
-        json!({
-            "title": model.title,
-            "model_name": model.model_name,
-            "hash": null,
-            "sha256": null,
-            "filename": model.path,
-            "config": model.pipeline_class,
-        })
-    }));
-
-    models.extend(
-        discover_diffusion_checkpoint_models(&state.models_dir)
-            .into_iter()
-            .map(|model| {
-                json!({
-                    "title": model.title,
-                    "model_name": model.model_name,
-                    "hash": null,
-                    "sha256": null,
-                    "filename": model.path,
-                    "config": model.pipeline_class,
-                })
-            }),
-    );
-
-    models.extend(
-        local_llm_registry(&state.models_dir)
-            .models
-            .into_iter()
-            .map(|model| {
-                json!({
-                    "title": model.id,
-                    "model_name": model.id,
-                    "hash": null,
-                    "sha256": null,
-                    "filename": model.path,
-                    "config": null,
-                })
-            }),
-    );
     Json(Value::Array(models))
 }
 
@@ -4249,9 +4269,11 @@ fn diffusion_hfq_model_json(
     runtime_kind: Option<String>,
     runtime_reason: Option<String>,
 ) -> Value {
+    // The file's name, which tells two quantizations of one model apart.
+    let name = model.path.file_stem().map(|stem| stem.to_string_lossy());
     json!({
-        "title": model.title,
-        "model_name": model.model_name,
+        "title": name,
+        "model_name": name,
         "hash": null,
         "sha256": null,
         "filename": model.path,
@@ -4317,10 +4339,7 @@ pub async fn post_skip(State(state): State<SharedState>) -> Json<Value> {
 }
 
 pub async fn post_reload_checkpoint(State(state): State<SharedState>) -> Response {
-    let requested_model = {
-        let cfg = state.config.lock().await;
-        cfg.default_model.clone()
-    };
+    let requested_model = selected_checkpoint(&state).await;
     let Some(requested_model) = requested_model.filter(|model| !model.is_empty()) else {
         return Json(json!({
             "reloaded": false,
@@ -4455,7 +4474,7 @@ fn diffusion_backend_missing_response() -> Response {
         .into_response()
 }
 
-fn discover_diffusion_hfq_models(models_dir: &Path) -> Vec<DiffusionHfqInspection> {
+pub(crate) fn discover_diffusion_hfq_models(models_dir: &Path) -> Vec<DiffusionHfqInspection> {
     let mut models = list_local_models(models_dir)
         .into_iter()
         .filter_map(|path| inspect_hfq_with_runtime_support(path).ok())
@@ -4862,6 +4881,22 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("script_args"));
+    }
+
+    #[test]
+    fn each_family_is_sampled_the_way_it_was_trained() {
+        assert_eq!(
+            sdapi_native_sampling("Krea2Pipeline", "Krea-2-Turbo"),
+            Some((8, 1.0, 1024))
+        );
+        assert_eq!(
+            sdapi_native_sampling("Flux2KleinPipeline", "FLUX.2-klein-base-4B"),
+            Some((24, 4.0, 1024))
+        );
+        assert_eq!(
+            sdapi_native_sampling("StableDiffusionPipeline", "sd-v1-5"),
+            None
+        );
     }
 
     #[test]
@@ -6713,7 +6748,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn post_options_updates_sd_model_checkpoint_default_model() {
+    async fn post_options_selects_the_image_model_only() {
         let state = crate::AppState::new(hipfire_config::HipfireConfig::default());
 
         let Json(updated) = post_options(
@@ -6725,8 +6760,9 @@ mod tests {
         assert_eq!(updated["sd_model_checkpoint"], "/tmp/model-a.hfq");
         assert_eq!(updated["send_seed"], true);
         assert_eq!(
-            state.config.lock().await.default_model.as_deref(),
-            Some("/tmp/model-a.hfq")
+            state.config.lock().await.default_model,
+            None,
+            "selecting an image model must not move the chat default"
         );
 
         let Json(ignored) = post_options(
@@ -7195,8 +7231,8 @@ mod tests {
             ..empty_request()
         };
         let event = DiffusionProgress {
-            completed_steps: 1,
-            total_steps: 2,
+            completed_steps: 10,
+            total_steps: 20,
             timestep: 3,
             preview_latents: Some(LatentBatch {
                 batch: 1,
@@ -7206,26 +7242,68 @@ mod tests {
                 data: vec![0.0, 0.25, 0.5, 0.75],
             }),
         };
-        let preview = sdapi_preview_image_from_progress(
-            &pipeline,
-            DiffusionGenerationRuntimeOptions::default(),
-            &event,
-        )
-        .unwrap()
-        .unwrap();
+        start_sdapi_progress(&state.sdapi_progress, &body, "txt2img", 20);
+        let preview = || {
+            sdapi_preview_image_from_progress(
+                &pipeline,
+                DiffusionGenerationRuntimeOptions::default(),
+                &event,
+                &state.sdapi_progress,
+            )
+        };
+        assert!(preview().is_none(), "no client has asked for a preview");
+        let _ = sdapi_progress_response(state.clone(), true).await;
+        assert!(preview().is_none(), "client asked to skip the image");
+        let _ = sdapi_progress_response(state.clone(), false).await;
+        let preview = preview().unwrap();
 
-        start_sdapi_progress(&state.sdapi_progress, &body, "txt2img", 2);
         update_sdapi_progress(&state.sdapi_progress, event, Some(preview.clone())).unwrap();
         let Json(active) = sdapi_progress_response(state, false).await;
 
         assert_eq!(active["progress"], 0.5);
-        assert_eq!(active["textinfo"], "sampling step 1/2");
+        assert_eq!(active["textinfo"], "sampling step 10/20");
         assert_eq!(active["current_image"], preview);
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(active["current_image"].as_str().unwrap())
             .unwrap();
         assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A chat counts itself on `engine_waiters` before it queues anything; an image
+    // must notice that, hand over, and come back to the same job.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_image_pauses_for_a_waiting_chat_and_then_resumes() {
+        let state = crate::AppState::new(hipfire_config::HipfireConfig::default());
+        crate::batch_runner::spawn_batch_runner(state.clone());
+        let gpu = Arc::new(ImageGpu {
+            state: state.clone(),
+            label: "image:test".to_string(),
+            enqueued_at: 0,
+            turn: std::sync::Mutex::new(None),
+        });
+        let turn = gpu.request_turn().await.unwrap();
+        let preempt = turn.preempt.clone();
+        *gpu.turn.lock().unwrap() = Some(turn);
+
+        state.engine_waiters.fetch_add(1, Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !preempt.load(Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < deadline, "never preempted");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let worker = gpu.clone();
+        let mut paused = tokio::task::spawn_blocking(move || worker.yield_if_wanted());
+        let early = tokio::time::timeout(std::time::Duration::from_millis(500), &mut paused).await;
+        assert!(early.is_err(), "resumed while the chat still waited");
+
+        state.engine_waiters.fetch_sub(1, Ordering::SeqCst);
+        tokio::time::timeout(std::time::Duration::from_secs(5), paused)
+            .await
+            .expect("never resumed")
+            .unwrap()
+            .unwrap();
+        assert!(gpu.turn.lock().unwrap().is_some());
     }
 
     #[tokio::test]
@@ -7331,7 +7409,7 @@ mod tests {
             .unwrap_or_else(|| {
                 panic!("loaded model {hfq_path:?} missing from sd-models: {models:?}")
             });
-        assert_eq!(loaded["model_name"], "tiny-route");
+        assert_eq!(loaded["model_name"], "loaded-tiny-diffusion");
         assert_eq!(loaded["config"], "StableDiffusionPipeline");
         assert_eq!(loaded["max_batch"], 2);
         assert_eq!(loaded["weight_format"], "source");

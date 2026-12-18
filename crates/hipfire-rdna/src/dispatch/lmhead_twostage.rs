@@ -298,12 +298,11 @@ fn rotated_rows(
 /// shortlist size.
 pub const TOPK_SLACK: usize = 512;
 
-/// Device top-K over `coarse` [V]: min/max → histogram → threshold scan →
-/// compact. Returns `(idx buffer, cap)` where `idx` is `-1`-sentinel-filled
-/// (`0xFFFFFFFF`) `cap` slots holding a SUPERSET of the exact top-`kk` rows (the
-/// fine bf16 pass rescores exactly, so extra candidates are harmless). Only
-/// three tiny scalars (min/max + histogram) cross to the host. Caller frees the
-/// returned buffer.
+/// Device top-K over `coarse` [V]: min/max -> histogram -> threshold -> compact,
+/// all on the device (no host round trip). Returns `(idx buffer, cap)`: `cap`
+/// slots, `0xFFFFFFFF`-sentinel-filled, holding a SUPERSET of the top-`kk` rows
+/// (always the coarse argmax; the fine pass rescores exactly, so extra
+/// candidates are harmless). Caller frees the returned buffer.
 pub fn gpu_topk(
     gpu: &mut Gpu,
     coarse: &GpuTensor,
@@ -312,58 +311,31 @@ pub fn gpu_topk(
 ) -> Result<(GpuTensor, usize), String> {
     const NBINS: usize = 4096;
     let kk = kk.min(vocab).max(1);
-    // Folded stats buffer: [0..NBINS) histogram bins (zeroed) | [NBINS] min key
-    // | [NBINS+1] max key. minmax writes the tail; hist reads lo/hi from it
-    // on-device, so the whole top-K needs ONE host download (the histogram).
-    let stats = gpu
-        .zeros(&[NBINS + 2], DType::F32)
-        .map_err(|e| format!("lmhead topk stats: {e:?}"))?;
-    // Init the min slot to 0xFFFFFFFF so atomicMin reduces it (max slot stays 0).
-    let lo_slot = stats.sub_offset(NBINS, 1);
-    gpu.hip
-        .memset(&lo_slot.buf, 0xFF, 4)
-        .map_err(|e| format!("lmhead topk min-init: {e:?}"))?;
-    gpu.lmhead_coarse_minmax(coarse, &stats, vocab, NBINS)
-        .map_err(|e| format!("lmhead topk minmax: {e:?}"))?;
-    gpu.lmhead_coarse_hist(coarse, &stats, vocab, NBINS)
-        .map_err(|e| format!("lmhead topk hist: {e:?}"))?;
-    let _ = gpu.hip.device_synchronize();
-    let sb = gpu
-        .download_raw(&stats, (NBINS + 2) * 4)
-        .map_err(|e| format!("lmhead topk stats download: {e:?}"))?;
-    let _ = gpu.free_tensor(stats);
-    let rd =
-        |i: usize| u32::from_le_bytes([sb[i * 4], sb[i * 4 + 1], sb[i * 4 + 2], sb[i * 4 + 3]]);
-    let lo = rd(NBINS);
-    let hi = rd(NBINS + 1);
-    // Scan bins top-down until the cumulative count reaches kk → threshold τ.
-    let mut acc = 0usize;
-    let mut boundary = 0usize;
-    for b in (0..NBINS).rev() {
-        acc += rd(b) as usize;
-        if acc >= kk {
-            boundary = b;
-            break;
+    let cap = (2 * kk + TOPK_SLACK).min(vocab);
+    // ONE allocation: [cap] idx slots (sentinel 0xFFFFFFFF) | [NBINS] bins | ~min
+    // key | max key | write cursor | threshold (zero). The stats live and die with
+    // the idx the caller frees after its gather: freed earlier, the pool could
+    // hand them to the next call, whose zeroing would race this one's compact.
+    let mut idxbuf = gpu
+        .alloc_tensor(&[cap + NBINS + 4], DType::F32)
+        .map_err(|e| format!("lmhead topk alloc: {e:?}"))?;
+    idxbuf.shape = vec![cap];
+    let stats = idxbuf.sub_offset(cap, NBINS + 4);
+    let r = gpu
+        .memset_tensor(&idxbuf, 0xFF)
+        .and_then(|()| gpu.memset_tensor(&stats, 0))
+        .and_then(|()| gpu.lmhead_coarse_minmax(coarse, &stats, vocab, NBINS))
+        .and_then(|()| gpu.lmhead_coarse_hist(coarse, &stats, vocab, NBINS))
+        .and_then(|()| gpu.lmhead_coarse_tau(&stats, NBINS, kk, cap))
+        .and_then(|()| gpu.lmhead_coarse_compact(coarse, &stats, &idxbuf, vocab, NBINS, cap))
+        .map_err(|e| format!("lmhead topk: {e:?}"));
+    match r {
+        Ok(()) => Ok((idxbuf, cap)),
+        Err(e) => {
+            let _ = gpu.free_tensor(idxbuf);
+            Err(e)
         }
     }
-    let range = (hi as u64) - (lo as u64) + 1;
-    let tau = (lo as u64 + (boundary as u64) * range / (NBINS as u64)) as u32;
-    let cap = acc + TOPK_SLACK; // count == acc up to integer-division rounding; +slack.
-                                // Sentinel-fill idx (0xFFFFFFFF), compact key≥τ rows into it, and let the
-                                // fine gather run over all `cap` slots skipping sentinels.
-    let idxbuf = gpu
-        .zeros(&[cap], DType::F32)
-        .map_err(|e| format!("lmhead topk idx alloc: {e:?}"))?;
-    gpu.hip
-        .memset(&idxbuf.buf, 0xFF, cap * 4)
-        .map_err(|e| format!("lmhead topk idx-init: {e:?}"))?;
-    let counter = gpu
-        .zeros(&[1], DType::F32)
-        .map_err(|e| format!("lmhead topk counter: {e:?}"))?; // device write-cursor (not read back)
-    gpu.lmhead_coarse_compact(coarse, &idxbuf, &counter, vocab, tau, cap)
-        .map_err(|e| format!("lmhead topk compact: {e:?}"))?;
-    let _ = gpu.free_tensor(counter);
-    Ok((idxbuf, cap))
 }
 
 /// Full two-stage serving path. Coarse-score all `vocab` rows with the per-row
@@ -396,7 +368,7 @@ pub fn lmhead_twostage_serve_bf16(
         .map_err(|e| format!("lmhead fine gather: {e:?}"))?;
     let _ = gpu.free_tensor(idxbuf);
     let _ = gpu.free_tensor(xb);
-    Ok(count.saturating_sub(TOPK_SLACK))
+    Ok(kk)
 }
 
 /// Two-stage serving path for a COMPACT-RESIDENT Opus (qt 36) lm_head.
@@ -445,7 +417,7 @@ pub fn lmhead_twostage_serve_compact(
         )
         .map_err(|e| format!("lmhead fine compact gather: {e:?}"));
     let _ = gpu.free_tensor(idxbuf);
-    res.map(|()| count.saturating_sub(TOPK_SLACK))
+    res.map(|()| kk)
 }
 
 /// Two-stage lm_head over a Q8_0 head (blocks of [f16 scale][32 x int8]): the
@@ -473,7 +445,7 @@ pub fn lmhead_twostage_serve_q8(
         .gemv_q8_0_gather_f32(lmhead_q8, &idxbuf, x, logits_out, count, hidden)
         .map_err(|e| format!("lmhead fine gather: {e:?}"));
     let _ = gpu.free_tensor(idxbuf);
-    r.map(|()| count.saturating_sub(TOPK_SLACK))
+    r.map(|()| kk)
 }
 
 /// [`lmhead_twostage_serve_q8`] for `n` rows: `x` is `[n][hidden]`,

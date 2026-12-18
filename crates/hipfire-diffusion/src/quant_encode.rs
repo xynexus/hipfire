@@ -1149,6 +1149,11 @@ const RESIDENT_LINEAR_SUFFIXES: &[&str] = &[
     // QwenImage-family FFN naming.
     ".net.0.proj.weight",
     ".net.2.weight",
+    // FLUX.2: packed-GEGLU FFNs and the fused single-stream projections.
+    ".linear_in.weight",
+    ".linear_out.weight",
+    ".to_qkv_mlp_proj.weight",
+    ".attn.to_out.weight",
 ];
 
 fn transformer_block_index(name: &str) -> Option<usize> {
@@ -1163,8 +1168,32 @@ fn transformer_block_index(name: &str) -> Option<usize> {
 fn is_resident_linear(name: &str, shape: &[u32]) -> bool {
     shape.len() == 2
         && shape[1] % 256 == 0
-        && name.starts_with("transformer/tensors/transformer_blocks.")
+        && (name.starts_with("transformer/tensors/transformer_blocks.")
+            || name.starts_with("transformer/tensors/single_transformer_blocks."))
         && RESIDENT_LINEAR_SUFFIXES.iter().any(|s| name.ends_with(s))
+}
+
+/// Is `name` a linear of an LLM text encoder (Qwen3, Qwen2.5-VL)? Stored int8
+/// whatever the DiT gets: the encoder runs once per prompt, so its width costs
+/// memory, not time. Vision towers and CLIP load by other paths.
+fn is_text_encoder_linear(name: &str, shape: &[u32]) -> bool {
+    // LTX runs a second small transformer over the encoder's states.
+    let connector = name.contains("_embeddings_connector.")
+        && RESIDENT_LINEAR_SUFFIXES.iter().any(|s| name.ends_with(s))
+        || name.ends_with("_aggregate_embed.weight");
+    let encoder = name.starts_with("text_encoder/")
+        && name.contains("language_model.layers.")
+        && (name.contains(".self_attn.") || name.contains(".mlp."))
+        && name.ends_with("_proj.weight");
+    shape.len() == 2 && shape[1] % 256 == 0 && (encoder || connector)
+}
+
+/// Qwen-Image's per-block modulation, a third of its parameters: int8 whatever
+/// the rest gets. One wrong value here scales a channel of every token, and at
+/// int4 the image is mostly noise.
+fn is_block_modulation(name: &str) -> bool {
+    name.starts_with("transformer/tensors/transformer_blocks.")
+        && (name.ends_with(".img_mod.1.weight") || name.ends_with(".txt_mod.1.weight"))
 }
 
 /// One quantizable-tensor candidate (index into the source tensor list).
@@ -1383,7 +1412,9 @@ pub fn quantize_diffusion_hfq_plain(
     let candidates: Vec<QuantCandidate> = infos
         .iter()
         .enumerate()
-        .filter(|(_, t)| is_resident_linear(&t.name, &t.shape))
+        .filter(|(_, t)| {
+            t.quant_type == QT_DIFFUSION_TENSOR_BF16 && is_resident_linear(&t.name, &t.shape)
+        })
         .map(|(idx, t)| {
             let blk = transformer_block_index(&t.name).unwrap_or(usize::MAX);
             QuantCandidate {
@@ -1408,6 +1439,10 @@ pub fn quantize_diffusion_hfq_plain(
     for (i, t) in infos.iter().enumerate() {
         let bits = if quant_idx.contains(&i) {
             Some(if int8_set.contains(&i) { 8u8 } else { 4u8 })
+        } else if t.quant_type == QT_DIFFUSION_TENSOR_BF16
+            && (is_text_encoder_linear(&t.name, &t.shape) || is_block_modulation(&t.name))
+        {
+            Some(8)
         } else {
             None
         };
@@ -1424,8 +1459,11 @@ pub fn quantize_diffusion_hfq_plain(
                 } else {
                     summary.w8_tensors += 1;
                 }
-                quant_bits_total += (w as u128) * (m as u128) * (k as u128);
-                quant_elems_total += (m as u128) * (k as u128);
+                // The name's width is the DiT's.
+                if quant_idx.contains(&i) {
+                    quant_bits_total += (w as u128) * (m as u128) * (k as u128);
+                    quant_elems_total += (m as u128) * (k as u128);
+                }
                 let qt = if w == 4 {
                     QT_DIFFUSION_TENSOR_OQ4_PLAIN
                 } else {
@@ -1490,4 +1528,55 @@ pub fn quantize_diffusion_hfq_plain(
     })?;
     summary.output_bytes = std::fs::metadata(output)?.len();
     Ok(summary)
+}
+
+#[cfg(test)]
+mod plain_names_tests {
+    use super::*;
+
+    #[test]
+    fn plain_formats_cover_every_large_linear_of_the_served_families() {
+        for name in [
+            "single_transformer_blocks.3.attn.to_qkv_mlp_proj.weight",
+            "single_transformer_blocks.3.attn.to_out.weight",
+            "transformer_blocks.0.ff_context.linear_in.weight",
+            "transformer_blocks.7.txt_mlp.net.2.weight",
+        ] {
+            let name = format!("transformer/tensors/{name}");
+            assert!(is_resident_linear(&name, &[3072, 3072]), "{name}");
+        }
+        let modulation = "transformer/tensors/transformer_blocks.7.img_mod.1.weight";
+        assert!(is_block_modulation(modulation));
+        assert!(!is_resident_linear(modulation, &[18432, 3072]));
+        assert!(is_text_encoder_linear(
+            "text_encoder/tensors/language_model.layers.0.mlp.up_proj.weight",
+            &[12288, 4096]
+        ));
+        assert!(!is_text_encoder_linear(
+            "text_encoder/tensors/visual.blocks.0.mlp.up_proj.weight",
+            &[5120, 1280]
+        ));
+    }
+
+    #[test]
+    fn plain_int4_and_int8_decode_to_the_packed_values() {
+        let w: Vec<f32> = (0..512)
+            .map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0)
+            .collect();
+        for (bits, worst) in [(4, 0.1), (8, 0.005)] {
+            let (mut blob, scales) = if bits == 4 {
+                crate::quantize_w4a8_rows(1, 512, 2, 1, |b, e| w[b + e])
+            } else {
+                crate::quantize_oq8_rows(1, 512, 2, 1, |b, e| w[b + e])
+            };
+            blob.extend(scales.iter().flat_map(|s| s.to_le_bytes()));
+            let got = crate::quant_decode::decode_oq_plain_slice("w", &blob, 512, bits).unwrap();
+            let err = w
+                .iter()
+                .zip(&got)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0, f32::max);
+            assert!(err < worst, "int{bits} worst error {err}");
+        }
+    }
 }

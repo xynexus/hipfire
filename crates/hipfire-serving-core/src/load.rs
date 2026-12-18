@@ -821,6 +821,7 @@ mod load_headroom_tests {
 /// (multi-GPU goes through [`load_model_pp`]).
 pub fn load_model(
     path: &str,
+    weight_patch: Option<&str>,
     max_seq: usize,
     requested_physical_cap: Option<usize>,
     draft_path: Option<&str>,
@@ -848,6 +849,9 @@ pub fn load_model(
         ));
     }
     if pp > 1 {
+        if weight_patch.is_some() {
+            return Err("weight_patch requires pp=1".to_string());
+        }
         // Refusal contracts (DFlash, CASK sidecar) are enforced upstream in
         // the "load" event handler so the operator gets a structured error
         // before any HFQ open / weight allocation. By the time we get here
@@ -889,6 +893,10 @@ pub fn load_model(
         kv_mode = "kvarn".to_string();
     }
     let mut hfq = HfqFile::open(Path::new(path)).map_err(|e| format!("{e}"))?;
+    if let Some(patch) = weight_patch {
+        let n = hfq.apply_patch(Path::new(patch))?;
+        eprintln!("[hipfire-daemon] weight_patch {patch}: {n} tensors replaced");
+    }
     let compose_manifest = compose_manifest_from_metadata(&hfq.metadata_json)
         .map_err(|error| format!("embedded component manifest: {error}"))?;
     let embedded_dflash = manifest_has_role(compose_manifest.as_ref(), "dflash");

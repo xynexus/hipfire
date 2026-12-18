@@ -9,9 +9,12 @@ use super::*;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Conv2dLayer {
-    pub weight: CpuTensor,
+    pub weight: LazyWeight,
     pub bias: Option<CpuTensor>,
     pub padding: usize,
+    /// Extra zero rows and columns on the bottom and right only. A KL-VAE encoder
+    /// shrinks with `padding: 0, pad_end: 1` (diffusers `F.pad(x, (0, 1, 0, 1))`).
+    pub pad_end: usize,
     pub stride: usize,
 }
 
@@ -22,7 +25,7 @@ impl Conv2dLayer {
         bias_entry: Option<&str>,
         padding: usize,
     ) -> DiffusionResult<Self> {
-        let weight = cpu_tensor_from_hfq(hfq, weight_entry)?;
+        let weight = LazyWeight::from_hfq(hfq, weight_entry)?;
         let bias = bias_entry
             .map(|entry| cpu_tensor_from_hfq(hfq, entry))
             .transpose()?;
@@ -30,6 +33,7 @@ impl Conv2dLayer {
             weight,
             bias,
             padding,
+            pad_end: 0,
             stride: 1,
         })
     }
@@ -51,9 +55,24 @@ impl Conv2dLayer {
         Ok(layer)
     }
 
+    /// `input` with the `pad_end` border attached, for the host paths.
+    fn padded<'a>(&self, input: &'a CpuTensor) -> DiffusionResult<std::borrow::Cow<'a, CpuTensor>> {
+        if self.pad_end == 0 {
+            return Ok(std::borrow::Cow::Borrowed(input));
+        }
+        let [batch, channels, height, width] = shape4(input)?;
+        let (out_h, out_w) = (height + self.pad_end, width + self.pad_end);
+        let mut out = CpuTensor::zeros(&[batch, channels, out_h, out_w]);
+        for (row, values) in input.data.chunks_exact(width).enumerate() {
+            let at = ((row / height) * out_h + row % height) * out_w;
+            out.data[at..at + width].copy_from_slice(values);
+        }
+        Ok(std::borrow::Cow::Owned(out))
+    }
+
     pub fn forward(&self, input: &CpuTensor) -> DiffusionResult<CpuTensor> {
         conv2d_nchw_with_stride(
-            input,
+            self.padded(input)?.as_ref(),
             &self.weight,
             self.bias.as_ref(),
             self.padding,
@@ -68,7 +87,7 @@ impl Conv2dLayer {
         runtime_context: &mut DiffusionGenerationRuntimeContext,
     ) -> DiffusionResult<CpuTensor> {
         conv2d_with_runtime_context(
-            input,
+            self.padded(input)?.as_ref(),
             &self.weight,
             self.bias.as_ref(),
             self.padding,
@@ -93,7 +112,7 @@ impl Conv2dLayer {
             input,
             &self.weight,
             self.bias.as_ref(),
-            self.padding,
+            [self.padding, self.padding + self.pad_end],
             self.stride,
         )
     }
@@ -297,7 +316,7 @@ impl ResnetBlock2D {
 pub struct UnetResnetBlock2D {
     pub norm1: GroupNormLayer,
     pub conv1: Conv2dLayer,
-    pub time_emb_proj_weight: CpuTensor,
+    pub time_emb_proj_weight: LazyWeight,
     pub time_emb_proj_bias: CpuTensor,
     pub norm2: GroupNormLayer,
     pub conv2: Conv2dLayer,
@@ -332,7 +351,7 @@ impl UnetResnetBlock2D {
                 Some(&format!("{prefix}.conv1.bias")),
                 1,
             )?,
-            time_emb_proj_weight: cpu_tensor_from_hfq(
+            time_emb_proj_weight: LazyWeight::from_hfq(
                 hfq,
                 &format!("{prefix}.time_emb_proj.weight"),
             )?,
@@ -719,13 +738,13 @@ pub fn timestep_embedding(
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct AttentionLayer {
-    pub to_q_weight: CpuTensor,
+    pub to_q_weight: LazyWeight,
     pub to_q_bias: Option<CpuTensor>,
-    pub to_k_weight: CpuTensor,
+    pub to_k_weight: LazyWeight,
     pub to_k_bias: Option<CpuTensor>,
-    pub to_v_weight: CpuTensor,
+    pub to_v_weight: LazyWeight,
     pub to_v_bias: Option<CpuTensor>,
-    pub to_out_weight: CpuTensor,
+    pub to_out_weight: LazyWeight,
     pub to_out_bias: Option<CpuTensor>,
     pub heads: usize,
 }
@@ -733,13 +752,13 @@ pub struct AttentionLayer {
 impl AttentionLayer {
     pub fn from_hfq(hfq: &HfqFile, prefix: &str, heads: usize) -> DiffusionResult<Self> {
         Ok(Self {
-            to_q_weight: cpu_tensor_from_hfq(hfq, &format!("{prefix}.to_q.weight"))?,
+            to_q_weight: LazyWeight::from_hfq(hfq, &format!("{prefix}.to_q.weight"))?,
             to_q_bias: optional_tensor(hfq, &format!("{prefix}.to_q.bias"))?,
-            to_k_weight: cpu_tensor_from_hfq(hfq, &format!("{prefix}.to_k.weight"))?,
+            to_k_weight: LazyWeight::from_hfq(hfq, &format!("{prefix}.to_k.weight"))?,
             to_k_bias: optional_tensor(hfq, &format!("{prefix}.to_k.bias"))?,
-            to_v_weight: cpu_tensor_from_hfq(hfq, &format!("{prefix}.to_v.weight"))?,
+            to_v_weight: LazyWeight::from_hfq(hfq, &format!("{prefix}.to_v.weight"))?,
             to_v_bias: optional_tensor(hfq, &format!("{prefix}.to_v.bias"))?,
-            to_out_weight: cpu_tensor_from_hfq(hfq, &format!("{prefix}.to_out.0.weight"))?,
+            to_out_weight: LazyWeight::from_hfq(hfq, &format!("{prefix}.to_out.0.weight"))?,
             to_out_bias: optional_tensor(hfq, &format!("{prefix}.to_out.0.bias"))?,
             heads: heads.max(1),
         })
@@ -857,18 +876,18 @@ impl AttentionLayer {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct GeGluFeedForward {
-    pub proj_weight: CpuTensor,
+    pub proj_weight: LazyWeight,
     pub proj_bias: CpuTensor,
-    pub out_weight: CpuTensor,
+    pub out_weight: LazyWeight,
     pub out_bias: CpuTensor,
 }
 
 impl GeGluFeedForward {
     pub fn from_hfq(hfq: &HfqFile, prefix: &str) -> DiffusionResult<Self> {
         Ok(Self {
-            proj_weight: cpu_tensor_from_hfq(hfq, &format!("{prefix}.ff.net.0.proj.weight"))?,
+            proj_weight: LazyWeight::from_hfq(hfq, &format!("{prefix}.ff.net.0.proj.weight"))?,
             proj_bias: cpu_tensor_from_hfq(hfq, &format!("{prefix}.ff.net.0.proj.bias"))?,
-            out_weight: cpu_tensor_from_hfq(hfq, &format!("{prefix}.ff.net.2.weight"))?,
+            out_weight: LazyWeight::from_hfq(hfq, &format!("{prefix}.ff.net.2.weight"))?,
             out_bias: cpu_tensor_from_hfq(hfq, &format!("{prefix}.ff.net.2.bias"))?,
         })
     }

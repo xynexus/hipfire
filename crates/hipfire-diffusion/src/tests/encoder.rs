@@ -274,12 +274,22 @@ fn synthetic_clip_text_encoder_forward_is_finite() {
         hidden_size: hidden,
         max_length: 2,
         n_heads: 3,
+        penultimate: false,
+        gelu: false,
     };
     let encoded = encoder.encode_tokens(&[0, 1]).unwrap();
 
     assert_eq!(encoded.shape, vec![2, hidden]);
     assert!(encoded.data.iter().all(|value| value.is_finite()));
     assert!(encoded.data.iter().any(|value| value.abs() > 0.001));
+
+    // SDXL: the states feeding the last (here: only) layer, un-normalized,
+    // while pooling still reads the normalized last layer.
+    let mut sdxl = encoder.clone();
+    sdxl.penultimate = true;
+    let (states, pooled) = sdxl.encode_tokens_with_pooled(&[0, 1], 1).unwrap();
+    assert_eq!(states.data, encoder.token_embedding.data[..2 * hidden]);
+    assert_eq!(pooled.unwrap(), encoded.data[hidden..]);
 
     {
         if let Err(error) = hipfire_rdna::Gpu::init_with_device(0) {
@@ -324,6 +334,8 @@ fn clip_text_encoder_pools_eos_hidden_state_and_applies_projection() {
         hidden_size: 2,
         max_length: 3,
         n_heads: 1,
+        penultimate: false,
+        gelu: false,
     };
 
     let (hidden, pooled) = encoder.encode_tokens_with_pooled(&[0, 1, 2], 1).unwrap();
@@ -501,12 +513,12 @@ fn wan_image_decoder_assembles_and_runs_end_to_end() {
     tensors.extend(resnet("decoder.up_blocks.0.resnets.0"));
     write_hfqm_package_mem(&path, HFQ_ARCH_DIFFUSION, "{}", &tensors).unwrap();
     let hfq = HfqFile::open_index_only(&path).unwrap();
-    let decoder = WanImageDecoder::from_hfq(&hfq, "decoder").unwrap().unwrap();
+    let decoder = WanImageCoder::decoder(&hfq, "decoder").unwrap().unwrap();
     let latent = CpuTensor {
         shape: vec![1, 1, 2, 2],
         data: vec![1.0, 2.0, 3.0, 4.0],
     };
-    let out = decoder.decode(&latent).unwrap();
+    let out = decoder.forward(&latent).unwrap();
     // one up_block upsamples 2x2 -> 4x4; conv_out has 3 channels.
     assert_eq!(out.shape, vec![1, 3, 4, 4]);
     assert!(out.data.iter().all(|v| v.is_finite()));

@@ -298,6 +298,7 @@ fn main() {
             let prompt = flag(&args, "--prompt").unwrap_or_else(|| "hello hipfire tiny".into());
             let mut m = hipfire_serving_core::load::load_model(
                 &model,
+                None,
                 len + 16,
                 None,
                 None,

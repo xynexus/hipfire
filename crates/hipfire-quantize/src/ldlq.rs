@@ -1315,7 +1315,7 @@ mod chol_tests {
                 host[r * k + c] = (((r * 7 + c * 13) % 97) as f32 - 48.0) / 64.0;
             }
         }
-        let mut run = |gpu: &mut hipfire_rdna::Gpu, which: u8| -> Vec<f32> {
+        let run = |gpu: &mut hipfire_rdna::Gpu, which: u8| -> Vec<f32> {
             let d = gpu.upload_owned_f32(&host, &[k, k]).expect("upload");
             let t = std::time::Instant::now();
             for _ in 0..8 {

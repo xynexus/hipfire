@@ -22,6 +22,7 @@ use hipfire_diffusion::{
     QT_DIFFUSION_JSON, QT_DIFFUSION_SOURCE_WEIGHTS, QT_DIFFUSION_TENSOR_BF16,
     QT_DIFFUSION_TENSOR_F16, QT_DIFFUSION_TENSOR_F32, QT_DIFFUSION_TOKENIZER,
 };
+use hipfire_primitives::conv::{bf16_bits_to_f32, f16_to_f32, f32_to_bf16_bits, f32_to_f16_bits};
 use hipfire_runtime::hfq::{write_hfqm_package_streaming, HfqStreamEntry};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -36,6 +37,12 @@ pub struct DiffusersImportOptions {
     pub model_name: Option<String>,
     pub max_batch: u32,
     pub metadata_only: bool,
+    /// Directory of a text encoder the checkpoint ships without (LTX's Gemma 3).
+    pub text_encoder: Option<PathBuf>,
+    /// LoRA safetensors to merge into the transformer, for good.
+    pub lora: Option<PathBuf>,
+    /// Takes the place of the scheduler's config: a distilled LoRA wants its own.
+    pub scheduler_config: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -198,6 +205,9 @@ pub fn import_diffusers_to_hfq(
         options.source.canonicalize()?
     };
     if source.is_file() {
+        if options.lora.is_some() || options.scheduler_config.is_some() {
+            anyhow::bail!("--lora and --scheduler-config need a Diffusers snapshot directory");
+        }
         if options.metadata_only {
             anyhow::bail!("--metadata-only is only supported for Diffusers snapshot directories");
         }
@@ -207,6 +217,18 @@ pub fn import_diffusers_to_hfq(
             .is_some_and(|extension| extension.eq_ignore_ascii_case("safetensors"))
         {
             let tensors = parse_safetensors_state_dict(&source)?;
+            if tensors
+                .iter()
+                .any(|tensor| tensor.name == "model.diffusion_model.audio_patchify_proj.weight")
+            {
+                return import_ltx_to_hfq(
+                    source,
+                    options.output,
+                    options.model_name,
+                    options.text_encoder,
+                    tensors,
+                );
+            }
             if tensors.iter().any(|tensor| {
                 tensor.name == "img_in.weight"
                     && tensors
@@ -241,6 +263,7 @@ pub fn import_diffusers_to_hfq(
         "Flux2KleinPipeline" | "SEFIInferencePipeline"
     );
     let is_sefi = class_name == "SEFIInferencePipeline";
+    let is_qwen_image = class_name.starts_with("QwenImage");
     let sefi = if is_sefi {
         Some(read_sefi_import_config(&source.join("sefi_config.yaml"))?)
     } else {
@@ -294,6 +317,8 @@ pub fn import_diffusers_to_hfq(
         },
         if is_flux2 {
             qwen3_text_tensor_name
+        } else if is_qwen_image {
+            qwen25_vl_tensor_name
         } else {
             identity_tensor_name
         },
@@ -385,6 +410,19 @@ pub fn import_diffusers_to_hfq(
             push_import_file_entry(&mut entries, &entry_name, QT_DIFFUSION_TOKENIZER, path)?;
             tokenizer_entries.push(entry_name);
         }
+    }
+    if is_qwen_image
+        && !tokenizer_dir.join("tokenizer.json").is_file()
+        && tokenizer_dir.join("merges.txt").is_file()
+    {
+        let entry_name = "tokenizer/tokenizer.json".to_string();
+        push_import_inline_entry(
+            &mut entries,
+            &entry_name,
+            QT_DIFFUSION_TOKENIZER,
+            bpe_tokenizer_json(&tokenizer_dir)?,
+        );
+        tokenizer_entries.push(entry_name);
     }
     for name in TOKENIZER_FILES {
         let path = source.join("tokenizer_2").join(name);
@@ -498,6 +536,17 @@ pub fn import_diffusers_to_hfq(
     let metadata_json = serde_json::to_string_pretty(&metadata)?;
     if let Some(parent) = output.parent() {
         fs::create_dir_all(parent)?;
+    }
+    if let Some(config) = &options.scheduler_config {
+        read_json(config)?;
+        let entry = entries
+            .iter_mut()
+            .find(|entry| entry.name == "scheduler/scheduler_config.json")
+            .ok_or_else(|| anyhow::anyhow!("the source has no scheduler config to replace"))?;
+        entry.source = DiffusionImportSource::File(config.clone());
+    }
+    if let Some(lora) = &options.lora {
+        merge_lora(&mut entries, lora)?;
     }
     write_import_entries_to_hfq(&output, &metadata_json, &entries)?;
     inspect_hfq(output).map_err(anyhow::Error::from)
@@ -618,6 +667,124 @@ fn import_flux2_native_single_file_to_hfq(
     }
     write_import_entries_to_hfq(&output, &metadata_json, &entries)?;
     inspect_hfq(output).map_err(anyhow::Error::from)
+}
+
+/// LTX-2 keeps everything but its text encoder in one file, and its
+/// configuration in that file's header.
+fn import_ltx_to_hfq(
+    source: PathBuf,
+    output: PathBuf,
+    model_name: Option<String>,
+    text_encoder: Option<PathBuf>,
+    tensors: Vec<SafetensorsTensorEntry>,
+) -> anyhow::Result<DiffusionModelSummary> {
+    let text_encoder = text_encoder.ok_or_else(|| {
+        anyhow::anyhow!("LTX ships without its Gemma 3 text encoder: pass --text-encoder <dir>")
+    })?;
+    const COMPONENTS: [(&str, &str, &str); 5] = [
+        (
+            "model.diffusion_model.",
+            "transformer",
+            "AVTransformer3DModel",
+        ),
+        ("text_embedding_projection.", "text_projection", "Linear"),
+        ("vae.", "vae", "CausalVideoAutoencoder"),
+        ("audio_vae.", "audio_vae", "AudioAutoencoder"),
+        ("vocoder.", "vocoder", "Vocoder"),
+    ];
+    let mut by_component: BTreeMap<&str, Vec<SafetensorsTensorEntry>> = BTreeMap::new();
+    for mut tensor in tensors {
+        let (prefix, component, _) = COMPONENTS
+            .iter()
+            .find(|(prefix, ..)| tensor.name.starts_with(prefix))
+            .ok_or_else(|| anyhow::anyhow!("unexpected LTX tensor {:?}", tensor.name))?;
+        tensor.name = tensor.name[prefix.len()..].to_string();
+        by_component.entry(component).or_default().push(tensor);
+    }
+    let mut entries = Vec::new();
+    let mut components = BTreeMap::new();
+    let mut tokenizer_entries = Vec::new();
+    push_import_inline_entry(
+        &mut entries,
+        "ltx/config.json",
+        QT_DIFFUSION_JSON,
+        safetensors_metadata(&source, "config")?.into_bytes(),
+    );
+    for (_, component, class_name) in COMPONENTS {
+        let mut metadata = DiffusionComponentMetadata {
+            class_name: Some(class_name.to_string()),
+            config_entry: Some("ltx/config.json".to_string()),
+            ..DiffusionComponentMetadata::default()
+        };
+        append_safetensors_component_entries(
+            &mut entries,
+            &mut metadata,
+            component,
+            by_component.remove(component).unwrap_or_default(),
+        );
+        components.insert(component.to_string(), metadata);
+    }
+    add_component_from_dir(
+        &text_encoder,
+        &mut entries,
+        &mut components,
+        "text_encoder",
+        &["model.safetensors"],
+        |name| {
+            let rest = name.strip_prefix("language_model.model.")?;
+            Some(format!("language_model.{rest}"))
+        },
+        None,
+    )?;
+    add_tokenizer_dir(
+        &text_encoder,
+        "tokenizer",
+        &mut entries,
+        &mut tokenizer_entries,
+    )?;
+    let (kind, _) = tokenizer_descriptor(&text_encoder);
+    let metadata = DiffusionHfqMetadata {
+        artifact_kind: DIFFUSION_ARTIFACT_KIND.to_string(),
+        schema_version: DIFFUSION_SCHEMA_VERSION,
+        pipeline: DiffusionPipelineMetadata {
+            class_name: "LTX2Pipeline".to_string(),
+            source: source.to_string_lossy().into_owned(),
+            model_name: model_name.unwrap_or_else(|| "LTX-2".to_string()),
+            latent_channels: Some(128),
+            ..DiffusionPipelineMetadata::default()
+        },
+        tokenizer: DiffusionTokenizerMetadata {
+            kind,
+            max_length: Some(1024),
+            entries: tokenizer_entries,
+        },
+        tokenizer_2: None,
+        batch: DiffusionBatchMetadata {
+            max_batch: 1,
+            batched_runtime: false,
+        },
+        quantization: DiffusionQuantizationMetadata::default(),
+        components,
+    };
+    if let Some(parent) = output.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    write_import_entries_to_hfq(&output, &serde_json::to_string_pretty(&metadata)?, &entries)?;
+    inspect_hfq(output).map_err(anyhow::Error::from)
+}
+
+/// A string from a safetensors header's `__metadata__`.
+fn safetensors_metadata(path: &Path, key: &str) -> anyhow::Result<String> {
+    let mut file = fs::File::open(path)?;
+    let mut len = [0u8; 8];
+    file.read_exact(&mut len)?;
+    let mut header = vec![0u8; usize::try_from(u64::from_le_bytes(len))?];
+    file.read_exact(&mut header)?;
+    let header: Value = serde_json::from_slice(&header)?;
+    header["__metadata__"][key]
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| anyhow::anyhow!("{path:?} has no {key:?} in its header"))
 }
 
 fn append_safetensors_component_entries(
@@ -1066,7 +1233,7 @@ fn add_single_file_generated_configs(
             json!({
                 "_class_name": "AutoencoderKL",
                 "latent_channels": 4,
-                "scaling_factor": 0.18215,
+                "scaling_factor": if is_sdxl { 0.13025 } else { 0.18215 },
                 "block_out_channels": [128, 256, 512, 512],
                 "down_block_types": ["DownEncoderBlock2D", "DownEncoderBlock2D", "DownEncoderBlock2D", "DownEncoderBlock2D"],
                 "up_block_types": ["UpDecoderBlock2D", "UpDecoderBlock2D", "UpDecoderBlock2D", "UpDecoderBlock2D"],
@@ -1104,6 +1271,7 @@ fn add_single_file_generated_configs(
                 "intermediate_size": 5120,
                 "num_hidden_layers": 32,
                 "num_attention_heads": 20,
+                "hidden_act": "gelu",
                 "max_position_embeddings": 77,
                 "vocab_size": 49408
             }),
@@ -1509,6 +1677,46 @@ fn flux2_transformer_tensor_name(name: &str) -> Option<String> {
     Some(name.strip_prefix("backbone.").unwrap_or(name).to_string())
 }
 
+/// Qwen2.5-VL: the text tower plus the vision tower an edit pipeline encodes its
+/// input image with. Only the generation head is dropped.
+fn qwen25_vl_tensor_name(name: &str) -> Option<String> {
+    if name.starts_with("visual.") {
+        return Some(name.to_string());
+    }
+    qwen3_text_tensor_name(name)
+}
+
+/// A `tokenizer.json` for a byte-level BPE tokenizer shipped only as
+/// `vocab.json` + `merges.txt` (Qwen-Image), which is all the runtime reads.
+fn bpe_tokenizer_json(dir: &Path) -> anyhow::Result<Vec<u8>> {
+    let vocab = read_json(dir.join("vocab.json"))?;
+    let merges: Vec<String> = fs::read_to_string(dir.join("merges.txt"))?
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with("#version"))
+        .map(str::to_string)
+        .collect();
+    let config = read_json(dir.join("tokenizer_config.json")).unwrap_or_else(|_| json!({}));
+    let added: Vec<Value> = config
+        .get("added_tokens_decoder")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .map(|(id, token)| {
+            Ok(json!({
+                "id": id.parse::<u32>()?,
+                "content": token["content"],
+                "special": token["special"],
+            }))
+        })
+        .collect::<anyhow::Result<_>>()?;
+    Ok(serde_json::to_vec(&json!({
+        "added_tokens": added,
+        "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false},
+        "decoder": {"type": "ByteLevel"},
+        "model": {"type": "BPE", "vocab": vocab, "merges": merges},
+    }))?)
+}
+
 fn qwen3_text_tensor_name(name: &str) -> Option<String> {
     if let Some(name) = name.strip_prefix("model.language_model.") {
         return Some(format!("language_model.{name}"));
@@ -1663,6 +1871,145 @@ fn canonicalize_filtered_safetensors(
         }
     }
     Ok(canonical)
+}
+
+/// A LoRA update `scale * up * down` for one weight, read when that is written.
+#[derive(Debug, Clone)]
+struct LoraUpdate {
+    base: SafetensorsTensorEntry,
+    down: SafetensorsTensorEntry,
+    up: SafetensorsTensorEntry,
+    alpha: Option<SafetensorsTensorEntry>,
+}
+
+/// Point every transformer weight the LoRA names at its merged form. Fails if any part
+/// of the LoRA has no home, rather than apply it in part.
+fn merge_lora(entries: &mut [DiffusionImportEntry], path: &Path) -> anyhow::Result<()> {
+    let mut modules: BTreeMap<String, [Option<SafetensorsTensorEntry>; 3]> = BTreeMap::new();
+    for tensor in parse_safetensors_state_dict(path)? {
+        let name = tensor.name.replace(".default.", ".");
+        let (module, slot) = [
+            (".lora_down.weight", 0),
+            (".lora_A.weight", 0),
+            (".lora_up.weight", 1),
+            (".lora_B.weight", 1),
+            (".alpha", 2),
+        ]
+        .into_iter()
+        .find_map(|(suffix, slot)| Some((name.strip_suffix(suffix)?, slot)))
+        .ok_or_else(|| anyhow::anyhow!("{name:?} is not part of a plain LoRA"))?;
+        let module = ["transformer.", "diffusion_model."]
+            .iter()
+            .find_map(|prefix| module.strip_prefix(prefix))
+            .unwrap_or(module);
+        modules.entry(module.to_string()).or_default()[slot] = Some(tensor);
+    }
+    if modules.is_empty() {
+        anyhow::bail!("{path:?} holds no LoRA");
+    }
+    for (module, parts) in modules {
+        let [Some(down), Some(up), alpha] = parts else {
+            anyhow::bail!("LoRA module {module:?} lacks one of its two halves");
+        };
+        let name = format!("transformer/tensors/{module}.weight");
+        let entry = entries
+            .iter_mut()
+            .find(|entry| entry.name == name)
+            .ok_or_else(|| anyhow::anyhow!("the model has no {name:?} for the LoRA"))?;
+        let fits = matches!(
+            (&entry.shape[..], &down.shape[..], &up.shape[..]),
+            ([rows, cols], [rank, down_cols], [up_rows, up_rank])
+                if rows == up_rows && cols == down_cols && rank == up_rank && *rank > 0
+        );
+        let DiffusionImportSource::FileSlice { path, offset, len } = &entry.source else {
+            anyhow::bail!("{name:?} is not a plain tensor");
+        };
+        if !fits {
+            anyhow::bail!(
+                "LoRA {module:?} shapes {:?}/{:?} do not fit {:?}",
+                down.shape,
+                up.shape,
+                entry.shape
+            );
+        }
+        let base = SafetensorsTensorEntry {
+            name,
+            dtype: String::new(),
+            quant_type: entry.quant_type,
+            shape: entry.shape.clone(),
+            source_path: path.clone(),
+            data_offset: *offset,
+            data_len: *len,
+        };
+        entry.source = DiffusionImportSource::Lora(Box::new(LoraUpdate {
+            base,
+            down,
+            up,
+            alpha,
+        }));
+    }
+    Ok(())
+}
+
+fn read_f32(tensor: &SafetensorsTensorEntry) -> std::io::Result<Vec<f32>> {
+    let mut file = fs::File::open(&tensor.source_path)?;
+    file.seek(SeekFrom::Start(tensor.data_offset))?;
+    let mut bytes = vec![0; tensor.data_len as usize];
+    file.read_exact(&mut bytes)?;
+    let half = bytes
+        .chunks_exact(2)
+        .map(|b| u16::from_le_bytes([b[0], b[1]]));
+    Ok(match tensor.quant_type {
+        QT_DIFFUSION_TENSOR_F16 => half.map(|b| f16_to_f32(b)).collect(),
+        QT_DIFFUSION_TENSOR_BF16 => half.map(|b| bf16_bits_to_f32(b)).collect(),
+        _ => bytes
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect(),
+    })
+}
+
+impl LoraUpdate {
+    /// The merged weight, in the base's own number format.
+    fn merged(&self) -> std::io::Result<Vec<u8>> {
+        let (mut base, down, up) = (
+            read_f32(&self.base)?,
+            read_f32(&self.down)?,
+            read_f32(&self.up)?,
+        );
+        let (cols, rank) = (self.down.shape[1] as usize, self.down.shape[0] as usize);
+        let alpha = match &self.alpha {
+            Some(alpha) => read_f32(alpha)?.first().copied().unwrap_or(rank as f32),
+            None => rank as f32,
+        };
+        let scale = alpha / rank as f32;
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let share = (base.len() / cols).div_ceil(threads).max(1);
+        std::thread::scope(|scope| {
+            for (base, up) in base.chunks_mut(share * cols).zip(up.chunks(share * rank)) {
+                let down = &down;
+                scope.spawn(move || {
+                    for (row, up) in base.chunks_mut(cols).zip(up.chunks(rank)) {
+                        for (u, down) in up.iter().zip(down.chunks(cols)) {
+                            let u = u * scale;
+                            row.iter_mut().zip(down).for_each(|(w, d)| *w += u * d);
+                        }
+                    }
+                });
+            }
+        });
+        Ok(match self.base.quant_type {
+            QT_DIFFUSION_TENSOR_F16 => base
+                .iter()
+                .flat_map(|w| f32_to_f16_bits(*w).to_le_bytes())
+                .collect(),
+            QT_DIFFUSION_TENSOR_BF16 => base
+                .iter()
+                .flat_map(|w| f32_to_bf16_bits(*w).to_le_bytes())
+                .collect(),
+            _ => base.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        })
+    }
 }
 
 fn add_component_from_dir(
@@ -1894,6 +2241,7 @@ enum DiffusionImportSource {
         offset: u64,
         len: u64,
     },
+    Lora(Box<LoraUpdate>),
     ZipMember {
         archive_path: PathBuf,
         member_name: String,
@@ -1944,6 +2292,7 @@ fn write_import_entries_to_hfq(
                 DiffusionImportSource::Inline(data) => data.len() as u64,
                 DiffusionImportSource::File(path) => fs::metadata(path)?.len(),
                 DiffusionImportSource::FileSlice { len, .. } => *len,
+                DiffusionImportSource::Lora(update) => update.base.data_len,
                 DiffusionImportSource::ZipMember {
                     archive_path,
                     member_name,
@@ -1991,6 +2340,7 @@ fn write_import_entry_payload(
             file.seek(SeekFrom::Start(*offset))?;
             std::io::copy(&mut file.take(*len), writer)?;
         }
+        DiffusionImportSource::Lora(update) => writer.write_all(&update.merged()?)?,
         DiffusionImportSource::ZipMember {
             archive_path,
             member_name,
@@ -2730,4 +3080,44 @@ fn anyhow_to_io(error: anyhow::Error) -> std::io::Error {
 fn read_json(path: impl AsRef<Path>) -> anyhow::Result<Value> {
     let text = fs::read_to_string(path)?;
     Ok(serde_json::from_str(&text)?)
+}
+
+#[cfg(test)]
+#[test]
+fn a_lora_is_added_to_the_weight_it_names() {
+    let dir = std::env::temp_dir().join(format!("hipfire-lora-merge-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let bytes =
+        |values: &[f32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    let lora = dir.join("lora.safetensors");
+    let header = json!({
+        "transformer.a.lora_A.weight": {"dtype": "F32", "shape": [1, 3], "data_offsets": [0, 12]},
+        "transformer.a.lora_B.weight": {"dtype": "F32", "shape": [2, 1], "data_offsets": [12, 20]},
+        "transformer.a.alpha": {"dtype": "F32", "shape": [], "data_offsets": [20, 24]},
+    })
+    .to_string();
+    let mut file = (header.len() as u64).to_le_bytes().to_vec();
+    file.extend(header.as_bytes());
+    file.extend(bytes(&[1.0, 2.0, 3.0, 1.0, 10.0, 0.5]));
+    fs::write(&lora, file).unwrap();
+    let base = dir.join("base");
+    fs::write(&base, bytes(&[1.0; 6])).unwrap();
+    let entry = |name: &str| DiffusionImportEntry {
+        name: name.to_string(),
+        quant_type: hipfire_diffusion::QT_DIFFUSION_TENSOR_F32,
+        shape: vec![2, 3],
+        group_size: 0,
+        source: DiffusionImportSource::FileSlice {
+            path: base.clone(),
+            offset: 0,
+            len: 24,
+        },
+    };
+    let mut entries = [entry("transformer/tensors/a.weight")];
+    merge_lora(&mut entries, &lora).unwrap();
+    let mut merged = Vec::new();
+    write_import_entry_payload(&entries[0], &mut merged).unwrap();
+    assert_eq!(merged, bytes(&[1.5, 2.0, 2.5, 6.0, 11.0, 16.0]));
+    assert!(merge_lora(&mut [entry("transformer/tensors/b.weight")], &lora).is_err());
+    let _ = fs::remove_dir_all(&dir);
 }

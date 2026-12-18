@@ -68,6 +68,7 @@ This document contains the help content for the `hipfire` command-line program.
 * [`hipfire diffusion preflight`↴](#hipfire-diffusion-preflight)
 * [`hipfire diffusion txt2img`↴](#hipfire-diffusion-txt2img)
 * [`hipfire diffusion img2img`↴](#hipfire-diffusion-img2img)
+* [`hipfire diffusion txt2video`↴](#hipfire-diffusion-txt2video)
 * [`hipfire diffusion smoke`↴](#hipfire-diffusion-smoke)
 * [`hipfire diffusion quantize`↴](#hipfire-diffusion-quantize)
 * [`hipfire diffusion calibrate`↴](#hipfire-diffusion-calibrate)
@@ -393,6 +394,8 @@ Examples:
   hipfire repack --input <hf_dir> --output <archive.hfa>   # pack, lossless
   hipfire repack --input <archive.hfa> --output <hf_dir>   # restore, byte-identical
   hipfire repack --input <archive.hfa> --check             # verify stored checksums
+  hipfire repack --input <hf_dir> --base <base.hfa> --output <delta.hfa>   # fine-tune as a delta
+  hipfire repack --input <delta.hfa> --recode --output <smaller.hfa>       # shrink an older delta
 
 Not to be confused with `hipfire optimize`, which rewrites a .hfq into
 an arch-optimal weight layout.
@@ -404,6 +407,8 @@ an arch-optimal weight layout.
 * `--verify <VERIFY>` — Verify the restored tree against this directory
 * `--check` — Verify stored checksums without writing anything
 * `--upgrade` — Upgrade an older archive in place
+* `--recode` — Rewrite a delta archive with its residuals behind a low-rank predictor where that is smaller. Needs only the delta and its base
+* `--base <BASE>` — Pack a fine-tune as a delta against this `.hfa` of the model it was tuned from. With a delta as `--input`: where its base is, when not beside it
 
 
 
@@ -1174,6 +1179,7 @@ The runtime accepts Q4F16_G64, f16, bf16, f32, Q8F16, Q4_K, HFQ4G128, HFQ4G256, 
 * `preflight` — Plan HIP diffusion buffers and optionally run a ROCm device preflight
 * `txt2img` — Generate PNG images directly from a diffusion .hfq artifact
 * `img2img` — Generate PNG images from init images with a diffusion .hfq artifact
+* `txt2video` — Generate an MP4 from a prompt with a video model (LTX-2)
 * `smoke` — Run an end-to-end diffusion admission smoke and validate output PNGs
 * `quantize` — Re-encode the weight tensors of a source .hfq into a packed quant format
 * `calibrate` — Run an activation-calibration pass and write a .calib.hfq sidecar
@@ -1202,6 +1208,9 @@ The importer extracts tensors from common Diffusers single-file and sharded safe
 
   Default value: `1`
 * `--metadata-only` — Import configs/tokenizers only and skip weight indexing for fast planning/inspection
+* `--text-encoder <TEXT_ENCODER>` — Text encoder directory, for checkpoints that ship without one (LTX: Gemma 3 12B)
+* `--lora <LORA>` — LoRA safetensors to merge into the transformer
+* `--scheduler-config <SCHEDULER_CONFIG>` — Scheduler config to use in place of the source's, as a distilled LoRA needs
 
 
 
@@ -1356,10 +1365,41 @@ Generate PNG images from init images with a diffusion .hfq artifact
 * `--batch-size <BATCH_SIZE>` — Batch size when a single prompt is supplied
 
   Default value: `1`
-* `--denoising-strength <DENOISING_STRENGTH>` — Img2img denoising strength in [0, 1]
+* `--denoising-strength <DENOISING_STRENGTH>` — Img2img denoising strength in [0, 1]. FLUX.2 edits the picture as the prompt says at 1
 
   Default value: `0.75`
 * `--rocm-device-id <ROCM_DEVICE_ID>` — Use ROCm for currently GPU-routed generation stages on this device id ROCm device to generate on. Omit to auto-detect (a single GPU is used silently; the first of several with a warning). The CPU reference oracle is opt-in via the HIPFIRE_DIFFUSION_CPU_REFERENCE environment variable
+
+
+
+## `hipfire diffusion txt2video`
+
+Generate an MP4 from a prompt with a video model (LTX-2)
+
+**Usage:** `hipfire diffusion txt2video [OPTIONS] --model <MODEL> --prompt <PROMPT> --output <OUTPUT>`
+
+###### **Options:**
+
+* `-m`, `--model <MODEL>` — Video .hfq artifact to run by name, shorthand, alias, or path
+* `-p`, `--prompt <PROMPT>` — What to show
+* `-o`, `--output <OUTPUT>` — Output MP4 path
+* `--image <IMAGE>` — Picture to start from; scaled to cover the frame and cropped
+* `--width <WIDTH>` — Width in pixels, a multiple of 32
+
+  Default value: `768`
+* `--height <HEIGHT>` — Height in pixels, a multiple of 32
+
+  Default value: `512`
+* `--frames <FRAMES>` — Number of frames, one above a multiple of 8
+
+  Default value: `121`
+* `--fps <FPS>` — Frames per second
+
+  Default value: `24`
+* `--seed <SEED>` — Seed
+
+  Default value: `1`
+* `--rocm-device-id <ROCM_DEVICE_ID>` — ROCm device to run on
 
 
 

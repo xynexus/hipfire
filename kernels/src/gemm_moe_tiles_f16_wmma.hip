@@ -685,9 +685,13 @@ __device__ __forceinline__ float gmt_sum8(uint4 v) {
 #ifndef GMT_XH
 #define GMT_XH 1
 #endif
-// Waves per workgroup.
+// Waves per workgroup. 8, not 16: 128 output columns a gate_up workgroup
+// split Flash-Next's 640 evenly (16 left a third workgroup half idle) and
+// give twice the workgroups; bench_moe_tiles on real routing, 16 vs 8 waves:
+// Flash-Next gate_up 7.60 vs 7.37 ms, down 3.52 vs 3.26; Qwen4 gate_up 5.45
+// vs 5.31, down 2.74 vs 2.70. The FWHT-256 epilogue (`RO` 256) needs 16.
 #ifndef GMT_QW
-#define GMT_QW 16
+#define GMT_QW 8
 #endif
 // Token tiles (of 16 rows) per entry. Past 4 the staged activations take one
 // LDS buffer and a second barrier a group (two would not fit).
@@ -973,10 +977,10 @@ __device__ __forceinline__ void gmt_q_body(
 #endif
     }
     if constexpr (RO) {
-        static_assert(GU && 16 * GMT_QW == 256 && (RO == 128 || RO == 256),
-                      "RO: FWHT groups of 128 or 256 in a 256-column workgroup");
+        static_assert(GU && (RO == 128 || RO == 256) && RO <= 16 * GMT_QW,
+                      "RO: FWHT groups of 128 or 256 within the workgroup's columns");
         constexpr int RT = RO / 16;  // threads a group
-        constexpr int LDR = 256 + 4;
+        constexpr int LDR = 16 * GMT_QW + 4;
         static_assert(32 * LDR * 4 <= (int)sizeof(xs), "RO: two token tiles of f32 in xs");
         float sc[NW][8];
         if (live) {
@@ -989,7 +993,7 @@ __device__ __forceinline__ void gmt_q_body(
             }
         }
         float* lf = (float*)&xs[0][0];
-        const int rr = tid >> 4, sub = tid & 15;
+        const int rr = tid / GMT_QW, sub = tid % GMT_QW;
         // Unrolled: a runtime token index into acc would put it in scratch.
         #pragma unroll
         for (int t0 = 0; t0 < GMT_QT; t0 += 2) {
@@ -1037,7 +1041,7 @@ __device__ __forceinline__ void gmt_q_body(
             }
             // mq_fwht_narrow's constants.
             const float rs_g = RO == 256 ? 0.0625f : 0.0883883476f;
-            if (r < nrows && blockIdx.x * 256 + sub * 16 < out_m) {
+            if (r < nrows && blockIdx.x * (16 * GMT_QW) + sub * 16 < out_m) {
                 uint32_t pk[8];
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
@@ -1045,7 +1049,7 @@ __device__ __forceinline__ void gmt_q_body(
                     const _Float16 b = (_Float16)(v[2 * i + 1] * rs_g * s2[sp + 2 * i + 1]);
                     pk[i] = (uint32_t)__builtin_bit_cast(uint16_t, a) | ((uint32_t)__builtin_bit_cast(uint16_t, b) << 16);
                 }
-                uint4* dst = (uint4*)((_Float16*)Y + (long long)(row0 + r) * out_m + blockIdx.x * 256 + sub * 16);
+                uint4* dst = (uint4*)((_Float16*)Y + (long long)(row0 + r) * out_m + blockIdx.x * (16 * GMT_QW) + sub * 16);
                 dst[0] = make_uint4(pk[0], pk[1], pk[2], pk[3]);
                 dst[1] = make_uint4(pk[4], pk[5], pk[6], pk[7]);
             }
@@ -1123,9 +1127,11 @@ extern "C" __global__ void NAME( \
 ) { \
     gmt_q_body<NOUT, 2, 1, 0, RO>(tiles, X, rows, Y, M, K, s1, s2, xpad); \
 }
+#if GMT_QW >= 16
 GMT_QGU_R(gemm_oq4_moe_tiles_f16_wmma_qgu_r, 0, 256)
 GMT_QGU_R(gemm_oqc128_moe_tiles_f16_wmma_qgu_o1_r, 1, 256)
 GMT_QGU_R(gemm_oqc128_moe_tiles_f16_wmma_qgu_o3_r, 3, 256)
+#endif
 GMT_QGU_R(gemm_oq4_moe_tiles_f16_wmma_qgu_r128, 0, 128)
 GMT_QGU_R(gemm_oqc128_moe_tiles_f16_wmma_qgu_o1_r128, 1, 128)
 GMT_QGU_R(gemm_oqc128_moe_tiles_f16_wmma_qgu_o3_r128, 3, 128)

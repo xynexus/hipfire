@@ -69,6 +69,9 @@ fn imports_minimal_diffusers_snapshot_to_hfq() {
         model_name: Some("tiny-sd".into()),
         max_batch: 3,
         metadata_only: false,
+        text_encoder: None,
+        lora: None,
+        scheduler_config: None,
     })
     .unwrap();
 
@@ -131,6 +134,9 @@ fn imports_transformer_pipeline_metadata_without_marking_runtime_supported() {
         model_name: Some("krea".into()),
         max_batch: 1,
         metadata_only: false,
+        text_encoder: None,
+        lora: None,
+        scheduler_config: None,
     })
     .unwrap();
     let hfq = HfqFile::open_index_only(&output).unwrap();
@@ -261,6 +267,9 @@ fn imports_flux2_diffusers_components_into_canonical_roles() {
         model_name: Some("FLUX.2-klein-base-4B".into()),
         max_batch: 1,
         metadata_only: false,
+        text_encoder: None,
+        lora: None,
+        scheduler_config: None,
     })
     .unwrap();
 
@@ -375,6 +384,9 @@ fn imports_flux2_native_single_file_into_diffusers_canonical_roles() {
         model_name: None,
         max_batch: 1,
         metadata_only: false,
+        text_encoder: None,
+        lora: None,
+        scheduler_config: None,
     })
     .unwrap();
 
@@ -584,6 +596,9 @@ fn imports_sefi_aliases_and_overrides_misleading_flux2_config() {
         model_name: Some("SeFi-Image-2B-turbo".into()),
         max_batch: 1,
         metadata_only: false,
+        text_encoder: None,
+        lora: None,
+        scheduler_config: None,
     })
     .unwrap();
 
@@ -694,6 +709,9 @@ fn imports_qwen_image_edit_transformer_metadata_and_shards() {
         model_name: Some("qwen-image-edit".into()),
         max_batch: 2,
         metadata_only: false,
+        text_encoder: None,
+        lora: None,
+        scheduler_config: None,
     })
     .unwrap();
     let hfq = HfqFile::open_index_only(&output).unwrap();
@@ -705,7 +723,7 @@ fn imports_qwen_image_edit_transformer_metadata_and_shards() {
     assert_eq!(summary.pipeline_class, "QwenImageEditPipeline");
     assert_eq!(metadata.pipeline.latent_channels, Some(16));
     assert_eq!(metadata.batch.max_batch, 2);
-    assert_eq!(metadata.tokenizer.entries.len(), 2);
+    assert_eq!(metadata.tokenizer.entries.len(), 3);
     assert_eq!(transformer.class_name, "QwenImageTransformer2DModel");
     assert_eq!(transformer.in_channels, Some(64));
     assert_eq!(transformer.out_channels, Some(16));
@@ -791,6 +809,9 @@ fn imports_sdxl_secondary_text_encoder_and_tokenizer_metadata() {
         model_name: Some("tiny-sdxl".into()),
         max_batch: 2,
         metadata_only: false,
+        text_encoder: None,
+        lora: None,
+        scheduler_config: None,
     })
     .unwrap();
 
@@ -885,6 +906,9 @@ fn imports_diffusers_safetensors_as_hfq_tensor_entries() {
         model_name: Some("safe-sd".into()),
         max_batch: 1,
         metadata_only: false,
+        text_encoder: None,
+        lora: None,
+        scheduler_config: None,
     })
     .unwrap();
 
@@ -952,6 +976,9 @@ fn importer_prefers_safetensors_over_legacy_bin_when_both_exist() {
         model_name: None,
         max_batch: 1,
         metadata_only: false,
+        text_encoder: None,
+        lora: None,
+        scheduler_config: None,
     })
     .unwrap();
 
@@ -1022,6 +1049,9 @@ fn imports_diffusers_sharded_safetensors_index_as_hfq_tensor_entries() {
         model_name: None,
         max_batch: 1,
         metadata_only: false,
+        text_encoder: None,
+        lora: None,
+        scheduler_config: None,
     })
     .unwrap();
 
@@ -1138,6 +1168,9 @@ fn imports_single_file_safetensors_checkpoint_as_component_tensors() {
         model_name: None,
         max_batch: 2,
         metadata_only: false,
+        text_encoder: None,
+        lora: None,
+        scheduler_config: None,
     })
     .unwrap();
 
@@ -1264,6 +1297,9 @@ fn imports_single_file_sdxl_safetensors_checkpoint_metadata() {
         model_name: Some("webui-sdxl".into()),
         max_batch: 1,
         metadata_only: false,
+        text_encoder: None,
+        lora: None,
+        scheduler_config: None,
     })
     .unwrap();
 
@@ -1387,6 +1423,9 @@ fn single_file_checkpoint_projection_loads_tiny_native_unet() {
         model_name: Some("tiny-ldm".into()),
         max_batch: 1,
         metadata_only: false,
+        text_encoder: None,
+        lora: None,
+        scheduler_config: None,
     })
     .unwrap();
 
@@ -1460,6 +1499,9 @@ fn single_file_checkpoint_projection_loads_tiny_text_conditioning() {
         model_name: Some("tiny-ldm".into()),
         max_batch: 1,
         metadata_only: false,
+        text_encoder: None,
+        lora: None,
+        scheduler_config: None,
     })
     .unwrap();
 

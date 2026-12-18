@@ -374,6 +374,15 @@ pub static CONFIG_FIELDS: &[ConfigField] = &[
         "Model tag, alias, or path to use when a request omits the model."
     ),
     field!(
+        "default_image_model",
+        ConfigType::String,
+        Requirement::Optional,
+        None,
+        GLOBAL_RUNTIME,
+        ConfigMutability::LoadTime,
+        "Diffusion model the /sdapi/v1 image routes use when neither the request nor the client's sd_model_checkpoint option names one. Independent of default_model, which serves chat."
+    ),
+    field!(
         "prewarm_priority",
         ConfigType::U32,
         Requirement::Optional,
@@ -557,6 +566,35 @@ pub static CONFIG_FIELDS: &[ConfigField] = &[
          and NEXT-STEPS Phase D). Prefer kvarn. They remain accepted values only so an \
          existing config still resolves and gets named by a diagnostic rather than \
          silently rewritten; see DEPRECATED_KV_MODES."
+    ),
+    field!(
+        "lora_adapter",
+        ConfigType::String,
+        Requirement::Optional,
+        Some("\"\""),
+        GLOBAL_MODEL_RUNTIME,
+        ConfigMutability::LoadTime,
+        "Absolute path of a weight-site adapter (`.lora.hfq`, from `hipfire lora \
+         convert`) attached when the model loads, for its whole residency. Set it \
+         in a `model_overrides` entry: an adapter is specific to its base model. \
+         Empty attaches none. Supported on qwen4_exp (Qwen4 / Qwen3.8-Flash-Next) \
+         for attention o_proj, DeltaNet out_proj, shared-expert down and embedding \
+         targets; an adapter naming other weights is refused whole and the model \
+         loads without it (logged as an ERROR)."
+    ),
+    field!(
+        "weight_patch",
+        ConfigType::String,
+        Requirement::Optional,
+        Some("\"\""),
+        GLOBAL_MODEL_RUNTIME,
+        ConfigMutability::LoadTime,
+        "Absolute path of a weight patch (from `hipfire-quantize --patch-only`) laid \
+         over the model file when it loads: the patch's tensors replace the model's, \
+         at no run-time cost and without changing the file. Set it in a \
+         `model_overrides` entry: a patch fits exactly one model file, and the load \
+         fails if it does not fit. Empty loads the model as stored. Do not also \
+         attach the same adapter through `lora_adapter`: it would apply twice."
     ),
     field!(
         "lmhead_twostage",

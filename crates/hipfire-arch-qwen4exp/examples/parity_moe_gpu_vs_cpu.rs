@@ -107,6 +107,8 @@ fn main() {
         };
 
         let w = MoeWeights {
+            lora: Default::default(),
+            elora: Default::default(),
             router: hipfire_arch_qwen4exp::trunk_gpu::f32_weight(
                 &mut gpu,
                 &router,
@@ -151,6 +153,7 @@ fn main() {
             router_sg: None,
             router_sg16: None,
             gate_up_tm: None,
+            down_tm: None,
         };
         let mut s = MoeScratch::new(&mut gpu, &cfg).unwrap();
 

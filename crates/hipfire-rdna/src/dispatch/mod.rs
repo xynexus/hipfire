@@ -219,7 +219,10 @@ pub mod lmhead_twostage;
 mod mamba2;
 mod misc;
 mod moe;
-pub use moe::{moe_tile_rows, moe_tile_rows_gu, moe_tm_bytes, MoeTileWeights, MOE_TM_ROWS};
+pub use moe::{
+    moe_tile_rows, moe_tile_rows_gu, moe_tm_bytes, moe_tm_dn_bytes, MoeTileWeights, MOE_TM_DN_ROWS,
+    MOE_TM_ROWS,
+};
 mod norm;
 mod npu_io;
 pub use npu_io::OpusNpuIoLayout;
@@ -835,6 +838,10 @@ pub struct Gpu {
     /// `dispatch/hipblaslt.rs`.
     hipblaslt: Option<hip_bridge::HipblasLt>,
     hipblaslt_tried: bool,
+    /// Time hipBLASLt's candidate solutions once per shape and keep the fastest.
+    /// Which one wins varies from run to run, and they round differently: turn it
+    /// off where the same input must give the same output (image seeds).
+    pub hipblaslt_tune: bool,
     hblt_w_bf16: Option<DeviceBuffer>,
     hblt_w_bytes: usize,
     /// Whether prefills may keep a second copy of their weights in a faster
@@ -1240,6 +1247,7 @@ impl Gpu {
             rocblas: None,
             hipblaslt: None,
             hipblaslt_tried: false,
+            hipblaslt_tune: true,
             hblt_w_bf16: None,
             hblt_w_bytes: 0,
             prefill_weight_copies: false,
@@ -2462,13 +2470,19 @@ impl Gpu {
     pub fn zeros(&mut self, shape: &[usize], dtype: DType) -> HipResult<GpuTensor> {
         self.bind_thread()?;
         let tensor = self.alloc_tensor(shape, dtype)?;
+        self.memset_tensor(&tensor, 0)?;
+        Ok(tensor)
+    }
+
+    /// Every byte of `t` (its shape's bytes) set to `byte`, on the active stream.
+    pub fn memset_tensor(&mut self, t: &GpuTensor, byte: u8) -> HipResult<()> {
+        self.bind_thread()?;
         match self.active_stream.as_ref() {
             Some(stream) => self
                 .hip
-                .memset_async(&tensor.buf, 0, tensor.byte_size(), stream)?,
-            None => self.hip.memset(&tensor.buf, 0, tensor.byte_size())?,
+                .memset_async(&t.buf, byte as i32, t.byte_size(), stream),
+            None => self.hip.memset(&t.buf, byte as i32, t.byte_size()),
         }
-        Ok(tensor)
     }
 
     /// Upload raw bytes to GPU (for quantized weights).

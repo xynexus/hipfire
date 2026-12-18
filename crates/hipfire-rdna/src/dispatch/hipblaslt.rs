@@ -180,6 +180,25 @@ impl Gpu {
         Ok(slot.as_ref().unwrap().as_ptr())
     }
 
+    /// Give the expansion and operand scratch back: it stays the size of the largest
+    /// product so far, which a later stage may never need.
+    pub fn free_hipblaslt_scratch(&mut self) -> HipResult<()> {
+        self.hip.device_synchronize()?;
+        self.hblt_x_key = None;
+        self.hblt_x_fresh = None;
+        for (slot, bytes) in [
+            (&mut self.hblt_w_bf16, &mut self.hblt_w_bytes),
+            (&mut self.hblt_x_bf16, &mut self.hblt_x_bytes),
+            (&mut self.hblt_y_bf16, &mut self.hblt_y_bytes),
+        ] {
+            *bytes = 0;
+            if let Some(buffer) = slot.take() {
+                self.hip.free(buffer)?;
+            }
+        }
+        Ok(())
+    }
+
     /// `y16[N,M] = x16[N,K] . W[M,K]^T`, all bf16: expand the compact weight
     /// into the bf16 scratch, then one hipBLASLt GEMM.
     #[allow(clippy::too_many_arguments)]
@@ -472,7 +491,8 @@ impl Gpu {
         // Not the f32 products: their M is a prompt's block count, so every
         // new prompt length would be a new class and pay the timing runs
         // (~30 ms) for a 0.3 ms GEMM.
-        if n >= TUNE_MIN_ROWS
+        if self.hipblaslt_tune
+            && n >= TUNE_MIN_ROWS
             && dt != HipDataType::F32
             && 2 * m * n * k <= TUNE_MAX_FLOP
             && self.active_capture.is_none()

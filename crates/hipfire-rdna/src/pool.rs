@@ -234,16 +234,17 @@ impl GpuPool {
     pub fn alloc(&mut self, hip: &HipRuntime, size: usize) -> HipResult<DeviceBuffer> {
         let bucket = Self::bucket_key(size);
         if let Some(list) = self.free_lists.get_mut(&bucket) {
-            // Pop buffers until we find one with enough capacity. Smaller
-            // pooled buffers (from prior smaller requests) are returned
-            // to HIP — better to re-allocate at the right size than to
-            // carry undersized buffers around.
-            while let Some(buf) = list.pop() {
+            if let Some(at) = list.iter().rposition(|buf| buf.size() >= size) {
+                let buf = list.swap_remove(at);
                 self.cached_bytes -= buf.size();
-                if buf.size() >= size {
-                    self.total_reused += 1;
-                    return Ok(buf);
-                }
+                self.total_reused += 1;
+                return Ok(buf);
+            }
+            // None fits: give one back for the larger one about to be made, so that
+            // the bucket grows to the sizes in use. Giving back every one that is too
+            // small made steps that mix sizes allocate them all anew each time.
+            if let Some(buf) = list.pop() {
+                self.cached_bytes -= buf.size();
                 let _ = hip.free(buf.with_origin(BufferOrigin::Direct));
             }
         }

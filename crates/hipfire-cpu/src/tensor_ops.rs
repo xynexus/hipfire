@@ -307,22 +307,23 @@ pub fn silu(value: f32) -> f32 {
 
 pub fn matmul_vector(vector: &[f32], matrix: &CpuTensor) -> CpuResult<Vec<f32>> {
     let [rows, cols] = shape2(matrix)?;
-    if vector.len() == rows {
-        let mut out = vec![0.0; cols];
-        for (row, value) in vector.iter().enumerate() {
-            let base = row * cols;
-            for col in 0..cols {
-                out[col] += value * matrix.data[base + col];
-            }
-        }
-        return Ok(out);
-    }
+    // `Linear` weights are [out, in], so a square matrix takes this arm.
     if vector.len() == cols {
         let mut out = vec![0.0; rows];
         for (row, out_value) in out.iter_mut().enumerate() {
             let base = row * cols;
             for (col, value) in vector.iter().enumerate() {
                 *out_value += value * matrix.data[base + col];
+            }
+        }
+        return Ok(out);
+    }
+    if vector.len() == rows {
+        let mut out = vec![0.0; cols];
+        for (row, value) in vector.iter().enumerate() {
+            let base = row * cols;
+            for col in 0..cols {
+                out[col] += value * matrix.data[base + col];
             }
         }
         return Ok(out);

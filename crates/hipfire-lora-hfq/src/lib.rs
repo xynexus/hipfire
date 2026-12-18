@@ -23,8 +23,13 @@ use hipfire_steer::lora::{self, LoraAdapter, LoraDelta, LoraMeta, LoraTarget};
 
 /// hfq `quant_type` byte for a plain f32 tensor.
 const HFQ_QT_F32: u8 = 2;
+/// hfq `quant_type` byte for a plain bf16 tensor.
+const HFQ_QT_BF16: u8 = 16;
 const CONTAINER: &str = "hipfire-lora";
+/// v1: rank-1 residual deltas, two stacked f32 tensors `a` / `b`.
 const CONTAINER_VERSION: u32 = 1;
+/// v2: weight-site deltas of any rank, one bf16 pair per delta.
+const CONTAINER_VERSION_SITES: u32 = 2;
 
 /// Provenance stored in the HFQM metadata blob. The per-delta directions live in
 /// the `a` / `b` tensors; `layers[i]` is delta `i`'s target block.
@@ -38,35 +43,50 @@ struct LoraHfqMeta {
     layers: Vec<usize>,
 }
 
-fn delta_layer(d: &LoraDelta) -> usize {
+/// v2 metadata: `targets[i]` / `ranks[i]` describe delta `i`, whose factors are
+/// the bf16 tensors `{i}.a` (`[rank, d_in]`) and `{i}.b` (`[rank, d_out]`).
+#[derive(Serialize, Deserialize)]
+struct LoraSitesMeta {
+    container: String,
+    version: u32,
+    id: String,
+    scale: f32,
+    meta: LoraMeta,
+    targets: Vec<LoraTarget>,
+}
+
+fn delta_layer(d: &LoraDelta) -> Option<usize> {
     match d.target {
-        LoraTarget::Residual { layer } => layer,
+        LoraTarget::Residual { layer } => Some(layer),
+        _ => None,
     }
 }
 
-/// Write `adapter` as a binary `.lora.hfq` container. Rank-1 residual deltas only
-/// (the ablate form); richer adapters should use the JSON container.
+/// Write `adapter` as a binary `.lora.hfq` container: v1 for rank-1 residual
+/// adapters (the ablate form), v2 as soon as any delta names a weight site.
 pub fn write_lora_hfq(path: &Path, adapter: &LoraAdapter) -> Result<(), String> {
+    if adapter.deltas.iter().any(|d| delta_layer(d).is_none()) {
+        return write_lora_sites_hfq(path, adapter);
+    }
     let hidden = adapter.meta.hidden;
     let n = adapter.deltas.len();
     let mut layers = Vec::with_capacity(n);
     let mut a_data = Vec::with_capacity(n * hidden * 4);
     let mut b_data = Vec::with_capacity(n * hidden * 4);
     for d in &adapter.deltas {
+        let layer = delta_layer(d).expect("residual-only here");
         if d.a.len() != 1 || d.b.len() != 1 {
             return Err(format!(
-                "lora-hfq: layer {} delta is rank {} — the binary container is rank-1 only",
-                delta_layer(d),
+                "lora-hfq: layer {layer} delta is rank {} — residual deltas are rank-1 only",
                 d.a.len()
             ));
         }
         if d.a[0].len() != hidden || d.b[0].len() != hidden {
             return Err(format!(
-                "lora-hfq: layer {} delta width != meta.hidden ({hidden})",
-                delta_layer(d)
+                "lora-hfq: layer {layer} delta width != meta.hidden ({hidden})"
             ));
         }
-        layers.push(delta_layer(d));
+        layers.push(layer);
         a_data.extend(d.a[0].iter().flat_map(|x| x.to_le_bytes()));
         b_data.extend(d.b[0].iter().flat_map(|x| x.to_le_bytes()));
     }
@@ -102,6 +122,97 @@ pub fn write_lora_hfq(path: &Path, adapter: &LoraAdapter) -> Result<(), String> 
         .map_err(|e| format!("lora-hfq: write {}: {e}", path.display()))
 }
 
+fn bf16_bytes(rows: &[Vec<f32>]) -> Vec<u8> {
+    rows.iter()
+        .flatten()
+        .flat_map(|&x| hipfire_primitives::conv::f32_to_bf16_bits(x).to_le_bytes())
+        .collect()
+}
+
+/// v2 writer. bf16 is ample for LoRA factors: they are a correction to the base
+/// weight, so bf16's 2^-9 relative error is a rounding of the correction, far
+/// below the base weight's own 4-bit quantization noise.
+fn write_lora_sites_hfq(path: &Path, adapter: &LoraAdapter) -> Result<(), String> {
+    let mut tensors = Vec::with_capacity(2 * adapter.deltas.len());
+    for (i, d) in adapter.deltas.iter().enumerate() {
+        let r = d.rank();
+        if r == 0 || d.b.len() != r {
+            return Err(format!(
+                "lora-hfq: delta {i} ({:?}) has {} A rows and {} B columns",
+                d.target,
+                r,
+                d.b.len()
+            ));
+        }
+        for (nm, m) in [("a", &d.a), ("b", &d.b)] {
+            let w = m[0].len();
+            if w == 0 || m.iter().any(|row| row.len() != w) {
+                return Err(format!("lora-hfq: delta {i} {nm} rows are ragged or empty"));
+            }
+            tensors.push(HfqMemTensor {
+                name: format!("{i}.{nm}"),
+                quant_type: HFQ_QT_BF16,
+                shape: vec![r as u32, w as u32],
+                group_size: 0,
+                data: bf16_bytes(m),
+            });
+        }
+    }
+    let meta = LoraSitesMeta {
+        container: CONTAINER.to_string(),
+        version: CONTAINER_VERSION_SITES,
+        id: adapter.id.clone(),
+        scale: adapter.scale,
+        meta: adapter.meta.clone(),
+        targets: adapter.deltas.iter().map(|d| d.target.clone()).collect(),
+    };
+    let metadata_json =
+        serde_json::to_string(&meta).map_err(|e| format!("lora-hfq: serialize meta: {e}"))?;
+    write_hfqm_package_mem(path, HFQM_ARCH_NON_WEIGHT_PACKAGE, &metadata_json, &tensors)
+        .map_err(|e| format!("lora-hfq: write {}: {e}", path.display()))
+}
+
+fn sites_from_hfq(f: &HfqFile, src: &str) -> Result<LoraAdapter, String> {
+    let meta: LoraSitesMeta = serde_json::from_str(&f.metadata_json)
+        .map_err(|e| format!("lora-hfq: parse metadata of {src}: {e}"))?;
+    let factor = |name: String| -> Result<Vec<Vec<f32>>, String> {
+        let (info, bytes) = f
+            .tensor_data_vec(&name)
+            .ok_or_else(|| format!("lora-hfq: {src} missing '{name}'"))?;
+        let (r, w) = match info.shape[..] {
+            [r, w] if info.quant_type == HFQ_QT_BF16 => (r as usize, w as usize),
+            _ => return Err(format!("lora-hfq: {src} '{name}' is not a 2-D bf16 tensor")),
+        };
+        if bytes.len() != r * w * 2 {
+            return Err(format!("lora-hfq: {src} '{name}' size mismatch"));
+        }
+        let v: Vec<f32> = bytes
+            .chunks_exact(2)
+            .map(|c| hipfire_primitives::conv::bf16_bits_to_f32(u16::from_le_bytes([c[0], c[1]])))
+            .collect();
+        Ok(v.chunks_exact(w).map(<[f32]>::to_vec).collect())
+    };
+    let deltas = meta
+        .targets
+        .into_iter()
+        .enumerate()
+        .map(|(i, target)| {
+            let a = factor(format!("{i}.a"))?;
+            let b = factor(format!("{i}.b"))?;
+            if a.len() != b.len() {
+                return Err(format!("lora-hfq: {src} delta {i} rank mismatch"));
+            }
+            Ok(LoraDelta { target, a, b })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(LoraAdapter {
+        id: meta.id,
+        scale: meta.scale,
+        deltas,
+        meta: meta.meta,
+    })
+}
+
 /// Read a `.lora.hfq` container written by [`write_lora_hfq`].
 pub fn read_lora_hfq(path: &Path) -> Result<LoraAdapter, String> {
     let f = HfqFile::open(path).map_err(|e| format!("lora-hfq: open {}: {e}", path.display()))?;
@@ -111,6 +222,16 @@ pub fn read_lora_hfq(path: &Path) -> Result<LoraAdapter, String> {
 /// Reconstruct a [`LoraAdapter`] from an already-open HFQM container (top-level or
 /// an embedded section via [`HfqFile::open_at_offset`]). `src` labels errors.
 fn adapter_from_hfq(f: &HfqFile, src: &str) -> Result<LoraAdapter, String> {
+    #[derive(Deserialize)]
+    struct Probe {
+        container: String,
+        version: u32,
+    }
+    let probe: Probe = serde_json::from_str(&f.metadata_json)
+        .map_err(|e| format!("lora-hfq: parse metadata of {src}: {e}"))?;
+    if probe.container == CONTAINER && probe.version == CONTAINER_VERSION_SITES {
+        return sites_from_hfq(f, src);
+    }
     let meta: LoraHfqMeta = serde_json::from_str(&f.metadata_json)
         .map_err(|e| format!("lora-hfq: parse metadata of {src}: {e}"))?;
     if meta.container != CONTAINER {
@@ -332,6 +453,42 @@ mod tests {
         let back = read_bundled_lora(&out).unwrap().unwrap();
         let _ = std::fs::remove_file(&base);
         let _ = std::fs::remove_file(&out);
+        assert_eq!(ad, back);
+    }
+
+    #[test]
+    fn sites_container_round_trips_at_bf16() {
+        let ad = LoraAdapter {
+            id: "sites".into(),
+            scale: 1.0,
+            meta: LoraMeta {
+                mode: "lora".into(),
+                hidden: 4,
+                ..Default::default()
+            },
+            deltas: vec![
+                LoraDelta {
+                    target: LoraTarget::Weight {
+                        tensor: "model.layers.0.self_attn.o_proj.weight".into(),
+                    },
+                    a: vec![vec![0.5, -0.25, 1.0], vec![2.0, 0.0, -1.5]],
+                    b: vec![vec![1.0, 0.0, 0.5, -0.5], vec![0.25, 0.75, 0.0, 1.0]],
+                },
+                LoraDelta {
+                    target: LoraTarget::WeightOut {
+                        tensor: "model.layers.1.mlp.down_proj.weight".into(),
+                    },
+                    a: vec![vec![0.5, 0.5, 0.5, 0.5]],
+                    b: vec![vec![-1.0, -1.0, -1.0, -1.0]],
+                },
+            ],
+        };
+        let path =
+            std::env::temp_dir().join(format!("hipfire-lorasites-{}.lora.hfq", std::process::id()));
+        write_lora_hfq(&path, &ad).unwrap();
+        let back = read_lora_any(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        // Every value above is exactly representable in bf16.
         assert_eq!(ad, back);
     }
 

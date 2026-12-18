@@ -1120,3 +1120,40 @@ fn denoise_loop_rejects_bad_conditioning_and_noise_shapes() {
     )
     .is_err());
 }
+
+#[test]
+fn guided_tokens_keep_the_conditional_length() {
+    // Two 2x2 tokens side by side, one channel.
+    let positive = [3.0, 0.0, 1.0, 1.0, 0.0, 4.0, 1.0, 1.0];
+    let mut guided = CpuTensor {
+        shape: vec![1, 1, 2, 4],
+        data: vec![0.0, 10.0, 4.0, 4.0, 0.0, 0.0, 4.0, 4.0],
+    };
+    restore_guidance_norm(&mut guided, &positive, 2).unwrap();
+    for (got, want) in guided
+        .data
+        .iter()
+        .zip([0.0, 5.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0])
+    {
+        assert!((got - want).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn qwen_image_positions_are_centred_and_text_follows() {
+    // Axis widths 2, 2, 2: frequency 1 per axis, so the angle is the position.
+    let rope = qwen_image_rotary_embeddings(&[2, 2, 2], 10_000.0, 6, &[(2, 4), (1, 1)], 2).unwrap();
+    let angle = |table: &RotaryFrequencies, token: usize| -> Vec<i32> {
+        (0..3)
+            .map(|i| {
+                let at = token * 3 + i;
+                table.sin.data[at].atan2(table.cos.data[at]).round() as i32
+            })
+            .collect()
+    };
+    assert_eq!(angle(&rope.image, 0), [0, -1, -2]);
+    assert_eq!(angle(&rope.image, 7), [0, 0, 1]);
+    assert_eq!(angle(&rope.image, 8), [1, -1, -1]);
+    assert_eq!(angle(&rope.text, 0), [2, 2, 2]);
+    assert_eq!(angle(&rope.text, 1), [3, 3, 3]);
+}
