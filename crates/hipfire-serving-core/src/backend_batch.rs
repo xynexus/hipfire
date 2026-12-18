@@ -579,6 +579,19 @@ pub fn decode_step(
         .map(|b| b.backend.eos_token())
         .ok_or("no registered backend")?;
     let t0 = Instant::now();
+    // Sampler scratch, only when a session samples. The penalty window is the
+    // legacy path's 128 tokens.
+    const WINDOW: usize = 128;
+    let scratch = if envelope.sessions.iter().any(|s| s.sampling.is_some()) {
+        Some((
+            gpu.alloc_owned(&[2], hipfire_rdna::DType::F32)
+                .map_err(|e| format!("batch sample_buf: {e:?}"))?,
+            gpu.alloc_owned(&[WINDOW], hipfire_rdna::DType::F32)
+                .map_err(|e| format!("batch repeat_buf: {e:?}"))?,
+        ))
+    } else {
+        None
+    };
     // Each session commits one token per step. A lone session may commit more:
     // while its backend reports a step cost no forward (a speculative draft
     // was already verified), the next token is free too, so the step goes on
@@ -614,6 +627,29 @@ pub fn decode_step(
                 let logits = bb
                     .session_logits(sid)
                     .ok_or_else(|| format!("decode session {sid} has no logits"))?;
+                let sampled = match (&session.sampling, &scratch) {
+                    (Some(sp), Some((sample_buf, repeat_buf))) => {
+                        let cfg = hipfire_runtime::sampler::SamplerConfig {
+                            temperature: sp.temperature,
+                            top_p: sp.top_p,
+                            top_k: sp.top_k,
+                            repeat_penalty: sp.repeat_penalty,
+                            repeat_window: WINDOW,
+                            presence_penalty: sp.presence_penalty,
+                            frequency_penalty: sp.frequency_penalty,
+                            blocked_tokens: Vec::new(),
+                        };
+                        // Stateless: the session id (a request uuid) and position
+                        // seed each draw, so nothing travels between steps.
+                        // ponytail: penalties see the last 128 tokens including the
+                        // prompt; the legacy path counts generated tokens only.
+                        let mut rng = rng_state(sid, position);
+                        Some(hipfire_runtime::sampler::sample(
+                            gpu, logits, sample_buf, repeat_buf, vocab, history, &cfg, &mut rng,
+                        ))
+                    }
+                    _ => None,
+                };
                 outcomes.push(crate::qwen35_decode::decode_token_outcome(
                     m,
                     gpu,
@@ -627,6 +663,7 @@ pub fn decode_step(
                     history,
                     session.max_think_tokens,
                     session.ignore_eos,
+                    sampled,
                 )?);
             }
         }
@@ -684,4 +721,13 @@ pub fn decode_step(
     let _ = writeln!(stdout, "{done}");
     let _ = stdout.flush();
     Ok(())
+}
+
+/// A per-draw sampler seed from the session and position: never 0 (the
+/// xorshift's dead state), different across requests and steps.
+fn rng_state(session: &str, position: usize) -> u32 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (session, position).hash(&mut h);
+    (h.finish() as u32) | 1
 }

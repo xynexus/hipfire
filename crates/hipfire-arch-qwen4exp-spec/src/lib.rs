@@ -780,6 +780,11 @@ impl ContinuousBatching for Qwen4ExpSpec {
     fn max_batch_sessions(&self) -> usize {
         8
     }
+    /// The backend step samples through the shared GPU sampler, and a lone
+    /// session's MTP step takes whatever token it is fed, as on the legacy path.
+    fn samples(&self) -> bool {
+        true
+    }
     /// Every greedy request takes the batch runner: a batch of one speculates
     /// through the MTP head exactly as the legacy path does (the backend's
     /// lone-session step), and a request already decoding there simply gains

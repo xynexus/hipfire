@@ -486,3 +486,39 @@ valuable on its own (single-stream memory) whether or not batching lands.
     is what speculation inside the batch (Remaining work) would recover.
   - Text is coherent in every reply checked, including a request that
     started alone on MTP and was joined mid-generation.
+
+## 2026-12-18: sampled requests, stop sequences, shared-prefix mint
+
+Three gaps kept ordinary chat traffic (roleplay frontends send a temperature
+and stop strings) off the batch path, so it got neither batching nor prefix
+reuse:
+
+- **Sampling.** `ContinuousBatching::samples()` (qwen4exp: true) lets a request
+  with temperature / top_p / top_k / repeat, presence or frequency penalties
+  onto the batch path. The route resolves them as the legacy path does
+  (`GenerationSamplingPolicy::from_defaults`) into `BatchSampling` on the decode
+  envelope; the backend step samples with the shared GPU sampler. The draw is
+  seeded from (session id, position), so nothing travels between steps. A lone
+  session's MTP step takes whatever token it is fed, as on the legacy path.
+  qwen35 stays greedy: its batched speculation verifies drafts by argmax.
+  Penalties see the last 128 tokens including the prompt (legacy: generated
+  tokens only).
+- **Stop sequences** (every arch). The runner matches them on each session's
+  text (`StopCut`), holding back a tail that could still begin one, and ends the
+  session with its usage. The held tail rides in the parked spec.
+- **Shared prefix across requests that arrive one at a time.** An attached
+  session minted only its own last boundary; a deeper boundary was minted only
+  when two requests in the same batch shared it. So requests sharing a long
+  system turn behind a short common header each prefilled it and cached only
+  their tails. An attach with no deeper shared boundary now also mints the next
+  boundary past the attach point.
+
+Qwen4-35B-A3B oq4 + RP weight patch, gfx1151 (halo), served through the branch:
+
+| Request | Result |
+|---|---|
+| 3 × 837-token prompts, same system turn, different user turns, one at a time | cached 12 / 817 / 817 (before the mint fix: 12 / 12 / 12) |
+| temperature 0.85, top_p 0.95, repeat 1.05, `stop: ["."]` | batch path; stops before the first `.`, usage reported |
+| 3 concurrent sampled streams, 120 tokens | 5.4–5.6 s, coherent, distinct |
+| streamed, `stop: ["fox"]` | ends before `fox` |
+| greedy, 42-token prompt | prompt tokens equal to legacy (42); text equal for ~30 tokens, then a near-tie differs (`the night` / `this night`), both coherent |

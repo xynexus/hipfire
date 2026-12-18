@@ -648,7 +648,7 @@ pub fn qwen35_prefill_checkpoint_boundary_kind(hook: Qwen35PrefillCheckpointHook
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct GenerateBatchDecodeEnvelope {
     pub id: String,
     pub batch_id: String,
@@ -657,7 +657,7 @@ pub struct GenerateBatchDecodeEnvelope {
     pub sessions: Vec<GenerateBatchDecodeSession>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct GenerateBatchDecodeSession {
     pub id: String,
     pub session_id: String,
@@ -668,6 +668,20 @@ pub struct GenerateBatchDecodeSession {
     pub max_think_tokens: u32,
     /// Decode through EOS / terminators (OpenAI `ignore_eos`). Absent means false.
     pub ignore_eos: bool,
+    /// Sample instead of taking the argmax. Absent means greedy.
+    pub sampling: Option<BatchSampling>,
+}
+
+/// One session's sampler settings on the batched decode, already resolved
+/// against the server defaults.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+pub struct BatchSampling {
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: usize,
+    pub repeat_penalty: f32,
+    pub presence_penalty: f32,
+    pub frequency_penalty: f32,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1130,6 +1144,13 @@ pub fn validate_generate_batch_decode(
             .get("ignore_eos")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        let sampling = match session.get("sampling") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(v) => Some(
+                serde_json::from_value::<BatchSampling>(v.clone())
+                    .map_err(|e| format!("{prefix}.sampling: {e}"))?,
+            ),
+        };
         parsed.push(GenerateBatchDecodeSession {
             id: id.to_string(),
             session_id: session_id.to_string(),
@@ -1137,6 +1158,7 @@ pub fn validate_generate_batch_decode(
             logical_position,
             max_think_tokens,
             ignore_eos,
+            sampling,
         });
     }
     Ok(GenerateBatchDecodeEnvelope {

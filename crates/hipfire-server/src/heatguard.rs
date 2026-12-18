@@ -774,9 +774,11 @@ mod tests {
                 max_tokens: 1,
                 max_think_tokens: 0,
                 ignore_eos: false,
+                sampling: None,
             },
             solo: false,
             tools: None,
+            stop: Default::default(),
         };
         state.batch_inbox.lock().await.insert(
             "req".into(),

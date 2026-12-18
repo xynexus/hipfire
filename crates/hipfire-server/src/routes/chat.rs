@@ -1079,22 +1079,36 @@ async fn set_loaded_model_state(state: &SharedState, model_path: String, loaded:
 /// generation than it asked for, with no sign of it. Only what the CLIENT set
 /// counts: config defaults were never honoured there either, and rerouting on them
 /// would move every request off the batched path.
-fn batch_unhonoured(body: &ChatRequest, has_stop: bool, has_image: bool) -> Option<&'static str> {
-    let sampling = body.temperature.is_some_and(|t| t > 0.0);
-    if sampling {
-        return Some("temperature > 0 (sampling)");
-    }
-    if body.repeat_penalty.is_some_and(|p| p != 1.0) {
-        return Some("repeat_penalty");
-    }
-    if body.presence_penalty.is_some_and(|p| p != 0.0)
+/// Whether the request asks for anything but the argmax.
+fn wants_sampling(body: &ChatRequest) -> bool {
+    body.temperature.is_some_and(|t| t > 0.0)
+        || body.repeat_penalty.is_some_and(|p| p != 1.0)
+        || body.presence_penalty.is_some_and(|p| p != 0.0)
         || body.frequency_penalty.is_some_and(|p| p != 0.0)
-    {
-        return Some("presence/frequency penalty");
+}
+
+/// `samples`: the arch's batched decode honours sampling and penalties.
+fn batch_unhonoured(
+    body: &ChatRequest,
+    has_stop: bool,
+    has_image: bool,
+    samples: bool,
+) -> Option<&'static str> {
+    if !samples {
+        if body.temperature.is_some_and(|t| t > 0.0) {
+            return Some("temperature > 0 (sampling)");
+        }
+        if body.repeat_penalty.is_some_and(|p| p != 1.0) {
+            return Some("repeat_penalty");
+        }
+        if body.presence_penalty.is_some_and(|p| p != 0.0)
+            || body.frequency_penalty.is_some_and(|p| p != 0.0)
+        {
+            return Some("presence/frequency penalty");
+        }
     }
-    if has_stop {
-        return Some("stop sequences");
-    }
+    // Stop sequences are matched on the batched text by the runner (`StopCut`).
+    let _ = has_stop;
     if has_image {
         return Some("an image input");
     }
@@ -2551,7 +2565,12 @@ fn batch_route(
     // The batched path decodes greedily and carries none of these; a request that
     // asks for one goes to the legacy path rather than having it silently ignored.
     let has_stop = stop.is_some_and(|s| !s.is_empty());
-    let __bt_unhonoured = batch_unhonoured(body, has_stop, has_image);
+    let __bt_unhonoured = batch_unhonoured(
+        body,
+        has_stop,
+        has_image,
+        crate::batch_runner::arch_batch_samples(loaded.arch.as_deref()),
+    );
     if let Some(reason) = __bt_unhonoured.filter(|_| __bt_enabled && __bt_elig && !__bt_spec) {
         tracing::info!(request_id = %req_id, "taking the legacy path: the batched path cannot honour {reason}");
     }
@@ -2578,17 +2597,41 @@ async fn submit_batch_job(
     ),
     String,
 > {
-    let controls = {
+    let (controls, sampling) = {
         let cfg = state.config.lock().await;
         let resolved = cfg.resolve_for_model(model_arg);
-        request_generation_controls(
+        // Resolved as the legacy path resolves them; the route only admitted a
+        // sampled request here if the arch's batched decode samples.
+        let sampling = wants_sampling(body).then(|| {
+            let p = GenerationSamplingPolicy::from_defaults(
+                resolved.temperature,
+                resolved.top_p,
+                resolved.repeat_penalty,
+                resolved.max_tokens,
+                body.temperature,
+                body.top_p,
+                body.top_k,
+                body.repeat_penalty,
+                None,
+            );
+            hipfire_generate::BatchSampling {
+                temperature: p.temperature as f32,
+                top_p: p.top_p.unwrap_or(1.0) as f32,
+                top_k: p.top_k.unwrap_or(0),
+                repeat_penalty: p.repeat_penalty.unwrap_or(1.0) as f32,
+                presence_penalty: body.presence_penalty.unwrap_or(0.0).max(0.0) as f32,
+                frequency_penalty: body.frequency_penalty.unwrap_or(0.0).max(0.0) as f32,
+            }
+        });
+        let controls = request_generation_controls(
             &resolved,
             body.chat_template_kwargs.as_ref(),
             body.reasoning_effort.as_deref(),
             body.reasoning.as_ref(),
             body.presence_penalty,
             body.frequency_penalty,
-        )
+        );
+        (controls, sampling)
     };
     let assistant_prefix = controls
         .assistant_prefix
@@ -2612,9 +2655,18 @@ async fn submit_batch_job(
             max_tokens: request_max_tokens as usize,
             max_think_tokens,
             ignore_eos: body.ignore_eos.unwrap_or(false),
+            sampling,
         },
         tools: body.tools.clone(),
         solo: body.deterministic.unwrap_or(false),
+        // Matched on the batched text by the runner; the route already
+        // rejected a malformed `stop` before routing here.
+        stop: crate::batch_runner::StopCut::new(
+            normalize_stop_sequences(body.stop.as_ref())
+                .ok()
+                .flatten()
+                .as_ref(),
+        ),
     };
     let solo = spec.solo;
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -4696,7 +4748,7 @@ mod tests {
     #[test]
     fn requests_the_batch_path_cannot_honour_are_identified() {
         let base: ChatRequest = serde_json::from_value(json!({"messages": []})).unwrap();
-        assert_eq!(batch_unhonoured(&base, false, false), None);
+        assert_eq!(batch_unhonoured(&base, false, false, false), None);
         let with = |v: Value| -> ChatRequest {
             let mut j = json!({"messages": []});
             j.as_object_mut()
@@ -4705,18 +4757,44 @@ mod tests {
             serde_json::from_value(j).unwrap()
         };
         assert_eq!(
-            batch_unhonoured(&with(json!({"temperature": 0.0})), false, false),
+            batch_unhonoured(&with(json!({"temperature": 0.0})), false, false, false),
             None
         );
-        assert!(batch_unhonoured(&with(json!({"temperature": 0.7})), false, false).is_some());
-        assert!(batch_unhonoured(&with(json!({"repeat_penalty": 1.1})), false, false).is_some());
+        assert!(
+            batch_unhonoured(&with(json!({"temperature": 0.7})), false, false, false).is_some()
+        );
+        assert!(
+            batch_unhonoured(&with(json!({"repeat_penalty": 1.1})), false, false, false).is_some()
+        );
         assert_eq!(
-            batch_unhonoured(&with(json!({"repeat_penalty": 1.0})), false, false),
+            batch_unhonoured(&with(json!({"repeat_penalty": 1.0})), false, false, false),
             None
         );
-        assert!(batch_unhonoured(&with(json!({"frequency_penalty": 0.5})), false, false).is_some());
-        assert!(batch_unhonoured(&base, true, false).is_some(), "stop");
-        assert!(batch_unhonoured(&base, false, true).is_some(), "image");
+        assert!(batch_unhonoured(
+            &with(json!({"frequency_penalty": 0.5})),
+            false,
+            false,
+            false
+        )
+        .is_some());
+        assert_eq!(
+            batch_unhonoured(&base, true, false, false),
+            None,
+            "stop: the runner matches it"
+        );
+        assert!(
+            batch_unhonoured(&base, false, true, false).is_some(),
+            "image"
+        );
+        // An arch whose batched decode samples takes sampled requests, but
+        // still not stop sequences.
+        let hot = with(json!({"temperature": 0.85, "repeat_penalty": 1.05}));
+        assert_eq!(batch_unhonoured(&hot, false, false, true), None);
+        assert_eq!(
+            batch_unhonoured(&hot, true, false, true),
+            None,
+            "stop: the runner matches it"
+        );
     }
 
     #[test]

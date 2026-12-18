@@ -74,6 +74,13 @@ fn arch_supports_continuous_batching(arch: Option<&str>) -> bool {
 
 /// The arch's own speculation-vs-batch crossover
 /// (`ContinuousBatching::spec_batch_threshold`), if it declares one.
+/// Whether the arch's batched decode samples (see `ContinuousBatching::samples`).
+pub fn arch_batch_samples(arch: Option<&str>) -> bool {
+    arch.and_then(|a| arch_registry().resolve(a))
+        .and_then(|a| a.caps.continuous_batching)
+        .is_some_and(|c| c.samples())
+}
+
 pub fn arch_spec_batch_threshold(arch: Option<&str>) -> Option<usize> {
     arch_registry()
         .resolve(arch?)
@@ -375,10 +382,11 @@ impl CycleEngine for DaemonEngine {
 }
 
 /// The part of a request's generation contract the batched path carries, typed.
-/// Its decode is greedy (argmax); a request asking for more -- sampling,
-/// penalties, stop sequences, an image -- takes the legacy path instead
+/// Its decode is greedy (argmax) unless `sampling` is set, which only an arch
+/// whose batched decode samples gets; a request asking for anything else the
+/// path cannot carry -- stop sequences, an image -- takes the legacy path
 /// (`routes::chat::batch_unhonoured`), so nothing it asks for is dropped.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GenerationPolicy {
     /// Total tokens this request may still generate.
     pub max_tokens: usize,
@@ -388,6 +396,69 @@ pub struct GenerationPolicy {
     pub max_think_tokens: u32,
     /// OpenAI `ignore_eos`: the decode runs through EOS/terminators to `max_tokens`.
     pub ignore_eos: bool,
+    /// Sampler settings; `None` is greedy.
+    pub sampling: Option<hipfire_generate::BatchSampling>,
+}
+
+/// A request's stop sequences on the batched text: emits the text before the
+/// first match and holds back a tail that could still begin one. It rides in the
+/// `SessionSpec`, so a parked session keeps what it held.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StopCut {
+    stops: Vec<String>,
+    held: String,
+}
+
+impl StopCut {
+    pub fn new(stops: Option<&Vec<String>>) -> Self {
+        let stops = stops
+            .into_iter()
+            .flatten()
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .collect();
+        Self {
+            stops,
+            held: String::new(),
+        }
+    }
+
+    /// Text safe to emit, and whether a stop sequence matched (the text before
+    /// it is all that is emitted; the generation should end).
+    pub fn push(&mut self, t: &str) -> (String, bool) {
+        if self.stops.is_empty() {
+            return (t.to_string(), false);
+        }
+        self.held.push_str(t);
+        if let Some(i) = self
+            .stops
+            .iter()
+            .filter_map(|s| self.held.find(s.as_str()))
+            .min()
+        {
+            self.held.truncate(i);
+            return (std::mem::take(&mut self.held), true);
+        }
+        let h = &self.held;
+        let keep = self
+            .stops
+            .iter()
+            .filter_map(|s| {
+                (1..s.len().min(h.len() + 1)).rev().find(|&k| {
+                    s.is_char_boundary(k) && h.is_char_boundary(h.len() - k) && h.ends_with(&s[..k])
+                })
+            })
+            .max()
+            .unwrap_or(0);
+        let out = self.held[..self.held.len() - keep].to_string();
+        self.held.drain(..self.held.len() - keep);
+        (out, false)
+    }
+
+    /// The held tail, at the end of generation.
+    pub fn flush(&mut self) -> String {
+        std::mem::take(&mut self.held)
+    }
 }
 
 /// Minimal per-session inputs the runner needs to build the daemon batch
@@ -421,6 +492,8 @@ pub struct SessionSpec {
     /// daemon. Without them the model never learns a tool exists and answers in
     /// prose, or invents a call nothing will parse.
     pub tools: Option<serde_json::Value>,
+    /// The request's stop sequences, and any text held back across steps.
+    pub stop: StopCut,
 }
 
 /// Post-prefill decode cursor for one resident session, sourced from that
@@ -433,6 +506,7 @@ pub struct DecodeCursor {
     pub max_tokens_remaining: usize,
     pub max_think_tokens: u32,
     pub ignore_eos: bool,
+    pub sampling: Option<hipfire_generate::BatchSampling>,
 }
 
 /// How one session of a prefill uses the prefix cache.
@@ -800,6 +874,27 @@ async fn plan_prefix_reuse(
                     continue;
                 }
                 minting.push(h);
+                entry.mint_at = b["prefix_len"].as_u64().map(|n| n as usize);
+            } else if let Some(b) = boundaries
+                .iter()
+                .filter(|b| b["prefix_len"].as_u64().unwrap_or(0) as usize > entry.prefix_len)
+                .min_by_key(|b| b["prefix_len"].as_u64().unwrap_or(0))
+                .filter(|b| {
+                    b["value"]
+                        .as_str()
+                        .is_some_and(|h| !minting.iter().any(|m| m == h))
+                })
+            {
+                // Nobody in this batch shares more, but a LATER request may: the
+                // next message boundary past the attach point (a long system turn
+                // or character card behind a short shared header) is what requests
+                // arriving one at a time have in common. Without it they each
+                // prefill it again and only ever cache their own tails.
+                // ponytail: one extra checkpoint per attach; the LRU evicts the
+                // unshared ones first.
+                if let Some(h) = b["value"].as_str() {
+                    minting.push(h.to_string());
+                }
                 entry.mint_at = b["prefix_len"].as_u64().map(|n| n as usize);
             }
             tracing::debug!(
@@ -1352,6 +1447,9 @@ pub fn build_batch_decode_request(
             // Only when set, so the default request is byte-identical to before.
             if c.ignore_eos {
                 session["ignore_eos"] = serde_json::json!(true);
+            }
+            if let Some(sp) = &c.sampling {
+                session["sampling"] = serde_json::json!(sp);
             }
             session
         })
@@ -2413,6 +2511,10 @@ async fn run_batch_cycle(
         positions.clone()
     };
     let mut generated: HashMap<String, usize> = HashMap::new();
+    let mut cuts: HashMap<String, StopCut> = specs
+        .iter()
+        .map(|s| (s.id.clone(), s.stop.clone()))
+        .collect();
 
     let mut active: Vec<String> = specs
         .iter()
@@ -2488,6 +2590,7 @@ async fn run_batch_cycle(
                 max_tokens_remaining: remaining[id],
                 max_think_tokens: specs_by_id[id].policy.max_think_tokens,
                 ignore_eos: specs_by_id[id].policy.ignore_eos,
+                sampling: specs_by_id[id].policy.sampling,
             })
             .collect();
         let decode_req = build_batch_decode_request(&batch_id, &worker, &cursors);
@@ -2529,9 +2632,13 @@ async fn run_batch_cycle(
             if let Some(pos) = ev.get("logical_position").and_then(|v| v.as_u64()) {
                 positions.insert(id.clone(), pos as usize);
             }
+            let (text, hit) = match cuts.get_mut(id) {
+                Some(cut) => cut.push(text),
+                None => (text.to_string(), false),
+            };
             if !text.is_empty() {
                 if let Some(tx) = txs.get(id) {
-                    let _ = tx.send(BatchEvent::Token(text.to_string()));
+                    let _ = tx.send(BatchEvent::Token(text));
                 }
             }
             // A speculative step commits `tokens` (0..=n: a step that only
@@ -2550,14 +2657,21 @@ async fn run_batch_cycle(
                 *r = r.saturating_sub(committed);
                 *r
             });
-            if stop || rem == Some(0) {
+            if hit || stop || rem == Some(0) {
                 // The daemon says why it stopped; `stop` alone is also raised when
                 // the budget runs out, which made every truncated reply look done.
-                let finish_reason = ev
-                    .get("finish_reason")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(if stop { "stop" } else { "length" });
+                let finish_reason = if hit {
+                    "stop"
+                } else {
+                    ev.get("finish_reason")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(if stop { "stop" } else { "length" })
+                };
+                let tail = cuts.get_mut(id).map(StopCut::flush).unwrap_or_default();
                 if let Some(tx) = txs.get(id) {
+                    if !tail.is_empty() {
+                        let _ = tx.send(BatchEvent::Token(tail));
+                    }
                     let _ = tx.send(BatchEvent::Done(done_payload(
                         finish_reason,
                         prompt_len.get(id),
@@ -2728,6 +2842,9 @@ async fn run_batch_cycle(
                     .filter_map(|id| {
                         let mut spec = specs_by_id.get(id)?.clone();
                         spec.policy.max_tokens = remaining[id];
+                        if let Some(cut) = cuts.get(id) {
+                            spec.stop = cut.clone();
+                        }
                         Some(PendingRequest {
                             spec,
                             worker_key_id: worker.clone(),
@@ -2891,9 +3008,11 @@ mod tests {
                 max_tokens: 16,
                 max_think_tokens: 0,
                 ignore_eos: false,
+                sampling: None,
             },
             tools: None,
             solo: false,
+            stop: StopCut::default(),
         }
     }
 
@@ -3269,6 +3388,14 @@ mod tests {
                 max_tokens_remaining: 15,
                 max_think_tokens: 1024,
                 ignore_eos: true,
+                sampling: Some(hipfire_generate::BatchSampling {
+                    temperature: 0.85,
+                    top_p: 0.95,
+                    top_k: 0,
+                    repeat_penalty: 1.05,
+                    presence_penalty: 0.0,
+                    frequency_penalty: 0.0,
+                }),
             },
             DecodeCursor {
                 id: "req-b".to_string(),
@@ -3276,6 +3403,7 @@ mod tests {
                 max_tokens_remaining: 15,
                 max_think_tokens: 0,
                 ignore_eos: false,
+                sampling: None,
             },
         ];
         let req = build_batch_decode_request("batch-1", "worker-xyz", &cursors);
@@ -3293,6 +3421,9 @@ mod tests {
         assert!(env.sessions[0].ignore_eos);
         assert!(!env.sessions[1].ignore_eos);
         assert!(req["sessions"][1].get("ignore_eos").is_none());
+        // Sampling reaches the decode when set, and is absent otherwise.
+        assert_eq!(env.sessions[0].sampling, cursors[0].sampling);
+        assert!(req["sessions"][1].get("sampling").is_none());
     }
 
     // Dummy impl exercises the generic seam without a GPU or a real arch:
@@ -3410,6 +3541,8 @@ mod tests {
         prefills: usize,
         decodes: Vec<serde_json::Value>,
         released: Vec<String>,
+        /// What `prefix_hash_preflight` reports as the prompt's boundaries.
+        prefixes: serde_json::Value,
     }
 
     impl FakeEngine {
@@ -3426,6 +3559,7 @@ mod tests {
                 prefills: 0,
                 decodes: Vec::new(),
                 released: Vec::new(),
+                prefixes: serde_json::json!([]),
             }
         }
     }
@@ -3438,7 +3572,7 @@ mod tests {
             &mut self,
             _request: serde_json::Value,
         ) -> anyhow::Result<serde_json::Value> {
-            Ok(serde_json::json!({"full": {"prefix_len": 8}, "prefixes": []}))
+            Ok(serde_json::json!({"full": {"prefix_len": 8}, "prefixes": self.prefixes}))
         }
         async fn generate_batch_prefill(
             &mut self,
@@ -3506,6 +3640,52 @@ mod tests {
         }
     }
 
+    #[test]
+    fn stop_cut_holds_a_partial_match_and_cuts_at_the_stop() {
+        let stops = vec!["\nUser:".to_string()];
+        let mut c = StopCut::new(Some(&stops));
+        assert_eq!(c.push("Hello"), ("Hello".to_string(), false));
+        assert_eq!(c.push(" there\nUs"), (" there".to_string(), false));
+        assert_eq!(c.push("ed"), ("\nUsed".to_string(), false));
+        assert_eq!(c.push(" it.\nUser: hi"), (" it.".to_string(), true));
+        let mut c = StopCut::new(Some(&stops));
+        assert_eq!(c.push("ok\nU"), ("ok".to_string(), false));
+        assert_eq!(c.flush(), "\nU");
+        let mut none = StopCut::new(None);
+        assert_eq!(none.push("x"), ("x".to_string(), false));
+    }
+
+    // A lone request attaching a short shared header also checkpoints the next
+    // boundary (its long system turn), so a later request with a different
+    // last message attaches there instead of prefilling the system turn again.
+    #[tokio::test]
+    async fn a_shallow_attach_mints_the_next_boundary() {
+        let mut engine = FakeEngine::new();
+        let b = |len: u64, h: &str| serde_json::json!({"value": h, "prefix_len": len, "boundary": "message_end"});
+        engine.prefixes = serde_json::json!([b(12, "hdr"), b(850, "sys"), b(900, "user")]);
+        let mut index = PrefixIndex::default();
+        index.insert(PrefixEntry {
+            worker: "w".into(),
+            prefix_hash: serde_json::json!({"algorithm": "xxh128", "value": "hdr", "prefix_len": 12}),
+            prefix_len: 12,
+            checkpoint_id: "ck-hdr".into(),
+            hits: 0,
+            batch: 1,
+            mint_at: None,
+        });
+        let specs = [spec("req-a")];
+        let (plan, deferred, _) =
+            plan_prefix_reuse(&mut engine, "w", &specs, &mut index, true).await;
+        assert!(deferred.is_empty());
+        match &plan["req-a"] {
+            PrefixReuse::Attach(e) => {
+                assert_eq!(e.prefix_len, 12);
+                assert_eq!(e.mint_at, Some(850));
+            }
+            PrefixReuse::Mint => panic!("expected an attach"),
+        }
+    }
+
     // heatguard TIGHT: every worker's checkpoints go back to its own session
     // registry, and the release is recorded for /health.
     #[tokio::test]
@@ -3548,6 +3728,43 @@ mod tests {
 
     fn events(rx: &mut mpsc::UnboundedReceiver<BatchEvent>) -> Vec<BatchEvent> {
         std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    // A stop sequence ends a session in the runner, with its usage: the fake
+    // decodes "x" a step, so the stop "xx" matches on the second step.
+    #[tokio::test]
+    async fn a_stop_sequence_ends_the_session_with_its_usage() {
+        let state = crate::state::AppState::new(hipfire_config::HipfireConfig::default());
+        let (mut parked, mut fit_cap, mut index) = (Vec::new(), usize::MAX, PrefixIndex::default());
+        let (mut a, mut rx_a) = pending("a");
+        a.spec.stop = StopCut::new(Some(&vec!["xx".to_string()]));
+        let mut engine = FakeEngine::new();
+        engine.stop_after = 100;
+        let engine = run_text_batch(
+            &state,
+            engine,
+            vec![a],
+            64,
+            4,
+            &mut index,
+            &mut parked,
+            &mut fit_cap,
+        )
+        .await
+        .unwrap();
+        assert_eq!(engine.decodes.len(), 2);
+        let ev = events(&mut rx_a);
+        assert!(
+            !ev.iter().any(|e| matches!(e, BatchEvent::Token(_))),
+            "nothing before the stop"
+        );
+        match ev.last() {
+            Some(BatchEvent::Done(d)) => {
+                assert_eq!(d["finish_reason"], "stop");
+                assert_eq!(d["prompt_tokens"], 8);
+            }
+            other => panic!("expected Done, got {other:?}"),
+        }
     }
 
     // Preempted after its quantum, a batch parks with its resume cursors, and

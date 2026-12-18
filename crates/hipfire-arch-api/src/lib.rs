@@ -179,6 +179,14 @@ pub trait ContinuousBatching: Sync + 'static {
     fn spec_batch_threshold(&self) -> Option<usize> {
         None
     }
+
+    /// The batched decode honours temperature, top_p, top_k and the
+    /// repeat/presence/frequency penalties per session. `false`: such a request
+    /// takes the legacy path (qwen35's batched speculation verifies drafts by
+    /// argmax, so it stays greedy).
+    fn samples(&self) -> bool {
+        false
+    }
 }
 
 /// The arch supports a speculative-decode *chain* drafter (linear draft of N

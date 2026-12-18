@@ -1000,6 +1000,7 @@ pub fn qwen35_decode_token_outcome(
         history,
         max_think_tokens,
         ignore_eos,
+        None,
     )
 }
 
@@ -1018,14 +1019,18 @@ pub fn decode_token_outcome(
     history: &[u32],
     max_think_tokens: u32,
     ignore_eos: bool,
+    sampled: Option<u32>,
 ) -> Result<Qwen35DecodeTokenOutcome, String> {
     let tokenizer = m
         .tokenizer
         .as_ref()
         .ok_or_else(|| "generate_batch_decode_step requires a tokenizer".to_string())?;
-    let token = gpu
-        .argmax_f32(logits, vocab)
-        .map_err(|e| format!("batch decode argmax: {e:?}"))?;
+    let token = match sampled {
+        Some(t) => t,
+        None => gpu
+            .argmax_f32(logits, vocab)
+            .map_err(|e| format!("batch decode argmax: {e:?}"))?,
+    };
     let token = tokenizer.close_think_at_budget(history.iter().copied(), max_think_tokens, token);
     let is_terminator = !ignore_eos
         && (token == eos || im_end_token == Some(token) || tokenizer.is_terminator(token))
