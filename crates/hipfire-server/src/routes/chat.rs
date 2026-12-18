@@ -3494,6 +3494,20 @@ fn report_done_usage(
     let input_tokens = done_extra_u64(done, "prompt_tokens")
         .unwrap_or(cached_tokens + done.prefill_tokens.unwrap_or(0) as u64);
     accounting.report_text(input_tokens, done.tokens as u64, cached_tokens);
+    // One line per finished request: sizes and rates, never the text.
+    let f = |v: Option<f64>| v.map_or("-".to_string(), |v| format!("{v:.1}"));
+    tracing::info!(
+        request_id = %done.id,
+        prompt = input_tokens,
+        cached = cached_tokens,
+        prefill = done.prefill_tokens.unwrap_or(0),
+        decode = done.tokens,
+        prefill_tok_s = %f(done.prefill_tok_s),
+        decode_tok_s = %f(done.decode_tok_s),
+        ttft_ms = %f(done.ttft_ms),
+        finish = done.finish_reason.as_deref().unwrap_or("-"),
+        "request done"
+    );
 }
 
 pub(crate) fn scheduler_owner_from_principal(
