@@ -2498,7 +2498,7 @@ fn spec_batch_threshold(arch: Option<&str>) -> usize {
 /// Decrements the in-flight text counter however the request leaves — including the
 /// early returns for scheduler admission failure and client cancellation, which is why
 /// this is a guard rather than a decrement at the end of the happy path.
-struct InflightGuard(SharedState);
+pub(crate) struct InflightGuard(SharedState);
 
 impl Drop for InflightGuard {
     fn drop(&mut self) {
@@ -2512,7 +2512,7 @@ impl Drop for InflightGuard {
 /// guard that keeps it counted until the caller drops it (the end of the request,
 /// streamed or not). Streamed and non-streamed requests share one count, so the
 /// spec/batch threshold sees every text request in flight.
-fn batch_route(
+pub(crate) fn batch_route(
     state: &SharedState,
     loaded: &LoadedModelContext,
     body: &ChatRequest,
@@ -2582,7 +2582,7 @@ fn batch_route(
 
 /// Register a request with the batch runner and admit it through the work
 /// scheduler. Tokens arrive on the returned channel.
-async fn submit_batch_job(
+pub(crate) async fn submit_batch_job(
     state: &SharedState,
     body: &ChatRequest,
     model_arg: &str,
@@ -2711,7 +2711,7 @@ async fn submit_batch_job(
 
 /// The `DoneEvent` for a request the batch runner served. The runner counts
 /// committed tokens; `fallback_tokens` covers a Done that carries none.
-fn batched_done_event(
+pub(crate) fn batched_done_event(
     req_id: &str,
     done_json: Value,
     finish_reason: String,

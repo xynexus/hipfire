@@ -318,6 +318,38 @@ pub(crate) async fn execute_responses_for_principal(
     Ok(result)
 }
 
+/// The chat request a Responses request runs as.
+fn chat_request(
+    body: &ResponsesRequest,
+    req_id: &str,
+    messages: Vec<crate::routes::chat::ChatMessage>,
+    stream: bool,
+) -> ChatRequest {
+    ChatRequest {
+        request_id: Some(req_id.to_string()),
+        model: body.model.clone(),
+        messages,
+        stream,
+        temperature: body.temperature,
+        top_p: body.top_p,
+        top_k: body.top_k,
+        repeat_penalty: body.repeat_penalty,
+        presence_penalty: body.presence_penalty,
+        frequency_penalty: body.frequency_penalty,
+        max_tokens: body.max_output_tokens.or(body.max_tokens),
+        stop: body.stop.clone(),
+        priority: request_priority(body),
+        deterministic: request_deterministic(body),
+        tools: normalize_tools(body.tools.clone()),
+        system: None,
+        reasoning_effort: body.reasoning_effort.clone(),
+        reasoning: body.reasoning.clone(),
+        stream_options: None,
+        chat_template_kwargs: body.chat_template_kwargs.clone(),
+        ignore_eos: None,
+    }
+}
+
 async fn execute_responses_owned(
     state: SharedState,
     body: ResponsesRequest,
@@ -330,32 +362,15 @@ async fn execute_responses_owned(
         .request_id
         .clone()
         .unwrap_or_else(|| Uuid::new_v4().to_string());
-    let mut chat_body = ChatRequest {
-        request_id: Some(req_id.clone()),
-        model: body.model.clone(),
-        messages: messages
+    let mut chat_body = chat_request(
+        &body,
+        &req_id,
+        messages
             .iter()
             .map(prompt_message_to_chat_message)
-            .collect::<Vec<_>>(),
-        stream: false,
-        temperature: body.temperature,
-        top_p: body.top_p,
-        top_k: body.top_k,
-        repeat_penalty: body.repeat_penalty,
-        presence_penalty: body.presence_penalty,
-        frequency_penalty: body.frequency_penalty,
-        max_tokens: body.max_output_tokens.or(body.max_tokens),
-        stop: body.stop.clone(),
-        priority: request_priority(&body),
-        deterministic: request_deterministic(&body),
-        tools: normalize_tools(body.tools.clone()),
-        system: None,
-        reasoning_effort: body.reasoning_effort.clone(),
-        reasoning: body.reasoning.clone(),
-        stream_options: None,
-        chat_template_kwargs: body.chat_template_kwargs.clone(),
-        ignore_eos: None,
-    };
+            .collect(),
+        false,
+    );
     // Forward the current turn's image (if any) so the chat vision path and its
     // embedding cache pick it up; non-stream extraction happens inside
     // execute_blocking_chat.
@@ -671,6 +686,128 @@ async fn stream_responses(
             }
         };
 
+        // The batch path, as for a streamed chat completion: the runner batches
+        // it with concurrent requests and reuses cached prompt prefixes. A request
+        // with tools stays on the legacy path, as there.
+        let chat_body = chat_request(&body, &req_id, chat_messages.clone(), true);
+        let (bt_take, _inflight_guard) = crate::routes::chat::batch_route(
+            &state,
+            &loaded,
+            &chat_body,
+            stop.as_ref(),
+            image_base64.is_some(),
+            &req_id,
+        );
+        if bt_take && chat_body.tools.is_none() {
+            let (controls, mut batch_rx) = match crate::routes::chat::submit_batch_job(
+                &state,
+                &chat_body,
+                &model_arg,
+                &loaded,
+                &req_id,
+                request_max_tokens,
+                scheduler_owner.clone(),
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = tx
+                        .send(Ok(sse_json_event(
+                            "error",
+                            json!({"error": {"message": e, "type": "server_error"}}),
+                        )))
+                        .await;
+                    return;
+                }
+            };
+            let _ = tx
+                .send(Ok(sse_json_event(
+                    "response.created",
+                    response_created_json(&response_id, &model_arg),
+                )))
+                .await;
+            let _ = tx
+                .send(Ok(sse_json_event(
+                    "response.output_item.added",
+                    response_output_item_added_json(&response_id, &message_id),
+                )))
+                .await;
+            let client_preserve = preserve_thinking_kwarg(body.chat_template_kwargs.as_ref());
+            let mut think_filter = ThinkStreamFilter::for_controls(&controls, loaded.thinks);
+            let (mut output_text, mut reasoning_text) = (String::new(), String::new());
+            let admitted = std::time::Instant::now();
+            let mut first_token: Option<std::time::Instant> = None;
+            let (mut n_tokens, mut finish_reason, mut done_json) =
+                (0u32, "stop".to_string(), Value::Null);
+            loop {
+                match batch_rx.recv().await {
+                    Some(crate::batch_runner::BatchEvent::Token(t)) => {
+                        if tx.is_closed() {
+                            // Dropping the receiver ends the session in the runner.
+                            state.batch_inbox.lock().await.remove(&req_id);
+                            return;
+                        }
+                        first_token.get_or_insert_with(std::time::Instant::now);
+                        n_tokens += 1;
+                        for delta in think_filter.observe(&t, client_preserve) {
+                            let (text, event_name) = match delta {
+                                AssistantDelta::Content(text) => {
+                                    output_text.push_str(&text);
+                                    (text, "response.output_text.delta")
+                                }
+                                AssistantDelta::Reasoning(text) => {
+                                    reasoning_text.push_str(&text);
+                                    (text, "response.reasoning.delta")
+                                }
+                            };
+                            let event =
+                                response_output_text_delta_json(&response_id, &message_id, &text);
+                            let _ = tx.send(Ok(sse_json_event(event_name, event))).await;
+                        }
+                    }
+                    Some(crate::batch_runner::BatchEvent::Done(done)) => {
+                        if let Some(r) = done.get("finish_reason").and_then(|v| v.as_str()) {
+                            finish_reason = r.to_string();
+                        }
+                        done_json = done;
+                        break;
+                    }
+                    Some(crate::batch_runner::BatchEvent::Error(kind, e)) => {
+                        let _ = tx
+                            .send(Ok(sse_json_event("error", fail_body(kind, &e))))
+                            .await;
+                        return;
+                    }
+                    None => break,
+                }
+            }
+            let done = crate::routes::chat::batched_done_event(
+                &req_id,
+                done_json,
+                finish_reason,
+                first_token.map(|f| f.duration_since(admitted)),
+                admitted.elapsed(),
+                n_tokens,
+            );
+            finish_stream(
+                &tx,
+                &state,
+                &owner,
+                &body,
+                messages,
+                &response_id,
+                &message_id,
+                &model_arg,
+                &output_text,
+                &reasoning_text,
+                &done,
+                accounting.as_ref(),
+            )
+            .await;
+            return;
+        }
+
         if let Err(e) = wait_for_prefill_scheduler_turn(
             &state,
             &req_id,
@@ -817,77 +954,21 @@ async fn stream_responses(
 
         match result {
             Ok(Some(done)) => {
-                if let Some(accounting) = &accounting {
-                    accounting.report_text(
-                        done.prefill_tokens.unwrap_or(0) as u64,
-                        done.tokens as u64,
-                        0,
-                    );
-                }
-                // Already split by the stream filter — reasoning went out on its own
-                // event. What is left gets the cleanup a non-streamed reply gets: a
-                // stray turn header the model picked as a near-tie (`<|im_start|>
-                // assistant` ahead of the answer, or `<|im_start|>user` after it)
-                // was streamed, and then returned as the answer and stored as the
-                // assistant turn. The deltas already sent cannot be taken back; the
-                // `done` events, which a client takes as the answer, can.
-                let output_text = crate::routes::chat::clean_reply_text(&output_text);
-                let mut stored = messages;
-                stored.push(Message {
-                    role: Role::Assistant,
-                    content: output_text.clone(),
-                    tool_calls: Vec::new(),
-                    tool_call_id: None,
-                });
-                if let Err(error) = store_responses_context(
+                finish_stream(
+                    &tx,
                     &state,
                     &owner,
-                    response_id.clone(),
-                    body.previous_response_id.clone(),
-                    stored,
+                    &body,
+                    messages,
+                    &response_id,
+                    &message_id,
+                    &model_arg,
+                    &output_text,
+                    &reasoning_text,
+                    &done,
+                    accounting.as_ref(),
                 )
-                .await
-                {
-                    let _ = tx.send(Ok(sse_json_event("error", error))).await;
-                    return;
-                }
-
-                let _ = tx
-                    .send(Ok(sse_json_event(
-                        "response.output_text.done",
-                        response_output_text_done_json(&response_id, &message_id, &output_text),
-                    )))
-                    .await;
-                let _ = tx
-                    .send(Ok(sse_json_event(
-                        "response.output_item.done",
-                        response_output_item_done_json(&response_id, &message_id, &output_text),
-                    )))
-                    .await;
-                let final_event = if done.finish_reason.as_deref() == Some("length") {
-                    "response.incomplete"
-                } else {
-                    "response.completed"
-                };
-                let _ = tx
-                    .send(Ok(sse_json_event(
-                        final_event,
-                        response_json(
-                            &response_id,
-                            &model_arg,
-                            &output_text,
-                            &reasoning_text,
-                            &done,
-                            // Streaming does not gather tool calls: this path accumulates
-                            // text deltas, and a call would have to arrive as its own
-                            // event sequence (`response.output_item.added` for a
-                            // `function_call`, then argument deltas). Not wired here, so
-                            // the non-streaming path is fixed and this one is unchanged
-                            // rather than half-emitting.
-                            &[],
-                        ),
-                    )))
-                    .await;
+                .await;
             }
             Ok(None) => {
                 // Cooperatively cancel and keep the worker + loaded model
@@ -934,6 +1015,96 @@ async fn stream_responses(
             .interval(std::time::Duration::from_secs(10))
             .text("prefill"),
     )
+}
+
+/// The end of a streamed response, on either path: store the turn, then send the
+/// done events with the cleaned answer.
+#[allow(clippy::too_many_arguments)]
+async fn finish_stream(
+    tx: &mpsc::Sender<Result<Event, Infallible>>,
+    state: &SharedState,
+    owner: &ResponsesOwner,
+    body: &ResponsesRequest,
+    messages: Vec<Message>,
+    response_id: &str,
+    message_id: &str,
+    model_arg: &str,
+    output_text: &str,
+    reasoning_text: &str,
+    done: &hipfire_generate::DoneEvent,
+    accounting: Option<&crate::accounting::RequestAccounting>,
+) {
+    if let Some(accounting) = accounting {
+        accounting.report_text(
+            done.prefill_tokens.unwrap_or(0) as u64,
+            done.tokens as u64,
+            0,
+        );
+    }
+    // Already split by the stream filter — reasoning went out on its own
+    // event. What is left gets the cleanup a non-streamed reply gets: a
+    // stray turn header the model picked as a near-tie (`<|im_start|>
+    // assistant` ahead of the answer, or `<|im_start|>user` after it)
+    // was streamed, and then returned as the answer and stored as the
+    // assistant turn. The deltas already sent cannot be taken back; the
+    // `done` events, which a client takes as the answer, can.
+    let output_text = crate::routes::chat::clean_reply_text(output_text);
+    let mut stored = messages;
+    stored.push(Message {
+        role: Role::Assistant,
+        content: output_text.clone(),
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+    });
+    if let Err(error) = store_responses_context(
+        state,
+        owner,
+        response_id.to_string(),
+        body.previous_response_id.clone(),
+        stored,
+    )
+    .await
+    {
+        let _ = tx.send(Ok(sse_json_event("error", error))).await;
+        return;
+    }
+
+    let _ = tx
+        .send(Ok(sse_json_event(
+            "response.output_text.done",
+            response_output_text_done_json(response_id, message_id, &output_text),
+        )))
+        .await;
+    let _ = tx
+        .send(Ok(sse_json_event(
+            "response.output_item.done",
+            response_output_item_done_json(response_id, message_id, &output_text),
+        )))
+        .await;
+    let final_event = if done.finish_reason.as_deref() == Some("length") {
+        "response.incomplete"
+    } else {
+        "response.completed"
+    };
+    let _ = tx
+        .send(Ok(sse_json_event(
+            final_event,
+            response_json(
+                response_id,
+                model_arg,
+                &output_text,
+                reasoning_text,
+                done,
+                // Streaming does not gather tool calls: this path accumulates
+                // text deltas, and a call would have to arrive as its own
+                // event sequence (`response.output_item.added` for a
+                // `function_call`, then argument deltas). Not wired here, so
+                // the non-streaming path is fixed and this one is unchanged
+                // rather than half-emitting.
+                &[],
+            ),
+        )))
+        .await;
 }
 
 fn report_response_usage(accounting: &crate::accounting::RequestAccounting, body: &Value) {
