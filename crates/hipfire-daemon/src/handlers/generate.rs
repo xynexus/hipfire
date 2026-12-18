@@ -983,10 +983,16 @@ pub(crate) fn text(
             // (session, request), and independent of what else is admitted —
             // which is the property that makes a solo-vs-interleaved comparison
             // meaningful.
-            Some(hipfire_runtime::sampler::derive_stream_seed(
-                session_id.unwrap_or(id),
-                id,
-            )),
+            // A caller's `seed` wins over the derived one.
+            Some(
+                protocol_generate
+                    .as_ref()
+                    .and_then(|req| req.seed)
+                    .map(hipfire_runtime::sampler::request_seed)
+                    .unwrap_or_else(|| {
+                        hipfire_runtime::sampler::derive_stream_seed(session_id.unwrap_or(id), id)
+                    }),
+            ),
             // Per-request identity for n-gram table scoping. `user_id` owns the
             // writable table, so it must be the real caller — a wrong or shared
             // value hands one user's stored text to another. `session_type` is

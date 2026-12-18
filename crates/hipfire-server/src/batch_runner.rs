@@ -3395,6 +3395,7 @@ mod tests {
                     repeat_penalty: 1.05,
                     presence_penalty: 0.0,
                     frequency_penalty: 0.0,
+                    seed: Some(42),
                 }),
             },
             DecodeCursor {

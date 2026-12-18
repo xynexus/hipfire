@@ -186,6 +186,14 @@ fn sampler_rng_is_random() -> bool {
     })
 }
 
+/// A caller's `seed` as the sampler's starting state (never the degenerate 0).
+pub fn request_seed(seed: u64) -> u32 {
+    match (seed ^ (seed >> 32)) as u32 ^ 0x13579BDF {
+        0 => 0x13579BDF,
+        s => s,
+    }
+}
+
 pub fn initial_rng_state() -> u32 {
     /// The historical constant. Kept as the `"fixed"` value rather than being
     /// re-derived, so `"fixed"` is bit-identical to the old inlined literal.
@@ -1190,6 +1198,13 @@ mod initial_rng_state_tests {
 
 #[cfg(test)]
 mod derive_stream_seed_tests {
+    #[test]
+    fn request_seed_is_stable_distinct_and_nonzero() {
+        assert_eq!(super::request_seed(7), super::request_seed(7));
+        assert_ne!(super::request_seed(7), super::request_seed(8));
+        assert_ne!(super::request_seed(0x13579BDF), 0);
+    }
+
     use super::*;
 
     /// Any non-zero base; these test the mix, not the mode gate.

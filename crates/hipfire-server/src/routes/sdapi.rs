@@ -3423,6 +3423,7 @@ fn sd_request_to_chat_request(
         stream_options: None,
         chat_template_kwargs: None,
         ignore_eos: None,
+        seed: None,
     }
 }
 

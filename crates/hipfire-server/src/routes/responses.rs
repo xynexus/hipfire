@@ -52,6 +52,12 @@ pub struct ResponsesRequest {
     pub model: Option<String>,
     pub input: Value,
     pub previous_response_id: Option<String>,
+    /// OpenAI `instructions`: this request's system message. As in OpenAI it
+    /// replaces, not accumulates: a chained turn's earlier leading system
+    /// message gives way to it.
+    pub instructions: Option<String>,
+    /// OpenAI `seed`, as on chat completions.
+    pub seed: Option<u64>,
     pub temperature: Option<f64>,
     pub top_p: Option<f64>,
     pub top_k: Option<usize>,
@@ -347,6 +353,7 @@ fn chat_request(
         stream_options: None,
         chat_template_kwargs: body.chat_template_kwargs.clone(),
         ignore_eos: None,
+        seed: body.seed,
     }
 }
 
@@ -473,7 +480,28 @@ async fn prepare_response_messages(
             Err(error) => return Err(server_context_error(error)),
         }
     }
-    Ok(messages)
+    Ok(with_instructions(messages, body.instructions.as_deref()))
+}
+
+/// Put `instructions` first as the system message, replacing a leading one (a
+/// chained turn's stored context carries the previous turn's).
+fn with_instructions(mut messages: Vec<Message>, instructions: Option<&str>) -> Vec<Message> {
+    let Some(text) = instructions.filter(|t| !t.is_empty()) else {
+        return messages;
+    };
+    if messages.first().is_some_and(|m| m.role == Role::System) {
+        messages.remove(0);
+    }
+    messages.insert(
+        0,
+        Message {
+            role: Role::System,
+            content: text.to_string(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        },
+    );
+    messages
 }
 
 /// Convert OpenAI *chat* tool calls into Responses `function_call` output items.
@@ -827,7 +855,7 @@ async fn stream_responses(
             return;
         }
 
-        let (gen_req, think_filter) = {
+        let (mut gen_req, think_filter) = {
             let cfg = state.config.lock().await;
             // Per-model overrides (thinking, reasoning_effort) apply here as on the
             // chat route; the global config alone ignored them on this path.
@@ -867,6 +895,7 @@ async fn stream_responses(
             )
         };
 
+        gen_req.seed = body.seed;
         let _ = tx
             .send(Ok(sse_json_event(
                 "response.created",
@@ -1594,7 +1623,9 @@ fn responses_state_max() -> usize {
     std::env::var("HIPFIRE_RESPONSES_STATE_MAX")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(128)
+        // Contexts are the message text only; a few MB at this cap. 128 was
+        // smaller than one RPG scene's slots times their turns.
+        .unwrap_or(2048)
 }
 
 #[cfg(test)]
@@ -1619,6 +1650,30 @@ mod tests {
     }
 
     // Responses usage says how much of the prompt a cached prefix covered.
+    #[test]
+    fn instructions_replace_the_leading_system_message() {
+        let msg = |role, c: &str| Message {
+            role,
+            content: c.to_string(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        };
+        let chained = vec![msg(Role::System, "old"), msg(Role::User, "hi")];
+        let out = with_instructions(chained, Some("new"));
+        assert_eq!(out.len(), 2);
+        assert_eq!(
+            (out[0].role == Role::System, out[0].content.as_str()),
+            (true, "new")
+        );
+        let out = with_instructions(vec![msg(Role::User, "hi")], Some("sys"));
+        assert_eq!(out[0].content, "sys");
+        assert_eq!(out[1].content, "hi");
+        assert_eq!(
+            with_instructions(vec![msg(Role::User, "hi")], None).len(),
+            1
+        );
+    }
+
     #[test]
     fn response_usage_reports_cached_tokens() {
         let mut done = done_event();

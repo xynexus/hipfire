@@ -165,6 +165,10 @@ pub struct GenerateTextRequest {
     /// tokens. Request `stop` sequences still apply.
     #[serde(default, skip_serializing_if = "is_false")]
     pub ignore_eos: bool,
+    /// OpenAI `seed`: the sampler's starting state. Absent: derived from the
+    /// session and request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
 }
 
 impl GenerateTextRequest {
@@ -216,6 +220,7 @@ impl GenerateTextRequest {
             request_id: None,
             evidence_dir: None,
             ignore_eos: false,
+            seed: None,
         }
     }
 
@@ -684,6 +689,9 @@ pub struct BatchSampling {
     pub repeat_penalty: f32,
     pub presence_penalty: f32,
     pub frequency_penalty: f32,
+    /// OpenAI `seed`: replaces the session id in the per-token draw.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2105,6 +2113,7 @@ mod tests {
             request_id: Some("req-1".to_string()),
             evidence_dir: Some("/tmp/hipfire-evidence".to_string()),
             ignore_eos: false,
+            seed: None,
         };
         // `ignore_eos` round-trips, and false stays off the wire for old peers.
         let mut on = req.clone();

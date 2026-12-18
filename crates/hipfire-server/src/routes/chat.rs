@@ -71,6 +71,10 @@ pub struct ChatRequest {
     /// EOS / end-of-turn tokens as text. Request `stop` sequences still apply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ignore_eos: Option<bool>,
+    /// OpenAI `seed`: repeatable sampling. Under batching the logits can still
+    /// differ at a near-tie; pair with `deterministic` for exact replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -2622,6 +2626,7 @@ pub(crate) async fn submit_batch_job(
                 repeat_penalty: p.repeat_penalty.unwrap_or(1.0) as f32,
                 presence_penalty: body.presence_penalty.unwrap_or(0.0).max(0.0) as f32,
                 frequency_penalty: body.frequency_penalty.unwrap_or(0.0).max(0.0) as f32,
+                seed: body.seed,
             }
         });
         let controls = request_generation_controls(
@@ -2933,6 +2938,7 @@ where
             controls,
         );
         req.ignore_eos = body.ignore_eos.unwrap_or(false);
+        req.seed = body.seed;
         (req, opened_think)
     };
 
@@ -3441,6 +3447,7 @@ async fn stream_chat(
         };
         let gen_req = GenerateTextRequest {
             ignore_eos: body.ignore_eos.unwrap_or(false),
+            seed: body.seed,
             ..gen_req
         };
 

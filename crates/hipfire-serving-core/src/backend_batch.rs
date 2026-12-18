@@ -686,11 +686,14 @@ pub fn decode_step(
                             frequency_penalty: sp.frequency_penalty,
                             blocked_tokens: Vec::new(),
                         };
-                        // Stateless: the session id (a request uuid) and position
+                        // Stateless: the caller's seed (else the session id) and position
                         // seed each draw, so nothing travels between steps.
                         // ponytail: penalties see the last 128 tokens including the
                         // prompt; the legacy path counts generated tokens only.
-                        let mut rng = rng_state(sid, position);
+                        let mut rng = match sp.seed {
+                            Some(seed) => rng_state(seed, position),
+                            None => rng_state(sid, position),
+                        };
                         Some(hipfire_runtime::sampler::sample(
                             gpu, logits, sample_buf, repeat_buf, vocab, history, &cfg, &mut rng,
                         ))
@@ -780,7 +783,7 @@ pub fn decode_step(
 
 /// A per-draw sampler seed from the session and position: never 0 (the
 /// xorshift's dead state), different across requests and steps.
-fn rng_state(session: &str, position: usize) -> u32 {
+fn rng_state(session: impl std::hash::Hash, position: usize) -> u32 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (session, position).hash(&mut h);

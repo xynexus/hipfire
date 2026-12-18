@@ -663,6 +663,7 @@ mod tests {
             request_id: None,
             evidence_dir: None,
             ignore_eos: false,
+            seed: None,
         });
 
         let value = serde_json::to_value(req).unwrap();

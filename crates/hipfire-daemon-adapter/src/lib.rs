@@ -2510,6 +2510,7 @@ mod tests {
             request_id: None,
             evidence_dir: None,
             ignore_eos: false,
+            seed: None,
         };
         let collected = engine.generate_collected(req).await.unwrap();
         assert_eq!(collected.text, "hello world");
