@@ -1357,11 +1357,15 @@ pub(crate) fn request_generation_controls(
         .and_then(Value::as_str);
     // The model's configured default applies only to a request that named no effort
     // and left thinking on: an explicit effort, or thinking turned off, wins.
-    let effort = reasoning_effort.or(nested_effort).or_else(|| {
-        (cfg.thinking != "off" && enable_thinking != Some(false))
-            .then_some(cfg.reasoning_effort.as_deref())
-            .flatten()
-    });
+    let effort = reasoning_effort
+        .or(nested_effort)
+        .or_else(|| {
+            (cfg.thinking != "off" && enable_thinking != Some(false))
+                .then_some(cfg.reasoning_effort.as_deref())
+                .flatten()
+        })
+        // Qwen4-style templates (and their clients) call no thinking "off".
+        .map(|e| if e == "off" { "none" } else { e });
     let effort_budget = effort.and_then(reasoning_effort_budget);
 
     let mut max_think_tokens = None;
@@ -5316,6 +5320,15 @@ mod tests {
         assert_eq!(controls.max_think_tokens, Some(1));
         assert_eq!(controls.presence_penalty, Some(0.0));
         assert_eq!(controls.frequency_penalty, Some(0.4));
+
+        let controls = request_generation_controls(&cfg, None, Some("off"), None, None, None);
+        assert_eq!(
+            controls.reasoning_effort.as_deref(),
+            Some("none"),
+            "off is none"
+        );
+        assert_eq!(controls.assistant_prefix.as_deref(), Some("closed_think"));
+        assert_eq!(controls.max_think_tokens, Some(1));
 
         let controls = request_generation_controls(
             &cfg,
