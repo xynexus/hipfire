@@ -163,9 +163,9 @@ fn build_phase_a() -> Vec<PhaseA> {
         want: Want::Warn,
     });
 
-    // 4. loop_guard_mirror — 4-gram repeats 8× exactly.
+    // 4. loop_guard_mirror — a period-4 loop long enough for an 8-gram to recur 8×.
     let mut bad: Vec<u32> = Vec::new();
-    for _ in 0..8 {
+    for _ in 0..10 {
         bad.extend_from_slice(&[1, 2, 3, 4]);
     }
     out.push(PhaseA {

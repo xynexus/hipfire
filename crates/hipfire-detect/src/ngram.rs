@@ -13,7 +13,7 @@
 //!      ever returns `Ok` or `Warn`.
 //!
 //!   2. **`loop_guard` mirror** — observational reflection of the
-//!      runtime's `LoopGuard` (4-gram, threshold ≥8, window 256). Fires
+//!      runtime's `LoopGuard` (8-gram, threshold ≥8, window 256). Fires
 //!      `Warn` when the live guard would have force-stopped the
 //!      generation. Useful for confirming the protective layer is doing
 //!      its job AND for surfacing borderline cases that approached but
@@ -107,7 +107,7 @@ impl Detector for NgramDensity {
 
 /// Observational mirror of `crates/hipfire-runtime/src/loop_guard.rs`.
 /// Fires `Warn` when the live guard's predicate would have triggered
-/// (`>=` `DEFAULT_NGRAM_THRESHOLD` repeats of any 4-gram inside the
+/// (`>=` `DEFAULT_NGRAM_THRESHOLD` repeats of any 8-gram inside the
 /// trailing `DEFAULT_NGRAM_WINDOW`). Never `Fail` — purely observational.
 pub struct LoopGuardMirror {
     threshold: usize,
@@ -147,7 +147,7 @@ impl LoopGuardMirror {
         }
         let mut counts: HashMap<[u32; NGRAM_K], usize> = HashMap::new();
         for w in win.windows(NGRAM_K) {
-            let key = [w[0], w[1], w[2], w[3]];
+            let key: [u32; NGRAM_K] = w.try_into().unwrap();
             let c = counts.entry(key).or_insert(0);
             *c += 1;
             if *c >= self.threshold {
@@ -180,7 +180,7 @@ impl Detector for LoopGuardMirror {
     fn finalize(&mut self) -> Verdict {
         if let Some((ngram, count)) = self.first_trigger {
             return Verdict::warn(format!(
-                "4-gram {:?} repeated {}× in trailing {} tokens (loop_guard threshold {})",
+                "8-gram {:?} repeated {}× in trailing {} tokens (loop_guard threshold {})",
                 ngram, count, self.window, self.threshold
             ));
         }
@@ -245,10 +245,10 @@ mod tests {
     }
 
     #[test]
-    fn loop_guard_mirror_fires_on_4gram_repeat() {
-        // Repeat the 4-gram (1,2,3,4) eight times — exactly threshold.
+    fn loop_guard_mirror_fires_on_a_short_loop() {
+        // A period-4 loop: 10 periods put each 8-gram in it past the threshold.
         let mut toks: Vec<u32> = Vec::new();
-        for _ in 0..8 {
+        for _ in 0..10 {
             toks.extend_from_slice(&[1, 2, 3, 4]);
         }
         let v = run(LoopGuardMirror::new(), &toks);

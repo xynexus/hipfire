@@ -19,7 +19,7 @@
 //! interfere with generation. They produce verdicts.
 //!
 //! Runtime-protective siblings live in `crates/hipfire-runtime/src/`:
-//!   - `loop_guard.rs`   — 4-gram block (token-id layer)
+//!   - `loop_guard.rs`   — 8-gram block (token-id layer)
 //!   - `sampler.rs`      — repeat penalty, unclosed-attractor mask (logits)
 //!   - `eos_filter.rs`   — `<think>` strip, stop-marker holdback (text)
 //!
@@ -47,7 +47,7 @@ pub mod whitespace_only;
 pub mod loop_guard_constants {
     pub const DEFAULT_NGRAM_THRESHOLD: usize = 8;
     pub const DEFAULT_NGRAM_WINDOW: usize = 256;
-    pub const NGRAM_K: usize = 4;
+    pub const NGRAM_K: usize = 8;
 }
 
 /// One event from the daemon's parsed JSONL stream.

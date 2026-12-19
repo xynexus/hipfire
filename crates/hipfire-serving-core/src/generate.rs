@@ -1991,7 +1991,7 @@ pub fn generate_multi(
             let window_len = loop_guard.window_len(streamed_tokens.len());
             let _ = writeln!(
                 stdout,
-                r#"{{"type":"info","id":"{}","message":"ngram loop detected (4gram repeated {}× in last {} tokens) — forcing EOS"}}"#,
+                r#"{{"type":"info","id":"{}","message":"ngram loop detected (8-gram repeated {}× in last {} tokens) — forcing EOS"}}"#,
                 id, count, window_len
             );
             let _ = stdout.flush();
@@ -2691,7 +2691,7 @@ fn qwen35_decode_after_forward(
         }
     }
 
-    // N-gram loop detector: check if any 4-gram in the recent window
+    // N-gram loop detector: check if any 8-gram in the recent window
     // repeats excessively. When detected, emit an info message and
     // force EOS to prevent wasting the remaining token budget on
     // repetitive output. Logic lives in `hipfire-generate` loop_guard.
@@ -2703,7 +2703,7 @@ fn qwen35_decode_after_forward(
         let window_len = cfg.loop_guard.window_len(st.streamed_tokens.len());
         let _ = writeln!(
             stdout,
-            r#"{{"type":"info","id":"{}","message":"ngram loop detected (4gram repeated {}× in last {} tokens) — forcing EOS"}}"#,
+            r#"{{"type":"info","id":"{}","message":"ngram loop detected (8-gram repeated {}× in last {} tokens) — forcing EOS"}}"#,
             id, count, window_len
         );
         let _ = stdout.flush();

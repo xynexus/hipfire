@@ -452,7 +452,7 @@ pub fn generate_vl(
             let window_len = loop_guard.window_len(streamed_tokens.len());
             let _ = writeln!(
                 stdout,
-                r#"{{"type":"info","id":"{}","message":"ngram loop detected (4gram repeated {}× in last {} tokens) — forcing EOS"}}"#,
+                r#"{{"type":"info","id":"{}","message":"ngram loop detected (8-gram repeated {}× in last {} tokens) — forcing EOS"}}"#,
                 id, count, window_len,
             );
             let _ = stdout.flush();

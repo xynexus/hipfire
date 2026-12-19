@@ -6,8 +6,8 @@
 //! Pure Rust, no GPU calls. Detects pathological generation patterns
 //! and signals when generation should be force-stopped.
 //!
-//! The n-gram loop detector tracks 4-gram token sequences over a rolling
-//! window of recently emitted tokens. When any 4-gram repeats more than
+//! The n-gram loop detector tracks [`NGRAM_K`]-gram token sequences over a rolling
+//! window of recently emitted tokens. When any of them repeats more than
 //! `ngram_threshold` times in the last `ngram_window` tokens, the guard
 //! fires. This catches answer-phase repetition loops that the think cap
 //! and repeat-penalty miss. Operates on token IDs only — no decode
@@ -20,13 +20,21 @@
 
 use std::collections::HashMap;
 
+/// Length of the token sequences the guard counts. A real loop is periodic, so
+/// every k-gram inside it repeats and any k catches it at the same point. A short
+/// k also matches structure: with 4, the `\n`, `   `, ` *`, `  ` that opens every
+/// bullet of a markdown list was "a loop" by the eighth bullet, and Qwen3.5's
+/// list-shaped thinking was cut off mid-thought (finish "stop", no answer). By 8
+/// tokens a bullet has reached its own words.
+pub const NGRAM_K: usize = 8;
+
 /// Why the guard signalled a stop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StopReason {
-    /// A 4-gram token sequence repeated `count` times within the active window.
+    /// An [`NGRAM_K`]-gram token sequence repeated `count` times within the active window.
     NgramRepeat {
-        /// The 4-gram tokens in stream order.
-        ngram: [u32; 4],
+        /// The n-gram tokens in stream order.
+        ngram: [u32; NGRAM_K],
         /// Total occurrences of `ngram` inside the inspected window.
         count: usize,
     },
@@ -72,30 +80,23 @@ impl LoopGuard {
     /// - Skips when fewer than 4 tokens have been streamed.
     /// - Slices the trailing `ngram_window` tokens (`saturating_sub`).
     /// - Skips when the resulting slice has fewer than 4 tokens.
-    /// - Counts every 4-gram via a `HashMap<[u32; 4], usize>` and triggers
+    /// - Counts every `NGRAM_K`-gram via a `HashMap<[u32; NGRAM_K], usize>` and triggers
     ///   when any count is `>= ngram_threshold`.
     pub fn check(&self, streamed_tokens: &[u32]) -> Option<StopReason> {
         if !self.enabled {
             return None;
         }
-        if streamed_tokens.len() < 4 {
-            return None;
-        }
         let window_start = streamed_tokens.len().saturating_sub(self.ngram_window);
         let window = &streamed_tokens[window_start..];
-        if window.len() < 4 {
-            return None;
-        }
-        let mut ngram_counts = HashMap::<[u32; 4], usize>::new();
-        for w in window.windows(4) {
-            let key = [w[0], w[1], w[2], w[3]];
-            *ngram_counts.entry(key).or_insert(0) += 1;
+        let mut ngram_counts = HashMap::<[u32; NGRAM_K], usize>::new();
+        for w in window.windows(NGRAM_K) {
+            *ngram_counts.entry(w.try_into().unwrap()).or_insert(0) += 1;
         }
         let (max_ngram, max_count) = ngram_counts
             .iter()
             .max_by_key(|(_, c)| **c)
             .map(|(k, c)| (*k, *c))
-            .unwrap_or(([0; 4], 0));
+            .unwrap_or(([0; NGRAM_K], 0));
         if max_count >= self.ngram_threshold {
             Some(StopReason::NgramRepeat {
                 ngram: max_ngram,
@@ -131,19 +132,19 @@ mod tests {
     }
 
     #[test]
-    fn eight_repeats_of_4gram_triggers() {
+    fn eight_repeats_of_a_short_loop_trigger() {
         let guard = LoopGuard::new(8, 256);
         let mut tokens: Vec<u32> = Vec::new();
         // Pad with non-repeating prefix so the trigger source is unambiguous.
         tokens.extend_from_slice(&[100, 101, 102, 103, 104]);
-        // 8 repeats of [1, 2, 3, 4] — overlapping windows produce >= 8
-        // occurrences of that 4-gram inside the rolling window.
-        for _ in 0..8 {
+        // A period-4 loop: every 8-gram in it recurs, the first 8 times after
+        // 8 periods plus the 4 tokens that complete the gram.
+        for _ in 0..10 {
             tokens.extend_from_slice(&[1, 2, 3, 4]);
         }
         match guard.check(&tokens) {
             Some(StopReason::NgramRepeat { ngram, count }) => {
-                assert_eq!(ngram, [1, 2, 3, 4]);
+                assert_eq!(ngram[..4], ngram[4..], "the gram is the loop: {ngram:?}");
                 assert!(count >= 8, "expected count >= 8, got {}", count);
             }
             None => panic!("guard should have fired on 8× repeats of [1,2,3,4]"),
@@ -151,7 +152,7 @@ mod tests {
     }
 
     #[test]
-    fn old_4gram_outside_window_does_not_count() {
+    fn old_loop_outside_window_does_not_count() {
         // Threshold 8, window 16. We jam 8 repeats of [1,2,3,4] at the start
         // (outside the trailing 16-token window) and follow with 16 unique
         // tokens. The trailing window must contain only the unique tail and
@@ -168,16 +169,26 @@ mod tests {
         assert_eq!(
             guard.check(&tokens),
             None,
-            "old 4-gram outside window must not fire the guard"
+            "old loop outside window must not fire the guard"
         );
     }
 
     #[test]
-    fn fewer_than_four_tokens_returns_none() {
-        let guard = LoopGuard::new(8, 256);
+    fn fewer_than_k_tokens_returns_none() {
+        let guard = LoopGuard::new(1, 256);
         assert_eq!(guard.check(&[]), None);
-        assert_eq!(guard.check(&[1]), None);
-        assert_eq!(guard.check(&[1, 2]), None);
-        assert_eq!(guard.check(&[1, 2, 3]), None);
+        assert_eq!(guard.check(&[1, 2, 3, 4, 5, 6, 7]), None);
+    }
+
+    #[test]
+    fn a_bulleted_list_is_not_a_loop() {
+        // Each bullet opens with the same 4 tokens, then says something new.
+        let guard = LoopGuard::new(8, 256);
+        let mut tokens: Vec<u32> = Vec::new();
+        for bullet in 0..12u32 {
+            tokens.extend_from_slice(&[198, 262, 348, 256]);
+            tokens.extend((0..10).map(|i| 1000 + bullet * 10 + i));
+        }
+        assert_eq!(guard.check(&tokens), None);
     }
 }
