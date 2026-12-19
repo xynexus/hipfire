@@ -1402,12 +1402,30 @@ impl<'a> JinjaChatFrame<'a> {
             documents => Value::from_serialize(&empty_list),
             tool_call_kwargs => kwargs_val,
         };
-        let ctx = match self.reasoning_effort {
-            Some(effort) => minijinja::context! { reasoning_effort => effort, ..ctx },
-            None => ctx,
+        // Templates disagree on the effort vocabulary: Qwen3.8 takes `medium`, Qwen4
+        // only `xhigh|high|low|off`, and both RAISE on anything else. A raise used to
+        // drop the whole prompt to the Plain scaffold — the wrong framing for the
+        // model — over one kwarg. Step down instead (never tell it more than the
+        // budget), then leave the key out so the template uses its own default.
+        let efforts: &[Option<&str>] = match self.reasoning_effort {
+            Some("medium") => &[Some("medium"), Some("low"), None],
+            Some(effort) => &[Some(effort), None][..],
+            None => &[None],
         };
-        tmpl.render(ctx)
-            .map_err(|e| format!("template render: {e}"))
+        let mut first_err = None;
+        for &effort in efforts {
+            let ctx = match effort {
+                Some(effort) => minijinja::context! { reasoning_effort => effort, ..ctx.clone() },
+                None => ctx.clone(),
+            };
+            match tmpl.render(ctx) {
+                Ok(rendered) => return Ok(rendered),
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+        Err(format!("template render: {}", first_err.unwrap()))
     }
 }
 
@@ -2620,6 +2638,42 @@ mod tests {
         let plain = t.encode(&frame.render_messages(&messages_t2, None, None).unwrap());
         let no_cache = build_cached_history_jinja(&frame, &messages_t2, None, |_| None).unwrap();
         assert_eq!(no_cache, plain, "no-cache path must equal a plain render");
+    }
+
+    #[test]
+    fn an_effort_the_template_rejects_steps_down_instead_of_failing() {
+        // Qwen4's template accepts only xhigh|high|low|off and raises on `medium`.
+        let t = make_tokenizer();
+        let template = "{% set e = reasoning_effort | default('high') %}\
+            {% if e not in ('xhigh', 'high', 'low', 'off') %}{{ raise_exception('bad ' ~ e) }}{% endif %}\
+            effort={{ e }}";
+        let frame = |reasoning_effort| JinjaChatFrame {
+            tokenizer: &t,
+            template,
+            system: None,
+            user: "hi",
+            reasoning_effort,
+            enable_thinking: true,
+            bos_token: Some(""),
+        };
+        let messages = vec![Message {
+            role: Role::User,
+            content: "hi".to_string(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }];
+        let render = |e| frame(e).render_messages(&messages, None, None).unwrap();
+        assert_eq!(
+            render(Some("medium")),
+            "effort=low",
+            "never more than the budget"
+        );
+        assert_eq!(render(Some("low")), "effort=low");
+        assert_eq!(
+            render(Some("bogus")),
+            "effort=high",
+            "the template's own default"
+        );
     }
 
     #[test]
