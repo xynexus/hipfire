@@ -84,6 +84,10 @@ This document contains the help content for the `hipfire` command-line program.
 * [`hipfire admin diagnostics`↴](#hipfire-admin-diagnostics)
 * [`hipfire admin logs`↴](#hipfire-admin-logs)
 * [`hipfire admin get`↴](#hipfire-admin-get)
+* [`hipfire admin keys`↴](#hipfire-admin-keys)
+* [`hipfire admin keys list`↴](#hipfire-admin-keys-list)
+* [`hipfire admin keys create`↴](#hipfire-admin-keys-create)
+* [`hipfire admin keys revoke`↴](#hipfire-admin-keys-revoke)
 * [`hipfire admin set-password`↴](#hipfire-admin-set-password)
 
 ## `hipfire`
@@ -422,7 +426,7 @@ Derive, merge or convert a steering adapter
 
 * `export` — Derive a steering adapter from contrastive prompt sets
 * `merge` — Merge an adapter into a base `.hfq`
-* `convert` — Convert an adapter between `.hfq` and `.json` forms
+* `convert` — Convert an adapter between `.hfq` and `.json` forms, or import an external one (llama.cpp GGUF LoRA, PEFT adapter, projection-edit safetensors)
 
 
 
@@ -466,14 +470,16 @@ Merge an adapter into a base `.hfq`
 
 ## `hipfire lora convert`
 
-Convert an adapter between `.hfq` and `.json` forms
+Convert an adapter between `.hfq` and `.json` forms, or import an external one (llama.cpp GGUF LoRA, PEFT adapter, projection-edit safetensors)
 
-**Usage:** `hipfire lora convert --in <INPUT> --out <OUT>`
+**Usage:** `hipfire lora convert [OPTIONS] --in <INPUT> --out <OUT>`
 
 ###### **Options:**
 
-* `--in <INPUT>` — Source adapter. (Spelled `--in`, matching the existing tool.)
+* `--in <INPUT>` — Source adapter: a `.lora.{hfq,json}`, a llama.cpp `.gguf` LoRA, a PEFT adapter directory, or a projection-edit `.safetensors`. (Spelled `--in`, matching the existing tool.)
 * `--out <OUT>` — Destination adapter
+* `--base <BASE>` — Base model the external adapter was trained on; its tensor names and shapes resolve the adapter's targets. Required for GGUF / PEFT / edits
+* `--id <ID>` — Adapter id (defaults to the source's name)
 
 
 
@@ -1573,6 +1579,7 @@ Query the running hipfire admin API for scripts and agents
 * `diagnostics` — Filesystem, binary, kernel-cache, lock, and log diagnostics
 * `logs` — Tail known hipfire logs
 * `get` — GET an arbitrary admin/server path, e.g. /admin/training/runs
+* `keys` — Manage API keys for /v1/* and /sdapi/* (needed when api_auth_mode=required)
 * `set-password` — Set the /admin console password (argon2id hash -> ~/.hipfire/admin.passwd)
 
 ###### **Options:**
@@ -1686,6 +1693,67 @@ GET an arbitrary admin/server path, e.g. /admin/training/runs
 ###### **Arguments:**
 
 * `<PATH>` — Absolute or relative server path
+
+
+
+## `hipfire admin keys`
+
+Manage API keys for /v1/* and /sdapi/* (needed when api_auth_mode=required)
+
+**Usage:** `hipfire admin keys <COMMAND>`
+
+###### **Subcommands:**
+
+* `list` — List keys: label, id, user, scopes, expiry, state
+* `create` — Create a key. The secret is shown once: printed, or written to --out
+* `revoke` — Revoke a key by id, or by label when exactly one active key has it
+
+
+
+## `hipfire admin keys list`
+
+List keys: label, id, user, scopes, expiry, state
+
+**Usage:** `hipfire admin keys list [OPTIONS]`
+
+###### **Options:**
+
+* `--all` — Include revoked and expired keys
+
+
+
+## `hipfire admin keys create`
+
+Create a key. The secret is shown once: printed, or written to --out
+
+**Usage:** `hipfire admin keys create [OPTIONS] <LABEL>`
+
+###### **Arguments:**
+
+* `<LABEL>` — Label, e.g. the client that will use it
+
+###### **Options:**
+
+* `--user <USER>` — User the key belongs to; created if missing
+
+  Default value: `hipfire-clients`
+* `--scopes <SCOPES>` — Comma-separated scopes: text, embeddings, images, training
+
+  Default value: `text,embeddings,images`
+* `--days <DAYS>` — Days until it expires (server default: 90)
+* `--out <OUT>` — Write the secret to this new file (mode 600) instead of printing it
+
+
+
+## `hipfire admin keys revoke`
+
+Revoke a key by id, or by label when exactly one active key has it
+
+**Usage:** `hipfire admin keys revoke <KEY>`
+
+###### **Arguments:**
+
+* `<KEY>`
 
 
 

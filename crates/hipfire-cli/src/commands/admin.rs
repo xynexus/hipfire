@@ -76,11 +76,43 @@ pub enum AdminCommand {
         /// Absolute or relative server path
         path: String,
     },
+    /// Manage API keys for /v1/* and /sdapi/* (needed when api_auth_mode=required)
+    #[command(subcommand)]
+    Keys(KeysCommand),
     /// Set the /admin console password (argon2id hash -> ~/.hipfire/admin.passwd)
     SetPassword {
         /// New password. If omitted, read once from stdin (no echo when a TTY).
         password: Option<String>,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum KeysCommand {
+    /// List keys: label, id, user, scopes, expiry, state
+    List {
+        /// Include revoked and expired keys
+        #[arg(long)]
+        all: bool,
+    },
+    /// Create a key. The secret is shown once: printed, or written to --out
+    Create {
+        /// Label, e.g. the client that will use it
+        label: String,
+        /// User the key belongs to; created if missing
+        #[arg(long, default_value = "hipfire-clients")]
+        user: String,
+        /// Comma-separated scopes: text, embeddings, images, training
+        #[arg(long, default_value = "text,embeddings,images", value_delimiter = ',')]
+        scopes: Vec<String>,
+        /// Days until it expires (server default: 90)
+        #[arg(long)]
+        days: Option<u64>,
+        /// Write the secret to this new file (mode 600) instead of printing it
+        #[arg(long)]
+        out: Option<std::path::PathBuf>,
+    },
+    /// Revoke a key by id, or by label when exactly one active key has it
+    Revoke { key: String },
 }
 
 pub async fn run(args: AdminArgs, config: HipfireConfig) -> anyhow::Result<()> {
@@ -176,6 +208,7 @@ pub async fn run(args: AdminArgs, config: HipfireConfig) -> anyhow::Result<()> {
                 .await?
         }
         AdminCommand::Get { path } => client.get(&normalize_path(&path)).await?,
+        AdminCommand::Keys(command) => return run_keys(&client, command).await,
         AdminCommand::SetPassword { password } => {
             let password = match password {
                 Some(password) => password,
@@ -195,6 +228,147 @@ pub async fn run(args: AdminArgs, config: HipfireConfig) -> anyhow::Result<()> {
     };
     println!("{}", serde_json::to_string_pretty(&value)?);
     Ok(())
+}
+
+async fn run_keys(client: &AdminClient, command: KeysCommand) -> anyhow::Result<()> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    match command {
+        KeysCommand::List { all } => {
+            println!("LABEL\tID\tUSER\tSCOPES\tEXPIRES\tSTATE");
+            for (user, key) in client.all_keys().await? {
+                let state = key_state(&key, now);
+                if all || state == "active" {
+                    println!(
+                        "{}\t{}\t{}\t{}\t{}\t{state}",
+                        key["label"].as_str().unwrap_or(""),
+                        key["id"].as_str().unwrap_or(""),
+                        user["name"].as_str().unwrap_or(""),
+                        key["scopes"].as_array().map_or(String::new(), |s| s
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(",")),
+                        utc_date(key["expires_at"].as_u64().unwrap_or(0)),
+                    );
+                }
+            }
+        }
+        KeysCommand::Create {
+            label,
+            user,
+            scopes,
+            days,
+            out,
+        } => {
+            // Refuse before minting: a secret that cannot be stored is lost.
+            let file = out
+                .as_ref()
+                .map(|path| {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(path)
+                        .map_err(|err| anyhow::anyhow!("{}: {err}", path.display()))
+                })
+                .transpose()?;
+            let users = client.list_all("/admin/access/users").await?;
+            let user_id = match users.iter().find(|u| u["name"] == user.as_str()) {
+                Some(u) => u["id"].as_str().unwrap_or_default().to_string(),
+                None => client
+                    .post_json("/admin/access/users", &json!({ "name": user }))
+                    .await?["id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+            };
+            let mut body = json!({ "label": label, "scopes": scopes });
+            if let Some(days) = days {
+                body["expires_at"] = json!(now + days * 86_400);
+            }
+            let created = client
+                .post_json(
+                    &format!(
+                        "/admin/access/users/{}/tokens",
+                        url_encode_path_segment(&user_id)
+                    ),
+                    &body,
+                )
+                .await?;
+            let secret = created["secret"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("server returned no secret"))?;
+            let expires = utc_date(created["token"]["expires_at"].as_u64().unwrap_or(0));
+            match (file, out) {
+                (Some(mut file), Some(path)) => {
+                    use std::io::Write;
+                    writeln!(file, "{secret}")?;
+                    eprintln!(
+                        "key {label} (expires {expires}) written to {}",
+                        path.display()
+                    );
+                }
+                _ => {
+                    eprintln!("key {label} (expires {expires}); shown once:");
+                    println!("{secret}");
+                }
+            }
+        }
+        KeysCommand::Revoke { key } => {
+            let keys = client.all_keys().await?;
+            let matches: Vec<&Value> = keys
+                .iter()
+                .map(|(_, k)| k)
+                .filter(|k| {
+                    k["id"] == key.as_str()
+                        || (k["label"] == key.as_str() && key_state(k, now) == "active")
+                })
+                .collect();
+            let [target] = matches[..] else {
+                anyhow::bail!(
+                    "{} keys match {key:?}; use an id from `hipfire admin keys list --all`",
+                    matches.len()
+                );
+            };
+            let id = target["id"].as_str().unwrap_or_default();
+            client
+                .delete(&format!(
+                    "/admin/access/tokens/{}",
+                    url_encode_path_segment(id)
+                ))
+                .await?;
+            println!("revoked {} ({id})", target["label"].as_str().unwrap_or(""));
+        }
+    }
+    Ok(())
+}
+
+fn key_state(key: &Value, now: u64) -> &'static str {
+    if !key["revoked_at"].is_null() {
+        "revoked"
+    } else if key["expires_at"].as_u64().is_some_and(|t| t <= now) {
+        "expired"
+    } else {
+        "active"
+    }
+}
+
+/// `YYYY-MM-DD` (UTC) for a Unix time.
+fn utc_date(secs: u64) -> String {
+    // Civil-from-days (Howard Hinnant), proleptic Gregorian.
+    let z = (secs / 86_400) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
 }
 
 struct AdminClient {
@@ -233,6 +407,54 @@ impl AdminClient {
         }
         serde_json::from_str(&text)
             .map_err(|err| anyhow::anyhow!("GET {url}: JSON parse error: {err}; body: {text}"))
+    }
+
+    /// Every item of a paged `{items, next_cursor}` admin list.
+    async fn list_all(&self, path: &str) -> anyhow::Result<Vec<Value>> {
+        let mut items = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let page = match &cursor {
+                Some(c) => {
+                    self.get(&format!("{path}?cursor={}", url_encode(c)))
+                        .await?
+                }
+                None => self.get(path).await?,
+            };
+            items.extend(page["items"].as_array().cloned().unwrap_or_default());
+            match page["next_cursor"].as_str() {
+                Some(next) => cursor = Some(next.to_string()),
+                None => return Ok(items),
+            }
+        }
+    }
+
+    /// `(user, key)` for every key of every user.
+    async fn all_keys(&self) -> anyhow::Result<Vec<(Value, Value)>> {
+        let mut out = Vec::new();
+        for user in self.list_all("/admin/access/users").await? {
+            let id = url_encode_path_segment(user["id"].as_str().unwrap_or_default());
+            for key in self
+                .list_all(&format!("/admin/access/users/{id}/tokens"))
+                .await?
+            {
+                out.push((user.clone(), key));
+            }
+        }
+        Ok(out)
+    }
+
+    async fn delete(&self, path: &str) -> anyhow::Result<()> {
+        let url = format!("{}{}", self.base_url, normalize_path(path));
+        let response = self.authed(self.http.delete(&url)).send().await?;
+        let status = response.status();
+        if !status.is_success() {
+            anyhow::bail!(
+                "DELETE {url} failed with {status}: {}",
+                response.text().await?
+            );
+        }
+        Ok(())
     }
 
     async fn post_json(&self, path: &str, body: &Value) -> anyhow::Result<Value> {
@@ -339,6 +561,13 @@ mod tests {
     fn builds_ipv4_and_ipv6_base_urls() {
         assert_eq!(base_url_for("127.0.0.1", 11435), "http://127.0.0.1:11435");
         assert_eq!(base_url_for("::1", 11435), "http://[::1]:11435");
+    }
+
+    #[test]
+    fn formats_utc_dates() {
+        assert_eq!(utc_date(0), "1970-01-01");
+        assert_eq!(utc_date(951_782_400), "2000-02-29");
+        assert_eq!(utc_date(1_805_465_152), "2027-03-19");
     }
 
     #[test]
