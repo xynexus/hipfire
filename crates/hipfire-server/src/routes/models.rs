@@ -27,7 +27,39 @@ pub async fn get_models(State(state): State<SharedState>) -> Json<Value> {
             };
             Some((p, cap))
         });
-    Json(bun_model_list_json(models))
+    let mut list = bun_model_list_json(models);
+    // Names that are a base model plus a weight patch or adapter: an alias in
+    // models.json to the base file, with `weight_patch` / `lora_adapter` under its
+    // own `model_overrides` entry. Listed so a client can choose them.
+    let patched: Vec<String> = {
+        let cfg = state.config.lock().await;
+        cfg.model_overrides
+            .iter()
+            .filter(|(_, o)| {
+                ["weight_patch", "lora_adapter"].iter().any(|k| {
+                    o.get(k)
+                        .and_then(Value::as_str)
+                        .is_some_and(|v| !v.is_empty())
+                })
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
+    };
+    if let Some(data) = list.get_mut("data").and_then(Value::as_array_mut) {
+        for name in patched {
+            let listed = data.iter().any(|m| m["id"] == name.as_str());
+            let resolves = crate::model::discovery::find_model(
+                &name,
+                &state.models_dir,
+                state.models_network_dir.as_deref(),
+            )
+            .is_some();
+            if resolves && !listed {
+                data.push(serde_json::json!({"id": name, "capabilities": ["chat"]}));
+            }
+        }
+    }
+    Json(list)
 }
 
 pub async fn get_model_registry(State(state): State<SharedState>) -> Json<Value> {

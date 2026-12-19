@@ -1494,6 +1494,15 @@ fn read_hfq_inventory(path: &Path) -> Result<(HfqMetadata, Vec<HfqIndexTensor>),
 
 /// Resolve a model identifier to a file path using the standard Hipfire local
 /// lookup order.
+/// The path `arg` is aliased to in a models.json. Schema 2 keeps aliases under
+/// `aliases`; a bare top-level `name: path` is still honoured.
+fn alias_target<'a>(map: &'a serde_json::Value, arg: &str) -> Option<&'a str> {
+    map.get("aliases")
+        .and_then(|aliases| aliases.get(arg))
+        .or_else(|| map.get(arg))
+        .and_then(|value| value.as_str())
+}
+
 pub fn find_model_in(arg: &str, models_dir: &Path, aliases_path: Option<&Path>) -> Option<PathBuf> {
     let direct = PathBuf::from(arg);
     if direct.exists() {
@@ -1525,7 +1534,7 @@ pub fn find_model_in(arg: &str, models_dir: &Path, aliases_path: Option<&Path>) 
     if let Some(aliases_path) = aliases_path {
         if let Ok(s) = std::fs::read_to_string(aliases_path) {
             if let Ok(map) = serde_json::from_str::<serde_json::Value>(&s) {
-                if let Some(path_str) = map.get(arg).and_then(|v| v.as_str()) {
+                if let Some(path_str) = alias_target(&map, arg) {
                     let p = PathBuf::from(path_str);
                     if p.exists() {
                         return Some(p);
@@ -1616,7 +1625,7 @@ pub fn find_model_in_roots(
     if let Some(aliases_path) = aliases_path {
         if let Ok(contents) = std::fs::read_to_string(aliases_path) {
             if let Ok(map) = serde_json::from_str::<serde_json::Value>(&contents) {
-                if let Some(target) = map.get(arg).and_then(|value| value.as_str()) {
+                if let Some(target) = alias_target(&map, arg) {
                     let target = PathBuf::from(target);
                     if target.exists()
                         && roots
@@ -4115,6 +4124,20 @@ mod tests {
         );
         assert_eq!(
             find_model_in("alias", &models, Some(&aliases)),
+            Some(alias_target.clone())
+        );
+        // models.json schema 2 keeps aliases in their own section.
+        let sectioned = root.join("models-v2.json");
+        fs::write(
+            &sectioned,
+            serde_json::to_string(
+                &json!({"schema_version": 2, "aliases": {"alias": alias_target.display().to_string()}}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            find_model_in("alias", &models, Some(&sectioned)),
             Some(alias_target)
         );
         assert_eq!(

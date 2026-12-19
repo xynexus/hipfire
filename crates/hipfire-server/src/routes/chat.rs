@@ -587,7 +587,7 @@ pub(crate) async fn ensure_model_loaded(
         state.models_network_dir.as_deref(),
     )
     .ok_or_else(|| format!("model not found: {model_arg}"))?;
-    let model_str = model_path.to_string_lossy().into_owned();
+    let model_file = model_path.to_string_lossy().into_owned();
 
     let (mut params, daemon_spawn_env) = {
         let cfg = state.config.lock().await;
@@ -601,6 +601,10 @@ pub(crate) async fn ensure_model_loaded(
             DaemonSpawnEnv::from_resolved_config(&resolved_cfg, model_arg),
         )
     };
+    // The resident model is the file AND the patch or adapter laid over it, so a
+    // name aliased to the base file with a `weight_patch` of its own is a separate
+    // worker -- never the unpatched one that happens to be resident.
+    let model_str = model_instance_key(&model_file, &params);
 
     // heatguard reports host memory LOW: a model that is not resident (or must
     // grow its context) would add memory, so refuse it here -- a 503 with
@@ -698,7 +702,7 @@ pub(crate) async fn ensure_model_loaded(
                 apply_residency_evictions(state, eng, &residency_plan).await?;
                 let loaded = eng
                     .load_with_worker_key_id(
-                        &model_str,
+                        &model_file,
                         params.clone(),
                         Some(requested_worker_key_id.clone()),
                     )
@@ -755,7 +759,7 @@ pub(crate) async fn ensure_model_loaded(
     apply_residency_evictions(state, &mut engine, &residency_plan).await?;
     let loaded = engine
         .load_with_worker_key_id(
-            &model_str,
+            &model_file,
             params.clone(),
             Some(requested_worker_key_id.clone()),
         )
@@ -793,6 +797,26 @@ pub(crate) async fn ensure_model_loaded(
         thinks,
         has_draft_model,
     })
+}
+
+/// `file`, or `file#patch=<p>#lora=<a>` when a patch or adapter changes its weights.
+fn model_instance_key(file: &str, params: &ModelLoadParams) -> String {
+    match (
+        params.weight_patch.as_deref(),
+        params.lora_adapter.as_deref(),
+    ) {
+        (None, None) => file.to_string(),
+        (patch, lora) => format!(
+            "{file}#patch={}#lora={}",
+            patch.unwrap_or(""),
+            lora.unwrap_or("")
+        ),
+    }
+}
+
+/// The artifact file behind a [`model_instance_key`].
+fn instance_file(key: &str) -> &str {
+    key.split_once("#patch=").map_or(key, |(file, _)| file)
 }
 
 fn server_model_worker_key_id(model_path: &str) -> String {
@@ -1038,11 +1062,13 @@ fn resident_workers_from_daemon_resource_status(
 }
 
 fn model_file_bytes(model_path: &str) -> u64 {
-    std::fs::metadata(model_path).map(|m| m.len()).unwrap_or(0)
+    std::fs::metadata(instance_file(model_path))
+        .map(|m| m.len())
+        .unwrap_or(0)
 }
 
 fn qwen_moe_module_capable_model(model_path: &str) -> bool {
-    let lower = model_path.to_ascii_lowercase();
+    let lower = instance_file(model_path).to_ascii_lowercase();
     (lower.contains("qwen3.5") || lower.contains("qwen35") || lower.contains("qwen3"))
         && (lower.contains("a") || lower.contains("moe"))
 }
@@ -4154,6 +4180,24 @@ mod tests {
         );
         assert_eq!(daemon_messages[3].role, Role::Tool);
         assert_eq!(daemon_messages[3].tool_call_id.as_deref(), Some("call_1"));
+    }
+
+    #[test]
+    fn a_patched_name_for_the_base_file_is_another_model() {
+        let base = ModelLoadParams::default();
+        let patched = ModelLoadParams {
+            weight_patch: Some("/p/rp.hfq".into()),
+            ..ModelLoadParams::default()
+        };
+        let file = "/m/Qwen4-35B-A3B--oq4.hfq";
+        assert_eq!(model_instance_key(file, &base), file);
+        let key = model_instance_key(file, &patched);
+        assert_ne!(key, file);
+        assert_ne!(
+            server_model_worker_key_id(&key),
+            server_model_worker_key_id(file)
+        );
+        assert_eq!(instance_file(&key), file);
     }
 
     #[test]
