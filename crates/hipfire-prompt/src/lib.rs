@@ -292,16 +292,19 @@ pub fn resolve_chat_template(
 /// the opposite of what happened. `hipfire-prompt` is a leaf crate with no
 /// hipfire dependencies and no business reading process env at all: the one
 /// caller lives beside the resolver, so it passes the answer down.
-pub fn log_resolved_chat_template_source(source: &ChatTemplateSource, rendering: bool) {
+///
+/// `None` means the answer is not known yet: a daemon load decides it later from
+/// the per-model config (`jinja_chat` under `model_overrides`) and reports it then.
+pub fn log_resolved_chat_template_source(source: &ChatTemplateSource, rendering: Option<bool>) {
     // "using X" used to be printed whatever `HIPFIRE_JINJA_CHAT` said, so a template that
     // could not reach the prompt was reported as adopted. That is a worse failure than
     // the flag being off: it makes "force a known-good template" look verified when the
     // template was never applied, and the only way to notice is a canary in the template
     // itself. The line now says what the template will actually do.
-    let effect = if rendering {
-        "prompt rendering + stop policy"
-    } else {
-        "stop policy ONLY (prompt rendering needs jinja_chat=on)"
+    let effect = match rendering {
+        Some(true) => "prompt rendering + stop policy",
+        Some(false) => "stop policy ONLY (prompt rendering needs jinja_chat=on)",
+        None => "stop policy; prompt rendering decided at load by jinja_chat",
     };
     match source {
         ChatTemplateSource::EnvFile(path) => {
@@ -317,7 +320,7 @@ pub fn log_resolved_chat_template_source(source: &ChatTemplateSource, rendering:
     // An EXPLICIT override is a stated intent to change the prompt. Silently reducing it
     // to stop-policy tuning is the case worth shouting about; the embedded default is
     // not, since nobody asked for it.
-    if !rendering && !matches!(source, ChatTemplateSource::Embedded) {
+    if rendering == Some(false) && !matches!(source, ChatTemplateSource::Embedded) {
         eprintln!(
             "[chat_template] WARNING: an override is set but jinja_chat is not on, \
              so the prompt is built by the hand-rolled ChatFrame and the override does NOT \

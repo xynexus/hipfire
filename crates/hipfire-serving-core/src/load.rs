@@ -300,12 +300,13 @@ pub fn resolve_chat_template(
     match prompt_frame::resolve_chat_template(model_path, hfq.chat_template()) {
         Some(resolved) => {
             // One authority: the resolver above, never a second env read inside
-            // the prompt crate. `None` (env says nothing) keeps this seed line's
-            // historical answer of "not rendering"; the daemon recomputes the
-            // real decision with resolved config in `handlers::lifecycle`.
+            // the prompt crate. `None` (env says nothing) is "not decided yet": the
+            // daemon decides with the per-model config in `handlers::lifecycle` and
+            // prints the verdict there. Claiming "not rendering" here was wrong for
+            // every model with `jinja_chat = "on"` under `model_overrides`.
             prompt_frame::log_resolved_chat_template_source(
                 &resolved.source,
-                resolve_jinja_chat(None).unwrap_or(false),
+                resolve_jinja_chat(None),
             );
             Some(resolved.template)
         }

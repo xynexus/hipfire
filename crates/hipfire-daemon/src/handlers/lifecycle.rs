@@ -796,6 +796,14 @@ pub(crate) fn load(
                 m.chat_template.is_some(),
                 configured_jinja,
             );
+            eprintln!(
+                "[chat_template] prompt rendered by {}",
+                if m.renders_jinja() {
+                    "the Jinja template"
+                } else {
+                    "the hand-rolled ChatFrame"
+                }
+            );
             // Default the scope to the model's own filename: two models share a
             // table only when an operator says so, because token ids mean
             // nothing across tokenizers.
