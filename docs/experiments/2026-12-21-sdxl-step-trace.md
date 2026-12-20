@@ -82,6 +82,60 @@ Tried and dropped:
   -> 290 ms (more VGPRs, lower occupancy).
 
 The served path is no longer slower than the CLI (43 s vs 44 s with the old
-binary); the earlier 51 s was a memory-pressure moment. Still open: every request
-re-uploads the weights (~2 s of step 1 plus ~1 s before the VAE), and
-FLUX.2 / Krea run ~11 s a step, untouched by this work.
+binary); the earlier 51 s was a memory-pressure moment. Weights now stay loaded
+between requests (SDXL warm image 22 s), released when a chat model needs the
+memory.
+
+## Krea-2 Turbo (same box, 1024x1024, CFG 1, 8 steps)
+
+Krea-2 is a 28-block single-stream MMDiT: hidden 6144, 48 query heads over 12
+key/value heads of 128, a 16384-wide SwiGLU, 4104 tokens at 1024px; the
+artifact stores the linears as plain int8 (oq8), expanded to bf16 for
+hipBLASLt at every use. Step trace before: 4.95 s, 4.65 s busy:
+
+| Kernel | ms/step | |
+|---|---|---|
+| hipBLASLt GEMMs | 2730 | ~33 TFLOPS, 56% of the f16 WMMA peak |
+| attention (WMMA flash) | 577 | 20.6 ms a call, ~20 TFLOPS |
+| oq8 -> bf16 expansion | 371 | bandwidth-bound, ~227 GB/s |
+| f32 <-> bf16 conversions | 354 | around every product |
+| norms, modulate, gates, RoPE, GQA repeat, pack | ~520 | |
+
+What landed:
+
+| Change | Effect |
+|---|---|
+| GQA inside the attention kernel (no 4x K/V repeat) | 20.6 -> 17.0 ms a call: the four query heads on a K/V head share it in L2; repeat kernel and a K/V clone per block gone |
+| FFN in bf16 between its products (plain int4/int8, no bias) | bit-identical to the f32 path; a third of the bytes per row, so 4104 rows run in one pass |
+| One FFN pass instead of 2048 + 2048 + 8 | each pass re-expanded all three 6144x16384 int8 weights (111 ms/step); the 8-row tail ran three GEMMs for nothing |
+| q/k/v/gate and up/gate convert their input once | 399 -> 91 conversions a step |
+| RMS norm + adaLN modulate, and q/k head norm + RoPE, each one pass | bit-identical; norm loops unrolled (1.95 -> 1.75 ms a 4104x6144 norm) |
+
+Step after: **4.47 s** in a trace; alternating A/B runs against the deployed
+binary: 4.57-4.85 vs 5.10-5.35 s/step (8-14% per pair, run-to-run noise ~4%).
+Served 1024px image beside the chat model: 46.7 -> 41.8 s cold, 42.8 -> 38.1 s
+warm, until heatguard's thermal level 1 starts pacing back-to-back images (46-56
+s). Images: identical except where the FFN's single pass gave hipBLASLt another
+tile shape (N 4104 vs 2048); Krea's steps amplify that rounding to 26 dB PSNR,
+the same picture with small detail changes. SDXL output is unchanged bit for bit.
+
+Tried and dropped:
+
+- Two query tiles a wave (K/V loads used twice): 192 VGPRs plus 532 B of
+  scratch; attention 577 -> 941 ms.
+- K/V tiles shared through LDS by a block's four waves (head-aligned blocks,
+  register-prefetched double buffer): 16.6 vs 16.6 ms. With GQA the K/V reads
+  already hit L2; at 256 VGPRs (no spills) 18.2 ms from lost occupancy.
+- Score product as two independent WMMA chains: noise.
+- Lazy softmax rescale (only when a maximum grows by 2^8), mask only on the
+  last tile, softmax scale folded into Q at pack: no change. The kernel is
+  neither L2- nor VALU-bound; latency and occupancy at 176 VGPRs look like the
+  limit.
+- Sigmoid output gate applied in the attention store: attention 479 -> 655
+  ms/step for a 40 ms pass saved; the gate read follows the kernel's scattered
+  store order.
+
+Still open: the GEMMs are 70% of the step at ~56% of peak; the int8 expansion
+(156 ms) is pure bandwidth and would only go with an int8 x bf16 GEMM, which
+lost 3x here before; gated residual, the GEMM output widening and the sigmoid
+gate (~190 ms) would go with bf16 activations between blocks.
