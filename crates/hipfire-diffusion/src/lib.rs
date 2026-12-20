@@ -634,8 +634,41 @@ impl RocmWeightCache {
                     .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
                 tensor.dtype = hipfire_rdna::DType::BF16;
                 tensor
+            } else if weight.quant_type == QT_DIFFUSION_TENSOR_F16 {
+                // f16 -> bf16 on the host, in parallel, with no f32 copy: the
+                // serial f32 decode was most of an SDXL request's first step.
+                use rayon::prelude::*;
+                let bytes = weight.read_bytes()?;
+                let mut bits = vec![0u16; bytes.len() / 2];
+                bits.par_chunks_mut(1 << 16)
+                    .zip(bytes.par_chunks(2 << 16))
+                    .for_each(|(out, inp)| {
+                        for (o, b) in out.iter_mut().zip(inp.chunks_exact(2)) {
+                            let u = hipfire_primitives::conv::f16_to_f32(u16::from_le_bytes([
+                                b[0], b[1],
+                            ]))
+                            .to_bits();
+                            *o = ((u + 0x7fff + ((u >> 16) & 1)) >> 16) as u16;
+                        }
+                    });
+                if width != 0 {
+                    bits = pad_rows(&bits, width, padded(width));
+                }
+                if bits.len() != n {
+                    return Err(DiffusionError::InvalidMetadata(format!(
+                        "f16 weight {:?} has {} values, expected {n}",
+                        weight.name,
+                        bits.len()
+                    )));
+                }
+                let bytes: &[u8] = bytemuck_u16(&bits);
+                let mut tensor = gpu
+                    .upload_raw(bytes, &[n])
+                    .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
+                tensor.dtype = hipfire_rdna::DType::BF16;
+                tensor
             } else {
-                // Non-bf16 source: decode to f32 transiently, cast to bf16, free.
+                // Other sources: decode to f32 transiently, cast to bf16, free.
                 let mut values = weight.decode()?.data;
                 if width != 0 {
                     values = pad_rows(&values, width, padded(width));
@@ -1010,9 +1043,9 @@ impl RocmWeightCache {
                         out[(i % taps) * icp + i / taps] = value;
                     }
                 });
-            let bytes: Vec<u8> = packed.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let bytes = bytemuck_u16(&packed);
             let tensor = gpu
-                .upload_raw(&bytes, &[bytes.len()])
+                .upload_raw(bytes, &[bytes.len()])
                 .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
             self.conv_f16.insert(key.clone(), tensor);
         }
@@ -1052,6 +1085,12 @@ impl RocmWeightCache {
 }
 
 /// Copy rows of `width` into rows of `padded`, zero-filled.
+/// The little-endian bytes of `values` (every supported target is little-endian).
+fn bytemuck_u16(values: &[u16]) -> &[u8] {
+    // SAFETY: u16 has no padding and any byte pattern is a valid u8.
+    unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), values.len() * 2) }
+}
+
 fn pad_rows<T: Copy + Default>(data: &[T], width: usize, padded: usize) -> Vec<T> {
     let mut out = vec![T::default(); data.len() / width * padded];
     for (to, from) in out.chunks_exact_mut(padded).zip(data.chunks_exact(width)) {

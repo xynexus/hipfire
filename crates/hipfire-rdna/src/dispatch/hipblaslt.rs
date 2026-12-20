@@ -138,6 +138,16 @@ impl Gpu {
             && self.hipblaslt_ready()
     }
 
+    /// A plain bf16 weight needs no 256-aligned K (that is the Opus block):
+    /// diffusion's K = 640 linears ran the m128 kernel at a third of this.
+    pub fn plain_bf16_route(&mut self, n: usize, k: usize) -> bool {
+        n >= 16
+            && k % 16 == 0
+            && self.arch_caps.has_wmma_w32()
+            && route_enabled()
+            && self.hipblaslt_ready()
+    }
+
     /// The trellis (`Qtip4G256`) bf16 route: from 9 rows up. Its only other
     /// batched form is the 8-row GEMV in chunks, which re-decodes the weight
     /// per chunk, so one dequantize pays from the first chunk past a GEMV.
@@ -1098,6 +1108,43 @@ impl Gpu {
         // this takes 3 (8192 x 2048, 2.7K rows).
         self.hblt_matmul(m, n, k, (w.buf.as_ptr(), k), x16, y16, HipDataType::Bf16)?;
         self.hblt_store_f32(y16, y, n * m, false)
+    }
+
+    /// [`Self::gemm_bf16_hipblaslt`] plus a per-output bias (`[m]` f32), added
+    /// while the bf16 result is widened.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_bf16_hipblaslt_bias(
+        &mut self,
+        w: &GpuTensor,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        bias: *const c_void,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        let x16 = self.hblt_x16(x.buf.as_ptr(), n, k, None)?;
+        let y16 = Self::grow_scratch(
+            &mut self.hblt_y_bf16,
+            &mut self.hblt_y_bytes,
+            n * m * 2,
+            &self.hip,
+        )?;
+        self.hblt_matmul(m, n, k, (w.buf.as_ptr(), k), x16, y16, HipDataType::Bf16)?;
+        self.ensure_kernel(
+            HBLT_MODULE,
+            kernels::OQ_COMPACT_DEQUANT_BF16_SRC,
+            "bf16_to_f32_store_bias",
+        )?;
+        let (t, yp, mi) = ((n * m) as u64, y.buf.as_ptr(), m as i32);
+        self.launch_kernargs(
+            "bf16_to_f32_store_bias",
+            [(n * m).div_ceil(2048) as u32, 1, 1],
+            [256, 1, 1],
+            0,
+            &kernargs![ptr y16, ptr yp, u64 t, ptr bias, i32 mi],
+        )
     }
 
     /// DFlash drafter plain Opus blocks (`block_stride` 130 = int4, 258 = int8)

@@ -263,6 +263,14 @@ fn wmma_conv2d_resident_matches_cpu_reference_to_f16_tolerance() {
         // Taller than one f16 band (65536 output positions), strided and not.
         (1, 17, 300, 260, 3, 3, 3, 1, 1),
         (1, 4, 600, 520, 33, 3, 3, 1, 2),
+        // LDS implicit GEMM (OC >= 64, channels % 32 == 0): a partial 128-row
+        // tile, a strided case, a 1x1, and one taller than a band.
+        (2, 64, 20, 24, 96, 3, 3, 1, 1),
+        (1, 32, 17, 19, 200, 3, 3, 1, 2),
+        (1, 96, 9, 11, 64, 1, 1, 0, 1),
+        (1, 32, 300, 260, 64, 3, 3, 1, 1),
+        // Register-tiled 4x4 (OC >= 64, channels % 32 != 0).
+        (1, 40, 18, 18, 70, 3, 3, 1, 2),
     ];
     for (case_idx, (b, ic, ih, iw, oc, kh, kw, pad, stride)) in cases.into_iter().enumerate() {
         let input = CpuTensor {
@@ -334,7 +342,9 @@ fn wmma_linear_resident_matches_cpu_reference_to_f16_tolerance() {
             .collect()
     };
     // (input_shape, in_features, out_features, with_bias)
-    let cases: [(Vec<usize>, usize, usize, bool); 4] = [
+    let cases: [(Vec<usize>, usize, usize, bool); 5] = [
+        // Output width not a multiple of 8: the bias store's scalar tail.
+        (vec![40, 64], 64, 30, true),
         (vec![20, 16], 16, 24, true),
         (vec![20, 16], 16, 24, false),
         (vec![2, 10, 32], 32, 48, true),

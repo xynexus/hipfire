@@ -377,77 +377,208 @@ pub(crate) const DIFFUSION_CONV2D_WMMA_HIP_SRC: &str = r#"
 typedef _Float16 __attribute__((ext_vector_type(16))) half16_t;
 typedef float    __attribute__((ext_vector_type(8)))  float8_t;
 
+// A transpose through LDS: a 256-thread block owns 64 band pixels x 32
+// channels, reads them along x (coalesced in NCHW) and writes them along c
+// (coalesced in NHWC). Reading NCHW with c fastest made every lane of a wave
+// touch a different channel plane.
+__launch_bounds__(256)
 extern "C" __global__ void diffusion_conv_band_nhwc_f16(
     const float* __restrict__ input,   // [IC, IH, IW] of one batch entry
     _Float16*    __restrict__ band,    // [BH, PW, ICP]
     int total, int IC, int ICP, int IH, int IW, int PW,
     int pad, int y0                    // band row 0 is input row y0 - pad
 ) {
-    long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= total) return;
-    int c = idx % ICP;
-    long pix = idx / ICP;
-    int x = (int)(pix % PW) - pad;
-    int y = (int)(pix / PW) + y0 - pad;
-    float v = 0.0f;
-    if (c < IC && x >= 0 && x < IW && y >= 0 && y < IH) {
-        v = input[((long)c * IH + y) * IW + x];
+    __shared__ _Float16 tile[32][66];
+    const int tid = threadIdx.x;
+    const long npix = total / ICP;
+    const long p0 = (long)blockIdx.x * 64;
+    const int c0 = blockIdx.y * 32;
+    {
+        const int tx = tid & 63;
+        const long pix = p0 + tx;
+        const int x = (int)(pix % PW) - pad;
+        const int y = (int)(pix / PW) + y0 - pad;
+        const bool inside = pix < npix && x >= 0 && x < IW && y >= 0 && y < IH;
+        const long base = (long)y * IW + x;
+        #pragma unroll
+        for (int cl = tid >> 6; cl < 32; cl += 4) {
+            const int c = c0 + cl;
+            float v = 0.0f;
+            if (inside && c < IC) v = input[(long)c * IH * IW + base];
+            tile[cl][tx] = (_Float16)v;
+        }
     }
-    band[idx] = (_Float16)v;
+    __syncthreads();
+    const int cl = tid & 31;
+    if (c0 + cl >= ICP) return;
+    #pragma unroll
+    for (int pl = tid >> 5; pl < 64; pl += 8) {
+        const long pix = p0 + pl;
+        if (pix < npix) band[pix * ICP + c0 + cl] = tile[cl][pl];
+    }
 }
 
-__launch_bounds__(32)
-extern "C" __global__ void diffusion_conv2d_wmma_f16(
-    const _Float16* __restrict__ W,    // [OC', taps, ICP]
-    const _Float16* __restrict__ X,    // [BH, PW, ICP]
-    float*          __restrict__ Y,    // [OC, OHW] of one batch entry
-    int OC, int OHW, int OW, int n0, int n_band,
+// One wave owns MT*16 output channels x NT*16 positions: MT+NT operand loads
+// feed MT*NT WMMAs. Rows past OC read row OC-1 and are never stored.
+template <int MT, int NT>
+__device__ __forceinline__ void conv2d_wmma_tile(
+    const _Float16* __restrict__ W, const _Float16* __restrict__ X,
+    float* __restrict__ Y, int OC, int OHW, int OW, int n0, int n_band,
     int ICP, int PW, int KH, int KW, int stride
 ) {
     const int tid = threadIdx.x, t = tid & 15, hi = tid >> 4;
-    const int r0 = blockIdx.x * 32;    // output channels
-    const int p0 = blockIdx.y * 32;    // positions within the band
-    const _Float16* wp[2];
-    const _Float16* xp[2];
+    const int r0 = blockIdx.x * (16 * MT);
+    const int p0 = blockIdx.y * (16 * NT);
+    const _Float16* wp[MT];
+    const _Float16* xp[NT];
     #pragma unroll
-    for (int h = 0; h < 2; h++) {
-        wp[h] = W + (long)(r0 + 16 * h + t) * KH * KW * ICP;
+    for (int h = 0; h < MT; h++)
+        wp[h] = W + (long)min(r0 + 16 * h + t, OC - 1) * KH * KW * ICP;
+    #pragma unroll
+    for (int h = 0; h < NT; h++) {
         int n = min(p0 + 16 * h + t, n_band - 1);
         xp[h] = X + ((long)(n / OW) * stride * PW + (n % OW) * stride) * ICP;
     }
-    float8_t acc[2][2];
+    float8_t acc[MT][NT];
     #pragma unroll
-    for (int i = 0; i < 4; i++) acc[i >> 1][i & 1] = (float8_t)(0.0f);
+    for (int i = 0; i < MT; i++)
+        #pragma unroll
+        for (int k = 0; k < NT; k++) acc[i][k] = (float8_t)(0.0f);
 
     for (int ky = 0; ky < KH; ky++) {
         for (int kx = 0; kx < KW; kx++) {
-            const _Float16* w0 = wp[0] + (ky * KW + kx) * ICP;
-            const _Float16* w1 = wp[1] + (ky * KW + kx) * ICP;
-            const _Float16* x0 = xp[0] + (long)(ky * PW + kx) * ICP;
-            const _Float16* x1 = xp[1] + (long)(ky * PW + kx) * ICP;
+            const int wo = (ky * KW + kx) * ICP;
+            const long xo = (long)(ky * PW + kx) * ICP;
             for (int c = 0; c < ICP; c += 16) {
-                half16_t a0 = *(const half16_t*)(w0 + c);
-                half16_t a1 = *(const half16_t*)(w1 + c);
-                half16_t b0 = *(const half16_t*)(x0 + c);
-                half16_t b1 = *(const half16_t*)(x1 + c);
-                acc[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, acc[0][0]);
-                acc[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b1, acc[0][1]);
-                acc[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b0, acc[1][0]);
-                acc[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, acc[1][1]);
+                half16_t a[MT], b[NT];
+                #pragma unroll
+                for (int i = 0; i < MT; i++) a[i] = *(const half16_t*)(wp[i] + wo + c);
+                #pragma unroll
+                for (int k = 0; k < NT; k++) b[k] = *(const half16_t*)(xp[k] + xo + c);
+                #pragma unroll
+                for (int i = 0; i < MT; i++)
+                    #pragma unroll
+                    for (int k = 0; k < NT; k++)
+                        acc[i][k] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a[i], b[k], acc[i][k]);
             }
         }
     }
 
     #pragma unroll
-    for (int i = 0; i < 4; i++) {
-        int n = p0 + 16 * (i & 1) + t;
-        if (n >= n_band) continue;
+    for (int i = 0; i < MT; i++)
         #pragma unroll
-        for (int j = 0; j < 8; j++) {
-            int r = r0 + 16 * (i >> 1) + 2 * j + hi;
-            if (r < OC) Y[(long)r * OHW + n0 + n] = acc[i >> 1][i & 1][j];
+        for (int k = 0; k < NT; k++) {
+            int n = p0 + 16 * k + t;
+            if (n >= n_band) continue;
+            #pragma unroll
+            for (int j = 0; j < 8; j++) {
+                int r = r0 + 16 * i + 2 * j + hi;
+                if (r < OC) Y[(long)r * OHW + n0 + n] = acc[i][k][j];
+            }
         }
+}
+
+// Implicit GEMM through LDS: a 128-thread block owns 128 output channels x 128
+// positions, each wave a 64x64 quarter (4x4 WMMA tiles). K walks taps then
+// 32-channel slices (ICP % 32 == 0); both operand tiles of the next K step are
+// loaded from global into registers while the current one is multiplied out of
+// LDS, so every operand crosses L2 once per block instead of once per wave.
+#define LDS_K 32
+#define LDS_STRIDE (LDS_K + 8)   // halves; +16 B per row breaks bank conflicts
+__launch_bounds__(128)
+extern "C" __global__ void diffusion_conv2d_wmma_f16_lds(
+    const _Float16* __restrict__ W, const _Float16* __restrict__ X,
+    float* __restrict__ Y, int OC, int OHW, int OW, int n0, int n_band,
+    int ICP, int PW, int KH, int KW, int stride
+) {
+    __shared__ _Float16 As[2][128 * LDS_STRIDE];
+    __shared__ _Float16 Bs[2][128 * LDS_STRIDE];
+    const int tid = threadIdx.x, lane = tid & 31, t = lane & 15, hi = lane >> 4;
+    const int wave = tid >> 5, wm = wave & 1, wn = wave >> 1;
+    const int r0 = blockIdx.x * 128, p0 = blockIdx.y * 128;
+
+    // Loader: thread tid moves row (tid) of both tiles, 32 halves = 4 x 16 B.
+    const _Float16* wrow = W + (long)min(r0 + tid, OC - 1) * KH * KW * ICP;
+    const int n = min(p0 + tid, n_band - 1);
+    const _Float16* xrow = X + ((long)(n / OW) * stride * PW + (n % OW) * stride) * ICP;
+    const int csteps = ICP / LDS_K, ksteps = KH * KW * csteps;
+
+    typedef _Float16 __attribute__((ext_vector_type(8))) half8_t;
+    half8_t ra[4], rb[4];
+    auto fetch = [&](int ks) {
+        const int tap = ks / csteps, c = (ks - tap * csteps) * LDS_K;
+        const int ky = tap / KW, kx = tap - ky * KW;
+        const half8_t* wa = (const half8_t*)(wrow + tap * ICP + c);
+        const half8_t* xb = (const half8_t*)(xrow + (long)(ky * PW + kx) * ICP + c);
+        #pragma unroll
+        for (int q = 0; q < 4; q++) { ra[q] = wa[q]; rb[q] = xb[q]; }
+    };
+    auto stash = [&](int buf) {
+        half8_t* a = (half8_t*)(As[buf] + tid * LDS_STRIDE);
+        half8_t* b = (half8_t*)(Bs[buf] + tid * LDS_STRIDE);
+        #pragma unroll
+        for (int q = 0; q < 4; q++) { a[q] = ra[q]; b[q] = rb[q]; }
+    };
+
+    float8_t acc[4][4];
+    #pragma unroll
+    for (int i = 0; i < 4; i++)
+        #pragma unroll
+        for (int k = 0; k < 4; k++) acc[i][k] = (float8_t)(0.0f);
+
+    fetch(0);
+    stash(0);
+    __syncthreads();
+    for (int ks = 0; ks < ksteps; ks++) {
+        const int buf = ks & 1;
+        if (ks + 1 < ksteps) fetch(ks + 1);
+        #pragma unroll
+        for (int kk = 0; kk < LDS_K; kk += 16) {
+            half16_t a[4], b[4];
+            #pragma unroll
+            for (int i = 0; i < 4; i++)
+                a[i] = *(const half16_t*)(As[buf] + (wm * 64 + i * 16 + t) * LDS_STRIDE + kk);
+            #pragma unroll
+            for (int k = 0; k < 4; k++)
+                b[k] = *(const half16_t*)(Bs[buf] + (wn * 64 + k * 16 + t) * LDS_STRIDE + kk);
+            #pragma unroll
+            for (int i = 0; i < 4; i++)
+                #pragma unroll
+                for (int k = 0; k < 4; k++)
+                    acc[i][k] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a[i], b[k], acc[i][k]);
+        }
+        if (ks + 1 < ksteps) stash(buf ^ 1);
+        __syncthreads();
     }
+
+    #pragma unroll
+    for (int i = 0; i < 4; i++)
+        #pragma unroll
+        for (int k = 0; k < 4; k++) {
+            const int nn = p0 + wn * 64 + 16 * k + t;
+            if (nn >= n_band) continue;
+            #pragma unroll
+            for (int j = 0; j < 8; j++) {
+                const int r = r0 + wm * 64 + 16 * i + 2 * j + hi;
+                if (r < OC) Y[(long)r * OHW + n0 + nn] = acc[i][k][j];
+            }
+        }
+}
+
+#define CONV2D_WMMA_ARGS \
+    const _Float16* __restrict__ W, const _Float16* __restrict__ X, \
+    float* __restrict__ Y, int OC, int OHW, int OW, int n0, int n_band, \
+    int ICP, int PW, int KH, int KW, int stride
+#define CONV2D_WMMA_PASS W, X, Y, OC, OHW, OW, n0, n_band, ICP, PW, KH, KW, stride
+
+__launch_bounds__(32)
+extern "C" __global__ void diffusion_conv2d_wmma_f16(CONV2D_WMMA_ARGS) {
+    conv2d_wmma_tile<2, 2>(CONV2D_WMMA_PASS);
+}
+
+__launch_bounds__(32)
+extern "C" __global__ void diffusion_conv2d_wmma_f16_4x4(CONV2D_WMMA_ARGS) {
+    conv2d_wmma_tile<4, 4>(CONV2D_WMMA_PASS);
 }
 "#;
 

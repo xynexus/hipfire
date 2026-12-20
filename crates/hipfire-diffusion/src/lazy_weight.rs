@@ -100,11 +100,16 @@ impl LazyWeight {
                 .map(|&v| f32_to_f16_bits(v))
                 .collect());
         }
-        Ok(source
-            .read_bytes()?
-            .par_chunks_exact(2)
-            .map(|b| u16::from_le_bytes([b[0], b[1]]))
-            .collect())
+        let bytes = source.read_bytes()?;
+        let mut bits = vec![0u16; bytes.len() / 2];
+        bits.par_chunks_mut(1 << 16)
+            .zip(bytes.par_chunks(2 << 16))
+            .for_each(|(out, inp)| {
+                for (o, b) in out.iter_mut().zip(inp.chunks_exact(2)) {
+                    *o = u16::from_le_bytes([b[0], b[1]]);
+                }
+            });
+        Ok(bits)
     }
 }
 

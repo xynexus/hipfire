@@ -135,6 +135,31 @@ extern "C" __global__ void bf16_to_f32_store(
     }
 }
 
+// y[r][c] = bf16 x[r][c] -> f32 + bias[c], for a linear's [rows][m] output: the
+// bias rides the widening pass instead of a second read-modify-write of y.
+extern "C" __global__ void bf16_to_f32_store_bias(
+    const unsigned short* __restrict__ x,
+    float* __restrict__ y,
+    long long n,
+    const float* __restrict__ bias,
+    int m
+) {
+    const long long i = ((long long)blockIdx.x * 256 + threadIdx.x) * 8;
+    if (i + 8 <= n && (m & 7) == 0) {
+        const uint4 h = *(const uint4*)(x + i);
+        const float4* bp = (const float4*)(bias + i % m);
+        const float4 ba = bp[0], bb = bp[1];
+        float4* yp = (float4*)(y + i);
+        yp[0] = make_float4(__uint_as_float(h.x << 16) + ba.x, __uint_as_float(h.x & 0xffff0000u) + ba.y,
+                            __uint_as_float(h.y << 16) + ba.z, __uint_as_float(h.y & 0xffff0000u) + ba.w);
+        yp[1] = make_float4(__uint_as_float(h.z << 16) + bb.x, __uint_as_float(h.z & 0xffff0000u) + bb.y,
+                            __uint_as_float(h.w << 16) + bb.z, __uint_as_float(h.w & 0xffff0000u) + bb.w);
+        return;
+    }
+    for (long long j = i; j < i + 8 && j < n; ++j)
+        y[j] = __uint_as_float((uint32_t)x[j] << 16) + bias[j % m];
+}
+
 // y[i] = f16 x[i] -> f32 (the f16 route's output).
 extern "C" __global__ void f16_to_f32_store(
     const _Float16* __restrict__ x, float* __restrict__ y, long long n

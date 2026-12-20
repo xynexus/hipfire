@@ -3468,7 +3468,11 @@ pub(crate) fn conv2d_nchw_wmma_resident(
                 "diffusion_conv2d_wmma_f16",
                 DIFFUSION_CONV2D_WMMA_HIP_SRC,
                 "diffusion_conv_band_nhwc_f16",
-                [dim(total.div_ceil(256))? as u32, 1, 1],
+                [
+                    dim((total / channels).div_ceil(64))? as u32,
+                    dim(channels.div_ceil(32))? as u32,
+                    1,
+                ],
                 [256, 1, 1],
                 0,
                 &mut args,
@@ -3492,17 +3496,26 @@ pub(crate) fn conv2d_nchw_wmma_resident(
                 args.push_i32(dim(value)?);
             }
             args.pad_to(16);
+            // LDS implicit GEMM where its 32-channel K slices fit, the
+            // register-tiled forms for the narrow first/last convolutions.
+            let (kernel, tile, threads) = if out_channels < 64 {
+                ("diffusion_conv2d_wmma_f16", 32, 32)
+            } else if channels % 32 == 0 {
+                ("diffusion_conv2d_wmma_f16_lds", 128, 128)
+            } else {
+                ("diffusion_conv2d_wmma_f16_4x4", 64, 32)
+            };
             ensure_and_launch_diffusion_kernel(
                 gpu,
                 "diffusion_conv2d_wmma_f16",
                 DIFFUSION_CONV2D_WMMA_HIP_SRC,
-                "diffusion_conv2d_wmma_f16",
+                kernel,
                 [
-                    dim(out_channels.div_ceil(32))? as u32,
-                    dim((rows * out_w).div_ceil(32))? as u32,
+                    dim(out_channels.div_ceil(tile))? as u32,
+                    dim((rows * out_w).div_ceil(tile))? as u32,
                     1,
                 ],
-                [32, 1, 1],
+                [threads, 1, 1],
                 0,
                 &mut args,
             )?;
@@ -4125,14 +4138,40 @@ pub(crate) fn linear_optional_bias_resident(
             shape: vec![out_features, in_features],
             dtype: hipfire_rdna::DType::BF16,
         };
-        gpu.gemm_bf16_x_bf16_wmma(
-            &weight_view,
-            input,
-            &output,
-            out_features,
-            in_features,
-            rows,
-        )
+        let mut bias = bias;
+        if gpu.plain_bf16_route(rows, in_features) {
+            match bias.take() {
+                Some(b) => {
+                    let bias_ptr = cache.resident_ptr(gpu, b)?;
+                    gpu.gemm_bf16_hipblaslt_bias(
+                        &weight_view,
+                        input,
+                        &output,
+                        bias_ptr,
+                        out_features,
+                        in_features,
+                        rows,
+                    )
+                }
+                None => gpu.gemm_bf16_hipblaslt(
+                    &weight_view,
+                    input,
+                    &output,
+                    out_features,
+                    in_features,
+                    rows,
+                ),
+            }
+        } else {
+            gpu.gemm_bf16_x_bf16_wmma(
+                &weight_view,
+                input,
+                &output,
+                out_features,
+                in_features,
+                rows,
+            )
+        }
         .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
         if let Some(bias) = bias {
             let bias_ptr = cache.resident_ptr(gpu, bias)?;

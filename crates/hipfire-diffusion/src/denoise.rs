@@ -476,11 +476,18 @@ pub(crate) fn denoise_latents_with_cfg_progress_and_runtime_context(
                 (Some(p), Some(n)) => p.shape[1..] == n.shape[1..],
                 _ => true,
             };
-        let batched_cfg = !cfg_is_identity
-            && positive_sdxl_conditioning.is_none()
-            && negative_sdxl_conditioning.is_none()
-            && masks_batchable
-            && conditioning_batchable;
+        // SDXL's added conditioning stacks the same way: pooled text embeds and
+        // time ids along the batch dim, when both passes carry it.
+        let sdxl_batchable = match (positive_sdxl_conditioning, negative_sdxl_conditioning) {
+            (None, None) => true,
+            (Some(p), Some(n)) => {
+                p.text_embeds.shape[1..] == n.text_embeds.shape[1..]
+                    && p.time_ids.shape[1..] == n.time_ids.shape[1..]
+            }
+            _ => false,
+        };
+        let batched_cfg =
+            !cfg_is_identity && sdxl_batchable && masks_batchable && conditioning_batchable;
         let mut positive_kept = None;
         let mut guided = if cfg_is_identity {
             let positive_pred = predict_noise(
@@ -502,12 +509,26 @@ pub(crate) fn denoise_latents_with_cfg_progress_and_runtime_context(
                 (Some(p), Some(n)) => Some(concat_batch_dim(p, n)?),
                 _ => None,
             };
+            let batched_sdxl = match (positive_sdxl_conditioning, negative_sdxl_conditioning) {
+                (Some(p), Some(n)) => Some((
+                    concat_batch_dim(p.text_embeds, n.text_embeds)?,
+                    concat_batch_dim(p.time_ids, n.time_ids)?,
+                )),
+                _ => None,
+            };
+            let batched_sdxl =
+                batched_sdxl
+                    .as_ref()
+                    .map(|(text_embeds, time_ids)| SdxlDenoiseConditioning {
+                        text_embeds,
+                        time_ids,
+                    });
             let batched_pred = predict_noise(
                 &batched_sample,
                 &batched_timesteps,
                 &batched_encoder,
                 batched_mask.as_ref(),
-                None,
+                batched_sdxl.as_ref(),
                 runtime_context,
             )?;
             let (prediction_shape, positive_pred, negative_pred) =

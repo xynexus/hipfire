@@ -57,3 +57,31 @@ residual add, norm, dtype conversion) is another ~330 ms of pure memory traffic.
   conversions gone: ~200 ms.
 - Together a step would be ~0.7 s, a 25-step image ~20 s served.
 - The served step is ~0.4 s slower than the CLI one; not traced yet.
+
+## Follow-up: what landed (same box, same image, CLI)
+
+| Change | Steady step | Notes |
+|---|---|---|
+| Baseline | 1.38 s | |
+| Band pass as an LDS transpose (NCHW reads along x, NHWC writes along c) | 1.19 s | bit-identical; 200 -> 13 ms/step |
+| Conv register tile 64x64 a wave (was 32x32) | 1.03 s | bit-identical; conv 430 -> 266 ms |
+| Plain bf16 linears to hipBLASLt for any K % 16 (the 256 rule is Opus's) | ~1.0 s | K = 640 and the 77-row text K/V left the m128 kernel |
+| Bias added in hipBLASLt's bf16 -> f32 store | 0.96 s | the separate row-bias pass (66 ms) is gone |
+| Conv as an LDS implicit GEMM (128x128 a block, K step 32, double-buffered) | 0.79 s | conv 266 -> 149 ms; VAE convs too |
+| f16 weights to bf16 on the host in parallel, no f32 copy | first step 7.0 -> 3.0 s | the serial f32 decode was the first step |
+| Batched CFG for SDXL (added conditioning stacked too) | 0.79 s | neutral at 768/1024, 0.22 -> 0.19 s at 512; one pass instead of two |
+
+25-step 1024x1024 image: **44.4 s -> 24.8 s**. Against the old output: 40-48 dB
+PSNR (bf16 rounding of GEMM outputs, drift over steps); visually the same image.
+
+Tried and dropped:
+
+- Four waves a block on adjacent 64x64 register tiles: 266 -> 260 ms, noise;
+  cache sharing was not the limit.
+- Register double-buffering of the next K slice in the register-tiled conv: 266
+  -> 290 ms (more VGPRs, lower occupancy).
+
+The served path is no longer slower than the CLI (43 s vs 44 s with the old
+binary); the earlier 51 s was a memory-pressure moment. Still open: every request
+re-uploads the weights (~2 s of step 1 plus ~1 s before the VAE), and
+FLUX.2 / Krea run ~11 s a step, untouched by this work.
