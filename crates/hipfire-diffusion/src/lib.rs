@@ -1575,15 +1575,25 @@ impl ResidentWeight {
             let bf16 = ((bits + rounding_bias) >> 16) as u16;
             bytes.extend_from_slice(&bf16.to_le_bytes());
         }
+        Self::from_raw_parts(name, QT_DIFFUSION_TENSOR_BF16, shape, &bytes)
+    }
+
+    /// A weight of `quant_type` whose payload is `bytes`, in a temp file (tests).
+    pub(crate) fn from_raw_parts(
+        name: &str,
+        quant_type: u8,
+        shape: Vec<usize>,
+        bytes: &[u8],
+    ) -> Self {
         let path = std::env::temp_dir().join(format!(
-            "hipfire_resident_weight_{}_{}.bin",
+            "hipfire_resident_weight_{}_{quant_type}_{}.bin",
             name.replace(['/', '.'], "_"),
-            f32_data.len()
+            bytes.len()
         ));
-        std::fs::write(&path, &bytes).expect("write test resident weight");
+        std::fs::write(&path, bytes).expect("write test resident weight");
         Self {
             name: name.to_string(),
-            quant_type: QT_DIFFUSION_TENSOR_BF16,
+            quant_type,
             shape,
             path,
             data_offset: 0,

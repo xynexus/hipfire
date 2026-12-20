@@ -1268,14 +1268,22 @@ pub(crate) const DIFFUSION_RMS_NORM_ROWS_HIP_SRC: &str = r#"
 
 // Weighted RMSNorm, wave-per-row, single reduction pass, no LDS (gfx1103-safe).
 // out[c] = x[c] / sqrt(mean(x^2) + eps) * weight[c]. Matches the CPU
-// rms_norm_3d reference exactly.
+// rms_norm_3d reference exactly. With `shift`/`scale` ([batch, cols], rows in
+// batches of `seq`) the adaLN modulation follows in the same pass:
+// out = norm * (1 + scale) + shift, as diffusion_modulate_3d_f32 computes it.
 extern "C" __global__ void diffusion_rms_norm_rows_f32(
     const float* input,
     const float* weight,
     float* output,
     int rows,
     int cols,
-    float eps
+    float eps,
+    const float* shift,
+    const float* scale,
+    const float* cos_tab,
+    const float* sin_tab,
+    int seq,
+    int heads
 ) {
     int lane = threadIdx.x & 31;
     int wave = threadIdx.x >> 5;
@@ -1285,7 +1293,9 @@ extern "C" __global__ void diffusion_rms_norm_rows_f32(
     }
     long base = (long)row * cols;
 
+    // Unrolled so a lane has several loads in flight; the sum keeps its order.
     float ss = 0.0f;
+    #pragma unroll 8
     for (int c = lane; c < cols; c += 32) {
         float v = input[base + c];
         ss += v * v;
@@ -1295,6 +1305,29 @@ extern "C" __global__ void diffusion_rms_norm_rows_f32(
     }
     float inv_rms = rsqrtf(__shfl(ss, 0) / (float)cols + eps);
 
+    if (cos_tab) {
+        // Rows are heads of `heads` per token; interleaved-pair RoPE as
+        // diffusion_rope_qwen_f32 applies it, the pair partner one lane over
+        // (cols is a multiple of 32, so every lane runs every iteration).
+        const long freq = (long)((row / heads) % seq) * (cols >> 1);
+        #pragma unroll 4
+        for (int c = lane; c < cols; c += 32) {
+            const float own = input[base + c] * inv_rms * weight[c];
+            const float other = __shfl_xor(own, 1);
+            const float cs = cos_tab[freq + (c >> 1)], sn = sin_tab[freq + (c >> 1)];
+            output[base + c] = (c & 1) ? other * sn + own * cs : own * cs - other * sn;
+        }
+        return;
+    }
+    if (shift) {
+        const long mod = (long)(row / seq) * cols;
+        #pragma unroll 8
+        for (int c = lane; c < cols; c += 32) {
+            const float normed = input[base + c] * inv_rms * weight[c];
+            output[base + c] = normed * (1.0f + scale[mod + c]) + shift[mod + c];
+        }
+        return;
+    }
     for (int c = lane; c < cols; c += 32) {
         output[base + c] = input[base + c] * inv_rms * weight[c];
     }
@@ -1414,7 +1447,7 @@ template <int NP, int ND>
 __device__ __forceinline__ void attention_body(
     const _Float16* __restrict__ q, const _Float16* __restrict__ k,
     const _Float16* __restrict__ vt, float* __restrict__ output,
-    int batch, int q_seq, int k_seq, int hidden, int heads, int causal
+    int batch, int q_seq, int k_seq, int hidden, int heads, int kv_heads, int causal
 ) {
     const int tid = threadIdx.x & 31, t = tid & 15, hi = tid >> 4;
     const int gid = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
@@ -1425,12 +1458,15 @@ __device__ __forceinline__ void attention_body(
     const int qt = (gid / SPLIT) % q_tiles;
     const int bh = gid / SPLIT / q_tiles;
     const int b = bh / heads, head_off = (bh % heads) * NP * 16;
+    // Grouped-query attention: query head h reads key/value head
+    // h / (heads / kv_heads). Four query heads on one K/V head also share it in L2.
+    const int bkv = b * kv_heads + (bh % heads) / (heads / kv_heads);
     const int seqp = (k_seq + 15) & ~15;
     const int qi = qt * 16 + t;
     constexpr int DIMS = NP * 16;
     const _Float16* qrow = q + ((long)bh * q_tiles * 16 + qi) * DIMS;
-    const _Float16* vrow = vt + (long)bh * seqp * DIMS + (split * ND * 16 + t) * 16;
-    const _Float16* kbase = k + ((long)bh * seqp + t) * DIMS;
+    const _Float16* vrow = vt + (long)bkv * seqp * DIMS + (split * ND * 16 + t) * 16;
+    const _Float16* kbase = k + ((long)bkv * seqp + t) * DIMS;
     // Scores in log2 units, so the softmax is the native exp2.
     const float scale = 1.44269504f * rsqrtf((float)(NP * 16));
 
@@ -1510,9 +1546,9 @@ __device__ __forceinline__ void attention_body(
 #define ATTENTION(HEAD_DIM, ND)                                                        \
 extern "C" __global__ void diffusion_attention_wmma_h##HEAD_DIM(                       \
     const _Float16* q, const _Float16* k, const _Float16* vt, float* output,           \
-    int batch, int q_seq, int k_seq, int hidden, int heads, int causal) {              \
+    int batch, int q_seq, int k_seq, int hidden, int heads, int kv_heads, int causal) {\
     attention_body<HEAD_DIM / 16, ND>(                                                 \
-        q, k, vt, output, batch, q_seq, k_seq, hidden, heads, causal);                 \
+        q, k, vt, output, batch, q_seq, k_seq, hidden, heads, kv_heads, causal);       \
 }
 ATTENTION(64, 4)
 ATTENTION(80, 5)
@@ -1520,6 +1556,23 @@ ATTENTION(128, 8)
 ATTENTION(256, 8)
 ATTENTION(384, 8)
 ATTENTION(512, 8)
+"#;
+
+// SwiGLU on bf16 products, in place: up = bf16(up * silu(gate)), rounded to
+// nearest even as convert_f32_to_bf16 rounds.
+pub(crate) const DIFFUSION_SWIGLU_BF16_HIP_SRC: &str = r#"
+#include <hip/hip_runtime.h>
+
+extern "C" __global__ void diffusion_swiglu_bf16(
+    unsigned short* __restrict__ up, const unsigned short* __restrict__ gate, int n
+) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float u = __uint_as_float((unsigned)up[i] << 16);
+    const float g = __uint_as_float((unsigned)gate[i] << 16);
+    const unsigned bits = __float_as_uint(u * (g / (1.0f + expf(-g))));
+    up[i] = (unsigned short)((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
 "#;
 
 // Phase 3 — flash-style attention (online softmax, no seq×seq materialization).

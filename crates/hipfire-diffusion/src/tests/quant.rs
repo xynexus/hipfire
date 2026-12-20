@@ -761,6 +761,7 @@ fn wmma_attention_matches_cpu_reference() {
         (1, 48, 48, 2, 64),
         (1, 5, 3, 1, 64),
         (1, 70, 70, 2, 80),
+        (1, 40, 40, 2, 128),
         (1, 35, 50, 1, 512),
     ] {
         let hidden = heads * head_dim;
@@ -826,6 +827,57 @@ fn wmma_attention_matches_cpu_reference() {
     }
 }
 
+/// Grouped-query attention: K/V with fewer heads than Q, read by the kernel
+/// directly, against the CPU reference on K/V expanded to every query head.
+#[test]
+fn wmma_gqa_attention_matches_expanded_reference() {
+    let Ok(mut gpu) = hipfire_rdna::Gpu::init_with_device(0) else {
+        eprintln!("skip: ROCm GPU unavailable for GQA attention test");
+        return;
+    };
+    let (batch, q_seq, k_seq, heads, kv_heads, head_dim) = (2usize, 40, 45, 4, 2, 128);
+    let fill = |seq: usize, width: usize, seed: f32| CpuTensor {
+        shape: vec![batch, seq, width],
+        data: (0..batch * seq * width)
+            .map(|i| (i as f32 * 0.7131 + seed).sin() * (1.0 + (i % 7) as f32 * 0.2))
+            .collect(),
+    };
+    let q = fill(q_seq, heads * head_dim, 0.3);
+    let (k, v) = (
+        fill(k_seq, kv_heads * head_dim, 1.7),
+        fill(k_seq, kv_heads * head_dim, 2.9),
+    );
+    let expand = |t: &CpuTensor| CpuTensor {
+        shape: vec![batch, k_seq, heads * head_dim],
+        data: t
+            .data
+            .chunks_exact(kv_heads * head_dim)
+            .flat_map(|row| {
+                (0..heads).flat_map(move |h| {
+                    let g = h / (heads / kv_heads);
+                    row[g * head_dim..(g + 1) * head_dim].iter().copied()
+                })
+            })
+            .collect(),
+    };
+    let cpu = scaled_dot_product_attention(&q, &expand(&k), &expand(&v), heads).unwrap();
+    let up = |gpu: &mut hipfire_rdna::Gpu, t: &CpuTensor| gpu.upload_f32(&t.data, &t.shape);
+    let (q, k, v) = (
+        up(&mut gpu, &q).unwrap(),
+        up(&mut gpu, &k).unwrap(),
+        up(&mut gpu, &v).unwrap(),
+    );
+    let out = scaled_dot_product_attention_resident(&mut gpu, &q, &k, &v, heads).unwrap();
+    let hip = download_resident(&mut gpu, &out).unwrap();
+    let worst = hip
+        .data
+        .iter()
+        .zip(&cpu.data)
+        .map(|(h, c)| (h - c).abs())
+        .fold(0.0f32, f32::max);
+    assert!(worst < 5e-3, "GQA max error {worst}");
+}
+
 /// Uploading from the file must not leave an f32 copy behind.
 #[test]
 fn lazy_weight_uploads_without_decoding() {
@@ -878,4 +930,142 @@ fn attention_throughput() {
         );
         gpu.free_tensor(x).unwrap();
     }
+}
+
+/// The bf16 SwiGLU feed-forward against the f32 one on the same plain-int8
+/// weights: bit for bit, since the f32 path widens the same bf16 products and
+/// rounds the gated value the same way before the down product.
+#[test]
+fn bf16_swiglu_ffn_matches_f32_path_exactly() {
+    let Ok(mut gpu) = hipfire_rdna::Gpu::init_with_device(0) else {
+        eprintln!("skip: ROCm GPU unavailable for bf16 FFN test");
+        return;
+    };
+    let mut cache = RocmWeightCache::default();
+    let oq8 = |name: &str, m: usize, k: usize, seed: f32| {
+        let mut bytes: Vec<u8> = (0..m * k)
+            .map(|i| ((i as f32 * 0.618 + seed).sin() * 127.0) as i8 as u8)
+            .collect();
+        for g in 0..m * k / 256 {
+            bytes.extend_from_slice(&(0.002 + g as f32 * 1e-5).to_le_bytes());
+        }
+        ResidentWeight::from_raw_parts(name, QT_DIFFUSION_TENSOR_OQ8_PLAIN, vec![m, k], &bytes)
+    };
+    let (rows, hidden, width) = (70usize, 256usize, 512usize);
+    let (up, gate, down) = (
+        oq8("ffn/up", width, hidden, 0.1),
+        oq8("ffn/gate", width, hidden, 0.7),
+        oq8("ffn/down", hidden, width, 1.3),
+    );
+    if !expands(&mut gpu, &up) {
+        eprintln!("skip: no hipBLASLt route");
+        return;
+    }
+    let data: Vec<f32> = (0..rows * hidden)
+        .map(|i| (i as f32 * 0.37).sin() * 2.0)
+        .collect();
+    let x = gpu.upload_f32(&data, &[1, rows, hidden]).unwrap();
+    let f32_path = {
+        let u = linear_resident_weight_resident(&mut gpu, &mut cache, &x, &up, None).unwrap();
+        let g = linear_resident_weight_resident(&mut gpu, &mut cache, &x, &gate, None).unwrap();
+        let a = swiglu_gate_3d_resident(&mut gpu, &u, &g).unwrap();
+        let out = linear_resident_weight_resident(&mut gpu, &mut cache, &a, &down, None).unwrap();
+        download_resident(&mut gpu, &out).unwrap().data
+    };
+    let bf16_path = {
+        let out = swiglu_ffn_bf16_resident(&mut gpu, &mut cache, &x, &up, &gate, &down).unwrap();
+        download_resident(&mut gpu, &out).unwrap().data
+    };
+    assert!(f32_path.iter().any(|v| *v != 0.0));
+    assert_eq!(f32_path, bf16_path);
+}
+
+/// RMS norm with the adaLN modulation in the same pass equals the two kernels.
+#[test]
+fn rms_norm_modulate_matches_two_passes_exactly() {
+    let Ok(mut gpu) = hipfire_rdna::Gpu::init_with_device(0) else {
+        eprintln!("skip: ROCm GPU unavailable for fused RMS norm test");
+        return;
+    };
+    let mut cache = RocmWeightCache::default();
+    let (batch, seq, width) = (2usize, 37usize, 200usize);
+    let wave = |n: usize, seed: f32| -> Vec<f32> {
+        (0..n).map(|i| (i as f32 * 0.731 + seed).sin()).collect()
+    };
+    let x = gpu
+        .upload_f32(&wave(batch * seq * width, 0.2), &[batch, seq, width])
+        .unwrap();
+    let shift = gpu
+        .upload_f32(&wave(batch * width, 1.1), &[batch, width])
+        .unwrap();
+    let scale = gpu
+        .upload_f32(&wave(batch * width, 2.3), &[batch, width])
+        .unwrap();
+    let weight = CpuTensor {
+        shape: vec![width],
+        data: wave(width, 3.7),
+    };
+    let normed = rms_norm_resident(&mut gpu, &mut cache, &x, &weight, 1e-5).unwrap();
+    let two = modulate_3d_resident(&mut gpu, &normed, &shift, &scale).unwrap();
+    let one = rms_norm_modulate_resident(
+        &mut gpu,
+        &mut cache,
+        &x,
+        &weight,
+        1e-5,
+        Some((&shift, &scale)),
+    )
+    .unwrap();
+    let (two, one) = (
+        download_resident(&mut gpu, &two).unwrap().data,
+        download_resident(&mut gpu, &one).unwrap().data,
+    );
+    assert_eq!(two, one);
+}
+
+/// Head norm with the RoPE in the same pass equals the two kernels.
+#[test]
+fn qk_norm_rope_matches_two_passes_exactly() {
+    let Ok(mut gpu) = hipfire_rdna::Gpu::init_with_device(0) else {
+        eprintln!("skip: ROCm GPU unavailable for fused QK-norm test");
+        return;
+    };
+    let mut cache = RocmWeightCache::default();
+    let (batch, seq, heads, head_dim) = (2usize, 19usize, 3usize, 64usize);
+    let wave = |n: usize, seed: f32| -> Vec<f32> {
+        (0..n).map(|i| (i as f32 * 0.731 + seed).sin()).collect()
+    };
+    let shape = [batch, seq, heads * head_dim];
+    let data = wave(batch * seq * heads * head_dim, 0.2);
+    let weight = CpuTensor {
+        shape: vec![head_dim],
+        data: wave(head_dim, 3.7),
+    };
+    let table = |seed: f32| CpuTensor {
+        shape: vec![seq, head_dim / 2],
+        data: wave(seq * head_dim / 2, seed),
+    };
+    let (cos, sin) = (table(0.4), table(1.9));
+    let x = gpu.upload_f32(&data, &shape).unwrap();
+    let normed = qk_norm_heads_resident(
+        &mut gpu,
+        &mut cache,
+        x,
+        Some(&weight),
+        heads,
+        head_dim,
+        1e-6,
+    )
+    .unwrap();
+    let two =
+        rope_qwen_resident(&mut gpu, &mut cache, &normed, &cos, &sin, heads, head_dim).unwrap();
+    let x = gpu.upload_f32(&data, &shape).unwrap();
+    let one = qk_norm_rope_resident(
+        &mut gpu, &mut cache, x, &weight, heads, head_dim, 1e-6, &cos, &sin,
+    )
+    .unwrap();
+    assert_eq!(
+        download_resident(&mut gpu, &two).unwrap().data,
+        download_resident(&mut gpu, &one).unwrap().data
+    );
 }

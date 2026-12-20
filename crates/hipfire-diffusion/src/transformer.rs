@@ -1627,14 +1627,14 @@ impl TransformerAttentionStreamProjection {
     }
 
     /// Fully resident Q/K/V projection: resident hidden -> (q, k, v) resident,
-    /// each `[batch, seq, heads*head_dim]`, with per-head QK-norm and GQA expand
-    /// applied on-device. Mirrors project_qkv_with_runtime_context.
-    #[allow(dead_code)]
+    /// q `[batch, seq, heads*head_dim]` and k/v with their own (GQA) heads, q and
+    /// k head-normed and then rotated by `rotary` when given (one pass each).
     pub(crate) fn project_qkv_resident(
         &self,
         hidden: &hipfire_rdna::GpuTensor,
         heads: usize,
         head_dim: usize,
+        rotary: Option<&RotaryFrequencies>,
         gpu: &mut hipfire_rdna::Gpu,
         cache: &mut RocmWeightCache,
     ) -> DiffusionResult<(
@@ -1670,30 +1670,27 @@ impl TransformerAttentionStreamProjection {
             kv_width / head_dim
         };
 
-        let q = qk_norm_heads_resident(
-            gpu,
-            cache,
-            q,
-            self.norm_q_weight.as_ref(),
-            heads,
-            head_dim,
-            1e-6,
-        )?;
-        let k = qk_norm_heads_resident(
-            gpu,
-            cache,
-            k,
-            self.norm_k_weight.as_ref(),
-            kv_heads,
-            head_dim,
-            1e-6,
-        )?;
+        let norm_rope = |gpu: &mut hipfire_rdna::Gpu,
+                         cache: &mut RocmWeightCache,
+                         x: hipfire_rdna::GpuTensor,
+                         weight: Option<&CpuTensor>,
+                         heads: usize| match (weight, rotary) {
+            (Some(weight), Some(freqs)) => qk_norm_rope_resident(
+                gpu, cache, x, weight, heads, head_dim, 1e-6, &freqs.cos, &freqs.sin,
+            ),
+            (weight, None) => qk_norm_heads_resident(gpu, cache, x, weight, heads, head_dim, 1e-6),
+            (None, Some(freqs)) => {
+                let rotated =
+                    rope_qwen_resident(gpu, cache, &x, &freqs.cos, &freqs.sin, heads, head_dim)?;
+                free_resident(gpu, x)?;
+                Ok(rotated)
+            }
+        };
+        let q = norm_rope(gpu, cache, q, self.norm_q_weight.as_ref(), heads)?;
+        let k = norm_rope(gpu, cache, k, self.norm_k_weight.as_ref(), kv_heads)?;
 
-        let k_exp = repeat_kv_heads_resident(gpu, &k, heads, kv_heads, head_dim)?;
-        free_resident(gpu, k)?;
-        let v_exp = repeat_kv_heads_resident(gpu, &v, heads, kv_heads, head_dim)?;
-        free_resident(gpu, v)?;
-        Ok((q, k_exp, v_exp))
+        // K/V keep their own heads: attention maps query heads onto them.
+        Ok((q, k, v))
     }
 
     /// Fully resident output projection.
@@ -2033,32 +2030,51 @@ impl NativeTransformerAttentionProjection {
         gpu: &mut hipfire_rdna::Gpu,
         cache: &mut RocmWeightCache,
     ) -> DiffusionResult<hipfire_rdna::GpuTensor> {
-        let (mut q, mut k, v) =
-            self.image
-                .project_qkv_resident(hidden, self.heads, self.head_dim, gpu, cache)?;
-        if let Some(freqs) = rotary {
-            let q_rot = rope_qwen_resident(
-                gpu,
-                cache,
-                &q,
-                &freqs.cos,
-                &freqs.sin,
+        // q, k, v and the gate all project `hidden`: one bf16 conversion.
+        let (projected, gate) = sharing_input(gpu, |gpu| {
+            let qkv = self.image.project_qkv_resident(
+                hidden,
                 self.heads,
                 self.head_dim,
-            )?;
-            free_resident(gpu, q)?;
-            q = q_rot;
-            let k_rot = rope_qwen_resident(
+                rotary,
                 gpu,
                 cache,
-                &k,
-                &freqs.cos,
-                &freqs.sin,
-                self.heads,
-                self.head_dim,
             )?;
-            free_resident(gpu, k)?;
-            k = k_rot;
+            let gate = match self.gate_weight.as_ref() {
+                Some(weight) => Some(linear_resident_weight_resident(
+                    gpu,
+                    cache,
+                    hidden,
+                    weight,
+                    self.gate_bias.as_ref(),
+                )?),
+                None => None,
+            };
+            Ok::<_, DiffusionError>((qkv, gate))
+        })?;
+        let (q, k, v) = projected;
+        // Debug: HIPFIRE_DUMP_GATE prints sigmoid(gate) stats. If the gate
+        // collapses toward 0 the attention output is suppressed and tokens
+        // stop mixing (a candidate for the residual token-grid).
+        if let Some(gate) = gate.as_ref() {
+            if std::env::var("HIPFIRE_DUMP_GATE").is_ok_and(|v| !v.is_empty()) {
+                if let Ok(g_host) = download_resident(gpu, gate) {
+                    let n = g_host.data.len().max(1);
+                    let (mut s, mut lo, mut hi) = (0.0f64, 1.0f32, 0.0f32);
+                    for v in &g_host.data {
+                        let sg = 1.0f32 / (1.0 + (-v).exp());
+                        s += sg as f64;
+                        lo = lo.min(sg);
+                        hi = hi.max(sg);
+                    }
+                    eprintln!(
+                        "[gate] sigmoid(gate) mean={:.4} min={:.4} max={:.4}",
+                        s / n as f64,
+                        lo,
+                        hi
+                    );
+                }
+            }
         }
         let attn_start = if crate::gpu_ops::profile::enabled() {
             Some(std::time::Instant::now())
@@ -2073,44 +2089,17 @@ impl NativeTransformerAttentionProjection {
                 start.elapsed().as_nanos() as u64,
             );
         }
-        free_resident(gpu, q)?;
-        free_resident(gpu, k)?;
-        free_resident(gpu, v)?;
-
-        let gated = match self.gate_weight.as_ref() {
-            Some(weight) => {
-                let gate = linear_resident_weight_resident(
-                    gpu,
-                    cache,
-                    hidden,
-                    weight,
-                    self.gate_bias.as_ref(),
-                )?;
-                // Debug: HIPFIRE_DUMP_GATE prints sigmoid(gate) stats. If the gate
-                // collapses toward 0 the attention output is suppressed and tokens
-                // stop mixing (a candidate for the residual token-grid).
-                if std::env::var("HIPFIRE_DUMP_GATE").is_ok_and(|v| !v.is_empty()) {
-                    if let Ok(g_host) = download_resident(gpu, &gate) {
-                        let n = g_host.data.len().max(1);
-                        let (mut s, mut lo, mut hi) = (0.0f64, 1.0f32, 0.0f32);
-                        for v in &g_host.data {
-                            let sg = 1.0f32 / (1.0 + (-v).exp());
-                            s += sg as f64;
-                            lo = lo.min(sg);
-                            hi = hi.max(sg);
-                        }
-                        eprintln!(
-                            "[gate] sigmoid(gate) mean={:.4} min={:.4} max={:.4}",
-                            s / n as f64,
-                            lo,
-                            hi
-                        );
-                    }
-                }
-                let g = sigmoid_gate_3d_resident(gpu, &attention, &gate)?;
+        for tensor in [q, k, v] {
+            free_resident(gpu, tensor)?;
+        }
+        // Gating as the attention is stored was tried: the gate read in the
+        // kernel's scattered store order cost 4x the separate pass.
+        let gated = match gate {
+            Some(gate) => {
+                let gated = sigmoid_gate_3d_resident(gpu, &attention, &gate)?;
                 free_resident(gpu, gate)?;
                 free_resident(gpu, attention)?;
-                g
+                gated
             }
             None => attention,
         };
@@ -2136,11 +2125,12 @@ impl NativeTransformerAttentionProjection {
             &image_hidden,
             self.heads,
             self.head_dim,
+            None,
             gpu,
             cache,
         )?;
         let (text_q, text_k, text_v) =
-            text.project_qkv_resident(&text_hidden, self.heads, self.head_dim, gpu, cache)?;
+            text.project_qkv_resident(&text_hidden, self.heads, self.head_dim, None, gpu, cache)?;
         free_resident(gpu, image_hidden)?;
         free_resident(gpu, text_hidden)?;
         let image_q_rot = rope_qwen_resident(
@@ -2692,15 +2682,20 @@ impl TransformerFeedForwardStream {
         gpu: &mut hipfire_rdna::Gpu,
         cache: &mut RocmWeightCache,
     ) -> DiffusionResult<hipfire_rdna::GpuTensor> {
-        const TOKENS: usize = 2048;
+        // Rows per pass, for the memory beside a chat model; the bf16 route
+        // holds a third of the bytes per row. Passes are even: each expands
+        // every weight again, and a short tail (Krea-2 1024px used to run
+        // 2048 + 2048 + 8) pays that for a few rows.
+        let tokens = if self.bf16_route(gpu) { 3 * 2048 } else { 2560 };
         let [batch, seq, width] = resident_dims3(&hidden.shape, "feed-forward input")?;
         let rows = batch * seq;
-        if rows <= TOKENS {
+        if rows <= tokens {
             return self.forward_rows_resident(hidden, gpu, cache);
         }
+        let step = rows.div_ceil(rows.div_ceil(tokens));
         let output = alloc_resident_f32(gpu, &hidden.shape)?;
-        for start in (0..rows).step_by(TOKENS) {
-            let shape = [1, TOKENS.min(rows - start), width];
+        for start in (0..rows).step_by(step) {
+            let shape = [1, step.min(rows - start), width];
             let part = view_resident(hidden, start * width, &shape);
             let part = self.forward_rows_resident(&part, gpu, cache)?;
             let bytes = shape.iter().product::<usize>() * 4;
@@ -2710,6 +2705,20 @@ impl TransformerFeedForwardStream {
             free_resident(gpu, part)?;
         }
         Ok(output)
+    }
+
+    /// Whether [`swiglu_ffn_bf16_resident`] takes this feed-forward.
+    fn bf16_route(&self, gpu: &mut hipfire_rdna::Gpu) -> bool {
+        let (Some(up), Some(gate)) = (self.up_weight.as_ref(), self.gate_weight.as_ref()) else {
+            return false;
+        };
+        matches!(self.activation, TransformerFeedForwardActivation::SwiGlu)
+            && self.up_bias.is_none()
+            && self.gate_bias.is_none()
+            && self.down_bias.is_none()
+            && [up, gate, &self.down_weight]
+                .iter()
+                .all(|weight| expands(gpu, weight))
     }
 
     /// Fully device-resident FFN forward: a resident `GpuTensor` in/out with no
@@ -2722,6 +2731,13 @@ impl TransformerFeedForwardStream {
         gpu: &mut hipfire_rdna::Gpu,
         cache: &mut RocmWeightCache,
     ) -> DiffusionResult<hipfire_rdna::GpuTensor> {
+        if let (true, Some(up), Some(gate)) = (
+            self.bf16_route(gpu),
+            self.up_weight.as_ref(),
+            self.gate_weight.as_ref(),
+        ) {
+            return swiglu_ffn_bf16_resident(gpu, cache, hidden, up, gate, &self.down_weight);
+        }
         let activated = match self.activation {
             TransformerFeedForwardActivation::Gelu => {
                 let proj_weight = self.proj_weight.as_ref().ok_or_else(|| {
@@ -3126,9 +3142,14 @@ impl NativeTransformerBlock {
         let postgate = upload(5)?;
 
         // Attention: modulate(rms_norm(norm1)) -> attn -> gated residual.
-        let normed1 = rms_norm_resident(gpu, cache, hidden, norm1_weight, 1e-5)?;
-        let attn_input = modulate_3d_resident(gpu, &normed1, &preshift, &prescale)?;
-        free_resident(gpu, normed1)?;
+        let attn_input = rms_norm_modulate_resident(
+            gpu,
+            cache,
+            hidden,
+            norm1_weight,
+            1e-5,
+            Some((&preshift, &prescale)),
+        )?;
         let attention =
             self.attention
                 .attend_krea_self_gated_resident(&attn_input, rotary, gpu, cache)?;
@@ -3137,9 +3158,14 @@ impl NativeTransformerBlock {
         free_resident(gpu, attention)?;
 
         // FFN: modulate(rms_norm(norm2)) -> ffn -> gated residual.
-        let normed2 = rms_norm_resident(gpu, cache, &hidden2, norm2_weight, 1e-5)?;
-        let ff_input = modulate_3d_resident(gpu, &normed2, &postshift, &postscale)?;
-        free_resident(gpu, normed2)?;
+        let ff_input = rms_norm_modulate_resident(
+            gpu,
+            cache,
+            &hidden2,
+            norm2_weight,
+            1e-5,
+            Some((&postshift, &postscale)),
+        )?;
         let feed_forward = self
             .feed_forward
             .forward_image_resident(&ff_input, gpu, cache)?;

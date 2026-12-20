@@ -736,6 +736,33 @@ impl Gpu {
         self.gemm_opus_bf16_hipblaslt(w, OpusBf16::Qtip4, x_rot, y, m, k, n)
     }
 
+    /// [`Self::gemm_oq8_bf16_hipblaslt`] (`int8`) or the Oq4 one, with either
+    /// side bf16: a bf16 `x` is read as rows of `k`, a bf16 `y` takes the
+    /// product as hipBLASLt writes it (what an f32 `y` gets widened from). An f32
+    /// `x` is converted; calls with the same `Some(generation)` convert it once,
+    /// for several projections of one input -- use a fresh generation whenever
+    /// `x` may have changed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_oq_plain_bf16_hipblaslt(
+        &mut self,
+        w: &GpuTensor,
+        int8: bool,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        n: usize,
+        generation: Option<u64>,
+    ) -> HipResult<()> {
+        let fmt = if int8 { OpusBf16::Oq8 } else { OpusBf16::Oq4 };
+        let x = if x.dtype == DType::BF16 {
+            Bf16Act::Raw((x.buf.as_ptr() as *const c_void, k))
+        } else {
+            Bf16Act::Shared(x, generation)
+        };
+        self.gemm_opus_bf16_hipblaslt_x(w, fmt, x, y, m, k, n)
+    }
+
     pub fn gemm_oq4_bf16_hipblaslt(
         &mut self,
         w: &GpuTensor,
@@ -1176,7 +1203,7 @@ impl Gpu {
         k: usize,
         n: usize,
     ) -> HipResult<()> {
-        self.gemm_opus_bf16_hipblaslt_x(w, fmt, Bf16Act::Convert(x_rot), y, m, k, n)
+        self.gemm_opus_bf16_hipblaslt_x(w, fmt, Bf16Act::Shared(x_rot, None), y, m, k, n)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1192,8 +1219,8 @@ impl Gpu {
     ) -> HipResult<()> {
         self.bind_thread()?;
         let x16 = match x {
-            Bf16Act::Convert(x_rot) => {
-                self.hblt_x16(x_rot.buf.as_ptr() as *const c_void, n, k, None)?
+            Bf16Act::Shared(x, generation) => {
+                self.hblt_x16(x.buf.as_ptr() as *const c_void, n, k, generation)?
             }
             Bf16Act::Ready(x16) => (x16.buf.as_ptr() as *const c_void, k + x_pad(k) as usize),
             Bf16Act::Raw(x16) => x16,
@@ -1380,7 +1407,8 @@ impl Gpu {
 
 /// An f32 activation to convert, or one already in bf16.
 enum Bf16Act<'a> {
-    Convert(&'a GpuTensor),
+    /// Converted once per activation generation (`Some`): projections of one input.
+    Shared(&'a GpuTensor, Option<u64>),
     Ready(&'a GpuTensor),
     /// bf16 rows and their stride.
     Raw((*const c_void, usize)),

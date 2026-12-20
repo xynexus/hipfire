@@ -2280,6 +2280,83 @@ pub(crate) fn linear_resident_weight_hip_on_gpu(
     })
 }
 
+thread_local! {
+    static SHARED_INPUT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` with the plain int4/int8 projections of one input (q/k/v/gate, FFN
+/// up/gate) converting it to bf16 once rather than once per projection. The
+/// input must not change inside `f`.
+pub(crate) fn sharing_input<R>(
+    gpu: &mut hipfire_rdna::Gpu,
+    f: impl FnOnce(&mut hipfire_rdna::Gpu) -> R,
+) -> R {
+    gpu.oq_act_gen = gpu.oq_act_gen.wrapping_add(1);
+    let previous = SHARED_INPUT.with(|shared| shared.replace(Some(gpu.oq_act_gen)));
+    let result = f(gpu);
+    SHARED_INPUT.with(|shared| shared.set(previous));
+    result
+}
+
+/// Whether [`expand_multiply`] takes `weight`: stored as plain int4/int8, on a
+/// GPU with the hipBLASLt route.
+pub(crate) fn expands(gpu: &mut hipfire_rdna::Gpu, weight: &ResidentWeight) -> bool {
+    matches!(
+        weight.quant_type,
+        QT_DIFFUSION_TENSOR_OQ8_PLAIN | QT_DIFFUSION_TENSOR_OQ4_PLAIN
+    )
+    // The row floor is the LLM's, whose alternative for few rows is a GEMV on
+    // the packed weight. There is none here, so rows never decide it.
+    && gpu.qtip_bf16_route(hipfire_rdna::Gpu::GEMV_ROWS_MAX + 1, weight.shape[1])
+}
+
+/// SwiGLU feed-forward kept in bf16 between its products, for weights
+/// [`expands`] takes and no biases: up/gate come out of hipBLASLt as bf16 (the
+/// values the f32 path widens), `up * silu(gate)` is rounded to bf16 in place
+/// (what the down product's conversion did), and the down product reads it.
+/// Same numbers, a third of the f32 path's bytes per row.
+pub(crate) fn swiglu_ffn_bf16_resident(
+    gpu: &mut hipfire_rdna::Gpu,
+    cache: &mut RocmWeightCache,
+    hidden: &hipfire_rdna::GpuTensor,
+    up: &ResidentWeight,
+    gate: &ResidentWeight,
+    down: &ResidentWeight,
+) -> DiffusionResult<hipfire_rdna::GpuTensor> {
+    let [batch, seq, _] = resident_dims3(&hidden.shape, "feed-forward input")?;
+    let (rows, width, out_width) = (batch * seq, up.shape[0], down.shape[0]);
+    let alloc = |gpu: &mut hipfire_rdna::Gpu| {
+        gpu.alloc_tensor(&[batch, seq, width], hipfire_rdna::DType::BF16)
+            .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))
+    };
+    let (up16, gate16) = (alloc(gpu)?, alloc(gpu)?);
+    sharing_input(gpu, |gpu| {
+        expand_multiply(gpu, cache, up, hidden, &up16, rows)?;
+        expand_multiply(gpu, cache, gate, hidden, &gate16, rows)
+    })?;
+    let n = rows * width;
+    let mut args = hip_bridge::KernargBlob::new();
+    args.push_ptr(up16.buf.as_ptr());
+    args.push_ptr(gate16.buf.as_ptr());
+    args.push_i32(i32_kernel_dim("SwiGLU elements", n)?);
+    args.pad_to(16);
+    ensure_and_launch_diffusion_kernel(
+        gpu,
+        "diffusion_swiglu_bf16",
+        DIFFUSION_SWIGLU_BF16_HIP_SRC,
+        "diffusion_swiglu_bf16",
+        [n.div_ceil(256) as u32, 1, 1],
+        [256, 1, 1],
+        0,
+        &mut args,
+    )?;
+    free_resident(gpu, gate16)?;
+    let output = alloc_resident_f32(gpu, &[batch, seq, out_width])?;
+    expand_multiply(gpu, cache, down, &up16, &output, rows)?;
+    free_resident(gpu, up16)?;
+    Ok(output)
+}
+
 /// Multiply by a weight the artifact stores as plain int4/int8: expand it to bf16
 /// and run hipBLASLt, as the LLM prefill does. `false` when the weight is not
 /// stored that way or this GPU has no route for it.
@@ -2294,16 +2371,11 @@ fn expand_multiply(
     output: &hipfire_rdna::GpuTensor,
     rows: usize,
 ) -> DiffusionResult<bool> {
+    if !expands(gpu, weight) {
+        return Ok(false);
+    }
     let int8 = weight.quant_type == QT_DIFFUSION_TENSOR_OQ8_PLAIN;
-    if !int8 && weight.quant_type != QT_DIFFUSION_TENSOR_OQ4_PLAIN {
-        return Ok(false);
-    }
     let (m, k) = (weight.shape[0], weight.shape[1]);
-    // The row floor is the LLM's, whose alternative for few rows is a GEMV on
-    // the packed weight. There is none here.
-    if !gpu.qtip_bf16_route(rows.max(hipfire_rdna::Gpu::GEMV_ROWS_MAX + 1), k) {
-        return Ok(false);
-    }
     let start = profile::enabled().then(std::time::Instant::now);
     let (ptr, _, groups) = if int8 {
         cache.resident_oq8(gpu, weight)?
@@ -2316,12 +2388,9 @@ fn expand_multiply(
         shape: vec![bytes],
         dtype: hipfire_rdna::DType::Raw,
     };
-    if int8 {
-        gpu.gemm_oq8_bf16_hipblaslt(&view, input, output, m, k, rows)
-    } else {
-        gpu.gemm_oq4_bf16_hipblaslt(&view, input, output, m, k, rows)
-    }
-    .map_err(|e| DiffusionError::BackendUnavailable(e.to_string()))?;
+    let generation = SHARED_INPUT.with(std::cell::Cell::get);
+    gpu.gemm_oq_plain_bf16_hipblaslt(&view, int8, input, output, m, k, rows, generation)
+        .map_err(|e| DiffusionError::BackendUnavailable(e.to_string()))?;
     if let Some(start) = start {
         let _ = gpu.hip.device_synchronize();
         profile::add(&profile::GEMM_NS, start.elapsed().as_nanos() as u64);
@@ -4345,9 +4414,14 @@ fn attention_wmma_resident(
     let [batch, q_seq, hidden] = resident_dims3(&q.shape, "SDPA query")?;
     let k_seq = k.shape[1];
     let head_dim = hidden / heads;
+    // Grouped-query attention: K/V carry fewer heads; the kernel maps each
+    // query head to its key/value head.
+    let kv_heads = k.shape[2] / head_dim;
     let dim = |value: usize| i32_kernel_dim("attention", value);
     let mut pack = |input: &hipfire_rdna::GpuTensor, values: bool| {
         let seq = input.shape[1];
+        let hidden = input.shape[2];
+        let heads = hidden / head_dim;
         let padded = seq.next_multiple_of(16);
         let total = batch * padded * hidden;
         let packed = gpu
@@ -4388,7 +4462,15 @@ fn attention_wmma_resident(
     for tensor in [&q16, &k16, &vt16, output] {
         args.push_ptr(tensor.buf.as_ptr());
     }
-    for value in [batch, q_seq, k_seq, hidden, heads, causal as usize] {
+    for value in [
+        batch,
+        q_seq,
+        k_seq,
+        hidden,
+        heads,
+        kv_heads,
+        causal as usize,
+    ] {
         args.push_i32(dim(value)?);
     }
     args.pad_to(16);
@@ -4425,13 +4507,27 @@ pub(crate) fn scaled_dot_product_attention_resident(
             q.shape, k.shape, v.shape
         )));
     }
-    if heads == 0 || hidden != k_hidden || hidden % heads != 0 {
+    // K/V may carry fewer heads than Q (grouped-query attention).
+    let gqa_ok = |head_dim: usize| {
+        k_hidden % head_dim == 0 && heads % (k_hidden / head_dim).max(1) == 0 && k_hidden > 0
+    };
+    if heads == 0 || hidden % heads != 0 || !gqa_ok(hidden / heads) {
         return Err(DiffusionError::InvalidMetadata(format!(
             "attention hidden size {hidden} is incompatible with key size {k_hidden} and heads {heads}"
         )));
     }
-    pause::offer(gpu)?;
     let head_dim = hidden / heads;
+    if k_hidden != hidden && !has_wmma_attention(gpu, head_dim) {
+        // Only the WMMA kernel maps heads itself; expand K/V for the others.
+        let kv_heads = k_hidden / head_dim;
+        let k = repeat_kv_heads_resident(gpu, k, heads, kv_heads, head_dim)?;
+        let v = repeat_kv_heads_resident(gpu, v, heads, kv_heads, head_dim)?;
+        let output = scaled_dot_product_attention_resident(gpu, q, &k, &v, heads);
+        free_resident(gpu, k)?;
+        free_resident(gpu, v)?;
+        return output;
+    }
+    pause::offer(gpu)?;
     let output_shape = [batch, q_seq, hidden];
     let output_elements = checked_shape_elements("SDPA output", &output_shape)?;
     gpu.bind_thread()
@@ -4646,6 +4742,33 @@ pub(crate) fn rms_norm_resident(
     weight: &CpuTensor,
     eps: f32,
 ) -> DiffusionResult<hipfire_rdna::GpuTensor> {
+    rms_norm_modulate_resident(gpu, cache, input, weight, eps, None)
+}
+
+/// [`rms_norm_resident`] then [`modulate_3d_resident`] by `(shift, scale)`, in
+/// one pass over a 3D input: the same numbers, a third of the traffic.
+pub(crate) fn rms_norm_modulate_resident(
+    gpu: &mut hipfire_rdna::Gpu,
+    cache: &mut RocmWeightCache,
+    input: &hipfire_rdna::GpuTensor,
+    weight: &CpuTensor,
+    eps: f32,
+    modulation: Option<(&hipfire_rdna::GpuTensor, &hipfire_rdna::GpuTensor)>,
+) -> DiffusionResult<hipfire_rdna::GpuTensor> {
+    let seq = match modulation {
+        Some((shift, scale)) => {
+            let [batch, seq, width] = resident_dims3(&input.shape, "modulate input")?;
+            if shift.shape.as_slice() != [batch, width] || scale.shape.as_slice() != [batch, width]
+            {
+                return Err(DiffusionError::InvalidMetadata(format!(
+                    "modulate shift/scale shapes {:?}/{:?} != [{batch}, {width}]",
+                    shift.shape, scale.shape
+                )));
+            }
+            seq
+        }
+        None => 1,
+    };
     let width = input.shape.last().copied().ok_or_else(|| {
         DiffusionError::InvalidMetadata("rms_norm input must have at least one dim".to_string())
     })?;
@@ -4663,7 +4786,85 @@ pub(crate) fn rms_norm_resident(
         return Ok(output);
     }
     let weight_ptr = cache.resident_ptr(gpu, weight)?;
+    let null = std::ptr::null();
+    let (shift, scale) = modulation.map_or((null, null), |(shift, scale)| {
+        (
+            shift.buf.as_ptr() as *const _,
+            scale.buf.as_ptr() as *const _,
+        )
+    });
     let rows = output_elements / width;
+    let epilogue = [shift, scale, null, null];
+    launch_rms_rows(
+        gpu, input, weight_ptr, &output, rows, width, eps, epilogue, seq, 1,
+    )?;
+    Ok(output)
+}
+
+/// Per-head RMS norm of `[batch, seq, heads * head_dim]` q or k, then the
+/// interleaved-pair RoPE of [`rope_qwen_resident`] by `cos`/`sin` (`[seq,
+/// head_dim / 2]`), in one pass: the same numbers as the two kernels.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn qk_norm_rope_resident(
+    gpu: &mut hipfire_rdna::Gpu,
+    cache: &mut RocmWeightCache,
+    input: hipfire_rdna::GpuTensor,
+    weight: &CpuTensor,
+    heads: usize,
+    head_dim: usize,
+    eps: f32,
+    cos: &CpuTensor,
+    sin: &CpuTensor,
+) -> DiffusionResult<hipfire_rdna::GpuTensor> {
+    let [batch, seq, width] = resident_dims3(&input.shape, "QK-norm input")?;
+    // A lane's pair partner is its neighbour: whole waves per head row.
+    if head_dim % 32 != 0 || width != heads * head_dim || weight.shape.as_slice() != [head_dim] {
+        let normed = qk_norm_heads_resident(gpu, cache, input, Some(weight), heads, head_dim, eps)?;
+        let rotated = rope_qwen_resident(gpu, cache, &normed, cos, sin, heads, head_dim)?;
+        free_resident(gpu, normed)?;
+        return Ok(rotated);
+    }
+    if cos.shape.as_slice() != [seq, head_dim / 2] || sin.shape != cos.shape {
+        return Err(DiffusionError::InvalidMetadata(format!(
+            "RoPE cos/sin shapes {:?}/{:?} != [{seq}, {}]",
+            cos.shape,
+            sin.shape,
+            head_dim / 2
+        )));
+    }
+    gpu.bind_thread()
+        .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))?;
+    let output = alloc_resident_f32(gpu, &input.shape)?;
+    let rows = batch * seq * heads;
+    if rows > 0 {
+        let weight_ptr = cache.resident_ptr(gpu, weight)?;
+        let cos_ptr = cache.resident_table(gpu, cos)? as *const _;
+        let sin_ptr = cache.resident_table(gpu, sin)? as *const _;
+        let null = std::ptr::null();
+        let epilogue = [null, null, cos_ptr, sin_ptr];
+        launch_rms_rows(
+            gpu, &input, weight_ptr, &output, rows, head_dim, eps, epilogue, seq, heads,
+        )?;
+    }
+    free_resident(gpu, input)?;
+    Ok(output)
+}
+
+/// `diffusion_rms_norm_rows_f32` over `rows` of `width`; `epilogue` = shift,
+/// scale, cos, sin (null where unused).
+#[allow(clippy::too_many_arguments)]
+fn launch_rms_rows(
+    gpu: &mut hipfire_rdna::Gpu,
+    input: &hipfire_rdna::GpuTensor,
+    weight_ptr: *mut std::ffi::c_void,
+    output: &hipfire_rdna::GpuTensor,
+    rows: usize,
+    width: usize,
+    eps: f32,
+    epilogue: [*const std::ffi::c_void; 4],
+    seq: usize,
+    heads: usize,
+) -> DiffusionResult<()> {
     const WAVES_PER_BLOCK: usize = 8;
     let mut kernargs = hip_bridge::KernargBlob::new();
     kernargs.push_ptr(input.buf.as_ptr());
@@ -4672,6 +4873,11 @@ pub(crate) fn rms_norm_resident(
     kernargs.push_i32(i32_kernel_dim("rms_norm rows", rows)?);
     kernargs.push_i32(i32_kernel_dim("rms_norm width", width)?);
     kernargs.push_f32(eps);
+    for ptr in epilogue {
+        kernargs.push_ptr(ptr);
+    }
+    kernargs.push_i32(i32_kernel_dim("rms_norm seq", seq)?);
+    kernargs.push_i32(i32_kernel_dim("rms_norm heads", heads)?);
     kernargs.pad_to(16);
     let blocks = rows.div_ceil(WAVES_PER_BLOCK);
     let grid = [i32_kernel_dim("rms_norm grid", blocks)? as u32, 1, 1];
@@ -4685,7 +4891,7 @@ pub(crate) fn rms_norm_resident(
         0,
         &mut kernargs,
     )?;
-    Ok(output)
+    Ok(())
 }
 
 /// Device-resident GeGLU gate over a 3D `[b, seq, width]` projection; output is
