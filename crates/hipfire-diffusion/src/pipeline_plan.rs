@@ -78,9 +78,9 @@ impl DiffusionPipeline {
         let latent_shape = latent_shape_for_request(&self.config, request)?;
         let conditioning =
             self.prepare_conditioning_batch_with_runtime_context(request, runtime_context)?;
-        // The encoders are done for this request, and their memory is better spent
-        // on the denoiser: 4 to 8 GB beside a loaded LLM.
-        runtime_context.free_weights("text_encoder/")?;
+        // The encoders are done for this request: when memory is short their 4 to
+        // 8 GB is better spent on the denoiser; otherwise they stay for the next.
+        runtime_context.free_weights_if_short("text_encoder/")?;
         let seeds = request
             .prompts
             .iter()

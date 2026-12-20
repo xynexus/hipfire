@@ -1084,13 +1084,23 @@ impl RocmWeightCache {
     }
 }
 
-/// Copy rows of `width` into rows of `padded`, zero-filled.
+/// `MemAvailable` from /proc/meminfo; `None` where there is none.
+fn mem_available_bytes() -> Option<u64> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = meminfo
+        .lines()
+        .find(|line| line.starts_with("MemAvailable:"))?;
+    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kib * 1024)
+}
+
 /// The little-endian bytes of `values` (every supported target is little-endian).
 fn bytemuck_u16(values: &[u16]) -> &[u8] {
     // SAFETY: u16 has no padding and any byte pattern is a valid u8.
     unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), values.len() * 2) }
 }
 
+/// Copy rows of `width` into rows of `padded`, zero-filled.
 fn pad_rows<T: Copy + Default>(data: &[T], width: usize, padded: usize) -> Vec<T> {
     let mut out = vec![T::default(); data.len() / width * padded];
     for (to, from) in out.chunks_exact_mut(padded).zip(data.chunks_exact(width)) {
@@ -1137,6 +1147,19 @@ impl DiffusionGenerationRuntimeContext {
             rocm_gpu_init_count: 0,
             rocm_weights: RocmWeightCache::default(),
         }
+    }
+
+    /// [`Self::free_weights`], but only when host memory is short: otherwise the
+    /// weights stay for the next request (the server frees them when chat needs
+    /// the memory). On this unified-memory box host memory is device memory.
+    fn free_weights_if_short(&mut self, prefix: &str) -> DiffusionResult<()> {
+        // ponytail: one fixed margin (the 1024px decoder's few GB plus slack);
+        // make it a setting if a box needs another number.
+        const KEEP_ABOVE: u64 = 24 << 30;
+        if mem_available_bytes().is_some_and(|available| available >= KEEP_ABOVE) {
+            return Ok(());
+        }
+        self.free_weights(prefix)
     }
 
     /// Free the device copies of the streamed weights whose names start with
