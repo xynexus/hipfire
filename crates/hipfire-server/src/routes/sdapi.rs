@@ -2042,10 +2042,42 @@ fn sdapi_output_dir(output_root: &Path, mode: &str, kind: &str) -> PathBuf {
     output_root.join(subdir)
 }
 
+/// Free the uploaded weights image models keep between requests, all but
+/// `keep`'s: chat is about to load, memory is short, or another image model is
+/// wanted. Returns how many were released.
+pub(crate) async fn release_warm_diffusion(state: &SharedState, keep: Option<&Path>) -> usize {
+    let pipelines: Vec<_> = state
+        .diffusion_pipelines
+        .lock()
+        .await
+        .iter()
+        .filter(|(path, _)| Some(path.as_path()) != keep)
+        .map(|(_, pipeline)| pipeline.clone())
+        .collect();
+    if pipelines.is_empty() {
+        return 0;
+    }
+    // Dropping a context synchronizes the device: off the async workers.
+    let released = tokio::task::spawn_blocking(move || {
+        pipelines
+            .iter()
+            .filter(|pipeline| pipeline.release_warm())
+            .count()
+    })
+    .await
+    .unwrap_or(0);
+    if released > 0 {
+        tracing::info!("released {released} image model(s) kept loaded between requests");
+    }
+    released
+}
+
 pub(crate) async fn cached_diffusion_pipeline(
     state: &SharedState,
     path: PathBuf,
 ) -> Result<Arc<DiffusionPipeline>, DiffusionError> {
+    // Only the last image model asked for stays loaded.
+    release_warm_diffusion(state, Some(&path)).await;
     if let Some(pipeline) = state.diffusion_pipelines.lock().await.get(&path).cloned() {
         return Ok(pipeline);
     }

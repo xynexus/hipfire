@@ -395,6 +395,7 @@ fn diffusion_pipeline_generate_batch_returns_sdapi_png_images_with_test_backend(
             flux2_text_max_length: 512,
         }),
         native_runtime_error: None,
+        warm: Default::default(),
     };
     let request = DiffusionBatchRequest {
         conditioning: None,
@@ -634,6 +635,7 @@ fn diffusion_pipeline_prepares_secondary_clip_conditioning_when_available() {
         text_encoder_2: Some(text_encoder),
         native_runtime: None,
         native_runtime_error: Some("dual encoder test".into()),
+        warm: Default::default(),
     };
     let request = DiffusionBatchRequest {
         conditioning: None,
@@ -758,6 +760,7 @@ fn diffusion_pipeline_reuses_positive_conditioning_when_cfg_is_identity() {
         text_encoder_2: Some(text_encoder),
         native_runtime: None,
         native_runtime_error: Some("dual encoder test".into()),
+        warm: Default::default(),
     };
     let request = DiffusionBatchRequest {
         conditioning: None,
@@ -829,6 +832,7 @@ fn diffusion_pipeline_rejects_tiny_unet_latents_before_conditioning() {
         text_encoder_2: None,
         native_runtime: None,
         native_runtime_error: Some("synthetic test".into()),
+        warm: Default::default(),
     };
     let request = DiffusionBatchRequest {
         conditioning: None,
@@ -947,6 +951,7 @@ fn diffusion_pipeline_passes_sdxl_conditioning_to_noise_backend() {
             flux2_text_max_length: 512,
         }),
         native_runtime_error: None,
+        warm: Default::default(),
     };
     let request = DiffusionBatchRequest {
         conditioning: None,

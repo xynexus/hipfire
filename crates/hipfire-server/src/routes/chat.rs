@@ -619,6 +619,8 @@ pub(crate) async fn ensure_model_loaded(
         if let Some(why) = state.heatguard.load_refusal(model_arg) {
             return Err(why);
         }
+        // A chat load needs the memory an idle image model is keeping.
+        crate::routes::sdapi::release_warm_diffusion(state, None).await;
     }
 
     let requested_worker_key_id = server_model_worker_key_id(&model_str);

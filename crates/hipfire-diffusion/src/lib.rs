@@ -1693,9 +1693,68 @@ pub struct DiffusionPipeline {
     pub(crate) text_encoder_2: Option<ClipTextEncoder>,
     pub(crate) native_runtime: Option<NativeDiffusionRuntime>,
     pub(crate) native_runtime_error: Option<String>,
+    /// The last generation's device context, weights still uploaded, so the next
+    /// request skips the upload. [`Self::release_warm`] hands the memory back.
+    pub(crate) warm: std::sync::Mutex<Option<Parked>>,
 }
 
+/// A generation context waiting for the next request.
+pub(crate) struct Parked(DiffusionGenerationRuntimeContext);
+
+// SAFETY: `Gpu` holds raw HIP handles, which are process-wide, not tied to the
+// thread that made them; every user binds the device before touching them
+// (`take_context` does, and so does the context's `Drop`). The mutex lets one
+// thread at a time have it.
+unsafe impl Send for Parked {}
+
 impl DiffusionPipeline {
+    /// A device context for one generation: the parked one when it is on the same
+    /// device, otherwise a fresh one.
+    pub(crate) fn take_context(
+        &self,
+        options: DiffusionGenerationRuntimeOptions,
+    ) -> DiffusionGenerationRuntimeContext {
+        let parked = self.warm.lock().unwrap_or_else(|e| e.into_inner()).take();
+        match parked {
+            Some(Parked(mut context))
+                if context.options.rocm_device_id == options.rocm_device_id
+                    && context
+                        .rocm_gpu
+                        .as_ref()
+                        .is_some_and(|gpu| gpu.bind_thread().is_ok()) =>
+            {
+                context.options = options;
+                context
+            }
+            _ => DiffusionGenerationRuntimeContext::new(options),
+        }
+    }
+
+    /// Keep a finished generation's uploaded weights for the next one; scratch is
+    /// returned now. Only after success: an interrupted run may strand buffers that
+    /// only dropping the context frees.
+    pub(crate) fn park(&self, mut context: DiffusionGenerationRuntimeContext) {
+        let Some(gpu) = context.rocm_gpu.as_mut() else {
+            return;
+        };
+        if gpu.bind_thread().is_err() {
+            return;
+        }
+        // The pooled scratch goes back (~1.2 GB at SDXL 1024px); the hipBLASLt
+        // operand scratch stays: freeing and regrowing it every image cost 4 MiB
+        // of GTT each time, gone only with the process.
+        gpu.drain_pool();
+        context.reference = None;
+        context.prompt_image = None;
+        *self.warm.lock().unwrap_or_else(|e| e.into_inner()) = Some(Parked(context));
+    }
+
+    /// Free the parked weights. True if there were any.
+    pub fn release_warm(&self) -> bool {
+        let parked = self.warm.lock().unwrap_or_else(|e| e.into_inner()).take();
+        parked.is_some()
+    }
+
     pub fn open_hfq(path: impl AsRef<Path>) -> DiffusionResult<Self> {
         let path = path.as_ref();
         let hfq =
@@ -1751,6 +1810,7 @@ impl DiffusionPipeline {
             text_encoder_2,
             native_runtime,
             native_runtime_error,
+            warm: std::sync::Mutex::new(None),
         })
     }
 

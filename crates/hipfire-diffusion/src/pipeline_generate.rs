@@ -136,7 +136,7 @@ impl DiffusionPipeline {
     ) -> DiffusionResult<DiffusionBatchOutput> {
         validate_batch_request(&self.metadata, &request)?;
         let runtime = self.native_runtime()?;
-        let mut runtime_context = DiffusionGenerationRuntimeContext::new(runtime_options);
+        let mut runtime_context = self.take_context(runtime_options);
         let plan = self.prepare_run_plan_with_runtime_context(&request, &mut runtime_context)?;
         let positive_embeddings = plan
             .conditioning
@@ -344,6 +344,7 @@ impl DiffusionPipeline {
             map.insert("refine_steps".to_string(), json!(refine_steps));
             map.insert("sefi_dual_refine".to_string(), json!(is_sefi));
         }
+        self.park(runtime_context);
         Ok(DiffusionBatchOutput { images, info })
     }
 
@@ -358,11 +359,7 @@ impl DiffusionPipeline {
                 "this model edits a picture: send one to img2img".to_string(),
             ));
         }
-        self.generate_batch_in_context(
-            request,
-            DiffusionGenerationRuntimeContext::new(runtime_options),
-            progress,
-        )
+        self.generate_batch_in_context(request, self.take_context(runtime_options), progress)
     }
 
     /// Change `request.init_image` as the prompt says: Qwen-Image-Edit, whose prompt
@@ -391,7 +388,7 @@ impl DiffusionPipeline {
                 "diffusion HFQ does not contain a usable native VAE encoder".to_string(),
             )
         })?;
-        let mut context = DiffusionGenerationRuntimeContext::new(runtime_options);
+        let mut context = self.take_context(runtime_options);
         let (width, height) = (request.init_image.width, request.init_image.height);
         let (width, height) = match vision {
             Some(_) => edit_reference_size(width, height),
@@ -564,6 +561,7 @@ impl DiffusionPipeline {
                 &plan.latent_shape,
             ),
         };
+        self.park(runtime_context);
         Ok((output, full_latents))
     }
 
@@ -627,7 +625,7 @@ impl DiffusionPipeline {
             let vision = runtime.vision.as_ref();
             return self.generate_edit_inner(request, vision, runtime_options, progress);
         }
-        let mut runtime_context = DiffusionGenerationRuntimeContext::new(runtime_options);
+        let mut runtime_context = self.take_context(runtime_options);
         let plan =
             self.prepare_run_plan_with_runtime_context(&request.batch, &mut runtime_context)?;
         let positive_embeddings = plan
@@ -960,6 +958,7 @@ impl DiffusionPipeline {
                 );
             }
         }
+        self.park(runtime_context);
         Ok(DiffusionBatchOutput { images, info })
     }
 }

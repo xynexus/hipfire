@@ -452,6 +452,7 @@ async fn react(state: SharedState) {
             held = levels;
         }
         if levels.1 >= LOW && shedding.as_ref().is_none_or(|h| h.is_finished()) {
+            crate::routes::sdapi::release_warm_diffusion(&state, None).await;
             shedding = Some(tokio::spawn(shed_workers(state.clone())));
         }
         tokio::select! {

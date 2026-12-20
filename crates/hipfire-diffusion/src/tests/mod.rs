@@ -1010,6 +1010,7 @@ pub(crate) fn tiny_txt2img_test_pipeline(
             flux2_text_max_length: 512,
         }),
         native_runtime_error: None,
+        warm: Default::default(),
     }
 }
 
@@ -1096,6 +1097,7 @@ pub(crate) fn tiny_inpaint_test_pipeline(
             flux2_text_max_length: 512,
         }),
         native_runtime_error: None,
+        warm: Default::default(),
     };
     (pipeline, called, dir)
 }
