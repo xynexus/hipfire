@@ -167,10 +167,11 @@ fn error(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(body)).into_response()
 }
 
-/// The named video model, or the only kind there is.
+/// The named video model, or else the newest (last by name: LTX-2.5 over 2.3).
 fn find_model(models_dir: &std::path::Path, wanted: Option<&str>) -> Option<(String, PathBuf)> {
     discover_diffusion_hfq_models(models_dir)
         .into_iter()
+        .rev()
         .map(|inspection| inspection.summary)
         .filter(|summary| summary.pipeline_class == LtxRuntime::PIPELINE_CLASS)
         .find(|summary| {
