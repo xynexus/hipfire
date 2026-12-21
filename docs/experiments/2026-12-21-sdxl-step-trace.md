@@ -135,7 +135,28 @@ Tried and dropped:
   ms/step for a 40 ms pass saved; the gate read follows the kernel's scattered
   store order.
 
-Still open: the GEMMs are 70% of the step at ~56% of peak; the int8 expansion
+### The GEMMs themselves
+
+Each Krea GEMM alone (bench_hblt_candidates, random operands) runs at 40-44
+TFLOPS; inside the step they averaged ~32. Per role, against the trace:
+
+| GEMM (per call) | Alone | In the step | Cause |
+|---|---|---|---|
+| FFN down, K=16384 | 25 ms | 40 ms unsplit, 2 x 13.9 split | bf16 intermediate rows unpadded: 32 KiB apart, cache-set collisions (alone, unpadded: 46 ms) |
+| FFN up/gate, M=16384 K=6144 | 20.8 ms | 11.1 + 13.7 ms | K-split: the accumulating half re-reads and re-writes a 134 MB product |
+| q/gate/out, M=K=6144 | 7.8 ms | 4.3 + 5.2 ms | same |
+
+Padding the intermediate as the route pads converted activations, and splitting
+K only when K > M (the product smaller than the activation): GEMMs 3080 -> 2639
+ms a step, **step 4.47 -> 4.03 s**, warm served image 38.1 -> 34.9 s.
+
+Constant operands (the old bench) time ~10% faster than random ones: less
+switching, higher clocks on this power-limited part. The heuristic's first
+candidate is within 2-15% of the best on these shapes (down: 25.4 vs 21.3 ms);
+tuning is skipped above 24 GFLOP because timing 16 candidates of these sizes
+takes seconds, about what it would save over five images.
+
+Still open: the GEMMs are ~65% of the step at ~70% of peak; the int8 expansion
 (156 ms) is pure bandwidth and would only go with an int8 x bf16 GEMM, which
 lost 3x here before; gated residual, the GEMM output widening and the sigmoid
 gate (~190 ms) would go with bf16 activations between blocks.
