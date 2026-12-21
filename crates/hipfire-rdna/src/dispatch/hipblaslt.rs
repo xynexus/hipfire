@@ -425,11 +425,11 @@ impl Gpu {
         y16: *mut c_void,
         dt: HipDataType,
     ) -> HipResult<()> {
-        self.hblt_matmul_io(m, n, k, (w16, wl), x16, y16, dt, dt)
+        self.hblt_matmul_io(m, n, k, (w16, wl), x16, (y16, m), dt, dt)
     }
 
-    /// [`Self::hblt_matmul`] with the operands' type `dt` and the product's
-    /// `out` (e.g. bf16 operands, an f32 product).
+    /// [`Self::hblt_matmul`] with the operands' type `dt`, the product's `out`
+    /// (e.g. bf16 operands, an f32 product) and its rows' stride `yl`.
     #[allow(clippy::too_many_arguments)]
     fn hblt_matmul_io(
         &mut self,
@@ -438,7 +438,7 @@ impl Gpu {
         k: usize,
         (w16, wl): (*const c_void, usize),
         (x16, xl): (*const c_void, usize),
-        y16: *mut c_void,
+        (y16, yl): (*mut c_void, usize),
         dt: HipDataType,
         out: HipDataType,
     ) -> HipResult<()> {
@@ -461,20 +461,24 @@ impl Gpu {
         // 1368 rows: 8.2 -> 6.7 ms. bf16 products only: hipBLASLt's f32-out
         // kernels are 3x slower here. Only for a wide M: with few M tiles the
         // re-stream is cheap and the split just doubles a small GEMM (Qwen4's
-        // HC mix_down, M=256 K=8192: 2.7K prefill 930 -> 1040 ms).
+        // HC mix_down, M=256 K=8192: 2.7K prefill 930 -> 1040 ms). And only for
+        // K > M: the second half re-reads and re-writes the product, which then
+        // outweighs the activation (Krea-2 at 4104 rows: up/gate M=16384 K=6144
+        // 21.7 -> 24.8 ms split, M=K=6144 8.0 -> 9.5 ms).
         // `HIPFIRE_HBLT_KSPLIT=0` is one GEMM.
         static KSPLIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if dt == out
             && dt == HipDataType::Bf16
             && k % 512 == 0
             && m >= 2048
+            && k > m
             && n * k * 2 > 32 << 20
             && *KSPLIT.get_or_init(|| std::env::var("HIPFIRE_HBLT_KSPLIT").as_deref() != Ok("0"))
         {
             let h = k / 2;
             unsafe {
                 lt.matmul(
-                    true, false, m, n, h, w16, wl, x16, xl, dt, y16, m, out, false, stream,
+                    true, false, m, n, h, w16, wl, x16, xl, dt, y16, yl, out, false, stream,
                 )
                 .map_err(e)?;
                 return lt
@@ -490,7 +494,7 @@ impl Gpu {
                         xl,
                         dt,
                         y16,
-                        m,
+                        yl,
                         out,
                         true,
                         stream,
@@ -521,7 +525,7 @@ impl Gpu {
         }
         unsafe {
             lt.matmul(
-                true, false, m, n, k, w16, wl, x16, xl, dt, y16, m, out, false, stream,
+                true, false, m, n, k, w16, wl, x16, xl, dt, y16, yl, out, false, stream,
             )
             .map_err(e)
         }
@@ -737,8 +741,11 @@ impl Gpu {
     }
 
     /// [`Self::gemm_oq8_bf16_hipblaslt`] (`int8`) or the Oq4 one, with either
-    /// side bf16: a bf16 `x` is read as rows of `k`, a bf16 `y` takes the
-    /// product as hipBLASLt writes it (what an f32 `y` gets widened from). An f32
+    /// side bf16: a bf16 `x` is read as rows of `k + hblt_x_pad(k)`, a bf16 `y`
+    /// takes the product as hipBLASLt writes it (what an f32 `y` gets widened
+    /// from) in rows of `m + hblt_x_pad(m)` -- the stride the route gives the
+    /// activations it converts, as rows 32 KiB apart collide in the caches
+    /// (Krea-2's FFN down, K=16384 at 4104 rows: 46 -> 25 ms). An f32
     /// `x` is converted; calls with the same `Some(generation)` convert it once,
     /// for several projections of one input -- use a fresh generation whenever
     /// `x` may have changed.
@@ -756,7 +763,7 @@ impl Gpu {
     ) -> HipResult<()> {
         let fmt = if int8 { OpusBf16::Oq8 } else { OpusBf16::Oq4 };
         let x = if x.dtype == DType::BF16 {
-            Bf16Act::Raw((x.buf.as_ptr() as *const c_void, k))
+            Bf16Act::Raw((x.buf.as_ptr() as *const c_void, k + x_pad(k) as usize))
         } else {
             Bf16Act::Shared(x, generation)
         };
@@ -1239,7 +1246,9 @@ impl Gpu {
             )?
         };
         let w16 = self.hblt_w16(w.buf.as_ptr(), fmt, m, k)?;
-        self.hblt_matmul(m, n, k, w16, x16, y16, HipDataType::Bf16)?;
+        let yl = if narrow { m + x_pad(m) as usize } else { m };
+        let bf = HipDataType::Bf16;
+        self.hblt_matmul_io(m, n, k, w16, x16, (y16, yl), bf, bf)?;
         if narrow {
             return Ok(());
         }

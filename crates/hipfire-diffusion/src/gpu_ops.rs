@@ -2325,8 +2325,10 @@ pub(crate) fn swiglu_ffn_bf16_resident(
 ) -> DiffusionResult<hipfire_rdna::GpuTensor> {
     let [batch, seq, _] = resident_dims3(&hidden.shape, "feed-forward input")?;
     let (rows, width, out_width) = (batch * seq, up.shape[0], down.shape[0]);
+    // Rows padded as the hipBLASLt route reads and writes bf16 activations.
+    let stride = width + hipfire_rdna::Gpu::hblt_x_pad(width);
     let alloc = |gpu: &mut hipfire_rdna::Gpu| {
-        gpu.alloc_tensor(&[batch, seq, width], hipfire_rdna::DType::BF16)
+        gpu.alloc_tensor(&[rows, stride], hipfire_rdna::DType::BF16)
             .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))
     };
     let (up16, gate16) = (alloc(gpu)?, alloc(gpu)?);
@@ -2334,7 +2336,8 @@ pub(crate) fn swiglu_ffn_bf16_resident(
         expand_multiply(gpu, cache, up, hidden, &up16, rows)?;
         expand_multiply(gpu, cache, gate, hidden, &gate16, rows)
     })?;
-    let n = rows * width;
+    // The pads too: both sides have them, and nothing reads them.
+    let n = rows * stride;
     let mut args = hip_bridge::KernargBlob::new();
     args.push_ptr(up16.buf.as_ptr());
     args.push_ptr(gate16.buf.as_ptr());
