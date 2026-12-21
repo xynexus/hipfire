@@ -125,6 +125,7 @@ fn metadata_only_import_skips_weights_and_reports_non_runnable_artifact() {
         max_batch: 1,
         metadata_only: true,
         text_encoder: None,
+        parts: Vec::new(),
         lora: None,
         scheduler_config: None,
     })

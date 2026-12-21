@@ -15,6 +15,7 @@ use super::*;
 use hipfire_rdna::{Gpu, GpuTensor};
 
 mod audio;
+mod na_decoder;
 pub use audio::AUDIO_RATE;
 
 const EPS: f32 = 1e-6;
@@ -576,6 +577,8 @@ struct Modality<'a> {
     hidden: GpuTensor,
     /// How many tokens, from the first, are given instead of sampled.
     given: usize,
+    /// Tokens of the first latent frame, which LTX-2.5 marks as a keyframe.
+    first_frame: usize,
     text: GpuTensor,
     rope: Rope,
     cross_rope: Rope,
@@ -597,6 +600,10 @@ struct StepRows {
 #[derive(Debug, Clone)]
 struct Ends {
     input: Linear,
+    /// LTX-2.5: added to the first latent frame's tokens after `input`, in
+    /// every generation (the reference marks that frame whether or not a
+    /// picture is given).
+    keyframes: Option<CpuTensor>,
     output: Linear,
     output_table: CpuTensor,
     main: AdaLn,
@@ -620,6 +627,10 @@ impl Ends {
         let width = output_table.shape[1];
         Ok(Self {
             input: linear("patchify_proj")?,
+            keyframes: optional_tensor(
+                hfq,
+                &format!("transformer/tensors/{p}keyframes_abs_pos_embedding"),
+            )?,
             output: linear("proj_out")?,
             main: AdaLn::load(hfq, &format!("{p}adaln_single"))?,
             prompt: AdaLn::load(hfq, &format!("{p}prompt_adaln_single"))?,
@@ -742,6 +753,16 @@ impl Transformer {
         for i in 0..2 {
             let x = upload(gpu, &latents[i].data, &latents[i].shape)?;
             let hidden = ends[i].input.consume(gpu, cache, x)?;
+            if let (Some(mark), first) = (&ends[i].keyframes, conditions[i].first_frame) {
+                let width = mark.data.len();
+                let mark = upload(gpu, &mark.data, &[1, width])?;
+                let zero = upload(gpu, &vec![0.0; width], &[1, width])?;
+                // head + mark: the modulation with a zero scale.
+                let part = modulate_3d_resident(gpu, &head(&hidden, first), &mark, &zero)?;
+                overwrite_head(gpu, &hidden, part)?;
+                free_resident(gpu, mark)?;
+                free_resident(gpu, zero)?;
+            }
             free_resident(gpu, std::mem::replace(&mut conditions[i].hidden, hidden))?;
         }
         for (index, block) in self.blocks.iter().enumerate() {
@@ -880,15 +901,25 @@ impl Connector {
 #[derive(Debug, Clone)]
 struct GemmaLayer {
     norms: [CpuTensor; 4],
-    qkvo: [Linear; 4],
+    q: Linear,
+    k: Linear,
+    /// Gemma 4's global layers have none: their values are the raw keys.
+    v: Option<Linear>,
+    o: Linear,
     q_norm: CpuTensor,
     k_norm: CpuTensor,
     gate: Linear,
     up: Linear,
     down: Linear,
+    global: bool,
+    head_dim: usize,
+    kv_heads: usize,
+    /// Gemma 4: values get a weightless RMS norm, and the layer's output is
+    /// multiplied by this.
+    gemma4: Option<f32>,
 }
 
-/// Gemma 3's language model, run for its hidden states.
+/// Gemma 3 or Gemma 4 12B's language model, run for its hidden states.
 #[derive(Debug, Clone)]
 struct Gemma {
     embed: ResidentWeight,
@@ -897,23 +928,31 @@ struct Gemma {
 }
 
 impl Gemma {
-    // The 12B model's shape; LTX is trained against this one encoder.
+    // The 12B models' shape; LTX is trained against these encoders.
     const HEADS: usize = 16;
     const KV_HEADS: usize = 8;
     const HEAD_DIM: usize = 256;
     const GLOBAL_EVERY: usize = 6;
+    /// Gemma 4's global layers: one key/value head of 512.
+    const GLOBAL_HEAD_DIM: usize = 512;
 
     fn load(hfq: &HfqFile) -> DiffusionResult<Self> {
         let root = "text_encoder/tensors/language_model";
-        // Gemma stores its norm weights as an offset from one.
+        let gemma4 = hfq
+            .find_tensor_info(&format!("{root}.layers.0.layer_scalar"))
+            .is_some();
+        // Gemma 3 stores its norm weights as an offset from one, Gemma 4 plainly.
         let norm = |name: String| {
             let mut weight = cpu_tensor_from_hfq(hfq, &format!("{root}.{name}.weight"))?;
-            weight.data.iter_mut().for_each(|w| *w += 1.0);
+            if !gemma4 {
+                weight.data.iter_mut().for_each(|w| *w += 1.0);
+            }
             Ok::<_, DiffusionError>(weight)
         };
         let mut layers = Vec::new();
         loop {
-            let layer = format!("layers.{}", layers.len());
+            let index = layers.len();
+            let layer = format!("layers.{index}");
             if hfq
                 .find_tensor_info(&format!("{root}.{layer}.input_layernorm.weight"))
                 .is_none()
@@ -921,6 +960,20 @@ impl Gemma {
                 break;
             }
             let linear = |name: &str| Linear::load(hfq, &format!("{root}.{layer}.{name}_proj"));
+            let global = (index + 1) % Self::GLOBAL_EVERY == 0;
+            let (head_dim, kv_heads) = match (gemma4, global) {
+                (true, true) => (Self::GLOBAL_HEAD_DIM, 1),
+                _ => (Self::HEAD_DIM, Self::KV_HEADS),
+            };
+            let mut q_norm = norm(format!("{layer}.self_attn.q_norm"))?;
+            if gemma4 {
+                // Gemma 4 attends unscaled; the kernel divides by sqrt(head_dim).
+                let undo = (head_dim as f32).sqrt();
+                q_norm.data.iter_mut().for_each(|w| *w *= undo);
+            }
+            let has_v = hfq
+                .find_tensor_info(&format!("{root}.{layer}.self_attn.v_proj.weight"))
+                .is_some();
             layers.push(GemmaLayer {
                 norms: [
                     norm(format!("{layer}.input_layernorm"))?,
@@ -928,17 +981,24 @@ impl Gemma {
                     norm(format!("{layer}.pre_feedforward_layernorm"))?,
                     norm(format!("{layer}.post_feedforward_layernorm"))?,
                 ],
-                qkvo: [
-                    linear("self_attn.q")?,
-                    linear("self_attn.k")?,
-                    linear("self_attn.v")?,
-                    linear("self_attn.o")?,
-                ],
-                q_norm: norm(format!("{layer}.self_attn.q_norm"))?,
+                q: linear("self_attn.q")?,
+                k: linear("self_attn.k")?,
+                v: has_v.then(|| linear("self_attn.v")).transpose()?,
+                o: linear("self_attn.o")?,
+                q_norm,
                 k_norm: norm(format!("{layer}.self_attn.k_norm"))?,
                 gate: linear("mlp.gate")?,
                 up: linear("mlp.up")?,
                 down: linear("mlp.down")?,
+                global,
+                head_dim,
+                kv_heads,
+                gemma4: if gemma4 {
+                    let scalar = cpu_tensor_from_hfq(hfq, &format!("{root}.{layer}.layer_scalar"))?;
+                    Some(scalar.data[0])
+                } else {
+                    None
+                },
             });
         }
         Ok(Self {
@@ -952,15 +1012,29 @@ impl Gemma {
         self.norm.data.len()
     }
 
-    /// Angles of `tokens` positions for `heads` heads, which share them.
-    fn rope(gpu: &mut Gpu, tokens: usize, heads: usize, global: bool) -> DiffusionResult<Rope> {
-        let half = Self::HEAD_DIM / 2;
-        let (base, divisor) = if global { (1e6f64, 8.0) } else { (1e4, 1.0) };
+    /// Angles of `tokens` positions for `heads` heads of `layer`'s shape, which
+    /// share them. Global layers: base 1e6, Gemma 3 with positions over 8,
+    /// Gemma 4 turning only the first quarter of the pairs ("proportional").
+    fn rope(
+        gpu: &mut Gpu,
+        tokens: usize,
+        heads: usize,
+        layer: &GemmaLayer,
+    ) -> DiffusionResult<Rope> {
+        let half = layer.head_dim / 2;
+        let (base, divisor, turning) = match (layer.global, layer.gemma4.is_some()) {
+            (false, _) => (1e4f64, 1.0, half),
+            (true, false) => (1e6, 8.0, half),
+            (true, true) => (1e6, 1.0, half / 4),
+        };
         let mut table = vec![0.0f32; 2 * tokens * heads * half];
         let (cos, sin) = table.split_at_mut(tokens * heads * half);
         for (i, (cos, sin)) in cos.iter_mut().zip(sin).enumerate() {
             let (position, dim) = (i / (heads * half), i % half);
-            let angle = position as f64 / divisor * base.powf(-(dim as f64) / half as f64);
+            let angle = match dim < turning {
+                true => position as f64 / divisor * base.powf(-(dim as f64) / half as f64),
+                false => 0.0,
+            };
             (*sin, *cos) = (angle.sin() as f32, angle.cos() as f32);
         }
         upload(gpu, &table, &[2, tokens, heads * half]).map(Rope)
@@ -1002,17 +1076,20 @@ impl Gemma {
                 });
         };
         keep(0, &embedded);
+        // One pair of tables per layer kind (sliding, global).
         let mut ropes = Vec::new();
         for global in [false, true] {
+            let Some(layer) = self.layers.iter().find(|l| l.global == global) else {
+                continue;
+            };
             ropes.push([
-                Self::rope(gpu, seq, Self::HEADS, global)?,
-                Self::rope(gpu, seq, Self::KV_HEADS, global)?,
+                Self::rope(gpu, seq, Self::HEADS, layer)?,
+                Self::rope(gpu, seq, layer.kv_heads, layer)?,
             ]);
         }
         let mut hidden = upload(gpu, &embedded, &[1, seq, width])?;
         for (index, layer) in self.layers.iter().enumerate() {
-            let global = (index + 1) % Self::GLOBAL_EVERY == 0;
-            hidden = layer.forward(gpu, cache, hidden, &ropes[usize::from(global)])?;
+            hidden = layer.forward(gpu, cache, hidden, &ropes[usize::from(layer.global)])?;
             let state = if index + 1 == self.layers.len() {
                 let normed = rms_norm_resident(gpu, cache, &hidden, &self.norm, EPS)?;
                 let host = download_resident(gpu, &normed)?;
@@ -1041,23 +1118,31 @@ impl GemmaLayer {
         [q_rope, k_rope]: &[Rope; 2],
     ) -> DiffusionResult<GpuTensor> {
         const HEADS: usize = Gemma::HEADS;
-        const KV: usize = Gemma::KV_HEADS;
-        const DIM: usize = Gemma::HEAD_DIM;
+        let (kv, dim) = (self.kv_heads, self.head_dim);
         let seq = hidden.shape[1];
         let x = rms_norm_resident(gpu, cache, &hidden, &self.norms[0], EPS)?;
-        let [q, k, v, o] = &self.qkvo;
-        let q = q.forward(gpu, cache, &x)?;
-        let k = k.forward(gpu, cache, &x)?;
-        let v = v.consume(gpu, cache, x)?;
-        let q = qk_norm_heads_resident(gpu, cache, q, Some(&self.q_norm), HEADS, DIM, EPS)?;
-        let k = qk_norm_heads_resident(gpu, cache, k, Some(&self.k_norm), KV, DIM, EPS)?;
+        let q = self.q.forward(gpu, cache, &x)?;
+        let k = self.k.forward(gpu, cache, &x)?;
+        let v = match &self.v {
+            Some(v) => v.consume(gpu, cache, x)?,
+            None => {
+                free_resident(gpu, x)?;
+                clone_resident(gpu, &k)?
+            }
+        };
+        let v = match self.gemma4 {
+            Some(_) => qk_norm_heads_resident(gpu, cache, v, None, kv, dim, EPS)?,
+            None => v,
+        };
+        let q = qk_norm_heads_resident(gpu, cache, q, Some(&self.q_norm), HEADS, dim, EPS)?;
+        let k = qk_norm_heads_resident(gpu, cache, k, Some(&self.k_norm), kv, dim, EPS)?;
         q_rope.apply(gpu, &q, HEADS)?;
-        k_rope.apply(gpu, &k, KV)?;
-        let wide_k = repeat_kv_heads_resident(gpu, &k, HEADS, KV, DIM)?;
-        let wide_v = repeat_kv_heads_resident(gpu, &v, HEADS, KV, DIM)?;
+        k_rope.apply(gpu, &k, kv)?;
+        let wide_k = repeat_kv_heads_resident(gpu, &k, HEADS, kv, dim)?;
+        let wide_v = repeat_kv_heads_resident(gpu, &v, HEADS, kv, dim)?;
         free_resident(gpu, k)?;
         free_resident(gpu, v)?;
-        let flat = [seq, HEADS * DIM];
+        let flat = [seq, HEADS * dim];
         let mut attended = qwen3_masked_causal_self_attention_resident(
             gpu,
             &view_resident(&q, 0, &flat),
@@ -1066,11 +1151,11 @@ impl GemmaLayer {
             HEADS,
             seq,
         )?;
-        attended.shape = vec![1, seq, HEADS * DIM];
+        attended.shape = vec![1, seq, HEADS * dim];
         for tensor in [q, wide_k, wide_v] {
             free_resident(gpu, tensor)?;
         }
-        let update = o.consume(gpu, cache, attended)?;
+        let update = self.o.consume(gpu, cache, attended)?;
         let normed = rms_norm_resident(gpu, cache, &update, &self.norms[1], EPS)?;
         free_resident(gpu, update)?;
         let hidden = add(gpu, hidden, normed)?;
@@ -1085,7 +1170,16 @@ impl GemmaLayer {
         let update = self.down.consume(gpu, cache, up)?;
         let normed = rms_norm_resident(gpu, cache, &update, &self.norms[3], EPS)?;
         free_resident(gpu, update)?;
-        add(gpu, hidden, normed)
+        let hidden = add(gpu, hidden, normed)?;
+        match self.gemma4 {
+            // hidden * s, as hidden + (s - 1) hidden.
+            Some(scalar) => {
+                let scaled = scaled_add_resident(gpu, &hidden, &hidden, scalar - 1.0)?;
+                free_resident(gpu, hidden)?;
+                Ok(scaled)
+            }
+            None => Ok(hidden),
+        }
     }
 }
 
@@ -1189,15 +1283,38 @@ impl Residual {
     }
 }
 
-/// The `[kind, options]` list the checkpoint describes its video coder with.
-fn vae_blocks(hfq: &HfqFile, which: &str) -> DiffusionResult<Vec<serde_json::Value>> {
+/// `ltx/config.json`: the checkpoint's transformer, coder and scheduler sections.
+fn ltx_config(hfq: &HfqFile) -> DiffusionResult<serde_json::Value> {
     let (_, config) = hfq
         .tensor_data_vec("ltx/config.json")
         .ok_or_else(|| DiffusionError::InvalidMetadata("no ltx/config.json".into()))?;
-    let config: serde_json::Value = serde_json::from_slice(&config)
-        .map_err(|e| DiffusionError::InvalidMetadata(e.to_string()))?;
+    serde_json::from_slice(&config).map_err(|e| DiffusionError::InvalidMetadata(e.to_string()))
+}
+
+/// LTX-2.5's ancestral Euler step (eta 1) from `x` at `sigma` with the model's
+/// clean estimate `denoised`, to `next`; `noise` is a fresh N(0, 1) sample.
+fn ancestral_step(x: f32, denoised: f32, sigma: f32, next: f32, noise: Option<f32>) -> f32 {
+    if next == 0.0 {
+        return denoised;
+    }
+    let down = next * next / sigma;
+    let r = down / sigma;
+    let x = r * x + (1.0 - r) * denoised;
+    let (a_next, a_down) = (1.0 - next, 1.0 - down);
+    let c = (next * next - down * down * a_next * a_next / (a_down * a_down))
+        .max(0.0)
+        .sqrt();
+    a_next / a_down * x + noise.unwrap_or(0.0) * c
+}
+
+/// The `[kind, options]` list the checkpoint describes its video coder with.
+fn vae_blocks(hfq: &HfqFile, which: &str) -> DiffusionResult<Vec<serde_json::Value>> {
+    let config = ltx_config(hfq)?;
+    // 2.3 lists `encoder_blocks`; 2.5 nests them as `encoder.blocks`.
+    let nested = &config["vae"][which.trim_end_matches("_blocks")]["blocks"];
     config["vae"][which]
         .as_array()
+        .or(nested.as_array())
         .cloned()
         .ok_or_else(|| DiffusionError::InvalidMetadata(format!("no LTX {which}")))
 }
@@ -1261,7 +1378,7 @@ impl ImageEncoder {
         gpu: &mut Gpu,
         cache: &mut RocmWeightCache,
         image: &RgbImageBatch,
-        decoder: &VideoDecoder,
+        decoder: &Decoder,
         request: &VideoRequest,
     ) -> DiffusionResult<Vec<f32>> {
         let pixels = cover(image, request.width, request.height)?;
@@ -1378,8 +1495,67 @@ struct VideoDecoder {
     blocks: Vec<DecoderBlock>,
     output: Conv3,
     output_ones: CpuTensor,
+}
+
+/// LTX-2.3's convolutional decoder or LTX-2.5's attention one; both read latents
+/// normalized by the same statistics.
+#[derive(Debug, Clone)]
+struct Decoder {
+    kind: DecoderKind,
     mean: Vec<f32>,
     std: Vec<f32>,
+}
+
+#[derive(Debug, Clone)]
+enum DecoderKind {
+    Conv(VideoDecoder),
+    Attention(na_decoder::NaDecoder),
+}
+
+impl Decoder {
+    fn load(hfq: &HfqFile) -> DiffusionResult<Self> {
+        let statistics = |name: &str| {
+            cpu_tensor_from_hfq(hfq, &format!("vae/tensors/per_channel_statistics.{name}"))
+                .map(|tensor| tensor.data)
+        };
+        let attention = hfq
+            .find_tensor_info("vae/tensors/decoder.diff_blocks.0.norm1.weight")
+            .is_some();
+        Ok(Self {
+            kind: match attention {
+                true => DecoderKind::Attention(na_decoder::NaDecoder::load(hfq)?),
+                false => DecoderKind::Conv(VideoDecoder::load(hfq)?),
+            },
+            mean: statistics("mean-of-means")?,
+            std: statistics("std-of-means")?,
+        })
+    }
+
+    /// RGB8 frames from `[1, frames * height * width, channels]` latent tokens.
+    fn decode(
+        &self,
+        gpu: &mut Gpu,
+        cache: &mut RocmWeightCache,
+        tokens: &CpuTensor,
+        size: [usize; 3],
+        seed: i64,
+        progress: VideoProgress,
+    ) -> DiffusionResult<Vec<u8>> {
+        match &self.kind {
+            DecoderKind::Conv(conv) => conv.decode(gpu, cache, tokens, size, self, progress),
+            DecoderKind::Attention(na) => {
+                let latent: Vec<f32> = tokens
+                    .data
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| {
+                        v * self.std[i % LATENT_CHANNELS] + self.mean[i % LATENT_CHANNELS]
+                    })
+                    .collect();
+                na.decode(gpu, cache, &latent, size, seed, progress)
+            }
+        }
+    }
 }
 
 /// Norm over channels at each pixel, then SiLU; frees its input.
@@ -1421,17 +1597,11 @@ impl VideoDecoder {
             blocks.push(DecoderBlock::Upsample(conv, stride));
         }
         let output = Conv3::load(hfq, &format!("{root}.conv_out"))?;
-        let statistics = |name: &str| {
-            cpu_tensor_from_hfq(hfq, &format!("vae/tensors/per_channel_statistics.{name}"))
-                .map(|tensor| tensor.data)
-        };
         Ok(Self {
             input: Conv3::load(hfq, &format!("{root}.conv_in"))?,
             blocks,
             output_ones: ones(output.weight.shape[1] / 3),
             output,
-            mean: statistics("mean-of-means")?,
-            std: statistics("std-of-means")?,
         })
     }
 
@@ -1442,6 +1612,7 @@ impl VideoDecoder {
         cache: &mut RocmWeightCache,
         tokens: &CpuTensor,
         [frames, height, width]: [usize; 3],
+        stats: &Decoder,
         progress: VideoProgress,
     ) -> DiffusionResult<Vec<u8>> {
         use rayon::prelude::*;
@@ -1451,7 +1622,7 @@ impl VideoDecoder {
             let (pixel, rest) = (i % pixels, i / pixels);
             let (channel, frame) = (rest % LATENT_CHANNELS, rest / LATENT_CHANNELS);
             let value = tokens.data[(frame * pixels + pixel) * LATENT_CHANNELS + channel];
-            *out = value * self.std[channel] + self.mean[channel];
+            *out = value * stats.std[channel] + stats.mean[channel];
         });
         let x = upload(gpu, &latent, &[frames, LATENT_CHANNELS, height, width])?;
         let mut x = self.input.consume(gpu, cache, x)?;
@@ -1527,9 +1698,11 @@ pub struct LtxRuntime {
     gemma: Gemma,
     connectors: [Connector; 2],
     transformer: Transformer,
-    decoder: VideoDecoder,
+    decoder: Decoder,
     encoder: ImageEncoder,
     audio: audio::AudioDecoder,
+    /// LTX-2.5 samples with ancestral Euler: [`ancestral_step`].
+    ancestral: bool,
 }
 
 impl LtxRuntime {
@@ -1552,9 +1725,16 @@ impl LtxRuntime {
                 Connector::load(&hfq, "audio")?,
             ],
             transformer: Transformer::load(&hfq)?,
-            decoder: VideoDecoder::load(&hfq)?,
+            decoder: Decoder::load(&hfq)?,
             encoder: ImageEncoder::load(&hfq)?,
             audio: audio::AudioDecoder(path.as_ref().to_path_buf()),
+            ancestral: ltx_config(&hfq)?["model_version"]
+                .as_str()
+                .and_then(|v| {
+                    let mut parts = v.split('.').map(|p| p.parse::<u32>().ok());
+                    Some((parts.next()??, parts.next()??))
+                })
+                .is_some_and(|version| version >= (2, 5)),
         })
     }
 
@@ -1636,11 +1816,13 @@ impl LtxRuntime {
         let mut conditions = context.with_rocm_gpu_weighted(|gpu, _| {
             let [frames, height, width] = size;
             let video = video_positions(frames, height, width, request.fps);
+            let frame_tokens = height * width;
             let audio = audio_positions(counts[1]);
             let video_time: Vec<f32> = video.iter().step_by(3).copied().collect();
             let mut modality = |ends, text, positions: &[f32], axes, time: &[f32], width| {
                 Ok::<_, DiffusionError>(Modality {
                     given: if axes == 3 { given } else { 0 },
+                    first_frame: if axes == 3 { frame_tokens } else { 0 },
                     hidden: alloc_resident_f32(gpu, &[1])?,
                     text,
                     rope: Rope::upload(gpu, positions, axes, width)?,
@@ -1660,6 +1842,12 @@ impl LtxRuntime {
         })?;
         let steps = SIGMAS.len() - 1;
         for step in 0..steps {
+            // Fresh noise for an ancestral step, video's then audio's.
+            let fresh = (self.ancestral && SIGMAS[step + 1] > 0.0).then(|| {
+                let seed = request.seed.wrapping_add(10_000 + step as i64 * 7919);
+                LatentBatch::seeded_normal(1, LATENT_CHANNELS, counts[0] + counts[1], 1, &[seed])
+                    .data
+            });
             let (sigma, next) = (SIGMAS[step], SIGMAS[step + 1]);
             let velocities = context.with_rocm_gpu_weighted(|gpu, cache| {
                 let [video, audio] = &latents;
@@ -1676,12 +1864,18 @@ impl LtxRuntime {
                     &mut within,
                 )
             })?;
+            let mut noise = fresh.as_deref().unwrap_or_default().iter().copied();
             for (latent, velocity, given) in
                 [(0, given), (1, 0)].map(|(i, given)| (i, &velocities[i], given * LATENT_CHANNELS))
             {
+                let all = latents[latent].data.len();
+                let mut noise = noise.by_ref().take(all).skip(given);
                 let sampled = latents[latent].data[given..].iter_mut();
                 for (x, v) in sampled.zip(&velocity.data[given..]) {
-                    *x += (next - sigma) * v;
+                    *x = match self.ancestral {
+                        false => *x + (next - sigma) * v,
+                        true => ancestral_step(*x, *x - sigma * v, sigma, next, noise.next()),
+                    };
                 }
             }
             dump_debug_tensor(&format!("ltx_latent_{}_video", step + 1), &latents[0]);
@@ -1707,7 +1901,7 @@ impl LtxRuntime {
             );
             let rgb = self
                 .decoder
-                .decode(gpu, cache, &latents[0], size, progress)?;
+                .decode(gpu, cache, &latents[0], size, request.seed, progress)?;
             Ok((sound, rgb))
         })?;
         Ok(VideoOutput {

@@ -239,9 +239,14 @@ pub struct DiffusionImportArgs {
     /// Import configs/tokenizers only and skip weight indexing for fast planning/inspection.
     #[arg(long)]
     pub metadata_only: bool,
-    /// Text encoder directory, for checkpoints that ship without one (LTX: Gemma 3 12B)
+    /// Text encoder, for checkpoints that ship without one: a directory (LTX-2.3: Gemma 3
+    /// 12B) or a safetensors with its projection and tokenizer (LTX-2.5: Gemma 4 12B)
     #[arg(long)]
     pub text_encoder: Option<PathBuf>,
+    /// Further safetensors of a checkpoint split across files (LTX-2.5: the video and
+    /// audio VAEs). Repeat for each.
+    #[arg(long = "part")]
+    pub parts: Vec<PathBuf>,
     /// LoRA safetensors to merge into the transformer.
     #[arg(long)]
     pub lora: Option<PathBuf>,
@@ -660,6 +665,7 @@ pub fn run(args: DiffusionArgs, loaded: LoadedConfig) -> anyhow::Result<()> {
                 max_batch: args.max_batch,
                 metadata_only: args.metadata_only,
                 text_encoder: args.text_encoder,
+                parts: args.parts,
                 lora: args.lora,
                 scheduler_config: args.scheduler_config,
             })?;

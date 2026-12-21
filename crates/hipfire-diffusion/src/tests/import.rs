@@ -70,6 +70,7 @@ fn imports_minimal_diffusers_snapshot_to_hfq() {
         max_batch: 3,
         metadata_only: false,
         text_encoder: None,
+        parts: Vec::new(),
         lora: None,
         scheduler_config: None,
     })
@@ -135,6 +136,7 @@ fn imports_transformer_pipeline_metadata_without_marking_runtime_supported() {
         max_batch: 1,
         metadata_only: false,
         text_encoder: None,
+        parts: Vec::new(),
         lora: None,
         scheduler_config: None,
     })
@@ -268,6 +270,7 @@ fn imports_flux2_diffusers_components_into_canonical_roles() {
         max_batch: 1,
         metadata_only: false,
         text_encoder: None,
+        parts: Vec::new(),
         lora: None,
         scheduler_config: None,
     })
@@ -385,6 +388,7 @@ fn imports_flux2_native_single_file_into_diffusers_canonical_roles() {
         max_batch: 1,
         metadata_only: false,
         text_encoder: None,
+        parts: Vec::new(),
         lora: None,
         scheduler_config: None,
     })
@@ -597,6 +601,7 @@ fn imports_sefi_aliases_and_overrides_misleading_flux2_config() {
         max_batch: 1,
         metadata_only: false,
         text_encoder: None,
+        parts: Vec::new(),
         lora: None,
         scheduler_config: None,
     })
@@ -710,6 +715,7 @@ fn imports_qwen_image_edit_transformer_metadata_and_shards() {
         max_batch: 2,
         metadata_only: false,
         text_encoder: None,
+        parts: Vec::new(),
         lora: None,
         scheduler_config: None,
     })
@@ -810,6 +816,7 @@ fn imports_sdxl_secondary_text_encoder_and_tokenizer_metadata() {
         max_batch: 2,
         metadata_only: false,
         text_encoder: None,
+        parts: Vec::new(),
         lora: None,
         scheduler_config: None,
     })
@@ -907,6 +914,7 @@ fn imports_diffusers_safetensors_as_hfq_tensor_entries() {
         max_batch: 1,
         metadata_only: false,
         text_encoder: None,
+        parts: Vec::new(),
         lora: None,
         scheduler_config: None,
     })
@@ -977,6 +985,7 @@ fn importer_prefers_safetensors_over_legacy_bin_when_both_exist() {
         max_batch: 1,
         metadata_only: false,
         text_encoder: None,
+        parts: Vec::new(),
         lora: None,
         scheduler_config: None,
     })
@@ -1050,6 +1059,7 @@ fn imports_diffusers_sharded_safetensors_index_as_hfq_tensor_entries() {
         max_batch: 1,
         metadata_only: false,
         text_encoder: None,
+        parts: Vec::new(),
         lora: None,
         scheduler_config: None,
     })
@@ -1169,6 +1179,7 @@ fn imports_single_file_safetensors_checkpoint_as_component_tensors() {
         max_batch: 2,
         metadata_only: false,
         text_encoder: None,
+        parts: Vec::new(),
         lora: None,
         scheduler_config: None,
     })
@@ -1298,6 +1309,7 @@ fn imports_single_file_sdxl_safetensors_checkpoint_metadata() {
         max_batch: 1,
         metadata_only: false,
         text_encoder: None,
+        parts: Vec::new(),
         lora: None,
         scheduler_config: None,
     })
@@ -1424,6 +1436,7 @@ fn single_file_checkpoint_projection_loads_tiny_native_unet() {
         max_batch: 1,
         metadata_only: false,
         text_encoder: None,
+        parts: Vec::new(),
         lora: None,
         scheduler_config: None,
     })
@@ -1500,6 +1513,7 @@ fn single_file_checkpoint_projection_loads_tiny_text_conditioning() {
         max_batch: 1,
         metadata_only: false,
         text_encoder: None,
+        parts: Vec::new(),
         lora: None,
         scheduler_config: None,
     })

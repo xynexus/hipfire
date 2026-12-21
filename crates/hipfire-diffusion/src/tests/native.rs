@@ -1317,6 +1317,7 @@ fn local_flux2_tiny_full_forward_matches_vendored_bfl_reference() {
         max_batch: 1,
         metadata_only: false,
         text_encoder: None,
+        parts: Vec::new(),
         lora: None,
         scheduler_config: None,
     })
@@ -1522,6 +1523,7 @@ fn local_qwen3_selected_hidden_states_match_transformers_reference() {
         max_batch: 1,
         metadata_only: false,
         text_encoder: None,
+        parts: Vec::new(),
         lora: None,
         scheduler_config: None,
     })

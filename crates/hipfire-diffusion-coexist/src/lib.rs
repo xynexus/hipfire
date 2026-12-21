@@ -37,8 +37,12 @@ pub struct DiffusersImportOptions {
     pub model_name: Option<String>,
     pub max_batch: u32,
     pub metadata_only: bool,
-    /// Directory of a text encoder the checkpoint ships without (LTX's Gemma 3).
+    /// Text encoder the checkpoint ships without: LTX-2.3's Gemma 3 directory,
+    /// or LTX-2.5's Gemma 4 safetensors (with its text projection and tokenizer).
     pub text_encoder: Option<PathBuf>,
+    /// Further files of a checkpoint split across several (LTX-2.5's video and
+    /// audio VAEs).
+    pub parts: Vec<PathBuf>,
     /// LoRA safetensors to merge into the transformer, for good.
     pub lora: Option<PathBuf>,
     /// Takes the place of the scheduler's config: a distilled LoRA wants its own.
@@ -226,6 +230,7 @@ pub fn import_diffusers_to_hfq(
                     options.output,
                     options.model_name,
                     options.text_encoder,
+                    &options.parts,
                     tensors,
                 );
             }
@@ -669,17 +674,18 @@ fn import_flux2_native_single_file_to_hfq(
     inspect_hfq(output).map_err(anyhow::Error::from)
 }
 
-/// LTX-2 keeps everything but its text encoder in one file, and its
-/// configuration in that file's header.
+/// LTX-2 keeps everything but its text encoder in one file (2.3) or a few
+/// (2.5: the VAEs apart), and its configuration in the files' headers.
 fn import_ltx_to_hfq(
     source: PathBuf,
     output: PathBuf,
     model_name: Option<String>,
     text_encoder: Option<PathBuf>,
-    tensors: Vec<SafetensorsTensorEntry>,
+    parts: &[PathBuf],
+    mut tensors: Vec<SafetensorsTensorEntry>,
 ) -> anyhow::Result<DiffusionModelSummary> {
     let text_encoder = text_encoder.ok_or_else(|| {
-        anyhow::anyhow!("LTX ships without its Gemma 3 text encoder: pass --text-encoder <dir>")
+        anyhow::anyhow!("LTX ships without its Gemma text encoder: pass --text-encoder")
     })?;
     const COMPONENTS: [(&str, &str, &str); 5] = [
         (
@@ -692,6 +698,57 @@ fn import_ltx_to_hfq(
         ("audio_vae.", "audio_vae", "AudioAutoencoder"),
         ("vocoder.", "vocoder", "Vocoder"),
     ];
+    // One config of all the files' top-level sections, as 2.3 has in one header.
+    let mut config: serde_json::Map<String, Value> =
+        serde_json::from_str(&safetensors_metadata(&source, "config")?)?;
+    // 2.5 samples differently; the version says so.
+    if let Ok(version) = safetensors_metadata(&source, "model_version") {
+        config.insert("model_version".to_string(), Value::String(version));
+    }
+    for part in parts {
+        let part_config: serde_json::Map<String, Value> =
+            serde_json::from_str(&safetensors_metadata(part, "config")?)?;
+        // A part with one section may name its tensors without its prefix
+        // (2.5's video VAE: `decoder.*`, not `vae.decoder.*`).
+        let only = (part_config.len() == 1)
+            .then(|| part_config.keys().next().cloned())
+            .flatten();
+        for (key, value) in part_config {
+            if config.insert(key.clone(), value).is_some() {
+                anyhow::bail!("{part:?} repeats the config section {key:?}");
+            }
+        }
+        for mut tensor in parse_safetensors_state_dict(part)? {
+            if let Some(section) = &only {
+                if !COMPONENTS
+                    .iter()
+                    .any(|(prefix, ..)| tensor.name.starts_with(prefix))
+                {
+                    tensor.name = format!("{section}.{}", tensor.name);
+                }
+            }
+            tensors.push(tensor);
+        }
+    }
+    // Gemma 4 as one file: the language model, LTX's text projection, the
+    // tokenizer; its vision and audio towers are not used for prompts.
+    let gemma4 = text_encoder.is_file();
+    let mut language_model = Vec::new();
+    let mut tokenizer_assets = Vec::new();
+    if gemma4 {
+        for mut tensor in parse_safetensors_state_dict(&text_encoder)? {
+            if tensor.name.starts_with("text_embedding_projection.") {
+                tensors.push(tensor);
+            } else if let Some(rest) = tensor.name.strip_prefix("model.") {
+                tensor.name = format!("language_model.{rest}");
+                language_model.push(tensor);
+            } else if tensor.name == "tokenizer_json" {
+                tokenizer_assets.push(("tokenizer.json", tensor));
+            } else if tensor.name == "hf_asset__tokenizer_config.json" {
+                tokenizer_assets.push(("tokenizer_config.json", tensor));
+            }
+        }
+    }
     let mut by_component: BTreeMap<&str, Vec<SafetensorsTensorEntry>> = BTreeMap::new();
     for mut tensor in tensors {
         let (prefix, component, _) = COMPONENTS
@@ -708,7 +765,7 @@ fn import_ltx_to_hfq(
         &mut entries,
         "ltx/config.json",
         QT_DIFFUSION_JSON,
-        safetensors_metadata(&source, "config")?.into_bytes(),
+        serde_json::to_vec(&config)?,
     );
     for (_, component, class_name) in COMPONENTS {
         let mut metadata = DiffusionComponentMetadata {
@@ -716,33 +773,75 @@ fn import_ltx_to_hfq(
             config_entry: Some("ltx/config.json".to_string()),
             ..DiffusionComponentMetadata::default()
         };
-        append_safetensors_component_entries(
+        append_resolved_component_entries(
             &mut entries,
             &mut metadata,
             component,
             by_component.remove(component).unwrap_or_default(),
-        );
+        )?;
         components.insert(component.to_string(), metadata);
     }
-    add_component_from_dir(
-        &text_encoder,
-        &mut entries,
-        &mut components,
-        "text_encoder",
-        &["model.safetensors"],
-        |name| {
-            let rest = name.strip_prefix("language_model.model.")?;
-            Some(format!("language_model.{rest}"))
-        },
-        None,
-    )?;
-    add_tokenizer_dir(
-        &text_encoder,
-        "tokenizer",
-        &mut entries,
-        &mut tokenizer_entries,
-    )?;
-    let (kind, _) = tokenizer_descriptor(&text_encoder);
+    let kind = if !gemma4 {
+        add_component_from_dir(
+            &text_encoder,
+            &mut entries,
+            &mut components,
+            "text_encoder",
+            &["model.safetensors"],
+            |name| {
+                let rest = name.strip_prefix("language_model.model.")?;
+                Some(format!("language_model.{rest}"))
+            },
+            None,
+        )?;
+        add_tokenizer_dir(
+            &text_encoder,
+            "tokenizer",
+            &mut entries,
+            &mut tokenizer_entries,
+        )?;
+        let (kind, _) = tokenizer_descriptor(&text_encoder);
+        kind
+    } else {
+        let gemma_config: Value =
+            serde_json::from_str(&safetensors_metadata(&text_encoder, "gemma_config")?)?;
+        let mut metadata = DiffusionComponentMetadata {
+            class_name: gemma_config["architectures"][0]
+                .as_str()
+                .map(str::to_string),
+            config_entry: Some("text_encoder/config.json".to_string()),
+            ..DiffusionComponentMetadata::default()
+        };
+        push_import_inline_entry(
+            &mut entries,
+            "text_encoder/config.json",
+            QT_DIFFUSION_JSON,
+            serde_json::to_vec_pretty(&gemma_config)?,
+        );
+        append_resolved_component_entries(
+            &mut entries,
+            &mut metadata,
+            "text_encoder",
+            language_model,
+        )?;
+        components.insert("text_encoder".to_string(), metadata);
+        for (name, tensor) in tokenizer_assets {
+            let entry_name = format!("tokenizer/{name}");
+            entries.push(DiffusionImportEntry {
+                name: entry_name.clone(),
+                quant_type: QT_DIFFUSION_TOKENIZER,
+                shape: vec![tensor.data_len as u32],
+                group_size: 0,
+                source: DiffusionImportSource::FileSlice {
+                    path: tensor.source_path,
+                    offset: tensor.data_offset,
+                    len: tensor.data_len,
+                },
+            });
+            tokenizer_entries.push(entry_name);
+        }
+        "bpe".to_string()
+    };
     let metadata = DiffusionHfqMetadata {
         artifact_kind: DIFFUSION_ARTIFACT_KIND.to_string(),
         schema_version: DIFFUSION_SCHEMA_VERSION,
@@ -785,6 +884,34 @@ fn safetensors_metadata(path: &Path, key: &str) -> anyhow::Result<String> {
         .as_str()
         .map(str::to_string)
         .ok_or_else(|| anyhow::anyhow!("{path:?} has no {key:?} in its header"))
+}
+
+/// [`append_safetensors_component_entries`] after [`resolve_comfy_quant`]: a
+/// ComfyUI-quantized weight is written as bf16 in its original basis.
+fn append_resolved_component_entries(
+    entries: &mut Vec<DiffusionImportEntry>,
+    metadata: &mut DiffusionComponentMetadata,
+    component: &str,
+    tensors: Vec<SafetensorsTensorEntry>,
+) -> anyhow::Result<()> {
+    let (tensors, mut convrot) = resolve_comfy_quant(tensors)?;
+    let first = entries.len();
+    append_safetensors_component_entries(entries, metadata, component, tensors);
+    for entry in &mut entries[first..] {
+        let name = entry
+            .name
+            .strip_prefix(&format!("{component}/tensors/"))
+            .unwrap_or_default();
+        if let Some(weight) = convrot.remove(name) {
+            entry.quant_type = QT_DIFFUSION_TENSOR_BF16;
+            entry.source = DiffusionImportSource::ConvRot(Box::new(weight));
+        }
+    }
+    anyhow::ensure!(
+        convrot.is_empty(),
+        "{component}: convrot weights without an entry"
+    );
+    Ok(())
 }
 
 fn append_safetensors_component_entries(
@@ -2242,6 +2369,7 @@ enum DiffusionImportSource {
         len: u64,
     },
     Lora(Box<LoraUpdate>),
+    ConvRot(Box<ConvRotWeight>),
     ZipMember {
         archive_path: PathBuf,
         member_name: String,
@@ -2285,6 +2413,12 @@ fn write_import_entries_to_hfq(
     metadata_json: &str,
     entries: &[DiffusionImportEntry],
 ) -> anyhow::Result<()> {
+    if let Some(entry) = entries.iter().find(|e| e.quant_type == QT_SOURCE_BYTES) {
+        anyhow::bail!(
+            "{}: int8/uint8 source bytes no import step consumed",
+            entry.name
+        );
+    }
     let stream_entries = entries
         .iter()
         .map(|entry| {
@@ -2293,6 +2427,7 @@ fn write_import_entries_to_hfq(
                 DiffusionImportSource::File(path) => fs::metadata(path)?.len(),
                 DiffusionImportSource::FileSlice { len, .. } => *len,
                 DiffusionImportSource::Lora(update) => update.base.data_len,
+                DiffusionImportSource::ConvRot(weight) => weight.codes.data_len * 2,
                 DiffusionImportSource::ZipMember {
                     archive_path,
                     member_name,
@@ -2341,6 +2476,7 @@ fn write_import_entry_payload(
             std::io::copy(&mut file.take(*len), writer)?;
         }
         DiffusionImportSource::Lora(update) => writer.write_all(&update.merged()?)?,
+        DiffusionImportSource::ConvRot(weight) => writer.write_all(&weight.bf16()?)?,
         DiffusionImportSource::ZipMember {
             archive_path,
             member_name,
@@ -2527,8 +2663,149 @@ fn safetensors_dtype_info(dtype: &str) -> Option<(&'static str, u8, u64)> {
         "F16" => Some(("F16", QT_DIFFUSION_TENSOR_F16, 2)),
         "BF16" => Some(("BF16", QT_DIFFUSION_TENSOR_BF16, 2)),
         "F32" => Some(("F32", QT_DIFFUSION_TENSOR_F32, 4)),
+        "I8" => Some(("I8", QT_SOURCE_BYTES, 1)),
+        "U8" => Some(("U8", QT_SOURCE_BYTES, 1)),
         _ => None,
     }
+}
+
+/// Bytes a checkpoint stores that hipfire does not keep as they are: int8 codes
+/// and packed configs of ComfyUI-quantized weights, an embedded tokenizer. The
+/// import that reads them consumes them; writing one is an error.
+const QT_SOURCE_BYTES: u8 = u8::MAX;
+
+/// A ComfyUI `int8_tensorwise` weight with `convrot`: int8 codes, one f32 scale
+/// per row, and each `group` of input columns turned by the normalized regular
+/// Hadamard ([`regular_hadamard`]). Written as bf16 in the original basis.
+#[derive(Debug, Clone)]
+struct ConvRotWeight {
+    codes: SafetensorsTensorEntry,
+    scales: SafetensorsTensorEntry,
+    group: usize,
+}
+
+impl ConvRotWeight {
+    fn bf16(&self) -> std::io::Result<Vec<u8>> {
+        let mut codes = vec![0u8; self.codes.data_len as usize];
+        let mut file = fs::File::open(&self.codes.source_path)?;
+        file.seek(SeekFrom::Start(self.codes.data_offset))?;
+        file.read_exact(&mut codes)?;
+        let scales = read_f32(&self.scales)?;
+        let cols = self.codes.shape[1] as usize;
+        let mut out = vec![0u8; codes.len() * 2];
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let share = scales.len().div_ceil(threads).max(1);
+        let group = self.group;
+        std::thread::scope(|scope| {
+            let parts = out
+                .chunks_mut(share * cols * 2)
+                .zip(codes.chunks(share * cols))
+                .zip(scales.chunks(share));
+            for ((out, codes), scales) in parts {
+                scope.spawn(move || {
+                    let mut row = vec![0f32; cols];
+                    let rows = out.chunks_mut(cols * 2).zip(codes.chunks(cols)).zip(scales);
+                    for ((out, codes), scale) in rows {
+                        for (w, &q) in row.iter_mut().zip(codes) {
+                            *w = q as i8 as f32 * scale;
+                        }
+                        row.chunks_mut(group).for_each(regular_hadamard);
+                        for (o, w) in out.chunks_exact_mut(2).zip(&row) {
+                            o.copy_from_slice(&f32_to_bf16_bits(*w).to_le_bytes());
+                        }
+                    }
+                });
+            }
+        });
+        Ok(out)
+    }
+}
+
+/// `x <- H x`, H the Kronecker power of the regular Hadamard
+/// `[[1,1,1,-1],[1,1,-1,1],[1,-1,1,1],[-1,1,1,1]]` over `sqrt(len)`, `len` a power
+/// of 4. Symmetric and orthogonal: it is its own inverse, so it both rotates and
+/// un-rotates. Not the Sylvester (Walsh) Hadamard of the FWHT kernels.
+fn regular_hadamard(x: &mut [f32]) {
+    let n = x.len();
+    let mut stride = 1;
+    while stride < n {
+        for base in (0..n).step_by(4 * stride) {
+            for j in base..base + stride {
+                let (a, b, c, d) = (x[j], x[j + stride], x[j + 2 * stride], x[j + 3 * stride]);
+                x[j] = a + b + c - d;
+                x[j + stride] = a + b - c + d;
+                x[j + 2 * stride] = a - b + c + d;
+                x[j + 3 * stride] = -a + b + c + d;
+            }
+        }
+        stride *= 4;
+    }
+    let scale = 1.0 / (n as f32).sqrt();
+    x.iter_mut().for_each(|v| *v *= scale);
+}
+
+/// Replace each ComfyUI-quantized weight (`X.weight` int8, `X.weight_scale`,
+/// `X.comfy_quant`) by one bf16 `X.weight`, returned with how to make it.
+/// Everything else passes through. Any other ComfyUI format is refused.
+fn resolve_comfy_quant(
+    tensors: Vec<SafetensorsTensorEntry>,
+) -> anyhow::Result<(Vec<SafetensorsTensorEntry>, BTreeMap<String, ConvRotWeight>)> {
+    let mut by_name: BTreeMap<String, SafetensorsTensorEntry> =
+        tensors.into_iter().map(|t| (t.name.clone(), t)).collect();
+    let configs: Vec<String> = by_name
+        .keys()
+        .filter_map(|name| name.strip_suffix(".comfy_quant").map(str::to_string))
+        .collect();
+    let mut convrot = BTreeMap::new();
+    for module in configs {
+        let config = by_name
+            .remove(&format!("{module}.comfy_quant"))
+            .expect("listed");
+        let mut bytes = vec![0u8; config.data_len as usize];
+        let mut file = fs::File::open(&config.source_path)?;
+        file.seek(SeekFrom::Start(config.data_offset))?;
+        file.read_exact(&mut bytes)?;
+        let config: Value = serde_json::from_slice(&bytes)
+            .map_err(|e| anyhow::anyhow!("{module}.comfy_quant is not JSON: {e}"))?;
+        let group = config["convrot_groupsize"].as_u64().unwrap_or(256) as usize;
+        if config["format"] != "int8_tensorwise" || config["convrot"] != true {
+            anyhow::bail!("{module}: ComfyUI quantization {config} is not supported (int8_tensorwise with convrot is)");
+        }
+        let (Some(codes), Some(scales)) = (
+            by_name.remove(&format!("{module}.weight")),
+            by_name.remove(&format!("{module}.weight_scale")),
+        ) else {
+            anyhow::bail!("{module}: a ComfyUI-quantized weight needs .weight and .weight_scale");
+        };
+        let (rows, cols) = (codes.shape[0] as usize, codes.shape[1] as usize);
+        if codes.dtype != "I8"
+            || codes.shape.len() != 2
+            || scales.data_len != rows as u64 * 4
+            || !group.is_power_of_two()
+            || group.trailing_zeros() % 2 != 0
+            || cols % group != 0
+        {
+            anyhow::bail!(
+                "{module}: unexpected convrot layout {:?} / {:?}, group {group}",
+                codes.shape,
+                scales.shape
+            );
+        }
+        let mut weight = codes.clone();
+        weight.dtype = "BF16".to_string();
+        weight.quant_type = QT_DIFFUSION_TENSOR_BF16;
+        weight.data_len = (rows * cols * 2) as u64;
+        convrot.insert(
+            weight.name.clone(),
+            ConvRotWeight {
+                codes,
+                scales,
+                group,
+            },
+        );
+        by_name.insert(weight.name.clone(), weight);
+    }
+    Ok((by_name.into_values().collect(), convrot))
 }
 
 fn pytorch_dtype_elem_size(dtype: &str) -> usize {
@@ -3120,4 +3397,59 @@ fn a_lora_is_added_to_the_weight_it_names() {
     assert_eq!(merged, bytes(&[1.5, 2.0, 2.5, 6.0, 11.0, 16.0]));
     assert!(merge_lora(&mut [entry("transformer/tensors/b.weight")], &lora).is_err());
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(test)]
+mod convrot_tests {
+    use super::*;
+
+    /// The regular Hadamard as ComfyUI builds it: Kronecker powers of H4.
+    fn explicit(n: usize) -> Vec<Vec<f32>> {
+        let h4 = [
+            [1., 1., 1., -1.],
+            [1., 1., -1., 1.],
+            [1., -1., 1., 1.],
+            [-1., 1., 1., 1.],
+        ];
+        let mut h = vec![vec![1f32]];
+        while h.len() < n {
+            let m = h.len();
+            let mut k = vec![vec![0f32; 4 * m]; 4 * m];
+            for (i, row) in h.iter().enumerate() {
+                for (j, v) in row.iter().enumerate() {
+                    for (a, h4a) in h4.iter().enumerate() {
+                        for (b, h4ab) in h4a.iter().enumerate() {
+                            k[i * 4 + a][j * 4 + b] = v * h4ab;
+                        }
+                    }
+                }
+            }
+            h = k;
+        }
+        let s = 1.0 / (n as f32).sqrt();
+        h.into_iter()
+            .map(|r| r.into_iter().map(|v| v * s).collect())
+            .collect()
+    }
+
+    #[test]
+    fn regular_hadamard_matches_kronecker_matrix_and_inverts() {
+        for n in [4, 16, 256] {
+            let x: Vec<f32> = (0..n).map(|i| ((i * 37 % 11) as f32 - 5.0) / 3.0).collect();
+            let h = explicit(n);
+            let want: Vec<f32> = h
+                .iter()
+                .map(|r| r.iter().zip(&x).map(|(a, b)| a * b).sum())
+                .collect();
+            let mut got = x.clone();
+            regular_hadamard(&mut got);
+            for (g, w) in got.iter().zip(&want) {
+                assert!((g - w).abs() < 1e-4, "n {n}: {g} vs {w}");
+            }
+            regular_hadamard(&mut got);
+            for (g, w) in got.iter().zip(&x) {
+                assert!((g - w).abs() < 1e-4, "n {n} twice: {g} vs {w}");
+            }
+        }
+    }
 }
