@@ -741,11 +741,11 @@ impl Gpu {
     }
 
     /// [`Self::gemm_oq8_bf16_hipblaslt`] (`int8`) or the Oq4 one, with either
-    /// side bf16: a bf16 `x` is read as rows of `k + hblt_x_pad(k)`, a bf16 `y`
-    /// takes the product as hipBLASLt writes it (what an f32 `y` gets widened
-    /// from) in rows of `m + hblt_x_pad(m)` -- the stride the route gives the
-    /// activations it converts, as rows 32 KiB apart collide in the caches
-    /// (Krea-2's FFN down, K=16384 at 4104 rows: 46 -> 25 ms). An f32
+    /// side bf16: a bf16 tensor's rows are its last dimension wide (`k` or `m`
+    /// plus any padding), a bf16 `y` takes the product as hipBLASLt writes it
+    /// (what an f32 `y` gets widened from). Pad rows as [`Self::hblt_x_pad`]
+    /// does: rows 32 KiB apart collide in the caches (Krea-2's FFN down,
+    /// K=16384 at 4104 rows: 46 -> 25 ms). An f32
     /// `x` is converted; calls with the same `Some(generation)` convert it once,
     /// for several projections of one input -- use a fresh generation whenever
     /// `x` may have changed.
@@ -763,11 +763,19 @@ impl Gpu {
     ) -> HipResult<()> {
         let fmt = if int8 { OpusBf16::Oq8 } else { OpusBf16::Oq4 };
         let x = if x.dtype == DType::BF16 {
-            Bf16Act::Raw((x.buf.as_ptr() as *const c_void, k + x_pad(k) as usize))
+            Bf16Act::Raw((
+                x.buf.as_ptr() as *const c_void,
+                *x.shape.last().unwrap_or(&k),
+            ))
         } else {
             Bf16Act::Shared(x, generation)
         };
-        self.gemm_opus_bf16_hipblaslt_x(w, fmt, x, y, m, k, n)
+        let yl = if y.dtype == DType::BF16 {
+            *y.shape.last().unwrap_or(&m)
+        } else {
+            m
+        };
+        self.gemm_opus_bf16_hipblaslt_x(w, fmt, x, (y, yl), m, k, n)
     }
 
     pub fn gemm_oq4_bf16_hipblaslt(
@@ -1017,7 +1025,7 @@ impl Gpu {
             w,
             if w8 { OpusBf16::Oq8 } else { OpusBf16::Oq4 },
             Bf16Act::Ready(x16),
-            y,
+            (y, m),
             m,
             k,
             n,
@@ -1114,7 +1122,7 @@ impl Gpu {
                     ))
                 }
             };
-            self.gemm_opus_bf16_hipblaslt_x(w, fmt, Bf16Act::Raw(x16), y, m, k, n)?;
+            self.gemm_opus_bf16_hipblaslt_x(w, fmt, Bf16Act::Raw(x16), (y, m), m, k, n)?;
         }
         Ok(())
     }
@@ -1210,7 +1218,7 @@ impl Gpu {
         k: usize,
         n: usize,
     ) -> HipResult<()> {
-        self.gemm_opus_bf16_hipblaslt_x(w, fmt, Bf16Act::Shared(x_rot, None), y, m, k, n)
+        self.gemm_opus_bf16_hipblaslt_x(w, fmt, Bf16Act::Shared(x_rot, None), (y, m), m, k, n)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1219,7 +1227,8 @@ impl Gpu {
         w: &GpuTensor,
         fmt: OpusBf16,
         x: Bf16Act<'_>,
-        y: &GpuTensor,
+        // The product and, when it is bf16, its rows' stride.
+        (y, yl): (&GpuTensor, usize),
         m: usize,
         k: usize,
         n: usize,
@@ -1246,7 +1255,7 @@ impl Gpu {
             )?
         };
         let w16 = self.hblt_w16(w.buf.as_ptr(), fmt, m, k)?;
-        let yl = if narrow { m + x_pad(m) as usize } else { m };
+        let yl = if narrow { yl } else { m };
         let bf = HipDataType::Bf16;
         self.hblt_matmul_io(m, n, k, w16, x16, (y16, yl), bf, bf)?;
         if narrow {
@@ -1497,4 +1506,45 @@ fn keep_min() -> usize {
             .and_then(|v| v.parse::<usize>().ok())
             .map_or(0, |mb| mb << 20)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A bf16 product lands in a packed `[n, m]` buffer: LLM prefill writes
+    /// into `bf16_view`s that the next kernel reads packed. Padding these rows
+    /// (M >= 1024) once fed Qwen4 garbage for every long prompt.
+    #[test]
+    fn bf16_product_rows_are_packed() {
+        let Ok(mut gpu) = Gpu::init() else { return };
+        let (m, k, n) = (2048, 512, 256);
+        if !gpu.opus_dense_bf16_route(n, k) {
+            return;
+        }
+        // Oq8G256 weight of ones: int8 codes, then one f32 scale per group.
+        let mut w = vec![1u8; m * k];
+        w.extend((0..m * k / 256).flat_map(|_| 1.0f32.to_le_bytes()));
+        let wt = gpu.alloc_tensor(&[w.len()], DType::Raw).unwrap();
+        gpu.hip.memcpy_htod(&wt.buf, &w).unwrap();
+        // Row r of x is r + 1, so row r of the product is k * (r + 1), exact.
+        let bf16 = |v: f32| ((v.to_bits() >> 16) as u16).to_le_bytes();
+        let x: Vec<u8> = (0..n)
+            .flat_map(|r| (0..k).flat_map(move |_| bf16((r + 1) as f32)))
+            .collect();
+        let xt = gpu.alloc_tensor(&[n, k], DType::BF16).unwrap();
+        gpu.hip.memcpy_htod(&xt.buf, &x).unwrap();
+        let yt = gpu.zeros(&[n * m], DType::BF16).unwrap();
+        gpu.gemm_oq4_bf16x_hipblaslt(&wt, &xt, &yt, m, k, n, true)
+            .unwrap();
+        let mut y = vec![0u8; n * m * 2];
+        gpu.hip.memcpy_dtoh(&mut y, &yt.buf).unwrap();
+        for r in 0..n {
+            for c in [0, m / 2, m - 1] {
+                let i = 2 * (r * m + c);
+                let v = f32::from_bits((u16::from_le_bytes([y[i], y[i + 1]]) as u32) << 16);
+                assert_eq!(v, (k * (r + 1)) as f32, "row {r} col {c}");
+            }
+        }
+    }
 }
