@@ -57,12 +57,12 @@ impl CpuTensor {
     }
 }
 
+/// sqrt(2/pi), the tanh approximation's constant (not 2/sqrt(pi)).
+const SQRT_2_OVER_PI: f32 = 0.797_884_6;
+
 /// GELU activation (tanh approximation).
 pub fn gelu(value: f32) -> f32 {
-    0.5 * value
-        * (1.0
-            + (std::f32::consts::FRAC_2_SQRT_PI * (value + 0.044_715 * value * value * value))
-                .tanh())
+    0.5 * value * (1.0 + (SQRT_2_OVER_PI * (value + 0.044_715 * value * value * value)).tanh())
 }
 
 pub fn clip_causal_self_attention(
@@ -606,4 +606,13 @@ pub fn cpu_reference_gemm(weight: &[f32], x: &[f32], m: usize, k: usize, n: usiz
         }
     }
     y
+}
+
+#[cfg(test)]
+#[test]
+fn gelu_matches_the_tanh_approximation() {
+    // torch.nn.functional.gelu(1.0 / -0.5 / 3.0, approximate="tanh")
+    for (x, want) in [(1.0, 0.841_192), (-0.5, -0.154_286), (3.0, 2.996_363)] {
+        assert!((gelu(x) - want).abs() < 1e-5, "gelu({x}) = {}", gelu(x));
+    }
 }
