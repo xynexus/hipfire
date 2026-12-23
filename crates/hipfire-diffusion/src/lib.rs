@@ -4361,7 +4361,9 @@ fn validate_batch_request(
             "at least one prompt is required".to_string(),
         ));
     }
-    if request.prompts.len() as u32 > metadata.batch.max_batch {
+    // Importers declare max_batch 1 by default; batched runtimes take any batch
+    // (the server caps it), so the declaration only binds the unbatched ones.
+    if !metadata.batch.batched_runtime && request.prompts.len() as u32 > metadata.batch.max_batch {
         return Err(DiffusionError::InvalidRequest(format!(
             "batch size {} exceeds model max_batch {}",
             request.prompts.len(),
