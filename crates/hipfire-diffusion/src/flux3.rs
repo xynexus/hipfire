@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // hipfire — see LICENSE and NOTICE in the project root.
 
-//! FLUX.3 denoiser (`Flux3Transformer2DModel`), text-to-image.
+//! FLUX.3 denoiser (`Flux3Transformer2DModel`): text-to-image and edits.
 //!
 //! Every block is the same parallel block: `LN`, `(1 + scale)`/`shift`, then
 //! `x + gate * (attn(h) + ff(h))` with a SwiGLU feed-forward. The text and the
@@ -13,7 +13,9 @@
 //! carries the embedding of the timestep the step jumps to, so the forward needs
 //! `sigma_{i+1}` as well as `sigma_i`. The image is modulated from
 //! `TE(sigma_i) + TTE(sigma_{i+1})`, the text from `TE(0) + TTE(sigma_{i+1})`.
-//! The reference-image (`image_cond`) stream is edit-only and not loaded.
+//! Edits add reference pictures (`image_cond`): their VAE latents get their own
+//! embedder, mode blocks and modulation (at sigma 0, like the text), sit on the
+//! `l` rope axis at -1, -2, ..., and join the single blocks after the image.
 
 use super::qwen21::bf16_round;
 use super::*;
@@ -32,8 +34,17 @@ struct Block {
     linear_out: ResidentWeight,
 }
 
+/// The reference-picture stream, present when the artifact kept it.
+struct CondStream {
+    x_embedder: ResidentWeight,
+    early: ResidentWeight,
+    single: ResidentWeight,
+    blocks: Vec<Block>,
+}
+
 pub(crate) struct Flux3Denoiser {
     x_embedder: ResidentWeight,
+    cond: Option<CondStream>,
     context_embedder: ResidentWeight,
     time_1: ResidentWeight,
     time_2: ResidentWeight,
@@ -56,7 +67,7 @@ pub(crate) struct Flux3Denoiser {
 }
 
 /// One block's `shift`/`scale`/`gate` rows on the device: `[1, width]`, or
-/// `[2, width]` (`[text ; image]`) for the single blocks.
+/// `[text ; image (; reference)]` rows for the single blocks.
 struct Modulation {
     shift: hipfire_rdna::GpuTensor,
     scale: hipfire_rdna::GpuTensor,
@@ -76,6 +87,7 @@ impl Modulation {
 struct StepModulation {
     early_txt: Modulation,
     early_image: Modulation,
+    early_cond: Option<Modulation>,
     single: Modulation,
     out_shift: hipfire_rdna::GpuTensor,
     out_scale: hipfire_rdna::GpuTensor,
@@ -85,6 +97,9 @@ impl StepModulation {
     fn free(self, gpu: &mut hipfire_rdna::Gpu) -> DiffusionResult<()> {
         self.early_txt.free(gpu)?;
         self.early_image.free(gpu)?;
+        if let Some(m) = self.early_cond {
+            m.free(gpu)?;
+        }
         self.single.free(gpu)?;
         free_resident(gpu, self.out_shift)?;
         free_resident(gpu, self.out_scale)
@@ -204,8 +219,22 @@ impl Flux3Denoiser {
             }
             Ok(out)
         };
+        let cond = if hfq
+            .find_tensor_info(&format!("{PREFIX}x_embedders.image_cond.weight"))
+            .is_some()
+        {
+            Some(CondStream {
+                x_embedder: w("x_embedders.image_cond")?,
+                early: w("early_stream_modulations.image_cond.linear")?,
+                single: w("single_stream_modulations.image_cond.linear")?,
+                blocks: blocks("mode_blocks.image_cond")?,
+            })
+        } else {
+            None
+        };
         Ok(Self {
             x_embedder: w("x_embedders.image")?,
+            cond,
             context_embedder: w("context_embedder")?,
             time_1: w("timestep_embedder.linear_1")?,
             time_2: w("timestep_embedder.linear_2")?,
@@ -295,13 +324,23 @@ impl Flux3Denoiser {
         cache: &mut RocmWeightCache,
         sigma: f32,
         target: f32,
+        references: bool,
     ) -> DiffusionResult<StepModulation> {
+        let cond = self.cond.as_ref().filter(|_| references);
         let image = self.silu_stream_temb(gpu, cache, sigma, target)?;
         let txt = self.silu_stream_temb(gpu, cache, 0.0, target)?;
         let early_image = Self::head(gpu, cache, &image, &self.early_image)?;
         let early_txt = Self::head(gpu, cache, &txt, &self.early_txt)?;
         let single_image = Self::head(gpu, cache, &image, &self.single_image)?;
         let single_txt = Self::head(gpu, cache, &txt, &self.single_txt)?;
+        // References sit at sigma 0, like the text.
+        let (early_cond, single_cond) = match cond {
+            Some(c) => (
+                Some(Self::head(gpu, cache, &txt, &c.early)?),
+                Some(Self::head(gpu, cache, &txt, &c.single)?),
+            ),
+            None => (None, None),
+        };
         // diffusers order: [scale; shift].
         let out = Self::head(gpu, cache, &image, &self.norm_out)?;
         free_resident(gpu, image)?;
@@ -319,11 +358,15 @@ impl Flux3Denoiser {
         let joint = |gpu: &mut hipfire_rdna::Gpu, i: usize| {
             let mut row = chunk(&single_txt, i);
             row.extend_from_slice(&single_image[i * d..(i + 1) * d]);
-            upload(gpu, &row, &[2, d])
+            if let Some(c) = &single_cond {
+                row.extend_from_slice(&c[i * d..(i + 1) * d]);
+            }
+            upload(gpu, &row, &[row.len() / d, d])
         };
         Ok(StepModulation {
             early_txt: rows(gpu, &early_txt)?,
             early_image: rows(gpu, &early_image)?,
+            early_cond: early_cond.map(|m| rows(gpu, &m)).transpose()?,
             single: Modulation {
                 shift: joint(gpu, 0)?,
                 scale: joint(gpu, 1)?,
@@ -334,8 +377,8 @@ impl Flux3Denoiser {
         })
     }
 
-    /// One parallel block, consuming `x`. `split` = text length when `x` is the
-    /// joint sequence and `m` holds `[text ; image]` rows.
+    /// One parallel block, consuming `x`. `split` = where each further row set
+    /// of `m` starts when `x` is the joint sequence (`[text ; image (; refs)]`).
     #[allow(clippy::too_many_arguments)]
     fn block(
         &self,
@@ -345,7 +388,7 @@ impl Flux3Denoiser {
         x: hipfire_rdna::GpuTensor,
         m: &Modulation,
         rope: &RotaryFrequencies,
-        split: Option<usize>,
+        split: &[usize],
     ) -> DiffusionResult<hipfire_rdna::GpuTensor> {
         let normed = layer_norm_no_affine_resident(gpu, &x, EPS)?;
         let h = modulate_3d_split_resident(gpu, &normed, &m.shift, &m.scale, split)?;
@@ -394,6 +437,7 @@ impl Flux3Denoiser {
         h: usize,
         w: usize,
         text: &CpuTensor,
+        references: &[(&[f32], usize, usize)],
         m: &StepModulation,
     ) -> DiffusionResult<Vec<f32>> {
         let text_len = text.shape[1];
@@ -401,7 +445,6 @@ impl Flux3Denoiser {
         let (text_pos, image_pos) = rope_positions(text_len, h, w);
         let text_rope = rope_table(&text_pos);
         let image_rope = rope_table(&image_pos);
-        let joint_rope = rope_table(&[text_pos, image_pos].concat());
 
         let raw = upload(gpu, &text.data, &text.shape)?;
         let mut txt = Self::linear(gpu, cache, &raw, &self.context_embedder)?;
@@ -413,16 +456,63 @@ impl Flux3Denoiser {
         free_resident(gpu, tokens)?;
 
         for block in &self.txt_blocks {
-            txt = self.block(gpu, cache, block, txt, &m.early_txt, &text_rope, None)?;
+            txt = self.block(gpu, cache, block, txt, &m.early_txt, &text_rope, &[])?;
         }
         for block in &self.image_blocks {
-            img = self.block(gpu, cache, block, img, &m.early_image, &image_rope, None)?;
+            img = self.block(gpu, cache, block, img, &m.early_image, &image_rope, &[])?;
         }
         let mut x = concat_sequence_3d_resident(gpu, &txt, &img)?;
         free_resident(gpu, txt)?;
         free_resident(gpu, img)?;
+        let mut split = vec![text_len];
+        let mut joint_pos = [text_pos, image_pos].concat();
+        if let (Some(cond), Some(early), false) = (&self.cond, &m.early_cond, references.is_empty())
+        {
+            // Each reference on its own `l`: -1, -2, ...
+            let mut cond_pos = Vec::new();
+            let mut tokens: Option<hipfire_rdna::GpuTensor> = None;
+            for (index, &(latent, rh, rw)) in references.iter().enumerate() {
+                let l = -(1.0 + index as f32);
+                cond_pos.extend((0..rh).flat_map(|y| {
+                    (0..rw).map(move |x| {
+                        [
+                            0.0,
+                            y as f32 * IMAGE_ROPE_SCALE,
+                            x as f32 * IMAGE_ROPE_SCALE,
+                            l,
+                        ]
+                    })
+                }));
+                let nchw = upload(gpu, latent, &[1, self.channels, rh, rw])?;
+                let t = nchw_to_bsc_resident(gpu, &nchw)?;
+                free_resident(gpu, nchw)?;
+                tokens = Some(match tokens {
+                    None => t,
+                    Some(prev) => {
+                        let joined = concat_sequence_3d_resident(gpu, &prev, &t)?;
+                        free_resident(gpu, prev)?;
+                        free_resident(gpu, t)?;
+                        joined
+                    }
+                });
+            }
+            let tokens = tokens.expect("references is not empty");
+            let mut refs = Self::linear(gpu, cache, &tokens, &cond.x_embedder)?;
+            free_resident(gpu, tokens)?;
+            let cond_rope = rope_table(&cond_pos);
+            for block in &cond.blocks {
+                refs = self.block(gpu, cache, block, refs, early, &cond_rope, &[])?;
+            }
+            let joined = concat_sequence_3d_resident(gpu, &x, &refs)?;
+            free_resident(gpu, x)?;
+            free_resident(gpu, refs)?;
+            x = joined;
+            split.push(text_len + image_len);
+            joint_pos.extend(cond_pos);
+        }
+        let joint_rope = rope_table(&joint_pos);
         for block in &self.single_blocks {
-            x = self.block(gpu, cache, block, x, &m.single, &joint_rope, Some(text_len))?;
+            x = self.block(gpu, cache, block, x, &m.single, &joint_rope, &split)?;
         }
         let img = slice_sequence_3d_resident(gpu, &x, text_len, image_len)?;
         free_resident(gpu, x)?;
@@ -467,10 +557,22 @@ impl Flux3Denoiser {
         }
         let plane = channels * h * w;
         let mut out = CpuTensor::zeros(&sample.shape);
-        runtime_context.with_rocm_gpu_weighted(|gpu, cache| {
+        let references = std::mem::take(&mut runtime_context.reference);
+        if !references.is_empty() && self.cond.is_none() {
+            return Err(DiffusionError::InvalidRequest(
+                "this FLUX.3 artifact has no reference-picture stream; re-import it to edit".into(),
+            ));
+        }
+        if let Some(r) = references.iter().find(|r| r.channels != channels) {
+            return Err(DiffusionError::InvalidMetadata(format!(
+                "FLUX.3 reference latents have {} channels, not {channels}",
+                r.channels
+            )));
+        }
+        let result = runtime_context.with_rocm_gpu_weighted(|gpu, cache| {
             gpu.bind_thread()
                 .map_err(|e| DiffusionError::BackendUnavailable(e.to_string()))?;
-            let m = self.step_modulation(gpu, cache, sigma, target)?;
+            let m = self.step_modulation(gpu, cache, sigma, target, !references.is_empty())?;
             for b in 0..batch {
                 let valid = attention_mask
                     .map(|mask| {
@@ -486,6 +588,14 @@ impl Flux3Denoiser {
                     shape: vec![1, valid, text_width],
                     data: encoder_states.data[start..start + valid * text_width].to_vec(),
                 };
+                let refs: Vec<(&[f32], usize, usize)> = references
+                    .iter()
+                    .map(|r| {
+                        let plane = r.channels * r.height * r.width;
+                        let i = b % r.batch.max(1);
+                        (&r.data[i * plane..(i + 1) * plane], r.height, r.width)
+                    })
+                    .collect();
                 let velocity = self.forward_one(
                     gpu,
                     cache,
@@ -493,12 +603,15 @@ impl Flux3Denoiser {
                     h,
                     w,
                     &text,
+                    &refs,
                     &m,
                 )?;
                 out.data[b * plane..(b + 1) * plane].copy_from_slice(&velocity);
             }
             m.free(gpu)
-        })?;
+        });
+        runtime_context.reference = references;
+        result?;
         Ok(out)
     }
 }

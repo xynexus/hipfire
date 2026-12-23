@@ -401,8 +401,6 @@ pub fn import_diffusers_to_hfq(
         },
         if is_flux2 {
             flux2_transformer_tensor_name
-        } else if is_flux3 {
-            flux3_transformer_tensor_name
         } else {
             identity_tensor_name
         },
@@ -1993,11 +1991,6 @@ fn model_component_dir(source: &Path, model_index: &Value, component: &str) -> P
         .filter(|value| !value.trim().is_empty())
         .map(|value| source.join(value))
         .unwrap_or_else(|| source.join(component))
-}
-
-/// FLUX.3 minus the reference-image (`image_cond`) stream, used only for edits.
-fn flux3_transformer_tensor_name(name: &str) -> Option<String> {
-    (!name.contains(".image_cond.")).then(|| name.to_string())
 }
 
 /// A BFL autoencoder (`ae.safetensors`): LDM names, the quant convs inside the
@@ -3692,15 +3685,10 @@ fn flux3_names_map_to_the_native_layout() {
     ] {
         assert_eq!(bfl_vae_tensor_name(bfl).as_deref(), native, "{bfl}");
     }
-    assert!(
-        flux3_transformer_tensor_name("mode_blocks.image_cond.0.ff.linear_in.weight").is_none()
-    );
-    assert!(flux3_transformer_tensor_name("x_embedders.image_cond.weight").is_none());
     // Qwen3-VL keeps its vision tower under model.visual (Qwen-Image-2.1).
     assert_eq!(
         qwen25_vl_tensor_name("model.visual.blocks.0.attn.qkv.weight").as_deref(),
         Some("visual.blocks.0.attn.qkv.weight")
     );
     assert!(qwen25_vl_tensor_name("lm_head.weight").is_none());
-    assert!(flux3_transformer_tensor_name("mode_blocks.image.0.ff.linear_in.weight").is_some());
 }

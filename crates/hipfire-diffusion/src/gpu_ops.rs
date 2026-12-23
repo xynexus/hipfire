@@ -5199,7 +5199,7 @@ pub(crate) fn modulate_3d_resident(
     shift: &hipfire_rdna::GpuTensor,
     scale: &hipfire_rdna::GpuTensor,
 ) -> DiffusionResult<hipfire_rdna::GpuTensor> {
-    modulate_3d_split_resident(gpu, input, shift, scale, None)
+    modulate_3d_split_resident(gpu, input, shift, scale, &[])
 }
 
 /// [`modulate_3d_resident`] with `split`: tokens from `split` on read a second
@@ -5209,10 +5209,16 @@ pub(crate) fn modulate_3d_split_resident(
     input: &hipfire_rdna::GpuTensor,
     shift: &hipfire_rdna::GpuTensor,
     scale: &hipfire_rdna::GpuTensor,
-    split: Option<usize>,
+    split: &[usize],
 ) -> DiffusionResult<hipfire_rdna::GpuTensor> {
     let [batch, seq, width] = resident_dims3(&input.shape, "modulate input")?;
-    let rows = batch * if split.is_some() { 2 } else { 1 };
+    if split.len() > 2 {
+        return Err(DiffusionError::InvalidRequest(format!(
+            "at most two row-set splits, got {split:?}"
+        )));
+    }
+    let rows = batch * (1 + split.len());
+    let split_at = |i: usize| split.get(i).copied().unwrap_or(seq).min(seq);
     if shift.shape.as_slice() != [rows, width] || scale.shape.as_slice() != [rows, width] {
         return Err(DiffusionError::InvalidMetadata(format!(
             "modulate shift/scale shapes {:?}/{:?} != [{rows}, {width}]",
@@ -5234,10 +5240,8 @@ pub(crate) fn modulate_3d_split_resident(
     kernargs.push_i32(i32_kernel_dim("modulate total", total)?);
     kernargs.push_i32(i32_kernel_dim("modulate seq", seq)?);
     kernargs.push_i32(i32_kernel_dim("modulate width", width)?);
-    kernargs.push_i32(i32_kernel_dim(
-        "modulate split",
-        split.unwrap_or(seq).min(seq),
-    )?);
+    kernargs.push_i32(i32_kernel_dim("modulate split", split_at(0))?);
+    kernargs.push_i32(i32_kernel_dim("modulate split 2", split_at(1))?);
     kernargs.push_i32(i32_kernel_dim("modulate batch", batch)?);
     kernargs.pad_to(16);
     let grid = [((total as u32).saturating_add(255)) / 256, 1, 1];
@@ -5263,7 +5267,7 @@ pub(crate) fn gated_residual_3d_resident(
     update: &hipfire_rdna::GpuTensor,
     gate: &hipfire_rdna::GpuTensor,
 ) -> DiffusionResult<hipfire_rdna::GpuTensor> {
-    gated_residual_3d_split_resident(gpu, residual, update, gate, None)
+    gated_residual_3d_split_resident(gpu, residual, update, gate, &[])
 }
 
 /// [`gated_residual_3d_resident`] with a second row set from token `split` on.
@@ -5272,10 +5276,16 @@ pub(crate) fn gated_residual_3d_split_resident(
     residual: &hipfire_rdna::GpuTensor,
     update: &hipfire_rdna::GpuTensor,
     gate: &hipfire_rdna::GpuTensor,
-    split: Option<usize>,
+    split: &[usize],
 ) -> DiffusionResult<hipfire_rdna::GpuTensor> {
     let [batch, seq, width] = resident_dims3(&residual.shape, "gated residual")?;
-    let rows = batch * if split.is_some() { 2 } else { 1 };
+    if split.len() > 2 {
+        return Err(DiffusionError::InvalidRequest(format!(
+            "at most two row-set splits, got {split:?}"
+        )));
+    }
+    let rows = batch * (1 + split.len());
+    let split_at = |i: usize| split.get(i).copied().unwrap_or(seq).min(seq);
     if update.shape != residual.shape || gate.shape.as_slice() != [rows, width] {
         return Err(DiffusionError::InvalidMetadata(format!(
             "gated residual shape mismatch residual/update/gate {:?}/{:?}/{:?}",
@@ -5297,10 +5307,8 @@ pub(crate) fn gated_residual_3d_split_resident(
     kernargs.push_i32(i32_kernel_dim("gated residual total", total)?);
     kernargs.push_i32(i32_kernel_dim("gated residual seq", seq)?);
     kernargs.push_i32(i32_kernel_dim("gated residual width", width)?);
-    kernargs.push_i32(i32_kernel_dim(
-        "gated residual split",
-        split.unwrap_or(seq).min(seq),
-    )?);
+    kernargs.push_i32(i32_kernel_dim("gated residual split", split_at(0))?);
+    kernargs.push_i32(i32_kernel_dim("gated residual split 2", split_at(1))?);
     kernargs.push_i32(i32_kernel_dim("gated residual batch", batch)?);
     kernargs.pad_to(16);
     let grid = [((total as u32).saturating_add(255)) / 256, 1, 1];
@@ -5842,8 +5850,8 @@ pub(crate) fn qwen3_masked_causal_self_attention_hip_on_gpu(
 mod split_tests {
     use super::*;
 
-    /// Tokens from `split` on take the second row set; a split past the end is
-    /// the plain broadcast.
+    /// Tokens from each split on take the next row set; a split past the end
+    /// is the plain broadcast.
     #[test]
     fn split_modulation_picks_rows_by_token() {
         let Ok(mut gpu) = hipfire_rdna::Gpu::init_with_device(0) else {
@@ -5851,26 +5859,26 @@ mod split_tests {
             return;
         };
         let gpu = &mut gpu;
-        let (batch, seq, width, split) = (2, 7, 5, 4);
+        let (batch, seq, width, split) = (2, 7, 5, [3, 5]);
         let input: Vec<f32> = (0..batch * seq * width).map(|i| i as f32 * 0.1).collect();
-        let rows: Vec<f32> = (0..2 * batch * width).map(|i| 1.0 + i as f32).collect();
+        let rows: Vec<f32> = (0..3 * batch * width).map(|i| 1.0 + i as f32).collect();
         let up = |gpu: &mut hipfire_rdna::Gpu, data: &[f32], shape: &[usize]| {
             gpu.upload_f32(data, shape).unwrap()
         };
         let x = up(gpu, &input, &[batch, seq, width]);
-        let shift = up(gpu, &rows, &[2 * batch, width]);
+        let shift = up(gpu, &rows, &[3 * batch, width]);
         let scale = up(
             gpu,
             &rows.iter().map(|v| v * 0.5).collect::<Vec<_>>(),
-            &[2 * batch, width],
+            &[3 * batch, width],
         );
-        let modulated = modulate_3d_split_resident(gpu, &x, &shift, &scale, Some(split)).unwrap();
-        let gated = gated_residual_3d_split_resident(gpu, &x, &x, &shift, Some(split)).unwrap();
+        let modulated = modulate_3d_split_resident(gpu, &x, &shift, &scale, &split).unwrap();
+        let gated = gated_residual_3d_split_resident(gpu, &x, &x, &shift, &split).unwrap();
         let modulated = gpu.download_f32(&modulated).unwrap();
         let gated = gpu.download_f32(&gated).unwrap();
         for b in 0..batch {
             for s in 0..seq {
-                let row = b + if s >= split { batch } else { 0 };
+                let row = b + split.iter().filter(|&&at| s >= at).count() * batch;
                 for c in 0..width {
                     let i = (b * seq + s) * width + c;
                     let r = rows[row * width + c];

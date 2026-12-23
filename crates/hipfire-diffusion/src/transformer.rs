@@ -3383,7 +3383,7 @@ impl NativeTransformerBlock {
             &image_norm,
             &image_mod.shift_msa,
             &image_mod.scale_msa,
-            image_mod.split,
+            image_mod.split.as_slice(),
         )?;
         free_resident(gpu, image_norm)?;
         let text_norm = layer_norm_no_affine_resident(gpu, &text_hidden, 1e-6)?;
@@ -3402,7 +3402,7 @@ impl NativeTransformerBlock {
             &image_hidden,
             &image_attention,
             &image_mod.gate_msa,
-            image_mod.split,
+            image_mod.split.as_slice(),
         )?;
         let text_after_attention =
             gated_residual_3d_resident(gpu, &text_hidden, &text_attention, &text_mod.gate_msa)?;
@@ -3416,7 +3416,7 @@ impl NativeTransformerBlock {
             &image_norm,
             &image_mod.shift_mlp,
             &image_mod.scale_mlp,
-            image_mod.split,
+            image_mod.split.as_slice(),
         )?;
         free_resident(gpu, image_norm)?;
         let text_norm = layer_norm_no_affine_resident(gpu, &text_after_attention, 1e-6)?;
@@ -3441,7 +3441,7 @@ impl NativeTransformerBlock {
             &image_after_attention,
             &image_mlp,
             &image_mod.gate_mlp,
-            image_mod.split,
+            image_mod.split.as_slice(),
         )?;
         let text_out =
             gated_residual_3d_resident(gpu, &text_after_attention, &text_mlp, &text_mod.gate_mlp)?;

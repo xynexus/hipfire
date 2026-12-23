@@ -389,7 +389,9 @@ impl DiffusionPipeline {
             ));
         }
         let edit_plus = self.metadata.pipeline.class_name == "QwenImageEditPlusPipeline";
-        let several = edit_plus || matches!(vision, Some(qwen_vl_vision::VisionTower::Qwen3(_)));
+        let several = edit_plus
+            || matches!(vision, Some(qwen_vl_vision::VisionTower::Qwen3(_)))
+            || self.metadata.pipeline.class_name.starts_with("Flux3");
         if pictures.len() > 1 && !several {
             return Err(DiffusionError::InvalidRequest(
                 "this model edits one picture at a time".to_string(),
@@ -644,9 +646,10 @@ impl DiffusionPipeline {
     ) -> DiffusionResult<DiffusionBatchOutput> {
         validate_img2img_request(&self.metadata, &request)?;
         let runtime = self.native_runtime()?;
-        // At full strength nothing of the picture is left in the noise, so for FLUX.2,
-        // which can look at one, that asks for an edit.
-        let edits = self.metadata.pipeline.class_name.starts_with("Flux2")
+        // At full strength nothing of the picture is left in the noise, so for
+        // FLUX.2 and FLUX.3, which can look at one, that asks for an edit.
+        let class = &self.metadata.pipeline.class_name;
+        let edits = (class.starts_with("Flux2") || class.starts_with("Flux3"))
             && runtime_options.rocm_device_id.is_some()
             && request.denoising_strength >= 1.0
             && request.refine_sigma.is_none()

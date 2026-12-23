@@ -824,12 +824,12 @@ async fn execute_hfq_diffusion_img2img(
     let pipeline_class = inspect_hfq(&path)
         .map(|summary| summary.pipeline_class)
         .unwrap_or_default();
-    // Qwen-Image-Edit Plus and Qwen-Image-2.1 take several pictures, each its
-    // own reference ("Picture 1", "Picture 2", ...), of any size: not a batch.
+    // Qwen-Image-Edit Plus, Qwen-Image-2.1 and FLUX.3 take several pictures,
+    // each its own reference, of any size: not a batch.
     let edits =
         pipeline_class.starts_with("QwenImageEdit") || pipeline_class == "QwenImage21Pipeline";
     let (first, rest) = match pipeline_class.as_str() {
-        "QwenImageEditPlusPipeline" | "QwenImage21Pipeline" => {
+        "QwenImageEditPlusPipeline" | "QwenImage21Pipeline" | "Flux3DistilledModularPipeline" => {
             images_base64.split_at(images_base64.len().min(1))
         }
         _ => (images_base64.as_slice(), &[][..]),
