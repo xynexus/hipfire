@@ -6211,6 +6211,9 @@ pub(crate) struct NativeQwen3TextEncoder {
     head_dim: usize,
     hidden: usize,
     rope_theta: f32,
+    /// Position id of masked-out (padding) tokens; `None` keeps `0..seq`.
+    /// FLUX.3 trained with transformers 4.57, which puts every pad at 1.
+    pad_position: Option<usize>,
 }
 
 #[allow(dead_code)]
@@ -6250,6 +6253,7 @@ impl NativeQwen3TextEncoder {
             head_dim,
             hidden,
             rope_theta,
+            pad_position: None,
         }))
     }
 
@@ -6309,7 +6313,22 @@ impl NativeQwen3TextEncoder {
                 .copy_from_slice(&self.embed_tokens.read_bf16_row(token as usize)?);
         }
         let (cos, sin) = match image {
-            None => rope_1d_cos_sin(seq, self.head_dim, self.rope_theta),
+            None => {
+                let (mut cos, mut sin) = rope_1d_cos_sin(seq, self.head_dim, self.rope_theta);
+                if let (Some(pad), Some(mask)) =
+                    (self.pad_position.filter(|&p| p < seq), attention_mask)
+                {
+                    let half = self.head_dim / 2;
+                    // Pads are padding-masked keys, but their own outputs (which
+                    // the DiT reads) depend on their query position.
+                    for (token, _) in mask.iter().enumerate().filter(|(_, keep)| !**keep) {
+                        let (row, from) = (token * half, pad * half);
+                        cos.copy_within(from..from + half, row);
+                        sin.copy_within(from..from + half, row);
+                    }
+                }
+                (cos, sin)
+            }
             Some(image) => {
                 const IMAGE_PAD: u32 = 151_655;
                 let start = token_ids
@@ -6392,6 +6411,12 @@ impl Flux2TextConditioner {
             encoder,
             select_layers,
         }))
+    }
+
+    /// Give masked-out (padding) tokens this position id instead of their index.
+    pub(crate) fn with_pad_position(mut self, position: usize) -> Self {
+        self.encoder.pad_position = Some(position);
+        self
     }
 
     pub(crate) fn conditioning_from_token_ids(

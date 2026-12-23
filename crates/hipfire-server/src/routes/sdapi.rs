@@ -479,7 +479,11 @@ fn sdapi_native_sampling(pipeline_class: &str, model_name: &str) -> Option<(u32,
         "Krea2Pipeline" => (28, 4.5, 1024),
         "Flux2KleinPipeline" if name.contains("base") => (24, 4.0, 1024),
         "Flux2KleinPipeline" => (4, 1.0, 1024),
+        "Flux3DistilledModularPipeline" => (16, 1.0, 1024),
+        class if class.starts_with("QwenImage") && name.contains("4steps") => (4, 1.0, 1024),
         class if class.starts_with("QwenImage") && distilled => (8, 1.0, 1024),
+        // 2.1 is meant to be sampled without guidance.
+        "QwenImage21Pipeline" => (40, 1.0, 1024),
         "QwenImagePipeline" | "QwenImageEditPipeline" | "QwenImageEditPlusPipeline" => {
             (24, 4.0, 1024)
         }

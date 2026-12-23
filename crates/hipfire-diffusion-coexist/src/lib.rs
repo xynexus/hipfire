@@ -257,7 +257,13 @@ pub fn import_diffusers_to_hfq(
         );
     }
     let output = options.output;
-    let model_index = read_json(source.join("model_index.json"))?;
+    // Modular Diffusers pipelines (FLUX.3) ship `modular_model_index.json` instead.
+    let model_index_path = ["model_index.json", "modular_model_index.json"]
+        .map(|name| source.join(name))
+        .into_iter()
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| source.join("model_index.json"));
+    let model_index = read_json(&model_index_path)?;
     let class_name = model_index
         .get("_class_name")
         .and_then(Value::as_str)
@@ -268,6 +274,7 @@ pub fn import_diffusers_to_hfq(
         "Flux2KleinPipeline" | "SEFIInferencePipeline"
     );
     let is_sefi = class_name == "SEFIInferencePipeline";
+    let is_flux3 = class_name == "Flux3DistilledModularPipeline";
     let is_qwen_image = class_name.starts_with("QwenImage");
     let sefi = if is_sefi {
         Some(read_sefi_import_config(&source.join("sefi_config.yaml"))?)
@@ -275,7 +282,7 @@ pub fn import_diffusers_to_hfq(
         None
     };
     let text_encoder_dir = model_component_dir(&source, &model_index, "text_encoder");
-    let tokenizer_dir = if is_sefi {
+    let tokenizer_dir = if is_sefi || is_flux3 {
         text_encoder_dir.clone()
     } else {
         source.join("tokenizer")
@@ -296,8 +303,17 @@ pub fn import_diffusers_to_hfq(
         &mut entries,
         "diffusers/model_index.json",
         QT_DIFFUSION_JSON,
-        source.join("model_index.json"),
+        model_index_path.clone(),
     )?;
+    if is_flux3 && source.join("config.json").is_file() {
+        // The BFL package config: the runtime reads its `sampler.alpha`.
+        push_import_file_entry(
+            &mut entries,
+            "diffusers/config.json",
+            QT_DIFFUSION_JSON,
+            source.join("config.json"),
+        )?;
+    }
     if is_sefi {
         push_import_file_entry(
             &mut entries,
@@ -320,7 +336,7 @@ pub fn import_diffusers_to_hfq(
         } else {
             &[]
         },
-        if is_flux2 {
+        if is_flux2 || is_flux3 {
             qwen3_text_tensor_name
         } else if is_qwen_image {
             qwen25_vl_tensor_name
@@ -375,26 +391,56 @@ pub fn import_diffusers_to_hfq(
         },
         if is_flux2 {
             flux2_transformer_tensor_name
+        } else if is_flux3 {
+            flux3_transformer_tensor_name
         } else {
             identity_tensor_name
         },
         is_sefi.then_some(&transformer_config),
     )?;
-    add_component(
-        &source,
-        &mut entries,
-        &mut components,
-        "vae",
-        if weight_files_enabled {
-            &[
-                "diffusion_pytorch_model.safetensors",
-                "model.safetensors",
-                "diffusion_pytorch_model.bin",
-            ]
-        } else {
-            &[]
-        },
-    )?;
+    if is_flux3 {
+        // FLUX.3 keeps its VAE weights as the BFL `ae.safetensors` beside
+        // `vae/` (which holds only the config).
+        add_component_from_dir(
+            &source.join("vae"),
+            &mut entries,
+            &mut components,
+            "vae",
+            if weight_files_enabled {
+                &["../ae.safetensors"]
+            } else {
+                &[]
+            },
+            bfl_vae_tensor_name,
+            None,
+        )?;
+        // LDM attention projections are 1x1 convs; the runtime wants matrices.
+        for entry in &mut entries {
+            if entry.name.starts_with("vae/tensors/")
+                && entry.name.contains(".attentions.")
+                && entry.shape.ends_with(&[1, 1])
+                && entry.shape.len() == 4
+            {
+                entry.shape.truncate(2);
+            }
+        }
+    } else {
+        add_component(
+            &source,
+            &mut entries,
+            &mut components,
+            "vae",
+            if weight_files_enabled {
+                &[
+                    "diffusion_pytorch_model.safetensors",
+                    "model.safetensors",
+                    "diffusion_pytorch_model.bin",
+                ]
+            } else {
+                &[]
+            },
+        )?;
+    }
     add_component(&source, &mut entries, &mut components, "scheduler", &[])?;
 
     // `vocab.json`/`merges.txt` are the CLIP-BPE layout; `tokenizer.json` is the
@@ -446,6 +492,8 @@ pub fn import_diffusers_to_hfq(
         Some(1024)
     } else if is_flux2 {
         Some(512)
+    } else if is_flux3 {
+        Some(8192)
     } else {
         discovered_tokenizer_max_length
     };
@@ -460,7 +508,7 @@ pub fn import_diffusers_to_hfq(
     // 2x2 patch), and for inpaint UNets `in_channels` folds in mask/masked-latent
     // concat, so the denoiser input width is not the latent width. Fall back to
     // the denoiser channels only when the VAE config lacks a latent-channel field.
-    let latent_channels = (is_flux2
+    let latent_channels = ((is_flux2 || is_flux3)
         .then(|| {
             transformer_config
                 .get("in_channels")
@@ -1798,6 +1846,25 @@ fn model_component_dir(source: &Path, model_index: &Value, component: &str) -> P
         .filter(|value| !value.trim().is_empty())
         .map(|value| source.join(value))
         .unwrap_or_else(|| source.join(component))
+}
+
+/// FLUX.3 minus the reference-image (`image_cond`) stream, used only for edits.
+fn flux3_transformer_tensor_name(name: &str) -> Option<String> {
+    (!name.contains(".image_cond.")).then(|| name.to_string())
+}
+
+/// A BFL autoencoder (`ae.safetensors`): LDM names, the quant convs inside the
+/// encoder/decoder, and the latent BatchNorm statistics.
+fn bfl_vae_tensor_name(name: &str) -> Option<String> {
+    let mapped = match name {
+        "encoder.quant_conv.weight" => "quant_conv.weight",
+        "encoder.quant_conv.bias" => "quant_conv.bias",
+        "decoder.post_quant_conv.weight" => "post_quant_conv.weight",
+        "decoder.post_quant_conv.bias" => "post_quant_conv.bias",
+        "bn.num_batches_tracked" => return None,
+        _ => return Some(ldm_vae_native_tensor_name(name).unwrap_or_else(|| name.to_string())),
+    };
+    Some(mapped.to_string())
 }
 
 fn flux2_transformer_tensor_name(name: &str) -> Option<String> {
@@ -3452,4 +3519,31 @@ mod convrot_tests {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn flux3_names_map_to_the_native_layout() {
+    for (bfl, native) in [
+        ("encoder.quant_conv.weight", Some("quant_conv.weight")),
+        ("decoder.post_quant_conv.bias", Some("post_quant_conv.bias")),
+        ("bn.running_var", Some("bn.running_var")),
+        ("bn.num_batches_tracked", None),
+        ("decoder.conv_in.weight", Some("decoder.conv_in.weight")),
+        (
+            "decoder.mid.attn_1.q.weight",
+            Some("decoder.mid_block.attentions.0.to_q.weight"),
+        ),
+        (
+            "decoder.up.0.block.0.nin_shortcut.weight",
+            Some("decoder.up_blocks.3.resnets.0.conv_shortcut.weight"),
+        ),
+    ] {
+        assert_eq!(bfl_vae_tensor_name(bfl).as_deref(), native, "{bfl}");
+    }
+    assert!(
+        flux3_transformer_tensor_name("mode_blocks.image_cond.0.ff.linear_in.weight").is_none()
+    );
+    assert!(flux3_transformer_tensor_name("x_embedders.image_cond.weight").is_none());
+    assert!(flux3_transformer_tensor_name("mode_blocks.image.0.ff.linear_in.weight").is_some());
 }

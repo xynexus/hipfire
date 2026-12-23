@@ -478,6 +478,18 @@ impl DiffusionSchedule {
         Self::flow_match_sigmas(sigmas)
     }
 
+    /// FLUX.3: a constant time shift `alpha` over `s = 1, 1 - 1/N, .., 1/N`,
+    /// `sigma = alpha*s / (1 + (alpha-1)*s)`, then 0.
+    pub(crate) fn flux3(steps: usize, alpha: f32) -> DiffusionResult<Self> {
+        let sigmas = (0..steps)
+            .map(|index| {
+                let s = 1.0 - index as f32 / steps as f32;
+                alpha * s / (1.0 + (alpha - 1.0) * s)
+            })
+            .collect();
+        Self::flow_match_sigmas(sigmas)
+    }
+
     /// Flow-match Euler over the given sigmas, then a final step to 0 (a
     /// distilled model's fixed schedule, e.g. Qwen-Image-2.1-Turbo's
     /// `sample_sigmas`).

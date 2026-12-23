@@ -114,8 +114,14 @@ impl DiffusionPipeline {
             .native_runtime
             .as_ref()
             .and_then(|runtime| runtime.sample_sigmas.clone());
+        let flux3_alpha = self
+            .native_runtime
+            .as_ref()
+            .and_then(|runtime| runtime.flux3_alpha);
         let schedule = if let Some(sigmas) = sample_sigmas {
             DiffusionSchedule::flow_match_sigmas(sigmas)?
+        } else if let Some(alpha) = flux3_alpha {
+            DiffusionSchedule::flux3(request.steps.max(1) as usize, alpha)?
         } else if self.metadata.pipeline.class_name == "Flux2KleinPipeline" {
             DiffusionSchedule::flux2_euler(request.steps as usize, image_seq_len)?
         } else {
@@ -233,7 +239,9 @@ impl DiffusionPipeline {
         let missing = || {
             DiffusionError::BackendUnavailable("FLUX.2 text conditioner unavailable".to_string())
         };
-        let cfg_is_identity = classifier_free_guidance_is_identity(request.cfg_scale);
+        // FLUX.3 is distilled: no guidance, so no negative prompt to encode.
+        let cfg_is_identity = classifier_free_guidance_is_identity(request.cfg_scale)
+            || runtime.flux3_alpha.is_some();
         let mut prompt_conds = Vec::with_capacity(request.prompts.len());
         let mut negative_conds = Vec::with_capacity(request.prompts.len());
         let mut prompt_tokens = Vec::with_capacity(request.prompts.len());
@@ -259,6 +267,24 @@ impl DiffusionPipeline {
             prompt_conds.push(conditioning);
             prompt_tokens.push(tokens);
             prompt_masks.push(mask);
+        }
+        // FLUX.3 windows vary per prompt: pad the batch to the longest, with the
+        // mask marking each prompt's own window (the denoiser drops the rest).
+        let longest = prompt_conds
+            .iter()
+            .chain(&negative_conds)
+            .map(|cond| cond.shape[1])
+            .max()
+            .unwrap_or(0);
+        for (cond, mask) in prompt_conds
+            .iter_mut()
+            .zip(&mut prompt_masks)
+            .chain(negative_conds.iter_mut().zip(&mut negative_masks))
+        {
+            let width = cond.shape[2];
+            cond.data.resize(longest * width, 0.0);
+            cond.shape[1] = longest;
+            mask.resize(longest, false);
         }
         let stack_masks = |masks: &[Vec<bool>]| -> DiffusionResult<CpuTensor> {
             let width = masks.first().map(Vec::len).unwrap_or(0);

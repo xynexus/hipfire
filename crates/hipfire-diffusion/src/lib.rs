@@ -2171,6 +2171,9 @@ struct NativeDiffusionRuntime {
     edit_plus: bool,
     /// Qwen-Image-2.1: its own prompt template and the encoder's pre-norm state.
     qwen21: bool,
+    /// FLUX.3: its schedule's time shift (`config.json` `sampler.alpha`); also
+    /// selects its prompt template and per-prompt text window.
+    flux3_alpha: Option<f32>,
     /// A distilled model's fixed sigmas (`model_index.json` `sample_sigmas`),
     /// used in place of the scheduler's for any step count.
     sample_sigmas: Option<Vec<f32>>,
@@ -2190,8 +2193,11 @@ impl NativeDiffusionRuntime {
             .map(transformer_denoiser_weight_topology)
             .map(|topology| topology.family);
         let qwen21 = qwen21::Qwen21Denoiser::is_qwen21(hfq);
+        let flux3 = flux3::Flux3Denoiser::is_flux3(hfq);
         let noise: Box<dyn DiffusionNoiseBackend> = if qwen21 {
             Box::new(qwen21::Qwen21Denoiser::from_hfq(hfq)?)
+        } else if flux3 {
+            Box::new(flux3::Flux3Denoiser::from_hfq(hfq)?)
         } else if let Some(transformer) = metadata.components.get("transformer") {
             let topology = transformer_denoiser_weight_topology(transformer);
             Box::new(NativeTransformerDenoiser::from_hfq(hfq, config, &topology)?)
@@ -2230,11 +2236,14 @@ impl NativeDiffusionRuntime {
             None
         };
         let flux2_text_conditioner = if is_flux2 {
-            Self::load_flux2_conditioner(hfq, metadata)?
+            Self::load_flux2_conditioner(hfq, metadata, vec![9, 18, 27])?
+        } else if flux3 {
+            Self::load_flux2_conditioner(hfq, metadata, (4..=32).step_by(4).collect())?
+                .map(|conditioner| conditioner.with_pad_position(1))
         } else {
             None
         };
-        let flux2_tokenizer = if is_flux2 {
+        let flux2_tokenizer = if is_flux2 || flux3 {
             hfq.tensor_data_vec("tokenizer/tokenizer.json")
                 .and_then(|(_, bytes)| String::from_utf8(bytes).ok())
                 .and_then(|json| hipfire_model::tokenizer::Tokenizer::from_hf_json(&json).ok())
@@ -2244,7 +2253,20 @@ impl NativeDiffusionRuntime {
         // The tokenizer's own model_max_length is the generic Qwen context
         // window, not the FLUX image-conditioning contract. Enforce the BFL /
         // SeFi caps even when loading an older artifact with stale metadata.
-        let flux2_text_max_length = if metadata.pipeline.sefi { 1024 } else { 512 };
+        let flux2_text_max_length = if flux3 {
+            8192
+        } else if metadata.pipeline.sefi {
+            1024
+        } else {
+            512
+        };
+        let flux3_alpha = flux3.then(|| {
+            hfq.tensor_data_vec("diffusers/config.json")
+                .and_then(|(_, bytes)| String::from_utf8(bytes).ok())
+                .and_then(|text| parse_json_lenient(&text).ok())
+                .and_then(|config| config.get("sampler").and_then(|s| json_f32(s, "alpha")))
+                .unwrap_or(6.93)
+        });
         Ok(Self {
             kind: DiffusionRuntimeKind::CpuSourceReference,
             noise,
@@ -2256,6 +2278,7 @@ impl NativeDiffusionRuntime {
             vision,
             edit_plus,
             qwen21,
+            flux3_alpha,
             sample_sigmas: hfq
                 .tensor_data_vec("diffusers/model_index.json")
                 .and_then(|(_, bytes)| String::from_utf8(bytes).ok())
@@ -2421,6 +2444,30 @@ impl NativeDiffusionRuntime {
             return Ok(None);
         };
         // Qwen3/Qwen3-VL share this chat template for both Klein and SeFi.
+        const QWEN3_PAD_TOKEN_ID: u32 = 151_643;
+        if self.flux3_alpha.is_some() {
+            // FLUX.3: no think block; right-padded to a multiple of 80. The
+            // encoder masks the pads (at position 1), the DiT then attends to
+            // the whole window, so the returned mask marks the window, not the
+            // real tokens.
+            let mut token_ids = tokenizer.encode(&format!(
+                "<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n"
+            ));
+            token_ids.truncate(self.flux2_text_max_length);
+            let real_tokens = token_ids.len();
+            let window = real_tokens.div_ceil(80) * 80;
+            token_ids.resize(window.min(self.flux2_text_max_length), QWEN3_PAD_TOKEN_ID);
+            let encoder_mask = (0..token_ids.len())
+                .map(|index| index < real_tokens)
+                .collect::<Vec<_>>();
+            let conditioning = conditioner.conditioning_from_token_ids(
+                &token_ids,
+                &encoder_mask,
+                runtime_context,
+            )?;
+            let window_mask = vec![true; token_ids.len()];
+            return Ok(Some((conditioning, token_ids, window_mask)));
+        }
         // Both references request an assistant generation prefix with thinking
         // disabled, which emits an empty think block before padding.
         let text = format!(
@@ -2430,7 +2477,6 @@ impl NativeDiffusionRuntime {
         token_ids.truncate(self.flux2_text_max_length);
         let real_tokens = token_ids.len();
         // Qwen3's tokenizer declares <|endoftext|> as the padding token.
-        const QWEN3_PAD_TOKEN_ID: u32 = 151_643;
         token_ids.resize(self.flux2_text_max_length, QWEN3_PAD_TOKEN_ID);
         let attention_mask = (0..self.flux2_text_max_length)
             .map(|index| index < real_tokens)
@@ -2446,6 +2492,7 @@ impl NativeDiffusionRuntime {
     fn load_flux2_conditioner(
         hfq: &HfqFile,
         metadata: &DiffusionHfqMetadata,
+        select_layers: Vec<usize>,
     ) -> DiffusionResult<Option<Flux2TextConditioner>> {
         let text_encoder =
             component_json(hfq, metadata, "text_encoder")?.unwrap_or_else(|| json!({}));
@@ -2468,7 +2515,7 @@ impl NativeDiffusionRuntime {
             kv_heads,
             head_dim,
             rope_theta,
-            vec![9, 18, 27],
+            select_layers,
         )
     }
 }
@@ -3094,6 +3141,7 @@ mod vae;
 pub use vae::*;
 mod wan_vae;
 pub(crate) use wan_vae::*;
+mod flux3;
 mod qwen21;
 
 mod superres;
@@ -5518,11 +5566,15 @@ fn native_runtime_metadata_support_error(metadata: &DiffusionHfqMetadata) -> Opt
                 | TransformerDenoiserFamily::Flux2
         )
     });
-    // Qwen-Image-2.1 has its own denoiser (`qwen21`), checked when it loads.
-    let qwen21 = metadata.pipeline.class_name == "QwenImage21Pipeline";
+    // Qwen-Image-2.1 and FLUX.3 have their own denoisers (`qwen21`, `flux3`),
+    // checked when they load.
+    let own_denoiser = matches!(
+        metadata.pipeline.class_name.as_str(),
+        "QwenImage21Pipeline" | "Flux3DistilledModularPipeline"
+    );
     if !is_native_unet_pipeline_class(&metadata.pipeline.class_name)
         && !uses_supported_transformer
-        && !qwen21
+        && !own_denoiser
     {
         let denoiser = transformer_topology
             .as_ref()
@@ -5554,7 +5606,7 @@ fn native_runtime_metadata_support_error(metadata: &DiffusionHfqMetadata) -> Opt
                 ));
             }
         }
-    } else if !qwen21 {
+    } else if !own_denoiser {
         if let Some(unet) = metadata
             .components
             .get("unet")
@@ -5584,7 +5636,7 @@ fn native_runtime_metadata_support_error(metadata: &DiffusionHfqMetadata) -> Opt
             ));
         }
     }
-    if !uses_supported_transformer && !qwen21 {
+    if !uses_supported_transformer && !own_denoiser {
         let text_encoder_class = metadata
             .components
             .get("text_encoder")
