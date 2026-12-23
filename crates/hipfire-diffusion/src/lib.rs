@@ -2169,6 +2169,11 @@ struct NativeDiffusionRuntime {
     vision: Option<qwen_vl_vision::QwenVlVision>,
     /// QwenImageEditPlusPipeline (2509/2511): the picture is named "Picture 1:".
     edit_plus: bool,
+    /// Qwen-Image-2.1: its own prompt template and the encoder's pre-norm state.
+    qwen21: bool,
+    /// A distilled model's fixed sigmas (`model_index.json` `sample_sigmas`),
+    /// used in place of the scheduler's for any step count.
+    sample_sigmas: Option<Vec<f32>>,
     flux2_tokenizer: Option<hipfire_model::tokenizer::Tokenizer>,
     flux2_text_max_length: usize,
 }
@@ -2184,25 +2189,34 @@ impl NativeDiffusionRuntime {
             .get("transformer")
             .map(transformer_denoiser_weight_topology)
             .map(|topology| topology.family);
-        let noise: Box<dyn DiffusionNoiseBackend> =
-            if let Some(transformer) = metadata.components.get("transformer") {
-                let topology = transformer_denoiser_weight_topology(transformer);
-                Box::new(NativeTransformerDenoiser::from_hfq(hfq, config, &topology)?)
-            } else {
-                Box::new(NativeUnet2DConditionModel::from_hfq(hfq, &config.unet)?)
-            };
+        let qwen21 = qwen21::Qwen21Denoiser::is_qwen21(hfq);
+        let noise: Box<dyn DiffusionNoiseBackend> = if qwen21 {
+            Box::new(qwen21::Qwen21Denoiser::from_hfq(hfq)?)
+        } else if let Some(transformer) = metadata.components.get("transformer") {
+            let topology = transformer_denoiser_weight_topology(transformer);
+            Box::new(NativeTransformerDenoiser::from_hfq(hfq, config, &topology)?)
+        } else {
+            Box::new(NativeUnet2DConditionModel::from_hfq(hfq, &config.unet)?)
+        };
         let is_krea2 = matches!(transformer_family, Some(TransformerDenoiserFamily::Krea2));
         let is_flux2 = matches!(transformer_family, Some(TransformerDenoiserFamily::Flux2));
         let is_qwen_image = matches!(
             transformer_family,
             Some(TransformerDenoiserFamily::QwenImage)
         );
-        let text_conditioner = if is_krea2 || is_qwen_image {
-            Self::load_krea2_conditioner(hfq, metadata, config)?
+        let text_conditioner = if is_krea2 || is_qwen_image || qwen21 {
+            let mut conditioner = Self::load_krea2_conditioner(hfq, metadata, config)?;
+            if qwen21 {
+                // 2.1 hooks the text tower's final norm out.
+                conditioner
+                    .as_mut()
+                    .map(Krea2TextConditioner::drop_final_norm);
+            }
+            conditioner
         } else {
             None
         };
-        let krea2_tokenizer = if is_krea2 || is_qwen_image {
+        let krea2_tokenizer = if is_krea2 || is_qwen_image || qwen21 {
             hfq.tensor_data_vec("tokenizer/tokenizer.json")
                 .and_then(|(_, bytes)| String::from_utf8(bytes).ok())
                 .and_then(|json| hipfire_model::tokenizer::Tokenizer::from_hf_json(&json).ok())
@@ -2241,6 +2255,13 @@ impl NativeDiffusionRuntime {
             krea2_tokenizer,
             vision,
             edit_plus,
+            qwen21,
+            sample_sigmas: hfq
+                .tensor_data_vec("diffusers/model_index.json")
+                .and_then(|(_, bytes)| String::from_utf8(bytes).ok())
+                .and_then(|text| parse_json_lenient(&text).ok())
+                .map(|index| json_f32_vec(&index, "sample_sigmas"))
+                .filter(|sigmas| !sigmas.is_empty()),
             flux2_tokenizer,
             flux2_text_max_length,
         })
@@ -2263,6 +2284,21 @@ impl NativeDiffusionRuntime {
         // Matches pipeline_krea2.get_text_hidden_states (prefix_idx = 34). We tap
         // the same real tokens without the fixed-length middle padding: the DiT
         // attends to exactly these tokens and their positions already run 0..n.
+        if self.qwen21 {
+            // The system block alone is dropped; the user header stays.
+            const SYSTEM: &str =
+                "<|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n";
+            let prompt = if prompt.is_empty() { " " } else { prompt };
+            let drop_prefix = tokenizer.encode(SYSTEM).len();
+            let token_ids = tokenizer.encode(&format!(
+                "{SYSTEM}<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n"
+            ));
+            return self.krea2_conditioning_from_token_ids(
+                &token_ids,
+                drop_prefix,
+                runtime_context,
+            );
+        }
         const PREFIX: &str = "<|im_start|>system\nDescribe the image by detailing the color, shape, size, texture, quantity, text, spatial relationships of the objects and background:<|im_end|>\n<|im_start|>user\n";
         const SUFFIX: &str = "<|im_end|>\n<|im_start|>assistant\n";
         let drop_prefix = tokenizer.encode(PREFIX).len();
@@ -2589,6 +2625,7 @@ impl StableDiffusionConfig {
             class_name: json_string(&vae_json, "_class_name"),
             latent_channels: json_usize(&vae_json, "latent_channels"),
             z_dim: json_usize(&vae_json, "z_dim"),
+            scale_factor_spatial: json_usize(&vae_json, "scale_factor_spatial"),
             scaling_factor: json_f32(&vae_json, "scaling_factor"),
             shift_factor: json_f32(&vae_json, "shift_factor"),
             latents_mean: json_f32_vec(&vae_json, "latents_mean"),
@@ -2664,7 +2701,7 @@ impl StableDiffusionConfig {
             }
             decoder_scale_factor * patch_height
         } else {
-            decoder_scale_factor
+            vae.scale_factor_spatial.unwrap_or(decoder_scale_factor)
         };
         Ok(Self {
             pipeline_class: metadata.pipeline.class_name.clone(),
@@ -3057,6 +3094,7 @@ mod vae;
 pub use vae::*;
 mod wan_vae;
 pub(crate) use wan_vae::*;
+mod qwen21;
 
 mod superres;
 pub use superres::DiffusionSuperResModel;
@@ -5480,7 +5518,11 @@ fn native_runtime_metadata_support_error(metadata: &DiffusionHfqMetadata) -> Opt
                 | TransformerDenoiserFamily::Flux2
         )
     });
-    if !is_native_unet_pipeline_class(&metadata.pipeline.class_name) && !uses_supported_transformer
+    // Qwen-Image-2.1 has its own denoiser (`qwen21`), checked when it loads.
+    let qwen21 = metadata.pipeline.class_name == "QwenImage21Pipeline";
+    if !is_native_unet_pipeline_class(&metadata.pipeline.class_name)
+        && !uses_supported_transformer
+        && !qwen21
     {
         let denoiser = transformer_topology
             .as_ref()
@@ -5512,7 +5554,7 @@ fn native_runtime_metadata_support_error(metadata: &DiffusionHfqMetadata) -> Opt
                 ));
             }
         }
-    } else {
+    } else if !qwen21 {
         if let Some(unet) = metadata
             .components
             .get("unet")
@@ -5530,14 +5572,19 @@ fn native_runtime_metadata_support_error(metadata: &DiffusionHfqMetadata) -> Opt
         .get("vae")
         .and_then(|component| component.class_name.as_deref())
     {
-        if vae != "AutoencoderKL" && vae != "AutoencoderKLQwenImage" && vae != "AutoencoderKLFlux2"
-        {
+        if !matches!(
+            vae,
+            "AutoencoderKL"
+                | "AutoencoderKLQwenImage"
+                | "AutoencoderKLQwenImage21"
+                | "AutoencoderKLFlux2"
+        ) {
             return Some(format!(
                 "native diffusion runtime supports AutoencoderKL-family VAEs only; artifact vae class {vae:?} is unsupported"
             ));
         }
     }
-    if !uses_supported_transformer {
+    if !uses_supported_transformer && !qwen21 {
         let text_encoder_class = metadata
             .components
             .get("text_encoder")

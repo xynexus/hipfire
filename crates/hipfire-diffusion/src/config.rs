@@ -151,6 +151,8 @@ pub struct VaeConfig {
     pub class_name: String,
     pub latent_channels: Option<usize>,
     pub z_dim: Option<usize>,
+    /// Pixels per latent, when the config states it (Qwen-Image-2.1: 16).
+    pub scale_factor_spatial: Option<usize>,
     pub scaling_factor: Option<f32>,
     pub shift_factor: Option<f32>,
     pub latents_mean: Vec<f32>,

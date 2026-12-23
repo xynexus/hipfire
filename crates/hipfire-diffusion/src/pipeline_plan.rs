@@ -110,7 +110,13 @@ impl DiffusionPipeline {
                 image_seq_len = max_seq;
             }
         }
-        let schedule = if self.metadata.pipeline.class_name == "Flux2KleinPipeline" {
+        let sample_sigmas = self
+            .native_runtime
+            .as_ref()
+            .and_then(|runtime| runtime.sample_sigmas.clone());
+        let schedule = if let Some(sigmas) = sample_sigmas {
+            DiffusionSchedule::flow_match_sigmas(sigmas)?
+        } else if self.metadata.pipeline.class_name == "Flux2KleinPipeline" {
             DiffusionSchedule::flux2_euler(request.steps as usize, image_seq_len)?
         } else {
             DiffusionSchedule::from_config_with_image_seq_len(

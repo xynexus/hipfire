@@ -37,6 +37,7 @@ fn vae_per_channel_norm_overrides_scalar_scaling() {
         class_name: "AutoencoderKLQwenImage".into(),
         latent_channels: None,
         z_dim: Some(2),
+        scale_factor_spatial: None,
         scaling_factor: None,
         shift_factor: None,
         latents_mean: vec![1.0, -2.0],

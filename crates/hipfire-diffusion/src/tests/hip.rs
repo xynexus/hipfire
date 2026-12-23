@@ -123,6 +123,7 @@ fn hip_memory_plan_uses_transformer_denoiser_dimensions() {
         }),
         vae: VaeConfig {
             z_dim: Some(16),
+            scale_factor_spatial: None,
             ..VaeConfig::default()
         },
         scheduler: SchedulerConfig {
@@ -209,6 +210,7 @@ fn hip_memory_plan_rejects_transformer_patch_misalignment() {
         }),
         vae: VaeConfig {
             z_dim: Some(16),
+            scale_factor_spatial: None,
             ..VaeConfig::default()
         },
         scheduler: SchedulerConfig::default(),

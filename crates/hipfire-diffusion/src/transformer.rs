@@ -6506,6 +6506,11 @@ impl Krea2TextConditioner {
         }))
     }
 
+    /// Condition on the last layer's raw output, without the final norm.
+    pub(crate) fn drop_final_norm(&mut self) {
+        self.encoder.final_norm = None;
+    }
+
     /// Encode already-tokenized prompt ids into DiT conditioning. `drop_prefix`
     /// tokens are removed from the front of every captured layer BEFORE fusion:
     /// the Krea2 text path wraps the prompt in a chat template whose system

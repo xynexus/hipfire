@@ -469,17 +469,26 @@ impl DiffusionSchedule {
             slope * steps as f32 + (m_200 - 200.0 * slope)
         };
         let exp_mu = mu.exp();
-        let sigmas = (0..=steps)
+        let sigmas = (0..steps)
             .map(|index| {
                 let t = 1.0 - index as f32 / steps as f32;
-                if t <= 0.0 {
-                    0.0
-                } else {
-                    exp_mu / (exp_mu + (1.0 / t - 1.0))
-                }
+                exp_mu / (exp_mu + (1.0 / t - 1.0))
             })
             .collect::<Vec<_>>();
-        let timesteps = sigmas[..steps].iter().map(|sigma| sigma * 1000.0).collect();
+        Self::flow_match_sigmas(sigmas)
+    }
+
+    /// Flow-match Euler over the given sigmas, then a final step to 0 (a
+    /// distilled model's fixed schedule, e.g. Qwen-Image-2.1-Turbo's
+    /// `sample_sigmas`).
+    pub(crate) fn flow_match_sigmas(mut sigmas: Vec<f32>) -> DiffusionResult<Self> {
+        if sigmas.is_empty() {
+            return Err(DiffusionError::InvalidRequest(
+                "flow-match schedule requires at least one step".to_string(),
+            ));
+        }
+        let timesteps = sigmas.iter().map(|sigma| sigma * 1000.0).collect();
+        sigmas.push(0.0);
         Ok(Self {
             timesteps,
             sigmas,
