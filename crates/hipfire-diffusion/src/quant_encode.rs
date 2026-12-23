@@ -1149,6 +1149,10 @@ const RESIDENT_LINEAR_SUFFIXES: &[&str] = &[
     // QwenImage-family FFN naming.
     ".net.0.proj.weight",
     ".net.2.weight",
+    // Qwen-Image-2.1 SwiGLU FFN.
+    ".img_mlp.gate_layer.weight",
+    ".img_mlp.proj.weight",
+    ".img_mlp.out.weight",
     // FLUX.2: packed-GEGLU FFNs and the fused single-stream projections.
     ".linear_in.weight",
     ".linear_out.weight",
@@ -1168,8 +1172,15 @@ fn transformer_block_index(name: &str) -> Option<usize> {
 fn is_resident_linear(name: &str, shape: &[u32]) -> bool {
     shape.len() == 2
         && shape[1] % 256 == 0
-        && (name.starts_with("transformer/tensors/transformer_blocks.")
-            || name.starts_with("transformer/tensors/single_transformer_blocks."))
+        && [
+            "transformer_blocks.",
+            "single_transformer_blocks.",
+            // FLUX.3's per-stream mode blocks.
+            "txt_mode_blocks.",
+            "mode_blocks.image.",
+        ]
+        .iter()
+        .any(|block| name.starts_with(&format!("transformer/tensors/{block}")))
         && RESIDENT_LINEAR_SUFFIXES.iter().any(|s| name.ends_with(s))
 }
 
@@ -1423,7 +1434,9 @@ pub fn quantize_diffusion_hfq_plain(
                 fan_in: t.shape[1],
                 boundary: blk == 0 || blk == last_block,
                 boundary_distance: blk.min(last_block.saturating_sub(blk)),
-                is_down: t.name.ends_with(".ff.down.weight") || t.name.ends_with(".net.2.weight"),
+                is_down: [".ff.down.weight", ".net.2.weight", ".img_mlp.out.weight"]
+                    .iter()
+                    .any(|suffix| t.name.ends_with(suffix)),
                 importance: tensor_importance(hfq.arch_id, &t.name),
             }
         })
@@ -1541,6 +1554,10 @@ mod plain_names_tests {
             "single_transformer_blocks.3.attn.to_out.weight",
             "transformer_blocks.0.ff_context.linear_in.weight",
             "transformer_blocks.7.txt_mlp.net.2.weight",
+            "transformer_blocks.7.img_mlp.gate_layer.weight",
+            "transformer_blocks.7.img_mlp.out.weight",
+            "txt_mode_blocks.2.ff.linear_in.weight",
+            "mode_blocks.image.2.attn.to_q.weight",
         ] {
             let name = format!("transformer/tensors/{name}");
             assert!(is_resident_linear(&name, &[3072, 3072]), "{name}");

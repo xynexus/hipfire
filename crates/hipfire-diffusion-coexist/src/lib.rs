@@ -284,6 +284,9 @@ pub fn import_diffusers_to_hfq(
     let text_encoder_dir = model_component_dir(&source, &model_index, "text_encoder");
     let tokenizer_dir = if is_sefi || is_flux3 {
         text_encoder_dir.clone()
+    } else if !source.join("tokenizer").is_dir() && source.join("processor").is_dir() {
+        // Qwen-Image-2.1 ships its tokenizer inside the VL processor.
+        source.join("processor")
     } else {
         source.join("tokenizer")
     };

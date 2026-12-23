@@ -19,7 +19,7 @@
 
 use super::*;
 
-const PREFIX: &str = "transformer/tensors";
+const PREFIX: &str = "transformer/tensors/";
 const EPS: f32 = 1e-6;
 const ROPE_THETA: f32 = 10_000.0;
 const ROPE_AXES: [usize; 3] = [16, 56, 56];
@@ -109,19 +109,19 @@ fn rope_tables(
 
 impl Qwen21Denoiser {
     pub(crate) fn is_qwen21(hfq: &HfqFile) -> bool {
-        hfq.find_tensor_info(&format!("{PREFIX}.modulation.1.weight"))
+        hfq.find_tensor_info(&format!("{PREFIX}modulation.1.weight"))
             .is_some()
             && hfq
                 .find_tensor_info(&format!(
-                    "{PREFIX}.transformer_blocks.0.img_mlp.gate_layer.weight"
+                    "{PREFIX}transformer_blocks.0.img_mlp.gate_layer.weight"
                 ))
                 .is_some()
     }
 
     pub(crate) fn from_hfq(hfq: &HfqFile) -> DiffusionResult<Self> {
-        let w = |name: &str| ResidentWeight::from_hfq(hfq, &format!("{PREFIX}.{name}.weight"));
+        let w = |name: &str| ResidentWeight::from_hfq(hfq, &format!("{PREFIX}{name}.weight"));
         let dims = |name: &str| {
-            hfq.find_tensor_info(&format!("{PREFIX}.{name}.weight"))
+            hfq.find_tensor_info(&format!("{PREFIX}{name}.weight"))
                 .map(|info| info.shape.iter().map(|&d| d as usize).collect::<Vec<_>>())
                 .ok_or_else(|| {
                     DiffusionError::InvalidMetadata(format!("Qwen-Image-2.1 is missing {name}"))
@@ -133,7 +133,7 @@ impl Qwen21Denoiser {
         let heads = hidden / head_dim.max(1);
         let mut blocks = Vec::new();
         for n in 0.. {
-            let b = format!("{PREFIX}.transformer_blocks.{n}");
+            let b = format!("{PREFIX}transformer_blocks.{n}");
             let Some(attn) = TransformerAttentionStreamProjection::from_hfq(
                 hfq,
                 "qwen21",
@@ -171,7 +171,7 @@ impl Qwen21Denoiser {
                 "Qwen-Image-2.1 transformer has no blocks".into(),
             ));
         }
-        let mut text_norm = cpu_tensor_from_hfq(hfq, &format!("{PREFIX}.txt_in.text_norm.weight"))?;
+        let mut text_norm = cpu_tensor_from_hfq(hfq, &format!("{PREFIX}txt_in.text_norm.weight"))?;
         text_norm.data.iter_mut().for_each(|v| *v += 1.0);
         Ok(Self {
             img_in: w("img_in")?,

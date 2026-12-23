@@ -18,7 +18,7 @@
 use super::qwen21::bf16_round;
 use super::*;
 
-const PREFIX: &str = "transformer/tensors";
+const PREFIX: &str = "transformer/tensors/";
 const EPS: f32 = 1e-6;
 const ROPE_THETA: f64 = 10_000.0;
 /// `(t, h, w, l)` rotary axes.
@@ -137,18 +137,18 @@ fn rope_positions(text: usize, h: usize, w: usize) -> (Vec<[f32; 4]>, Vec<[f32; 
 impl Flux3Denoiser {
     pub(crate) fn is_flux3(hfq: &HfqFile) -> bool {
         hfq.find_tensor_info(&format!(
-            "{PREFIX}.single_stream_modulations.txt.linear.weight"
+            "{PREFIX}single_stream_modulations.txt.linear.weight"
         ))
         .is_some()
             && hfq
-                .find_tensor_info(&format!("{PREFIX}.txt_mode_blocks.0.ff.linear_in.weight"))
+                .find_tensor_info(&format!("{PREFIX}txt_mode_blocks.0.ff.linear_in.weight"))
                 .is_some()
     }
 
     pub(crate) fn from_hfq(hfq: &HfqFile) -> DiffusionResult<Self> {
-        let w = |name: &str| ResidentWeight::from_hfq(hfq, &format!("{PREFIX}.{name}.weight"));
+        let w = |name: &str| ResidentWeight::from_hfq(hfq, &format!("{PREFIX}{name}.weight"));
         let dims = |name: &str| {
-            hfq.find_tensor_info(&format!("{PREFIX}.{name}.weight"))
+            hfq.find_tensor_info(&format!("{PREFIX}{name}.weight"))
                 .map(|info| info.shape.iter().map(|&d| d as usize).collect::<Vec<_>>())
                 .ok_or_else(|| DiffusionError::InvalidMetadata(format!("FLUX.3 is missing {name}")))
         };
@@ -164,7 +164,7 @@ impl Flux3Denoiser {
         let blocks = |prefix: &str| -> DiffusionResult<Vec<Block>> {
             let mut out = Vec::new();
             for n in 0.. {
-                let b = format!("{PREFIX}.{prefix}.{n}");
+                let b = format!("{PREFIX}{prefix}.{n}");
                 let Some(attn) = TransformerAttentionStreamProjection::from_hfq(
                     hfq,
                     "flux3",
