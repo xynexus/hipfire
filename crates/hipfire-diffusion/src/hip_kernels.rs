@@ -1941,7 +1941,7 @@ extern "C" __global__ void diffusion_geglu_gate_3d_f32(
     int src = row * width;
     float value = input[src + col];
     float gate_value = input[src + inner + col];
-    float gelu_arg = 1.1283791670955126f * (gate_value + 0.044715f * gate_value * gate_value * gate_value);
+    float gelu_arg = 0.7978845608f * (gate_value + 0.044715f * gate_value * gate_value * gate_value);
     float gate = 0.5f * gate_value * (1.0f + tanhf(gelu_arg));
     output[idx] = value * gate;
 }
