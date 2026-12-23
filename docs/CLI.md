@@ -1214,7 +1214,8 @@ The importer extracts tensors from common Diffusers single-file and sharded safe
 
   Default value: `1`
 * `--metadata-only` — Import configs/tokenizers only and skip weight indexing for fast planning/inspection
-* `--text-encoder <TEXT_ENCODER>` — Text encoder directory, for checkpoints that ship without one (LTX: Gemma 3 12B)
+* `--text-encoder <TEXT_ENCODER>` — Text encoder, for checkpoints that ship without one: a directory (LTX-2.3: Gemma 3 12B) or a safetensors with its projection and tokenizer (LTX-2.5: Gemma 4 12B)
+* `--part <PARTS>` — Further safetensors of a checkpoint split across files (LTX-2.5: the video and audio VAEs). Repeat for each
 * `--lora <LORA>` — LoRA safetensors to merge into the transformer
 * `--scheduler-config <SCHEDULER_CONFIG>` — Scheduler config to use in place of the source's, as a distilled LoRA needs
 
@@ -1349,6 +1350,8 @@ Generate PNG images from init images with a diffusion .hfq artifact
 * `-p`, `--prompt <PROMPT>` — Prompt text. Repeat for batched generation, or use --batch-size with one prompt
 * `--negative-prompt <NEGATIVE_PROMPT>` — Negative prompt text. Omit for empty negatives, pass once to reuse, or repeat per prompt
 * `--init-image <INIT_IMAGE>` — Input image path. Repeat for an image batch, or pass once to reuse across prompts
+* `--reference <REFERENCE>` — Further pictures for edit models that take several (Qwen-Image-Edit Plus): "Picture 2", "Picture 3", ... after the init image. Any size
+* `--reference-size <REFERENCE_SIZE>` — Edit models: scale each picture to this square's area before encoding (default 1024)
 * `--mask <MASK>` — Optional mask image path for inpaint-capable artifacts
 * `-o`, `--output <OUTPUT>` — Output PNG file for one image, or output directory for batches
 * `--width <WIDTH>` — Output image width in pixels. Defaults to the init image width
