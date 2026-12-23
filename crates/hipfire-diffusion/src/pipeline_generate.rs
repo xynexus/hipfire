@@ -354,7 +354,10 @@ impl DiffusionPipeline {
         runtime_options: DiffusionGenerationRuntimeOptions,
         progress: Option<&mut dyn FnMut(DiffusionProgress) -> DiffusionResult<()>>,
     ) -> DiffusionResult<(DiffusionBatchOutput, LatentBatch)> {
-        if self.native_runtime()?.vision.is_some() {
+        if matches!(
+            self.native_runtime()?.vision,
+            Some(qwen_vl_vision::VisionTower::Qwen25(_))
+        ) {
             return Err(DiffusionError::InvalidRequest(
                 "this model edits a picture: send one to img2img".to_string(),
             ));
@@ -368,7 +371,7 @@ impl DiffusionPipeline {
     fn generate_edit_inner(
         &self,
         request: DiffusionImg2ImgRequest,
-        vision: Option<&qwen_vl_vision::QwenVlVision>,
+        vision: Option<&qwen_vl_vision::VisionTower>,
         runtime_options: DiffusionGenerationRuntimeOptions,
         progress: Option<&mut dyn FnMut(DiffusionProgress) -> DiffusionResult<()>>,
     ) -> DiffusionResult<DiffusionBatchOutput> {
@@ -386,7 +389,8 @@ impl DiffusionPipeline {
             ));
         }
         let edit_plus = self.metadata.pipeline.class_name == "QwenImageEditPlusPipeline";
-        if pictures.len() > 1 && !edit_plus {
+        let several = edit_plus || matches!(vision, Some(qwen_vl_vision::VisionTower::Qwen3(_)));
+        if pictures.len() > 1 && !several {
             return Err(DiffusionError::InvalidRequest(
                 "this model edits one picture at a time".to_string(),
             ));

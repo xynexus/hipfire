@@ -4372,31 +4372,10 @@ pub(crate) fn linear_optional_bias_resident(
 /// Head sizes [`attention_wmma_resident`] has a kernel for: SDXL's UNet 64, the
 /// Qwen2.5-VL vision tower 80, the MMDiTs and language models 128, Gemma 3 12B 256, the
 /// Wan VAE 384, the Stable Diffusion VAE 512.
-fn has_wmma_attention(gpu: &hipfire_rdna::Gpu, head_dim: usize) -> bool {
+pub(crate) fn has_wmma_attention(gpu: &hipfire_rdna::Gpu, head_dim: usize) -> bool {
     gpu.arch_caps.has_wmma_w32() && matches!(head_dim, 64 | 80 | 128 | 256 | 384 | 512)
 }
 
-/// Causal self-attention of `[batch, seq, hidden]` q/k/v (row i sees keys
-/// `0..=i`), WMMA only.
-pub(crate) fn attention_wmma_causal_resident(
-    gpu: &mut hipfire_rdna::Gpu,
-    q: &hipfire_rdna::GpuTensor,
-    k: &hipfire_rdna::GpuTensor,
-    v: &hipfire_rdna::GpuTensor,
-    output: &hipfire_rdna::GpuTensor,
-    heads: usize,
-) -> DiffusionResult<()> {
-    let head_dim = q.shape.last().copied().unwrap_or(0) / heads.max(1);
-    if !has_wmma_attention(gpu, head_dim) {
-        // ponytail: WMMA-only; a flash fallback needs a causal flag in that kernel.
-        return Err(DiffusionError::BackendUnavailable(format!(
-            "causal attention (head_dim {head_dim}) needs the WMMA kernel on this GPU"
-        )));
-    }
-    attention_wmma_resident(gpu, q, k, v, output, heads, true)
-}
-
-/// Causal attention of one `[seq, hidden]` sequence over its first `keys` positions.
 fn causal_attention_wmma_resident(
     gpu: &mut hipfire_rdna::Gpu,
     q: &hipfire_rdna::GpuTensor,
@@ -4424,7 +4403,7 @@ fn causal_attention_wmma_resident(
 }
 
 /// Attention with f16 WMMA products and f32 accumulation.
-fn attention_wmma_resident(
+pub(crate) fn attention_wmma_resident(
     gpu: &mut hipfire_rdna::Gpu,
     q: &hipfire_rdna::GpuTensor,
     k: &hipfire_rdna::GpuTensor,

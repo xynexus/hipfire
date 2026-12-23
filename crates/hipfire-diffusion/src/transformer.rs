@@ -5925,15 +5925,23 @@ fn mrope_positions(seq: usize, spans: &[(usize, usize, usize)]) -> Vec<[usize; 3
 
 /// [`rope_1d_cos_sin`] for those positions: of every 64 frequencies 16 turn with
 /// the frame, 24 with the row and 24 with the column.
-fn mrope_cos_sin(positions: &[[usize; 3]], head_dim: usize, theta: f32) -> (Vec<f32>, Vec<f32>) {
+fn mrope_cos_sin(
+    positions: &[[usize; 3]],
+    head_dim: usize,
+    theta: f32,
+    interleaved: bool,
+) -> (Vec<f32>, Vec<f32>) {
     let half = head_dim / 2;
     let angles: Vec<f32> = positions
         .iter()
         .flat_map(|position| {
             (0..half).map(move |i| {
-                let axis = match i * 64 / half {
-                    0..16 => 0,
-                    16..40 => 1,
+                // Qwen3-VL: T H W T H W ... over the first 60, the rest T.
+                let axis = match (interleaved, i * 64 / half) {
+                    (true, j) if j < 60 => [0, 1, 2][j % 3],
+                    (true, _) => 0,
+                    (false, 0..16) => 0,
+                    (false, 16..40) => 1,
                     _ => 2,
                 };
                 position[axis] as f32 * theta.powf(-(2.0 * i as f32) / head_dim as f32)
@@ -6245,6 +6253,8 @@ pub(crate) struct NativeQwen3TextEncoder {
     /// Position id of masked-out (padding) tokens; `None` keeps `0..seq`.
     /// FLUX.3 trained with transformers 4.57, which puts every pad at 1.
     pad_position: Option<usize>,
+    /// Qwen3-VL's interleaved multimodal RoPE (else Qwen2.5-VL's sections).
+    interleaved_mrope: bool,
 }
 
 #[allow(dead_code)]
@@ -6285,6 +6295,7 @@ impl NativeQwen3TextEncoder {
             hidden,
             rope_theta,
             pad_position: None,
+            interleaved_mrope: false,
         }))
     }
 
@@ -6343,6 +6354,7 @@ impl NativeQwen3TextEncoder {
             hidden.data[pos * self.hidden..(pos + 1) * self.hidden]
                 .copy_from_slice(&self.embed_tokens.read_bf16_row(token as usize)?);
         }
+        let mut spans = Vec::with_capacity(images.len());
         let (cos, sin) = match images {
             [] => {
                 let (mut cos, mut sin) = rope_1d_cos_sin(seq, self.head_dim, self.rope_theta);
@@ -6363,7 +6375,6 @@ impl NativeQwen3TextEncoder {
             images => {
                 // Each picture fills the next run of image pads, in order.
                 const IMAGE_PAD: u32 = 151_655;
-                let mut spans = Vec::with_capacity(images.len());
                 let mut from = 0;
                 for image in images {
                     let start = token_ids[from..]
@@ -6386,6 +6397,7 @@ impl NativeQwen3TextEncoder {
                     &mrope_positions(seq, &spans),
                     self.head_dim,
                     self.rope_theta,
+                    self.interleaved_mrope,
                 )
             }
         };
@@ -6401,6 +6413,19 @@ impl NativeQwen3TextEncoder {
                 attention_mask,
                 runtime_context,
             )?;
+            // Qwen3-VL deepstack: the tower's mid-depth features join the
+            // pictures' tokens after the first layers.
+            for (image, &(start, _, _)) in images.iter().zip(&spans) {
+                if let Some(features) = image.deepstack.get(index) {
+                    let at = start * self.hidden;
+                    for (h, f) in hidden.data[at..at + features.data.len()]
+                        .iter_mut()
+                        .zip(&features.data)
+                    {
+                        *h += f;
+                    }
+                }
+            }
             if !select_layers.contains(&(index + 1)) {
                 continue;
             }
@@ -6532,6 +6557,12 @@ pub(crate) struct Krea2TextConditioner {
 
 #[allow(dead_code)]
 impl Krea2TextConditioner {
+    /// Qwen3-VL's interleaved multimodal RoPE for picture tokens.
+    pub(crate) fn with_interleaved_mrope(mut self, interleaved: bool) -> Self {
+        self.encoder.interleaved_mrope = interleaved;
+        self
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_hfq(
         hfq: &HfqFile,

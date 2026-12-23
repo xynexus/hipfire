@@ -1481,9 +1481,12 @@ __device__ __forceinline__ void attention_body(
     for (int d = 0; d < ND; d++) acc[d] = (float8_t)(0.0f);
     float m = -INFINITY, l = 0.0f;
 
-    // A causal query sees its own position and those before it.
-    const int k_end = causal ? min(k_seq, qt * 16 + 16) : k_seq;
-    const int k_last = causal ? min(k_seq - 1, qi) : k_seq - 1;
+    // A causal query sees its own position and those before it. With more keys
+    // than queries the queries are the last rows (a segment attending over the
+    // prefix before it too); with fewer, the keys are a valid-length prefix.
+    const int k_off = max(0, k_seq - q_seq);
+    const int k_end = causal ? min(k_seq, qt * 16 + 16 + k_off) : k_seq;
+    const int k_last = causal ? min(k_seq - 1, qi + k_off) : k_seq - 1;
     for (int k0 = 0; k0 < k_end; k0 += 16) {
         const _Float16* krow = kbase + (long)k0 * DIMS;
         float8_t s = (float8_t)(0.0f);

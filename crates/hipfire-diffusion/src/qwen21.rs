@@ -75,8 +75,43 @@ pub(crate) fn bf16_round(x: f32) -> f32 {
 
 /// Rotary tables for `text` tokens then an `h x w` target image: text at
 /// `[i, i, i]`, the image at frame `text` on a grid centred on zero.
+/// One run of the prefix: text tokens, or a condition picture's latent grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Piece {
+    Text(usize),
+    Picture(usize, usize),
+}
+
+impl Piece {
+    fn len(self) -> usize {
+        match self {
+            Piece::Text(n) => n,
+            Piece::Picture(h, w) => h * w,
+        }
+    }
+}
+
+/// The prefix layout for a conditioning of `text` tokens whose picture slots
+/// sit at `slots` (`(start, rows, cols)`, one slot per 2x2 latent tokens).
+fn prefix_layout(text: usize, slots: &[(usize, usize, usize)]) -> Vec<Piece> {
+    let mut pieces = Vec::with_capacity(2 * slots.len() + 1);
+    let mut at = 0;
+    for &(start, rows, cols) in slots {
+        pieces.push(Piece::Text(start - at));
+        pieces.push(Piece::Picture(2 * rows, 2 * cols));
+        at = start + rows * cols;
+    }
+    pieces.push(Piece::Text(text - at));
+    pieces.retain(|piece| piece.len() > 0);
+    pieces
+}
+
+/// RoPE for the prefix and the target (`QwenImage21Rope`): text advances one
+/// position per token on every axis; a picture freezes the frame axis where
+/// the text left it, lays its tokens on a grid centred on zero, and moves the
+/// position on by its longer side. The target comes after the whole prefix.
 fn rope_tables(
-    text: usize,
+    layout: &[Piece],
     h: usize,
     w: usize,
     head_dim: usize,
@@ -99,12 +134,42 @@ fn rope_tables(
             sin: CpuTensor { shape, data: sin },
         }
     };
-    let text_pos: Vec<[isize; 3]> = (0..text as isize).map(|i| [i, i, i]).collect();
-    let (h0, w0) = ((h - h / 2) as isize, (w - w / 2) as isize);
-    let image_pos: Vec<[isize; 3]> = (0..h as isize)
-        .flat_map(|y| (0..w as isize).map(move |x| [text as isize, y - h0, x - w0]))
-        .collect();
-    (table(&text_pos), table(&image_pos))
+    let grid = |frame: isize, h: usize, w: usize| {
+        let (h0, w0) = ((h - h / 2) as isize, (w - w / 2) as isize);
+        (0..h as isize).flat_map(move |y| (0..w as isize).map(move |x| [frame, y - h0, x - w0]))
+    };
+    let mut prefix = Vec::new();
+    let mut position = 0isize;
+    for &piece in layout {
+        match piece {
+            Piece::Text(n) => {
+                prefix.extend((position..position + n as isize).map(|i| [i, i, i]));
+                position += n as isize;
+            }
+            Piece::Picture(h, w) => {
+                prefix.extend(grid(position, h, w));
+                position += h.max(w) as isize;
+            }
+        }
+    }
+    let target: Vec<[isize; 3]> = grid(position, h, w).collect();
+    (table(&prefix), table(&target))
+}
+
+/// Rows `[start, start + rows)` of a `[1, seq, width]` f32 tensor, no copy.
+fn rows_view(
+    tensor: &hipfire_rdna::GpuTensor,
+    start: usize,
+    rows: usize,
+) -> hipfire_rdna::GpuTensor {
+    let width = tensor.shape[2];
+    let f = std::mem::size_of::<f32>();
+    let base = unsafe { (tensor.buf.as_ptr() as *mut u8).add(start * width * f) };
+    hipfire_rdna::GpuTensor {
+        buf: unsafe { hip_bridge::DeviceBuffer::from_raw(base.cast(), rows * width * f) },
+        shape: vec![1, rows, width],
+        dtype: hipfire_rdna::DType::F32,
+    }
 }
 
 impl Qwen21Denoiser {
@@ -287,6 +352,7 @@ impl Qwen21Denoiser {
         m: &Modulation,
         rope: &RotaryFrequencies,
         text_kv: Option<&(hipfire_rdna::GpuTensor, hipfire_rdna::GpuTensor)>,
+        layout: &[Piece],
         attend_and_mlp: bool,
     ) -> DiffusionResult<(
         hipfire_rdna::GpuTensor,
@@ -308,8 +374,29 @@ impl Qwen21Denoiser {
         }
         let (attention, kept) = match text_kv {
             None => {
+                // Block-causal: each run attends over everything before it,
+                // text causally within itself, a picture both ways.
+                if !has_wmma_attention(gpu, self.head_dim) {
+                    // ponytail: WMMA-only; a flash fallback needs a causal flag there.
+                    return Err(DiffusionError::BackendUnavailable(
+                        "Qwen-Image-2.1 needs the WMMA attention kernel (RDNA3 or newer)".into(),
+                    ));
+                }
                 let out = alloc_resident_f32(gpu, &q.shape.clone())?;
-                attention_wmma_causal_resident(gpu, &q, &k, &v, &out, self.heads)?;
+                let mut at = 0;
+                for &piece in layout {
+                    let (n, end) = (piece.len(), at + piece.len());
+                    attention_wmma_resident(
+                        gpu,
+                        &rows_view(&q, at, n),
+                        &rows_view(&k, 0, end),
+                        &rows_view(&v, 0, end),
+                        &rows_view(&out, at, n),
+                        self.heads,
+                        matches!(piece, Piece::Text(_)),
+                    )?;
+                    at = end;
+                }
                 free_resident(gpu, q)?;
                 (out, Some((k, v)))
             }
@@ -363,6 +450,62 @@ impl Qwen21Denoiser {
         Ok(out)
     }
 
+    /// Replace the picture slots of the projected text `[1, L, D]` with the
+    /// pictures' latent tokens (`img_in`), giving the prefix `layout` lays out.
+    fn splice_pictures(
+        &self,
+        gpu: &mut hipfire_rdna::Gpu,
+        cache: &mut RocmWeightCache,
+        text: hipfire_rdna::GpuTensor,
+        layout: &[Piece],
+        pictures: &[(&[f32], usize, usize)],
+    ) -> DiffusionResult<hipfire_rdna::GpuTensor> {
+        let width = text.shape[2];
+        let total: usize = layout.iter().map(|piece| piece.len()).sum();
+        let prefix = alloc_resident_f32(gpu, &[1, total, width])?;
+        let bytes = |rows: usize| rows * width * std::mem::size_of::<f32>();
+        let gpu_err = |e: hip_bridge::HipError| DiffusionError::BackendUnavailable(e.to_string());
+        let (mut at, mut text_at) = (0, 0);
+        let mut pictures = pictures.iter();
+        for &piece in layout {
+            match piece {
+                Piece::Text(n) => {
+                    gpu.copy_d2d(
+                        &rows_view(&text, text_at, n),
+                        &rows_view(&prefix, at, n),
+                        bytes(n),
+                    )
+                    .map_err(gpu_err)?;
+                    text_at += n;
+                }
+                Piece::Picture(ph, pw) => {
+                    let &(latent, lh, lw) = pictures.next().ok_or_else(|| {
+                        DiffusionError::InvalidRequest("fewer pictures than slots".into())
+                    })?;
+                    if (lh, lw) != (ph, pw) {
+                        return Err(DiffusionError::InvalidMetadata(format!(
+                            "picture latents {lh}x{lw} do not fill its {ph}x{pw} slots"
+                        )));
+                    }
+                    let nchw = upload(gpu, latent, &[1, self.channels, lh, lw])?;
+                    let tokens = nchw_to_bsc_resident(gpu, &nchw)?;
+                    free_resident(gpu, nchw)?;
+                    let projected = self.linear(gpu, cache, &tokens, &self.img_in)?;
+                    free_resident(gpu, tokens)?;
+                    let n = piece.len();
+                    gpu.copy_d2d(&projected, &rows_view(&prefix, at, n), bytes(n))
+                        .map_err(gpu_err)?;
+                    free_resident(gpu, projected)?;
+                    // The slots stood for these tokens, one per 2x2.
+                    text_at += n / 4;
+                }
+            }
+            at += piece.len();
+        }
+        free_resident(gpu, text)?;
+        Ok(prefix)
+    }
+
     /// Velocity for one sample: `latent` `[1, C, h, w]`, `text` `[1, L, D]`.
     fn forward_one(
         &self,
@@ -373,26 +516,46 @@ impl Qwen21Denoiser {
         w: usize,
         timestep: f32,
         text: &CpuTensor,
+        pictures: &[(&[f32], usize, usize)],
+        slots: &[(usize, usize, usize)],
+        prefix_cache: &mut Vec<(u64, Qwen21PrefixKv)>,
     ) -> DiffusionResult<Vec<f32>> {
         let text_len = text.shape[1];
-        let (text_rope, image_rope) = rope_tables(text_len, h, w, self.head_dim);
+        let layout = prefix_layout(text_len, slots);
+        let (text_rope, image_rope) = rope_tables(&layout, h, w, self.head_dim);
 
-        // Text pass at t = 0, keeping every layer's K/V.
-        let temb0 = self.silu_temb(gpu, cache, 0.0)?;
-        let m0 = self.modulation(gpu, cache, &temb0)?;
-        free_resident(gpu, temb0)?;
-        let mut x = self.project_text(gpu, cache, text)?;
-        let mut kv = Vec::with_capacity(self.blocks.len());
-        for (i, block) in self.blocks.iter().enumerate() {
-            let last = i + 1 == self.blocks.len();
-            let (next, kept) = self.block(gpu, cache, block, x, &m0, &text_rope, None, !last)?;
-            x = next;
-            kv.push(
-                kept.ok_or_else(|| DiffusionError::InvalidMetadata("text K/V missing".into()))?,
-            );
+        // Prefix pass at t = 0, keeping every layer's K/V: once per
+        // conditioning, then reused by every later step.
+        let key = prefix_key(text, pictures);
+        if !prefix_cache.iter().any(|(k, _)| *k == key) {
+            let temb0 = self.silu_temb(gpu, cache, 0.0)?;
+            let m0 = self.modulation(gpu, cache, &temb0)?;
+            free_resident(gpu, temb0)?;
+            let mut x = self.project_text(gpu, cache, text)?;
+            if !pictures.is_empty() {
+                x = self.splice_pictures(gpu, cache, x, &layout, pictures)?;
+            }
+            let mut kv = Vec::with_capacity(self.blocks.len());
+            for (i, block) in self.blocks.iter().enumerate() {
+                let last = i + 1 == self.blocks.len();
+                let (next, kept) =
+                    self.block(gpu, cache, block, x, &m0, &text_rope, None, &layout, !last)?;
+                x = next;
+                kv.push(
+                    kept.ok_or_else(|| {
+                        DiffusionError::InvalidMetadata("prefix K/V missing".into())
+                    })?,
+                );
+            }
+            free_resident(gpu, x)?;
+            m0.free(gpu)?;
+            prefix_cache.push((key, kv));
         }
-        free_resident(gpu, x)?;
-        m0.free(gpu)?;
+        let kv = &prefix_cache
+            .iter()
+            .find(|(k, _)| *k == key)
+            .expect("prefix K/V cached above")
+            .1;
 
         // Image pass at the sample's timestep.
         let temb = self.silu_temb(gpu, cache, timestep)?;
@@ -402,14 +565,20 @@ impl Qwen21Denoiser {
         free_resident(gpu, nchw)?;
         let mut x = self.linear(gpu, cache, &tokens, &self.img_in)?;
         free_resident(gpu, tokens)?;
-        for (block, text_kv) in self.blocks.iter().zip(&kv) {
+        for (block, text_kv) in self.blocks.iter().zip(kv) {
             x = self
-                .block(gpu, cache, block, x, &m, &image_rope, Some(text_kv), true)?
+                .block(
+                    gpu,
+                    cache,
+                    block,
+                    x,
+                    &m,
+                    &image_rope,
+                    Some(text_kv),
+                    &[],
+                    true,
+                )?
                 .0;
-        }
-        for (k, v) in kv {
-            free_resident(gpu, k)?;
-            free_resident(gpu, v)?;
         }
         let scale = self.linear(gpu, cache, &temb, &self.norm_out)?;
         free_resident(gpu, temb)?;
@@ -454,7 +623,17 @@ impl Qwen21Denoiser {
         }
         let plane = channels * h * w;
         let mut out = CpuTensor::zeros(&sample.shape);
-        runtime_context.with_rocm_gpu_weighted(|gpu, cache| {
+        let references = runtime_context.reference.clone();
+        let slots = runtime_context.picture_slots.clone();
+        if references.len() != slots.len() {
+            return Err(DiffusionError::InvalidMetadata(format!(
+                "{} condition pictures but {} picture slots in the prompt",
+                references.len(),
+                slots.len()
+            )));
+        }
+        let mut prefix_cache = std::mem::take(&mut runtime_context.qwen21_prefix);
+        let result = runtime_context.with_rocm_gpu_weighted(|gpu, cache| {
             gpu.bind_thread()
                 .map_err(|e| DiffusionError::BackendUnavailable(e.to_string()))?;
             for b in 0..batch {
@@ -473,6 +652,16 @@ impl Qwen21Denoiser {
                     shape: vec![1, valid, text_width],
                     data: encoder_states.data[start..start + valid * text_width].to_vec(),
                 };
+                // Guidance runs both prompts as one batch; each picture was
+                // encoded once per prompt.
+                let pictures: Vec<(&[f32], usize, usize)> = references
+                    .iter()
+                    .map(|r| {
+                        let plane = r.channels * r.height * r.width;
+                        let i = b % r.batch.max(1);
+                        (&r.data[i * plane..(i + 1) * plane], r.height, r.width)
+                    })
+                    .collect();
                 let velocity = self.forward_one(
                     gpu,
                     cache,
@@ -481,13 +670,35 @@ impl Qwen21Denoiser {
                     w,
                     timesteps[b],
                     &text,
+                    &pictures,
+                    &slots,
+                    &mut prefix_cache,
                 )?;
                 out.data[b * plane..(b + 1) * plane].copy_from_slice(&velocity);
             }
             Ok(())
-        })?;
+        });
+        runtime_context.qwen21_prefix = prefix_cache;
+        result?;
         Ok(out)
     }
+}
+
+/// Identifies a conditioning and its pictures across steps.
+fn prefix_key(text: &CpuTensor, pictures: &[(&[f32], usize, usize)]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.shape.hash(&mut hasher);
+    for v in &text.data {
+        v.to_bits().hash(&mut hasher);
+    }
+    for (latent, h, w) in pictures {
+        (h, w).hash(&mut hasher);
+        for v in latent.iter() {
+            v.to_bits().hash(&mut hasher);
+        }
+    }
+    hasher.finish()
 }
 
 fn upload(
@@ -572,7 +783,7 @@ mod tests {
 
     #[test]
     fn rope_puts_text_on_the_diagonal_and_centres_the_image() {
-        let (text, image) = rope_tables(3, 2, 3, 128);
+        let (text, image) = rope_tables(&[Piece::Text(3)], 2, 3, 128);
         assert_eq!(text.cos.shape, [3, 64]);
         assert_eq!(image.cos.shape, [6, 64]);
         // Token 2 of the text: angle 2 on the first frequency of every axis.
@@ -583,5 +794,23 @@ mod tests {
         assert!((image.cos.data[0] - 3.0f32.cos()).abs() < 1e-6);
         assert!((image.sin.data[8] - (-1.0f32).sin()).abs() < 1e-6);
         assert!((image.sin.data[36] - (-2.0f32).sin()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_picture_freezes_the_frame_and_moves_on_by_its_longer_side() {
+        // 10 conditioning tokens, a 1x2-slot picture at 2: 2 text, a 2x4
+        // latent grid, 6 text.
+        let layout = prefix_layout(10, &[(2, 1, 2)]);
+        assert_eq!(
+            layout,
+            [Piece::Text(2), Piece::Picture(2, 4), Piece::Text(6)]
+        );
+        let (prefix, target) = rope_tables(&layout, 2, 2, 128);
+        assert_eq!(prefix.cos.shape, [16, 64]);
+        let frame = |token: usize, f: f32| (prefix.cos.data[token * 64] - f.cos()).abs() < 1e-6;
+        assert!(frame(2, 2.0) && frame(9, 2.0)); // the picture at frame 2
+        assert!(frame(10, 6.0) && frame(15, 11.0)); // text resumes at 2 + 4
+                                                    // The target follows the last text token (11).
+        assert!((target.cos.data[0] - 12.0f32.cos()).abs() < 1e-6);
     }
 }

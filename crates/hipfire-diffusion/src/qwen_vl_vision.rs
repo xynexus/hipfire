@@ -55,6 +55,9 @@ pub(crate) struct VisionTokens {
     pub(crate) embeddings: CpuTensor,
     pub(crate) rows: usize,
     pub(crate) cols: usize,
+    /// Qwen3-VL: per deepstack layer `[rows * cols, hidden]`, added to the
+    /// language model's hidden state at these tokens after its first layers.
+    pub(crate) deepstack: Vec<CpuTensor>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -218,6 +221,7 @@ impl QwenVlVision {
             embeddings,
             rows,
             cols,
+            deepstack: Vec::new(),
         })
     }
 }
@@ -305,5 +309,27 @@ mod tests {
         let patches = patch_positions(&windows);
         assert_eq!(patches.len(), 120);
         assert_eq!(patches[4..8], [(0, 2), (0, 3), (1, 2), (1, 3)]);
+    }
+}
+
+/// The vision tower a prompt encoder sees its pictures through.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum VisionTower {
+    /// Qwen-Image-Edit: edit-only models.
+    Qwen25(QwenVlVision),
+    /// Qwen-Image-2.1: also generates from text alone.
+    Qwen3(crate::qwen3_vl_vision::Qwen3VlVision),
+}
+
+impl VisionTower {
+    pub(crate) fn encode(
+        &self,
+        image: &RgbImageBatch,
+        context: &mut DiffusionGenerationRuntimeContext,
+    ) -> DiffusionResult<VisionTokens> {
+        match self {
+            Self::Qwen25(tower) => tower.encode(image, context),
+            Self::Qwen3(tower) => tower.encode(image, context),
+        }
     }
 }

@@ -1109,12 +1109,23 @@ fn pad_rows<T: Copy + Default>(data: &[T], width: usize, padded: usize) -> Vec<T
     out
 }
 
+/// One block's prefix K/V per block.
+type Qwen21PrefixKv = Vec<(hipfire_rdna::GpuTensor, hipfire_rdna::GpuTensor)>;
+
 struct DiffusionGenerationRuntimeContext {
     /// Latents of the pictures being edited (Picture 1, 2, ...), read by every
     /// denoiser step.
     reference: Vec<LatentBatch>,
     /// The same pictures as the text encoder sees them.
     prompt_images: Vec<qwen_vl_vision::VisionTokens>,
+    /// Qwen-Image-2.1: where each picture's `(start, rows, cols)` slots sit in
+    /// the conditioning, one slot per 2x2 latent tokens. The pictures precede
+    /// the prompt, so positive and negative conditioning share them.
+    picture_slots: Vec<(usize, usize, usize)>,
+    /// Qwen-Image-2.1: each conditioning's prefix K/V per block, kept across
+    /// steps (text and condition pictures are modulated at t = 0, so they do
+    /// not change), keyed by a hash of the conditioning and pictures.
+    qwen21_prefix: Vec<(u64, Qwen21PrefixKv)>,
     options: DiffusionGenerationRuntimeOptions,
     rocm_gpu: Option<hipfire_rdna::Gpu>,
     rocm_gpu_init_count: usize,
@@ -1143,6 +1154,8 @@ impl DiffusionGenerationRuntimeContext {
         Self {
             reference: Vec::new(),
             prompt_images: Vec::new(),
+            picture_slots: Vec::new(),
+            qwen21_prefix: Vec::new(),
             options,
             rocm_gpu: None,
             rocm_gpu_init_count: 0,
@@ -1660,6 +1673,7 @@ mod ltx;
 pub mod pause;
 mod quant_decode;
 pub use ltx::{LtxRuntime, VideoOutput, VideoProgress, VideoRequest, AUDIO_RATE};
+mod qwen3_vl_vision;
 mod qwen_vl_vision;
 use quant_decode::*;
 
@@ -1777,9 +1791,16 @@ impl DiffusionPipeline {
         // The pooled scratch goes back (~1.2 GB at SDXL 1024px); the hipBLASLt
         // operand scratch stays: freeing and regrowing it every image cost 4 MiB
         // of GTT each time, gone only with the process.
+        for (_, kv) in context.qwen21_prefix.drain(..) {
+            for (k, v) in kv {
+                let _ = free_resident(gpu, k);
+                let _ = free_resident(gpu, v);
+            }
+        }
         gpu.drain_pool();
         context.reference.clear();
         context.prompt_images.clear();
+        context.picture_slots.clear();
         *self.warm.lock().unwrap_or_else(|e| e.into_inner()) = Some(Parked(context));
     }
 
@@ -2167,7 +2188,7 @@ struct NativeDiffusionRuntime {
     // Qwen2 byte-level BPE tokenizer for the Krea2 prompt (from `tokenizer.json`).
     krea2_tokenizer: Option<hipfire_model::tokenizer::Tokenizer>,
     /// Present for the Qwen-Image-Edit pipelines: their prompt includes the picture.
-    vision: Option<qwen_vl_vision::QwenVlVision>,
+    vision: Option<qwen_vl_vision::VisionTower>,
     /// QwenImageEditPlusPipeline (2509/2511): the picture is named "Picture 1:".
     edit_plus: bool,
     /// Qwen-Image-2.1: its own prompt template and the encoder's pre-norm state.
@@ -2233,6 +2254,10 @@ impl NativeDiffusionRuntime {
         let edit_plus = metadata.pipeline.class_name == "QwenImageEditPlusPipeline";
         let vision = if edit_plus || metadata.pipeline.class_name == "QwenImageEditPipeline" {
             qwen_vl_vision::QwenVlVision::from_hfq(hfq, "text_encoder/tensors/visual")?
+                .map(qwen_vl_vision::VisionTower::Qwen25)
+        } else if qwen21 {
+            qwen3_vl_vision::Qwen3VlVision::from_hfq(hfq, "text_encoder/tensors/visual")?
+                .map(qwen_vl_vision::VisionTower::Qwen3)
         } else {
             None
         };
@@ -2344,6 +2369,32 @@ impl NativeDiffusionRuntime {
         };
         const SYSTEM: &str = "<|im_start|>system\nDescribe the key features of the input image (color, shape, size, texture, objects, background), then explain how the user's text instruction should alter or modify the image. Generate a new image that meets the user's requirements while maintaining consistency with the original input where appropriate.<|im_end|>\n<|im_start|>user\n";
         const IMAGE_PAD: u32 = 151_655;
+        if self.qwen21 {
+            // QwenImage21Pipeline.prompt_template_ti2i: "<imageN>" names each
+            // picture; only the system block is dropped.
+            const SYSTEM: &str =
+                "<|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n";
+            let prompt = if prompt.is_empty() { " " } else { prompt };
+            let mut token_ids = tokenizer.encode(SYSTEM);
+            let drop_prefix = token_ids.len();
+            token_ids.extend(tokenizer.encode("<|im_start|>user\n"));
+            let mut slots = Vec::with_capacity(images.len());
+            for (index, image) in images.iter().enumerate() {
+                let space = if index == 0 { "" } else { " " };
+                token_ids.extend(
+                    tokenizer.encode(&format!("{space}<image{}><|vision_start|>", index + 1)),
+                );
+                slots.push((token_ids.len() - drop_prefix, image.rows, image.cols));
+                token_ids.extend(std::iter::repeat_n(IMAGE_PAD, image.rows * image.cols));
+                token_ids.extend(tokenizer.encode("<|vision_end|>"));
+            }
+            token_ids
+                .extend(tokenizer.encode(&format!("{prompt}<|im_end|>\n<|im_start|>assistant\n")));
+            runtime_context.picture_slots = slots;
+            return conditioner
+                .conditioning_with_image(&token_ids, drop_prefix, images, runtime_context)
+                .map(Some);
+        }
         let mut token_ids = tokenizer.encode(SYSTEM);
         let drop_prefix = token_ids.len();
         if images.len() > 1 && !self.edit_plus {
@@ -2428,7 +2479,16 @@ impl NativeDiffusionRuntime {
                 .unwrap_or(20);
             (select_layers, Some(heads))
         };
-        Krea2TextConditioner::from_hfq(
+        // Qwen3-VL interleaves its multimodal rotary frequencies; Qwen2.5-VL
+        // gives each axis a contiguous section.
+        let interleaved = ["rope_scaling", "rope_parameters"].iter().any(|key| {
+            text_config
+                .get(*key)
+                .and_then(|params| params.get("mrope_interleaved"))
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+        });
+        Ok(Krea2TextConditioner::from_hfq(
             hfq,
             "text_encoder/tensors/language_model",
             heads,
@@ -2437,7 +2497,8 @@ impl NativeDiffusionRuntime {
             rope_theta,
             fusion_heads,
             select_layers,
-        )
+        )?
+        .map(|conditioner| conditioner.with_interleaved_mrope(interleaved)))
     }
 
     fn flux2_conditioning_from_prompt(
