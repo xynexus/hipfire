@@ -209,6 +209,12 @@ pub fn import_diffusers_to_hfq(
         options.source.canonicalize()?
     };
     if source.is_file() {
+        // ponytail: archives are not read in place yet; restore them first.
+        if source.extension().is_some_and(|ext| ext == "hfa") {
+            anyhow::bail!(
+                "{source:?} is a .hfa archive; restore it with `hipfire repack --input <archive.hfa> --output <dir>` and import the directory"
+            );
+        }
         if options.lora.is_some() {
             anyhow::bail!("--lora needs a Diffusers snapshot directory");
         }
@@ -2012,11 +2018,15 @@ fn flux2_transformer_tensor_name(name: &str) -> Option<String> {
     Some(name.strip_prefix("backbone.").unwrap_or(name).to_string())
 }
 
-/// Qwen2.5-VL: the text tower plus the vision tower an edit pipeline encodes its
-/// input image with. Only the generation head is dropped.
+/// Qwen2.5-VL / Qwen3-VL: the text tower plus the vision tower an edit (or
+/// Qwen-Image-2.1 reference) pipeline encodes its pictures with. Only the
+/// generation head is dropped.
 fn qwen25_vl_tensor_name(name: &str) -> Option<String> {
     if name.starts_with("visual.") {
         return Some(name.to_string());
+    }
+    if let Some(rest) = name.strip_prefix("model.visual.") {
+        return Some(format!("visual.{rest}"));
     }
     qwen3_text_tensor_name(name)
 }
@@ -3686,5 +3696,11 @@ fn flux3_names_map_to_the_native_layout() {
         flux3_transformer_tensor_name("mode_blocks.image_cond.0.ff.linear_in.weight").is_none()
     );
     assert!(flux3_transformer_tensor_name("x_embedders.image_cond.weight").is_none());
+    // Qwen3-VL keeps its vision tower under model.visual (Qwen-Image-2.1).
+    assert_eq!(
+        qwen25_vl_tensor_name("model.visual.blocks.0.attn.qkv.weight").as_deref(),
+        Some("visual.blocks.0.attn.qkv.weight")
+    );
+    assert!(qwen25_vl_tensor_name("lm_head.weight").is_none());
     assert!(flux3_transformer_tensor_name("mode_blocks.image.0.ff.linear_in.weight").is_some());
 }
