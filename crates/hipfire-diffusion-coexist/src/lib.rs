@@ -209,8 +209,8 @@ pub fn import_diffusers_to_hfq(
         options.source.canonicalize()?
     };
     if source.is_file() {
-        if options.lora.is_some() || options.scheduler_config.is_some() {
-            anyhow::bail!("--lora and --scheduler-config need a Diffusers snapshot directory");
+        if options.lora.is_some() {
+            anyhow::bail!("--lora needs a Diffusers snapshot directory");
         }
         if options.metadata_only {
             anyhow::bail!("--metadata-only is only supported for Diffusers snapshot directories");
@@ -254,6 +254,7 @@ pub fn import_diffusers_to_hfq(
             options.output,
             options.model_name,
             options.max_batch,
+            options.scheduler_config.as_deref(),
         );
     }
     let output = options.output;
@@ -1197,6 +1198,7 @@ fn import_single_file_checkpoint_to_hfq(
     output: PathBuf,
     model_name: Option<String>,
     max_batch: u32,
+    scheduler_config: Option<&Path>,
 ) -> anyhow::Result<DiffusionModelSummary> {
     let parsed_safetensors = source
         .extension()
@@ -1289,7 +1291,13 @@ fn import_single_file_checkpoint_to_hfq(
         flatten_vae_attention_convs(&mut entries);
     }
 
-    add_single_file_generated_configs(&mut entries, &mut components, &pipeline_class)?;
+    let scheduler_config = scheduler_config.map(read_json).transpose()?;
+    add_single_file_generated_configs(
+        &mut entries,
+        &mut components,
+        &pipeline_class,
+        scheduler_config,
+    )?;
     add_single_file_tokenizer_sidecars(
         &source,
         &mut entries,
@@ -1348,6 +1356,9 @@ fn add_single_file_generated_configs(
     entries: &mut Vec<DiffusionImportEntry>,
     components: &mut BTreeMap<String, DiffusionComponentMetadata>,
     pipeline_class: &str,
+    // A single file does not say how it was trained (v-prediction fine-tunes
+    // keep SDXL's epsilon metadata), so the operator can name the scheduler.
+    scheduler_config: Option<serde_json::Value>,
 ) -> anyhow::Result<()> {
     let is_sdxl = pipeline_class == "StableDiffusionXLPipeline";
     if components.contains_key("unet") {
@@ -1456,15 +1467,17 @@ fn add_single_file_generated_configs(
         components,
         "scheduler",
         "scheduler_config.json",
-        json!({
-            "_class_name": "EulerDiscreteScheduler",
-            "beta_start": 0.00085,
-            "beta_end": 0.012,
-            "beta_schedule": "scaled_linear",
-            "num_train_timesteps": 1000,
-            "prediction_type": "epsilon",
-            "timestep_spacing": "linspace",
-            "steps_offset": 1
+        scheduler_config.unwrap_or_else(|| {
+            json!({
+                "_class_name": "EulerDiscreteScheduler",
+                "beta_start": 0.00085,
+                "beta_end": 0.012,
+                "beta_schedule": "scaled_linear",
+                "num_train_timesteps": 1000,
+                "prediction_type": "epsilon",
+                "timestep_spacing": "linspace",
+                "steps_offset": 1
+            })
         }),
     )?;
     Ok(())
