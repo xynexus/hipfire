@@ -83,6 +83,8 @@ pub struct TransformerDenoiserConfig {
     pub num_layerwise_text_blocks: Option<usize>,
     pub timestep_embed_dim: Option<usize>,
     pub rope_theta: Option<f32>,
+    /// Qwen-Image-Edit-2511: reference-image tokens take the timestep-0 modulation.
+    pub zero_cond_t: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

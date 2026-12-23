@@ -2047,8 +2047,9 @@ extern "C" __global__ void diffusion_rope_qwen_f32(
 pub(crate) const DIFFUSION_ADALN_HIP_SRC: &str = r#"
 #include <hip/hip_runtime.h>
 
-// adaLN modulate: out[b,s,c] = in[b,s,c]*(1+scale[b,c]) + shift[b,c]. scale/shift
-// are [batch, width], broadcast over seq.
+// adaLN modulate: out[b,s,c] = in[b,s,c]*(1+scale[r,c]) + shift[r,c] with r = b, or
+// b + batch for tokens s >= split (a second row set: Qwen-Image-Edit-2511's
+// reference tokens at timestep 0). split >= seq broadcasts one row set over seq.
 extern "C" __global__ void diffusion_modulate_3d_f32(
     const float* input,
     const float* shift,
@@ -2056,7 +2057,9 @@ extern "C" __global__ void diffusion_modulate_3d_f32(
     float* output,
     int total,
     int seq,
-    int width
+    int width,
+    int split,
+    int batch
 ) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= total) {
@@ -2064,12 +2067,12 @@ extern "C" __global__ void diffusion_modulate_3d_f32(
     }
     int c = idx % width;
     int token = idx / width;
-    int b = token / seq;
+    int b = token / seq + (token % seq >= split ? batch : 0);
     int mod_base = b * width + c;
     output[idx] = input[idx] * (1.0f + scale[mod_base]) + shift[mod_base];
 }
 
-// Gated residual: out[b,s,c] = residual[b,s,c] + update[b,s,c]*gate[b,c].
+// Gated residual: out[b,s,c] = residual[b,s,c] + update[b,s,c]*gate[r,c], rows as above.
 extern "C" __global__ void diffusion_gated_residual_3d_f32(
     const float* residual,
     const float* update,
@@ -2077,7 +2080,9 @@ extern "C" __global__ void diffusion_gated_residual_3d_f32(
     float* output,
     int total,
     int seq,
-    int width
+    int width,
+    int split,
+    int batch
 ) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= total) {
@@ -2085,7 +2090,7 @@ extern "C" __global__ void diffusion_gated_residual_3d_f32(
     }
     int c = idx % width;
     int token = idx / width;
-    int b = token / seq;
+    int b = token / seq + (token % seq >= split ? batch : 0);
     output[idx] = residual[idx] + update[idx] * gate[b * width + c];
 }
 "#;

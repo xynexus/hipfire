@@ -830,6 +830,8 @@ pub(crate) struct TransformerModulationChunks {
 }
 
 pub(crate) struct ResidentTransformerModulationChunks {
+    /// Tokens from here on take the second half of each chunk's rows.
+    split: Option<usize>,
     shift_msa: hipfire_rdna::GpuTensor,
     scale_msa: hipfire_rdna::GpuTensor,
     gate_msa: hipfire_rdna::GpuTensor,
@@ -850,12 +852,34 @@ impl ResidentTransformerModulationChunks {
                 .map_err(|error| DiffusionError::BackendUnavailable(error.to_string()))
         };
         Ok(Self {
+            split: None,
             shift_msa: upload(gpu, &chunks.shift_msa)?,
             scale_msa: upload(gpu, &chunks.scale_msa)?,
             gate_msa: upload(gpu, &chunks.gate_msa)?,
             shift_mlp: upload(gpu, &chunks.shift_mlp)?,
             scale_mlp: upload(gpu, &chunks.scale_mlp)?,
             gate_mlp: upload(gpu, &chunks.gate_mlp)?,
+        })
+    }
+
+    /// `first` for tokens before `split`, `rest` from there on.
+    fn upload_split(
+        gpu: &mut hipfire_rdna::Gpu,
+        first: &TransformerModulationChunks,
+        rest: &TransformerModulationChunks,
+        split: usize,
+    ) -> DiffusionResult<Self> {
+        let both = TransformerModulationChunks {
+            shift_msa: concat_rows_2d(&first.shift_msa, &rest.shift_msa)?,
+            scale_msa: concat_rows_2d(&first.scale_msa, &rest.scale_msa)?,
+            gate_msa: concat_rows_2d(&first.gate_msa, &rest.gate_msa)?,
+            shift_mlp: concat_rows_2d(&first.shift_mlp, &rest.shift_mlp)?,
+            scale_mlp: concat_rows_2d(&first.scale_mlp, &rest.scale_mlp)?,
+            gate_mlp: concat_rows_2d(&first.gate_mlp, &rest.gate_mlp)?,
+        };
+        Ok(Self {
+            split: Some(split),
+            ..Self::upload(gpu, &both)?
         })
     }
 
@@ -3354,8 +3378,13 @@ impl NativeTransformerBlock {
         cache: &mut RocmWeightCache,
     ) -> DiffusionResult<(hipfire_rdna::GpuTensor, hipfire_rdna::GpuTensor)> {
         let image_norm = layer_norm_no_affine_resident(gpu, &image_hidden, 1e-6)?;
-        let image_attention_input =
-            modulate_3d_resident(gpu, &image_norm, &image_mod.shift_msa, &image_mod.scale_msa)?;
+        let image_attention_input = modulate_3d_split_resident(
+            gpu,
+            &image_norm,
+            &image_mod.shift_msa,
+            &image_mod.scale_msa,
+            image_mod.split,
+        )?;
         free_resident(gpu, image_norm)?;
         let text_norm = layer_norm_no_affine_resident(gpu, &text_hidden, 1e-6)?;
         let text_attention_input =
@@ -3368,8 +3397,13 @@ impl NativeTransformerBlock {
             gpu,
             cache,
         )?;
-        let image_after_attention =
-            gated_residual_3d_resident(gpu, &image_hidden, &image_attention, &image_mod.gate_msa)?;
+        let image_after_attention = gated_residual_3d_split_resident(
+            gpu,
+            &image_hidden,
+            &image_attention,
+            &image_mod.gate_msa,
+            image_mod.split,
+        )?;
         let text_after_attention =
             gated_residual_3d_resident(gpu, &text_hidden, &text_attention, &text_mod.gate_msa)?;
         for tensor in [image_hidden, text_hidden, image_attention, text_attention] {
@@ -3377,8 +3411,13 @@ impl NativeTransformerBlock {
         }
 
         let image_norm = layer_norm_no_affine_resident(gpu, &image_after_attention, 1e-6)?;
-        let image_mlp_input =
-            modulate_3d_resident(gpu, &image_norm, &image_mod.shift_mlp, &image_mod.scale_mlp)?;
+        let image_mlp_input = modulate_3d_split_resident(
+            gpu,
+            &image_norm,
+            &image_mod.shift_mlp,
+            &image_mod.scale_mlp,
+            image_mod.split,
+        )?;
         free_resident(gpu, image_norm)?;
         let text_norm = layer_norm_no_affine_resident(gpu, &text_after_attention, 1e-6)?;
         let text_mlp_input =
@@ -3397,11 +3436,12 @@ impl NativeTransformerBlock {
             })?;
         free_resident(gpu, image_mlp_input)?;
         free_resident(gpu, text_mlp_input)?;
-        let image_out = gated_residual_3d_resident(
+        let image_out = gated_residual_3d_split_resident(
             gpu,
             &image_after_attention,
             &image_mlp,
             &image_mod.gate_mlp,
+            image_mod.split,
         )?;
         let text_out =
             gated_residual_3d_resident(gpu, &text_after_attention, &text_mlp, &text_mod.gate_mlp)?;
@@ -3895,6 +3935,7 @@ pub(crate) struct NativeTransformerDenoiser {
     heads: usize,
     qwen_rope_axes: Option<Vec<usize>>,
     qwen_rope_theta: f32,
+    zero_cond_t: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -3990,6 +4031,7 @@ impl NativeTransformerDenoiser {
             heads,
             qwen_rope_axes,
             qwen_rope_theta,
+            zero_cond_t: transformer.zero_cond_t,
         })
     }
 
@@ -4046,6 +4088,14 @@ impl NativeTransformerDenoiser {
         let timestep_embedding = self
             .timestep_embedding
             .forward_with_runtime_context(timesteps, runtime_context)?;
+        // Qwen-Image-Edit-2511 modulates the reference tokens as if at timestep 0.
+        let reference_embedding = match (self.zero_cond_t, &reference) {
+            (true, Some(_)) => Some(
+                self.timestep_embedding
+                    .forward_with_runtime_context(&vec![0.0; timesteps.len()], runtime_context)?,
+            ),
+            _ => None,
+        };
         // Every prompt is encoded without padding, so a batch that needs a key mask
         // (text of different lengths) is the only case left to the host path.
         let unmasked = text_attention_mask.is_none_or(|mask| mask.data.iter().all(|&m| m > 0.5));
@@ -4058,16 +4108,21 @@ impl NativeTransformerDenoiser {
                 .blocks
                 .iter()
                 .map(|block| {
-                    let mut chunks = |stream| {
+                    let mut chunks = |embedding, stream| {
                         block.modulation.qwen_image_modulation_with_runtime_context(
-                            &timestep_embedding,
+                            embedding,
                             stream,
                             runtime_context,
                         )
                     };
+                    let reference = reference_embedding
+                        .as_ref()
+                        .map(|embedding| chunks(embedding, TransformerModulationStream::Image))
+                        .transpose()?;
                     Ok((
-                        chunks(TransformerModulationStream::Image)?,
-                        chunks(TransformerModulationStream::Text)?,
+                        chunks(&timestep_embedding, TransformerModulationStream::Image)?,
+                        reference,
+                        chunks(&timestep_embedding, TransformerModulationStream::Text)?,
                     ))
                 })
                 .collect::<DiffusionResult<Vec<_>>>()?;
@@ -4078,8 +4133,18 @@ impl NativeTransformerDenoiser {
                 };
                 let mut image = upload(gpu, &image_hidden)?;
                 let mut text = upload(gpu, &text_hidden)?;
-                for (block, (image_mod, text_mod)) in self.blocks.iter().zip(&modulation) {
-                    let image_mod = ResidentTransformerModulationChunks::upload(gpu, image_mod)?;
+                for (block, (image_mod, reference_mod, text_mod)) in
+                    self.blocks.iter().zip(&modulation)
+                {
+                    let image_mod = match reference_mod {
+                        Some(reference_mod) => ResidentTransformerModulationChunks::upload_split(
+                            gpu,
+                            image_mod,
+                            reference_mod,
+                            output_tokens,
+                        )?,
+                        None => ResidentTransformerModulationChunks::upload(gpu, image_mod)?,
+                    };
                     let text_mod = ResidentTransformerModulationChunks::upload(gpu, text_mod)?;
                     (image, text) = block.forward_flux2_double_resident(
                         image, text, &image_mod, &text_mod, rotary, gpu, cache,
@@ -4101,6 +4166,11 @@ impl NativeTransformerDenoiser {
                 latents.width,
                 runtime_context,
             );
+        }
+        if reference_embedding.is_some() {
+            return Err(DiffusionError::BackendUnavailable(
+                "Qwen-Image-Edit-2511 (zero_cond_t) runs on the GPU path only".into(),
+            ));
         }
         for block in &self.blocks {
             let (next_image_hidden, next_text_hidden) = block.forward_qwen_with_runtime_context(

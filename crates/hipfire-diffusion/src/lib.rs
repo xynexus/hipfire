@@ -2167,6 +2167,8 @@ struct NativeDiffusionRuntime {
     krea2_tokenizer: Option<hipfire_model::tokenizer::Tokenizer>,
     /// Present for the Qwen-Image-Edit pipelines: their prompt includes the picture.
     vision: Option<qwen_vl_vision::QwenVlVision>,
+    /// QwenImageEditPlusPipeline (2509/2511): the picture is named "Picture 1:".
+    edit_plus: bool,
     flux2_tokenizer: Option<hipfire_model::tokenizer::Tokenizer>,
     flux2_text_max_length: usize,
 }
@@ -2207,7 +2209,8 @@ impl NativeDiffusionRuntime {
         } else {
             None
         };
-        let vision = if metadata.pipeline.class_name == "QwenImageEditPipeline" {
+        let edit_plus = metadata.pipeline.class_name == "QwenImageEditPlusPipeline";
+        let vision = if edit_plus || metadata.pipeline.class_name == "QwenImageEditPipeline" {
             qwen_vl_vision::QwenVlVision::from_hfq(hfq, "text_encoder/tensors/visual")?
         } else {
             None
@@ -2237,6 +2240,7 @@ impl NativeDiffusionRuntime {
             flux2_text_conditioner,
             krea2_tokenizer,
             vision,
+            edit_plus,
             flux2_tokenizer,
             flux2_text_max_length,
         })
@@ -2282,6 +2286,9 @@ impl NativeDiffusionRuntime {
         const IMAGE_PAD: u32 = 151_655;
         let mut token_ids = tokenizer.encode(SYSTEM);
         let drop_prefix = token_ids.len();
+        if self.edit_plus {
+            token_ids.extend(tokenizer.encode("Picture 1: "));
+        }
         token_ids.extend(tokenizer.encode("<|vision_start|>"));
         token_ids.extend(std::iter::repeat_n(IMAGE_PAD, image.rows * image.cols));
         token_ids.extend(tokenizer.encode(&format!(
@@ -2553,6 +2560,7 @@ impl StableDiffusionConfig {
                     pooled_projection_dim: json_usize(transformer_json, "pooled_projection_dim"),
                     axes_dims_rope: json_usize_vec(transformer_json, "axes_dims_rope"),
                     guidance_embeds: json_bool(transformer_json, "guidance_embeds"),
+                    zero_cond_t: json_bool(transformer_json, "zero_cond_t").unwrap_or(false),
                     intermediate_size: json_usize(transformer_json, "intermediate_size"),
                     norm_eps: json_f32(transformer_json, "norm_eps"),
                     text_hidden_dim: json_usize(transformer_json, "text_hidden_dim"),

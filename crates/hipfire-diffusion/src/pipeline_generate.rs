@@ -401,7 +401,22 @@ impl DiffusionPipeline {
             image::imageops::FilterType::Lanczos3,
         )?;
         if let Some(vision) = vision {
-            context.prompt_image = Some(vision.encode(&picture, &mut context)?);
+            // The Plus pipelines show the text encoder a smaller copy (384^2 area).
+            let small;
+            let seen = if self.metadata.pipeline.class_name == "QwenImageEditPlusPipeline" {
+                let init = &request.init_image;
+                let (width, height) = reference_size(384 * 384, init.width, init.height);
+                small = resize_rgb_batch_smooth(
+                    init,
+                    width,
+                    height,
+                    image::imageops::FilterType::Lanczos3,
+                )?;
+                &small
+            } else {
+                &picture
+            };
+            context.prompt_image = Some(vision.encode(seen, &mut context)?);
         }
         let picture = expand_rgb_batch_for_prompts(&picture, request.batch.prompts.len())?;
         let (latents, _) =
@@ -973,9 +988,15 @@ fn flux2_reference_size(width: usize, height: usize) -> (usize, usize) {
 /// One megapixel at the picture's aspect ratio, in steps of 32: what Qwen-Image-Edit
 /// was trained to look at, whatever size it is asked to produce.
 pub fn edit_reference_size(width: usize, height: usize) -> (usize, usize) {
+    reference_size(1024 * 1024, width, height)
+}
+
+/// `area` pixels at the picture's aspect ratio, in steps of 32 (diffusers'
+/// `calculate_dimensions`, Python rounding).
+fn reference_size(area: usize, width: usize, height: usize) -> (usize, usize) {
     let ratio = width as f64 / height as f64;
     let side = |pixels: f64| ((pixels / 32.0).round_ties_even() as usize).max(1) * 32;
-    let wide = (1024.0 * 1024.0 * ratio).sqrt();
+    let wide = (area as f64 * ratio).sqrt();
     (side(wide), side(wide / ratio))
 }
 
@@ -984,6 +1005,7 @@ pub fn edit_reference_size(width: usize, height: usize) -> (usize, usize) {
 fn edit_reference_is_a_megapixel_at_the_same_shape() {
     assert_eq!(edit_reference_size(4000, 3000), (1184, 896));
     assert_eq!(edit_reference_size(512, 512), (1024, 1024));
+    assert_eq!(reference_size(384 * 384, 768, 1024), (320, 448));
     assert_eq!(flux2_reference_size(4000, 3000), (1168, 880));
     assert_eq!(flux2_reference_size(520, 512), (512, 512));
 }
