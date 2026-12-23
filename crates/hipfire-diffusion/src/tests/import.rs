@@ -1208,7 +1208,8 @@ fn imports_single_file_safetensors_checkpoint_as_component_tensors() {
     assert!(metadata.components.contains_key("unet"));
     assert!(metadata.components.contains_key("vae"));
     assert!(metadata.components.contains_key("text_encoder"));
-    assert!(metadata.components["unet"].weight_entries.contains(
+    // Mapped tensors are stored once, under their native name.
+    assert!(!metadata.components["unet"].weight_entries.contains(
         &"unet/checkpoint_tensors/model.diffusion_model.input_blocks.0.0.weight".to_string()
     ));
     assert!(metadata.components["unet"]
@@ -1236,11 +1237,6 @@ fn imports_single_file_safetensors_checkpoint_as_component_tensors() {
             "missing projected native entry {expected}"
         );
     }
-    let checkpoint_tensor = cpu_tensor_from_hfq(
-        &hfq,
-        "unet/checkpoint_tensors/model.diffusion_model.input_blocks.0.0.weight",
-    )
-    .unwrap();
     let native_tensor = cpu_tensor_from_hfq(&hfq, "unet/tensors/conv_in.weight").unwrap();
     let tokenizer = ClipTokenizer::from_hfq_file(&hfq).unwrap();
     let tokens = tokenizer.encode_padded("a cat");
@@ -1248,10 +1244,8 @@ fn imports_single_file_safetensors_checkpoint_as_component_tensors() {
         cpu_tensor_from_hfq(&hfq, "unet/tensors/down_blocks.0.resnets.0.norm1.weight").unwrap();
     let upsample =
         cpu_tensor_from_hfq(&hfq, "unet/tensors/up_blocks.0.upsamplers.0.conv.weight").unwrap();
-    assert_eq!(checkpoint_tensor.shape, vec![1, 4, 1, 1]);
-    assert_eq!(checkpoint_tensor.data, vec![1.0, 2.0, 3.0, 4.0]);
-    assert_eq!(native_tensor.shape, checkpoint_tensor.shape);
-    assert_eq!(native_tensor.data, checkpoint_tensor.data);
+    assert_eq!(native_tensor.shape, vec![1, 4, 1, 1]);
+    assert_eq!(native_tensor.data, vec![1.0, 2.0, 3.0, 4.0]);
     assert_eq!(&tokens[..4], &[0, 2, 3, 1]);
     assert_eq!(down_resnet.data, vec![1.0]);
     assert_eq!(upsample.data, vec![7.0]);
@@ -1332,7 +1326,7 @@ fn imports_single_file_sdxl_safetensors_checkpoint_metadata() {
         metadata.tokenizer_2.as_ref().unwrap().entries,
         vec!["tokenizer_2/vocab.json", "tokenizer_2/merges.txt"]
     );
-    assert!(metadata.components["text_encoder_2"].weight_entries.contains(
+    assert!(!metadata.components["text_encoder_2"].weight_entries.contains(
             &"text_encoder_2/checkpoint_tensors/conditioner.embedders.1.model.text_model.final_layer_norm.weight".to_string()
         ));
     assert!(metadata.components["text_encoder_2"]
@@ -1371,6 +1365,14 @@ fn ldm_unet_native_tensor_name_maps_standard_sd_blocks() {
             Some("up_blocks.1.upsamplers.0.conv.bias".to_string()),
         ),
         ("input_blocks.3.1.norm.weight", None),
+        (
+            "label_emb.0.0.weight",
+            Some("add_embedding.linear_1.weight".to_string()),
+        ),
+        (
+            "label_emb.0.2.bias",
+            Some("add_embedding.linear_2.bias".to_string()),
+        ),
     ];
 
     for (input, expected) in cases {

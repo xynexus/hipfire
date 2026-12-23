@@ -414,16 +414,7 @@ pub fn import_diffusers_to_hfq(
             bfl_vae_tensor_name,
             None,
         )?;
-        // LDM attention projections are 1x1 convs; the runtime wants matrices.
-        for entry in &mut entries {
-            if entry.name.starts_with("vae/tensors/")
-                && entry.name.contains(".attentions.")
-                && entry.shape.ends_with(&[1, 1])
-                && entry.shape.len() == 4
-            {
-                entry.shape.truncate(2);
-            }
-        }
+        flatten_vae_attention_convs(&mut entries);
     } else {
         add_component(
             &source,
@@ -1239,8 +1230,32 @@ fn import_single_file_checkpoint_to_hfq(
     } else {
         for tensor in tensors {
             let component = single_file_tensor_component(&tensor.name);
-            let entry_name = format!("{component}/checkpoint_tensors/{}", tensor.name);
-            let native_entry_name = native_entry_for_single_file_tensor(&tensor.name);
+            if let Some(converted) = openclip_text_entries(&tensor)? {
+                let metadata = components.entry(component.to_string()).or_insert_with(|| {
+                    DiffusionComponentMetadata {
+                        class_name: Some(single_file_component_class_name(component).to_string()),
+                        config_entry: None,
+                        weight_entries: Vec::new(),
+                        tensor_roles: Vec::new(),
+                    }
+                });
+                for entry in converted {
+                    metadata.tensor_roles.push(DiffusionTensorRole {
+                        role: tensor.name.clone(),
+                        entry: entry.name.clone(),
+                        dtype: tensor.dtype.clone(),
+                        quant_format: None,
+                    });
+                    metadata.weight_entries.push(entry.name.clone());
+                    entries.push(entry);
+                }
+                continue;
+            }
+            // A tensor with a native name is stored once, under it; only the
+            // unmapped ones keep their checkpoint name (a second copy doubled
+            // the artifact).
+            let entry_name = native_entry_for_single_file_tensor(&tensor.name)
+                .unwrap_or_else(|| format!("{component}/checkpoint_tensors/{}", tensor.name));
             let metadata = components.entry(component.to_string()).or_insert_with(|| {
                 DiffusionComponentMetadata {
                     class_name: Some(single_file_component_class_name(component).to_string()),
@@ -1256,26 +1271,6 @@ fn import_single_file_checkpoint_to_hfq(
                 quant_format: None,
             });
             metadata.weight_entries.push(entry_name.clone());
-            if let Some(native_entry_name) = native_entry_name {
-                metadata.tensor_roles.push(DiffusionTensorRole {
-                    role: tensor.name.clone(),
-                    entry: native_entry_name.clone(),
-                    dtype: tensor.dtype.clone(),
-                    quant_format: None,
-                });
-                metadata.weight_entries.push(native_entry_name.clone());
-                entries.push(DiffusionImportEntry {
-                    name: native_entry_name,
-                    quant_type: tensor.quant_type,
-                    shape: tensor.shape.clone(),
-                    group_size: 0,
-                    source: DiffusionImportSource::FileSlice {
-                        path: tensor.source_path.clone(),
-                        offset: tensor.data_offset,
-                        len: tensor.data_len,
-                    },
-                });
-            }
             entries.push(DiffusionImportEntry {
                 name: entry_name,
                 quant_type: tensor.quant_type,
@@ -1288,6 +1283,7 @@ fn import_single_file_checkpoint_to_hfq(
                 },
             });
         }
+        flatten_vae_attention_convs(&mut entries);
     }
 
     add_single_file_generated_configs(&mut entries, &mut components, &pipeline_class)?;
@@ -1575,6 +1571,130 @@ fn single_file_component_class_name(component: &str) -> &'static str {
     }
 }
 
+/// LDM VAE attention projections are 1x1 convs; the runtime wants matrices.
+fn flatten_vae_attention_convs(entries: &mut [DiffusionImportEntry]) {
+    for entry in entries {
+        if entry.name.starts_with("vae/tensors/")
+            && entry.name.contains(".attentions.")
+            && entry.shape.len() == 4
+            && entry.shape.ends_with(&[1, 1])
+        {
+            entry.shape.truncate(2);
+        }
+    }
+}
+
+/// SDXL's second text encoder stored in OpenCLIP layout (`transformer.resblocks`,
+/// fused `in_proj`), as HF `CLIPTextModelWithProjection` entries. `None` for any
+/// other tensor. The fused q/k/v rows are byte sub-ranges; `text_projection`
+/// (`x @ P` in OpenCLIP, a Linear weight `P^T` in HF) is transposed.
+fn openclip_text_entries(
+    tensor: &SafetensorsTensorEntry,
+) -> anyhow::Result<Option<Vec<DiffusionImportEntry>>> {
+    let Some(rest) = tensor.name.strip_prefix("conditioner.embedders.1.model.") else {
+        return Ok(None);
+    };
+    let entry = |name: String, shape: Vec<u32>, skip: u64, len: u64| DiffusionImportEntry {
+        name: format!("text_encoder_2/tensors/{name}"),
+        quant_type: tensor.quant_type,
+        shape,
+        group_size: 0,
+        source: DiffusionImportSource::FileSlice {
+            path: tensor.source_path.clone(),
+            offset: tensor.data_offset + skip,
+            len,
+        },
+    };
+    let whole = |name: &str| {
+        Ok(Some(vec![entry(
+            name.to_string(),
+            tensor.shape.clone(),
+            0,
+            tensor.data_len,
+        )]))
+    };
+    match rest {
+        "token_embedding.weight" => return whole("text_model.embeddings.token_embedding.weight"),
+        "positional_embedding" => return whole("text_model.embeddings.position_embedding.weight"),
+        "ln_final.weight" => return whole("text_model.final_layer_norm.weight"),
+        "ln_final.bias" => return whole("text_model.final_layer_norm.bias"),
+        "text_projection" => {
+            let [rows, cols] = tensor.shape[..] else {
+                anyhow::bail!("OpenCLIP text_projection shape {:?}", tensor.shape);
+            };
+            let (rows, cols) = (rows as usize, cols as usize);
+            let width = (tensor.data_len as usize) / (rows * cols).max(1);
+            let mut source = vec![0u8; tensor.data_len as usize];
+            let mut file = std::fs::File::open(&tensor.source_path)?;
+            std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(tensor.data_offset))?;
+            std::io::Read::read_exact(&mut file, &mut source)?;
+            let mut transposed = vec![0u8; source.len()];
+            for r in 0..rows {
+                for c in 0..cols {
+                    let (from, to) = ((r * cols + c) * width, (c * rows + r) * width);
+                    transposed[to..to + width].copy_from_slice(&source[from..from + width]);
+                }
+            }
+            return Ok(Some(vec![DiffusionImportEntry {
+                name: "text_encoder_2/tensors/text_projection.weight".to_string(),
+                quant_type: tensor.quant_type,
+                shape: vec![cols as u32, rows as u32],
+                group_size: 0,
+                source: DiffusionImportSource::Inline(transposed),
+            }]));
+        }
+        _ => {}
+    }
+    let Some(block) = rest.strip_prefix("transformer.resblocks.") else {
+        return Ok(None);
+    };
+    let Some((layer, part)) = block.split_once('.') else {
+        return Ok(None);
+    };
+    let layer = format!("text_model.encoder.layers.{layer}");
+    let mapped = match part {
+        "ln_1.weight" => "layer_norm1.weight",
+        "ln_1.bias" => "layer_norm1.bias",
+        "ln_2.weight" => "layer_norm2.weight",
+        "ln_2.bias" => "layer_norm2.bias",
+        "attn.out_proj.weight" => "self_attn.out_proj.weight",
+        "attn.out_proj.bias" => "self_attn.out_proj.bias",
+        "mlp.c_fc.weight" => "mlp.fc1.weight",
+        "mlp.c_fc.bias" => "mlp.fc1.bias",
+        "mlp.c_proj.weight" => "mlp.fc2.weight",
+        "mlp.c_proj.bias" => "mlp.fc2.bias",
+        "attn.in_proj_weight" | "attn.in_proj_bias" => {
+            let suffix = if part.ends_with("weight") {
+                "weight"
+            } else {
+                "bias"
+            };
+            let mut shape = tensor.shape.clone();
+            if shape.first().is_none_or(|rows| rows % 3 != 0) {
+                anyhow::bail!("OpenCLIP {} shape {:?}", tensor.name, tensor.shape);
+            }
+            shape[0] /= 3;
+            let third = tensor.data_len / 3;
+            return Ok(Some(
+                ["q_proj", "k_proj", "v_proj"]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, proj)| {
+                        entry(
+                            format!("{layer}.self_attn.{proj}.{suffix}"),
+                            shape.clone(),
+                            i as u64 * third,
+                            third,
+                        )
+                    })
+                    .collect(),
+            ));
+        }
+        _ => return Ok(None),
+    };
+    whole(&format!("{layer}.{mapped}"))
+}
+
 fn native_entry_for_single_file_tensor(name: &str) -> Option<String> {
     if let Some(rest) = name.strip_prefix("first_stage_model.") {
         let mapped = ldm_vae_native_tensor_name(rest).unwrap_or_else(|| rest.to_string());
@@ -1700,6 +1820,11 @@ pub fn ldm_unet_native_tensor_name(name: &str) -> Option<String> {
         "time_embed.0.bias" => return Some("time_embedding.linear_1.bias".to_string()),
         "time_embed.2.weight" => return Some("time_embedding.linear_2.weight".to_string()),
         "time_embed.2.bias" => return Some("time_embedding.linear_2.bias".to_string()),
+        // SDXL's text_time addition embedding.
+        "label_emb.0.0.weight" => return Some("add_embedding.linear_1.weight".to_string()),
+        "label_emb.0.0.bias" => return Some("add_embedding.linear_1.bias".to_string()),
+        "label_emb.0.2.weight" => return Some("add_embedding.linear_2.weight".to_string()),
+        "label_emb.0.2.bias" => return Some("add_embedding.linear_2.bias".to_string()),
         "out.0.weight" => return Some("conv_norm_out.weight".to_string()),
         "out.0.bias" => return Some("conv_norm_out.bias".to_string()),
         "out.2.weight" => return Some("conv_out.weight".to_string()),
