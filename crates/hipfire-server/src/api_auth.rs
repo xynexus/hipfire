@@ -126,6 +126,30 @@ pub async fn api_gate(
     }
 }
 
+/// How long an image request waits for its key's earlier image before the
+/// usual 429.
+const IMAGE_QUEUE_MAX_WAIT_SECS: f64 = 900.0;
+
+/// Reserve, and while the key is at its image concurrency, wait for its earlier
+/// image instead of returning a 429 the client would only poll on. A client
+/// that hangs up drops this future, so an abandoned wait holds nothing.
+// ponytail: 250 ms re-check, not a wakeup on release; fine at one GPU's image
+// rate.
+async fn reserve_waiting_for_image_slot<T>(
+    max_wait_secs: f64,
+    mut reserve: impl FnMut() -> Result<T, RateLimitError>,
+) -> Result<T, RateLimitError> {
+    let deadline = now_secs_f64() + max_wait_secs;
+    loop {
+        match reserve() {
+            Err(e) if e.resource == "image_concurrency" && now_secs_f64() < deadline => {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await
+            }
+            result => return result,
+        }
+    }
+}
+
 async fn admit_request(
     state: SharedState,
     request: Request<Body>,
@@ -149,13 +173,17 @@ async fn admit_request(
     } else {
         Default::default()
     };
-    let reservation = match state.rate_limiter.reserve_at(
-        now_secs_f64(),
-        &principal,
-        &user_policy,
-        &token_policy,
-        cost,
-    ) {
+    let reserved = reserve_waiting_for_image_slot(IMAGE_QUEUE_MAX_WAIT_SECS, || {
+        state.rate_limiter.reserve_at(
+            now_secs_f64(),
+            &principal,
+            &user_policy,
+            &token_policy,
+            cost,
+        )
+    })
+    .await;
+    let reservation = match reserved {
         Ok(reservation) => reservation,
         Err(error) => {
             record_rate_limit_hit(state.usage_writer.as_ref(), &principal, cost.workload);
@@ -582,6 +610,37 @@ fn now_secs_f64() -> f64 {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[tokio::test]
+    async fn image_concurrency_waits_other_limits_do_not() {
+        let err = |resource| RateLimitError {
+            resource,
+            retry_after_secs: 1,
+            limit: 1.0,
+            remaining: 0.0,
+        };
+        let mut calls = 0;
+        let got = reserve_waiting_for_image_slot(10.0, || {
+            calls += 1;
+            if calls < 3 {
+                Err(err("image_concurrency"))
+            } else {
+                Ok(calls)
+            }
+        })
+        .await;
+        assert_eq!(got.ok(), Some(3));
+        let mut calls = 0;
+        let got = reserve_waiting_for_image_slot(10.0, || {
+            calls += 1;
+            Err::<(), _>(err("requests"))
+        })
+        .await;
+        assert_eq!((got.unwrap_err().resource, calls), ("requests", 1));
+        let got =
+            reserve_waiting_for_image_slot(0.0, || Err::<(), _>(err("image_concurrency"))).await;
+        assert_eq!(got.unwrap_err().resource, "image_concurrency");
+    }
 
     /// Every route `build_router` registers sits behind exactly one gate. A route in
     /// the admin block must classify admin-gated, or the API gate turns it away
