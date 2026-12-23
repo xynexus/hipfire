@@ -4627,7 +4627,47 @@ pub(crate) fn scaled_dot_product_attention_resident(
         return Ok(output);
     }
 
-    // Fallback: naive SDPA for very large head_dim (> 512).
+    // Single-head attention over a wide head (the Wan / Qwen-Image VAE mid-block,
+    // head_dim 384-1152): QK^T, row softmax, PV as two tiled GEMMs. The naive
+    // kernel below recomputes each softmax row per output element, ~75 s per
+    // 768x1024 Qwen-Image-2.1 decode against well under a second here.
+    if heads == 1 {
+        let scores = alloc_resident_f32(gpu, &[q_seq, k_seq])?;
+        let gpu_err = |e: hip_bridge::HipError| DiffusionError::BackendUnavailable(e.to_string());
+        let f = std::mem::size_of::<f32>();
+        let view = |t: &hipfire_rdna::GpuTensor, item: usize, rows: usize| {
+            let base = unsafe { (t.buf.as_ptr() as *mut u8).add(item * rows * hidden * f) };
+            hipfire_rdna::GpuTensor {
+                buf: unsafe { hip_bridge::DeviceBuffer::from_raw(base.cast(), rows * hidden * f) },
+                shape: vec![rows, hidden],
+                dtype: hipfire_rdna::DType::F32,
+            }
+        };
+        let result = (0..batch).try_for_each(|item| {
+            let (q, k, v, out) = (
+                view(q, item, q_seq),
+                view(k, item, k_seq),
+                view(v, item, k_seq),
+                view(&output, item, q_seq),
+            );
+            gpu.gemm_f32_train(
+                &q, &k, &scores, q_seq, k_seq, hidden, hidden, hidden, false, true,
+            )
+            .map_err(gpu_err)?;
+            gpu.scale_f32(&scores, 1.0 / (head_dim as f32).sqrt())
+                .map_err(gpu_err)?;
+            gpu.softmax_f32(&scores).map_err(gpu_err)?;
+            gpu.gemm_f32_train(
+                &scores, &v, &out, q_seq, hidden, k_seq, k_seq, hidden, false, false,
+            )
+            .map_err(gpu_err)
+        });
+        free_resident(gpu, scores)?;
+        result?;
+        return Ok(output);
+    }
+
+    // Fallback: naive SDPA for very large multi-head head_dim (> 512).
     let mut kernargs = hip_bridge::KernargBlob::new();
     kernargs.push_ptr(q.buf.as_ptr());
     kernargs.push_ptr(k.buf.as_ptr());
