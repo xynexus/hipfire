@@ -106,6 +106,9 @@ pub struct SdGenerationRequest {
     pub force_task_id: Option<String>,
     pub infotext: Option<String>,
     pub init_images: Option<Vec<String>>,
+    /// hipfire extension, edit models: the side of the square whose area each
+    /// picture is scaled to before encoding (default 1024). Smaller is faster.
+    pub reference_size: Option<u32>,
     pub mask: Option<String>,
     pub mask_blur: Option<Value>,
     pub mask_blur_x: Option<Value>,
@@ -641,6 +644,8 @@ async fn execute_hfq_diffusion_txt2img(
                 resize_mode: DiffusionImg2ImgResizeMode::Image,
                 denoising_strength: worker_body.denoising_strength.unwrap_or(0.75) as f32,
                 refine_sigma: None,
+                references: Vec::new(),
+                reference_size: None,
             };
             let highres_step_offset =
                 base_step_offset.saturating_add(first_output_steps(&worker_first_pass_body));
@@ -816,11 +821,28 @@ async fn execute_hfq_diffusion_img2img(
     let mut body = sdapi_apply_stored_generation_defaults(body, &sdapi_options);
     sdapi_apply_model_defaults(&mut body, &path);
     let original_send_images = body.send_images.unwrap_or(true);
-    let init_image = match decode_sd_init_images(&images_base64) {
+    let pipeline_class = inspect_hfq(&path)
+        .map(|summary| summary.pipeline_class)
+        .unwrap_or_default();
+    // Qwen-Image-Edit Plus takes several pictures, each its own reference
+    // ("Picture 1", "Picture 2", ...), of any size: not a batch.
+    let (first, rest) = match pipeline_class.as_str() {
+        "QwenImageEditPlusPipeline" => images_base64.split_at(images_base64.len().min(1)),
+        _ => (images_base64.as_slice(), &[][..]),
+    };
+    let init_image = match decode_sd_init_images(first) {
         Ok(image) => image,
         Err(error) => return diffusion_error_response(error),
     };
-    if inspect_hfq(&path).is_ok_and(|summary| summary.pipeline_class == "QwenImageEditPipeline") {
+    let references = match rest
+        .iter()
+        .map(|image| decode_sd_init_image(image))
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(references) => references,
+        Err(error) => return diffusion_error_response(error),
+    };
+    if pipeline_class.starts_with("QwenImageEdit") {
         // An editing model runs its whole schedule, and works at a megapixel whatever the
         // size of its picture.
         body.denoising_strength = Some(1.0);
@@ -884,6 +906,7 @@ async fn execute_hfq_diffusion_img2img(
     let worker_progress_state = progress_state.clone();
     let worker_body = body.clone();
     let worker_init_image = prepared.init_image.clone();
+    let worker_references = references;
     let worker_mask = prepared.mask.clone();
     // `SdapiGeometryLimits` is `Copy`; capture it by value so the blocking
     // closure does not have to borrow `state` (which is used again later).
@@ -909,6 +932,8 @@ async fn execute_hfq_diffusion_img2img(
                 resize_mode: sdapi_img2img_diffusion_resize_mode(&worker_body),
                 denoising_strength,
                 refine_sigma: None,
+                references: worker_references.clone(),
+                reference_size: worker_body.reference_size.map(|side| side as usize),
             };
             let step_offset = iter as usize * sdapi_img2img_denoise_steps(&worker_body);
             let total_steps = sdapi_img2img_denoise_steps(&worker_body) * n_iter as usize;
@@ -8549,6 +8574,7 @@ mod tests {
             force_task_id: None,
             infotext: None,
             init_images: None,
+            reference_size: None,
             mask: None,
             mask_blur: None,
             mask_blur_x: None,

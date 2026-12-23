@@ -553,6 +553,14 @@ pub struct DiffusionImg2ImgArgs {
     /// Input image path. Repeat for an image batch, or pass once to reuse across prompts.
     #[arg(long, required = true)]
     pub init_image: Vec<PathBuf>,
+    /// Further pictures for edit models that take several (Qwen-Image-Edit Plus):
+    /// "Picture 2", "Picture 3", ... after the init image. Any size.
+    #[arg(long)]
+    pub reference: Vec<PathBuf>,
+    /// Edit models: scale each picture to this square's area before encoding
+    /// (default 1024).
+    #[arg(long)]
+    pub reference_size: Option<usize>,
     /// Optional mask image path for inpaint-capable artifacts.
     #[arg(long)]
     pub mask: Option<PathBuf>,
@@ -1366,6 +1374,8 @@ fn generate_mrflow_txt2img(
                 inpainting_fill: None,
                 resize_mode: Default::default(),
                 // Ignored when refine_sigma is set; the direct-sigma schedule
+                references: Vec::new(),
+                reference_size: None,
                 // drives the refine.
                 denoising_strength: 1.0,
                 refine_sigma: Some(RefineSigmaSchedule {
@@ -1484,6 +1494,8 @@ fn generate_highres_txt2img(
             resize_mode: Default::default(),
             denoising_strength: args.hr_denoising_strength,
             refine_sigma: None,
+            references: Vec::new(),
+            reference_size: None,
         },
         runtime_options,
     )?;
@@ -1659,6 +1671,12 @@ fn run_img2img(args: DiffusionImg2ImgArgs, loaded: &LoadedConfig) -> anyhow::Res
         resize_mode: Default::default(),
         denoising_strength: args.denoising_strength,
         refine_sigma: None,
+        references: args
+            .reference
+            .iter()
+            .map(|path| load_rgb_image(path))
+            .collect::<anyhow::Result<_>>()?,
+        reference_size: args.reference_size,
     };
     let model = resolve_model_path(args.model, loaded);
     let pipeline = DiffusionPipeline::open_hfq(&model)?;
@@ -1743,6 +1761,8 @@ fn run_smoke(args: DiffusionSmokeArgs, loaded: &LoadedConfig) -> anyhow::Result<
             resize_mode: Default::default(),
             denoising_strength: args.denoising_strength,
             refine_sigma: None,
+            references: Vec::new(),
+            reference_size: None,
         };
         let img2img_output = pipeline
             .generate_img2img_batch_with_runtime_options(img2img_request, runtime_options)?;
@@ -1767,6 +1787,8 @@ fn run_smoke(args: DiffusionSmokeArgs, loaded: &LoadedConfig) -> anyhow::Result<
                 resize_mode: Default::default(),
                 denoising_strength: args.denoising_strength,
                 refine_sigma: None,
+                references: Vec::new(),
+                reference_size: None,
             };
             let masked_output = pipeline
                 .generate_img2img_batch_with_runtime_options(masked_request, runtime_options)?;

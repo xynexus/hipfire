@@ -1110,10 +1110,11 @@ fn pad_rows<T: Copy + Default>(data: &[T], width: usize, padded: usize) -> Vec<T
 }
 
 struct DiffusionGenerationRuntimeContext {
-    /// Latents of the picture being edited, read by every denoiser step.
-    reference: Option<LatentBatch>,
-    /// The same picture as the text encoder sees it.
-    prompt_image: Option<qwen_vl_vision::VisionTokens>,
+    /// Latents of the pictures being edited (Picture 1, 2, ...), read by every
+    /// denoiser step.
+    reference: Vec<LatentBatch>,
+    /// The same pictures as the text encoder sees them.
+    prompt_images: Vec<qwen_vl_vision::VisionTokens>,
     options: DiffusionGenerationRuntimeOptions,
     rocm_gpu: Option<hipfire_rdna::Gpu>,
     rocm_gpu_init_count: usize,
@@ -1140,8 +1141,8 @@ impl Drop for DiffusionGenerationRuntimeContext {
 impl DiffusionGenerationRuntimeContext {
     fn new(options: DiffusionGenerationRuntimeOptions) -> Self {
         Self {
-            reference: None,
-            prompt_image: None,
+            reference: Vec::new(),
+            prompt_images: Vec::new(),
             options,
             rocm_gpu: None,
             rocm_gpu_init_count: 0,
@@ -1777,8 +1778,8 @@ impl DiffusionPipeline {
         // operand scratch stays: freeing and regrowing it every image cost 4 MiB
         // of GTT each time, gone only with the process.
         gpu.drain_pool();
-        context.reference = None;
-        context.prompt_image = None;
+        context.reference.clear();
+        context.prompt_images.clear();
         *self.warm.lock().unwrap_or_else(|e| e.into_inner()) = Some(Parked(context));
     }
 
@@ -2330,11 +2331,11 @@ impl NativeDiffusionRuntime {
         self.krea2_conditioning_from_token_ids(&token_ids, drop_prefix, runtime_context)
     }
 
-    /// Qwen-Image-Edit conditioning: the instruction with the picture in front.
+    /// Qwen-Image-Edit conditioning: the instruction with the pictures in front.
     fn qwen_edit_conditioning(
         &self,
         prompt: &str,
-        image: &qwen_vl_vision::VisionTokens,
+        images: &[qwen_vl_vision::VisionTokens],
         runtime_context: &mut DiffusionGenerationRuntimeContext,
     ) -> DiffusionResult<Option<CpuTensor>> {
         let (Some(tokenizer), Some(conditioner)) = (&self.krea2_tokenizer, &self.text_conditioner)
@@ -2345,16 +2346,22 @@ impl NativeDiffusionRuntime {
         const IMAGE_PAD: u32 = 151_655;
         let mut token_ids = tokenizer.encode(SYSTEM);
         let drop_prefix = token_ids.len();
-        if self.edit_plus {
-            token_ids.extend(tokenizer.encode("Picture 1: "));
+        if images.len() > 1 && !self.edit_plus {
+            return Err(DiffusionError::InvalidRequest(
+                "this model edits one picture at a time".to_string(),
+            ));
         }
-        token_ids.extend(tokenizer.encode("<|vision_start|>"));
-        token_ids.extend(std::iter::repeat_n(IMAGE_PAD, image.rows * image.cols));
-        token_ids.extend(tokenizer.encode(&format!(
-            "<|vision_end|>{prompt}<|im_end|>\n<|im_start|>assistant\n"
-        )));
+        for (index, image) in images.iter().enumerate() {
+            if self.edit_plus {
+                token_ids.extend(tokenizer.encode(&format!("Picture {}: ", index + 1)));
+            }
+            token_ids.extend(tokenizer.encode("<|vision_start|>"));
+            token_ids.extend(std::iter::repeat_n(IMAGE_PAD, image.rows * image.cols));
+            token_ids.extend(tokenizer.encode("<|vision_end|>"));
+        }
+        token_ids.extend(tokenizer.encode(&format!("{prompt}<|im_end|>\n<|im_start|>assistant\n")));
         conditioner
-            .conditioning_with_image(&token_ids, drop_prefix, Some(image), runtime_context)
+            .conditioning_with_image(&token_ids, drop_prefix, images, runtime_context)
             .map(Some)
     }
 

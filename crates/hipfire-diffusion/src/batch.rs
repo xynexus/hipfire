@@ -66,6 +66,14 @@ pub struct DiffusionExternalConditioningBatch {
 pub struct DiffusionImg2ImgRequest {
     pub batch: DiffusionBatchRequest,
     pub init_image: RgbImageBatch,
+    /// Further pictures for edit models that take several (Qwen-Image-Edit
+    /// Plus): `init_image` is "Picture 1", these are "Picture 2", ... in order.
+    #[serde(default)]
+    pub references: Vec<RgbImageBatch>,
+    /// Edit models: the side of the square whose area each picture is scaled
+    /// to before encoding (aspect kept, steps of 32). Default 1024.
+    #[serde(default)]
+    pub reference_size: Option<usize>,
     #[serde(default)]
     pub mask: Option<RgbImageBatch>,
     #[serde(default)]

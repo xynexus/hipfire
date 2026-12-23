@@ -377,7 +377,16 @@ impl DiffusionPipeline {
                 "this model edits by instruction and takes no mask".to_string(),
             ));
         }
-        if request.init_image.batch != 1 {
+        let pictures: Vec<&RgbImageBatch> = std::iter::once(&request.init_image)
+            .chain(&request.references)
+            .collect();
+        if pictures.iter().any(|picture| picture.batch != 1) {
+            return Err(DiffusionError::InvalidRequest(
+                "each picture to edit is one image; send several as references".to_string(),
+            ));
+        }
+        let edit_plus = self.metadata.pipeline.class_name == "QwenImageEditPlusPipeline";
+        if pictures.len() > 1 && !edit_plus {
             return Err(DiffusionError::InvalidRequest(
                 "this model edits one picture at a time".to_string(),
             ));
@@ -389,39 +398,42 @@ impl DiffusionPipeline {
             )
         })?;
         let mut context = self.take_context(runtime_options);
-        let (width, height) = (request.init_image.width, request.init_image.height);
-        let (width, height) = match vision {
-            Some(_) => edit_reference_size(width, height),
-            None => flux2_reference_size(width, height),
-        };
-        let picture = resize_rgb_batch_smooth(
-            &request.init_image,
-            width,
-            height,
-            image::imageops::FilterType::Lanczos3,
-        )?;
-        if let Some(vision) = vision {
-            // The Plus pipelines show the text encoder a smaller copy (384^2 area).
-            let small;
-            let seen = if self.metadata.pipeline.class_name == "QwenImageEditPlusPipeline" {
-                let init = &request.init_image;
-                let (width, height) = reference_size(384 * 384, init.width, init.height);
-                small = resize_rgb_batch_smooth(
-                    init,
-                    width,
-                    height,
-                    image::imageops::FilterType::Lanczos3,
-                )?;
-                &small
-            } else {
-                &picture
+        for picture in pictures {
+            let (width, height) = (picture.width, picture.height);
+            let (width, height) = match (vision, request.reference_size) {
+                (Some(_), Some(side)) => reference_size(side * side, width, height),
+                (Some(_), None) => edit_reference_size(width, height),
+                (None, _) => flux2_reference_size(width, height),
             };
-            context.prompt_image = Some(vision.encode(seen, &mut context)?);
+            let resized = resize_rgb_batch_smooth(
+                picture,
+                width,
+                height,
+                image::imageops::FilterType::Lanczos3,
+            )?;
+            if let Some(vision) = vision {
+                // The Plus pipelines show the text encoder a smaller copy (384^2 area).
+                let small;
+                let seen = if edit_plus {
+                    let (width, height) = reference_size(384 * 384, picture.width, picture.height);
+                    small = resize_rgb_batch_smooth(
+                        picture,
+                        width,
+                        height,
+                        image::imageops::FilterType::Lanczos3,
+                    )?;
+                    &small
+                } else {
+                    &resized
+                };
+                let tokens = vision.encode(seen, &mut context)?;
+                context.prompt_images.push(tokens);
+            }
+            let resized = expand_rgb_batch_for_prompts(&resized, request.batch.prompts.len())?;
+            let (latents, _) =
+                encode_to_latents_with_runtime_context(encoder, &resized, None, &mut context)?;
+            context.reference.push(latents);
         }
-        let picture = expand_rgb_batch_for_prompts(&picture, request.batch.prompts.len())?;
-        let (latents, _) =
-            encode_to_latents_with_runtime_context(encoder, &picture, None, &mut context)?;
-        context.reference = Some(latents);
         Ok(self
             .generate_batch_in_context(request.batch, context, progress)?
             .0)

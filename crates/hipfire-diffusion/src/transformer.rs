@@ -4074,12 +4074,12 @@ impl NativeTransformerDenoiser {
         if let Some(mask) = text_attention_mask {
             validate_text_attention_mask(mask, latents.batch, text_seq, "Qwen text")?;
         }
-        let reference = runtime_context.reference.clone();
+        let references = runtime_context.reference.clone();
         let qwen_rotary =
-            self.qwen_rotary_embeddings_with_reference(latents, reference.as_ref(), text_seq)?;
-        // The edited picture's tokens follow the noisy ones; only the latter come out.
+            self.qwen_rotary_embeddings_with_reference(latents, &references, text_seq)?;
+        // The edited pictures' tokens follow the noisy ones; only the latter come out.
         let [_, output_tokens, _] = shape3(&image_hidden)?;
-        if let Some(reference) = &reference {
+        for reference in &references {
             let reference = self
                 .io
                 .project_latents_to_hidden_with_runtime_context(reference, runtime_context)?;
@@ -4089,8 +4089,8 @@ impl NativeTransformerDenoiser {
             .timestep_embedding
             .forward_with_runtime_context(timesteps, runtime_context)?;
         // Qwen-Image-Edit-2511 modulates the reference tokens as if at timestep 0.
-        let reference_embedding = match (self.zero_cond_t, &reference) {
-            (true, Some(_)) => Some(
+        let reference_embedding = match (self.zero_cond_t, references.is_empty()) {
+            (true, false) => Some(
                 self.timestep_embedding
                     .forward_with_runtime_context(&vec![0.0; timesteps.len()], runtime_context)?,
             ),
@@ -4600,7 +4600,15 @@ impl NativeTransformerDenoiser {
         })?;
         // The edited picture's tokens follow the noisy ones; only the latter come out.
         let image_seq = shape3(&image_hidden)?[1];
-        let reference = runtime_context.reference.clone();
+        let reference = match runtime_context.reference.as_slice() {
+            [] => None,
+            [reference] => Some(reference.clone()),
+            _ => {
+                return Err(DiffusionError::InvalidRequest(
+                    "FLUX.2 edits one picture at a time".to_string(),
+                ))
+            }
+        };
         if let Some(reference) = &reference {
             let reference = self
                 .io
@@ -4723,13 +4731,13 @@ impl NativeTransformerDenoiser {
         latents: &LatentBatch,
         text_seq_len: usize,
     ) -> DiffusionResult<Option<QwenRotaryEmbeddings>> {
-        self.qwen_rotary_embeddings_with_reference(latents, None, text_seq_len)
+        self.qwen_rotary_embeddings_with_reference(latents, &[], text_seq_len)
     }
 
     pub(crate) fn qwen_rotary_embeddings_with_reference(
         &self,
         latents: &LatentBatch,
-        reference: Option<&LatentBatch>,
+        references: &[LatentBatch],
         text_seq_len: usize,
     ) -> DiffusionResult<Option<QwenRotaryEmbeddings>> {
         let Some(axes) = self.qwen_rope_axes.as_deref() else {
@@ -4746,7 +4754,9 @@ impl NativeTransformerDenoiser {
         if matches!(self.family, TransformerDenoiserFamily::QwenImage) {
             let mut grids = vec![(grid_height, grid_width)];
             grids.extend(
-                reference.map(|r| (r.height / self.io.patch_size, r.width / self.io.patch_size)),
+                references
+                    .iter()
+                    .map(|r| (r.height / self.io.patch_size, r.width / self.io.patch_size)),
             );
             return qwen_image_rotary_embeddings(
                 axes,
@@ -5885,15 +5895,32 @@ pub(crate) fn rope_1d_cos_sin(seq: usize, head_dim: usize, theta: f32) -> (Vec<f
 /// Qwen2.5-VL `(frame, row, column)` positions of a sequence holding one image at
 /// `start`. Text counts up on all three; what follows the image resumes after its
 /// longer side.
-fn mrope_positions(seq: usize, start: usize, rows: usize, cols: usize) -> Vec<[usize; 3]> {
-    let image = rows * cols;
-    (0..seq)
-        .map(|i| match i.checked_sub(start) {
-            None => [i; 3],
-            Some(j) if j < image => [start, start + j / cols, start + j % cols],
-            Some(j) => [start + rows.max(cols) + j - image; 3],
-        })
-        .collect()
+fn mrope_positions(seq: usize, spans: &[(usize, usize, usize)]) -> Vec<[usize; 3]> {
+    // Qwen2.5-VL get_rope_index: text advances one position per token; a
+    // picture's tokens sit at (p, p + row, p + col) and the text after it
+    // resumes at p + max(rows, cols).
+    let mut out = Vec::with_capacity(seq);
+    let mut position = 0;
+    let mut spans = spans.iter().peekable();
+    let mut i = 0;
+    while i < seq {
+        match spans.peek() {
+            Some(&&(start, rows, cols)) if start == i => {
+                for j in 0..(rows * cols).min(seq - i) {
+                    out.push([position, position + j / cols, position + j % cols]);
+                }
+                i += rows * cols;
+                position += rows.max(cols);
+                spans.next();
+            }
+            _ => {
+                out.push([position; 3]);
+                position += 1;
+                i += 1;
+            }
+        }
+    }
+    out
 }
 
 /// [`rope_1d_cos_sin`] for those positions: of every 64 frequencies 16 turn with
@@ -5922,7 +5949,7 @@ fn mrope_cos_sin(positions: &[[usize; 3]], head_dim: usize, theta: f32) -> (Vec<
 #[cfg(test)]
 #[test]
 fn text_after_an_image_resumes_past_its_longer_side() {
-    let p = mrope_positions(9, 2, 2, 3);
+    let p = mrope_positions(9, &[(2, 2, 3)]);
     assert_eq!(p[1], [1; 3]);
     assert_eq!(
         p[2..8],
@@ -5936,6 +5963,10 @@ fn text_after_an_image_resumes_past_its_longer_side() {
         ]
     );
     assert_eq!(p[8], [5; 3]);
+    // A second picture starts where the text after the first left off.
+    let p = mrope_positions(12, &[(2, 2, 3), (9, 1, 2)]);
+    assert_eq!(p[..9], mrope_positions(9, &[(2, 2, 3)])[..]);
+    assert_eq!(p[9..12], [[6, 6, 6], [6, 6, 7], [8; 3]]);
 }
 
 /// Apply half-split RoPE (`rotate_half`) to `[batch, seq, heads*head_dim]`.
@@ -6267,7 +6298,7 @@ impl NativeQwen3TextEncoder {
         select_layers: &[usize],
         runtime_context: &mut DiffusionGenerationRuntimeContext,
     ) -> DiffusionResult<Vec<CpuTensor>> {
-        self.encode_with_image(token_ids, None, None, select_layers, runtime_context)
+        self.encode_with_image(token_ids, None, &[], select_layers, runtime_context)
     }
 
     pub(crate) fn encode_with_attention_mask(
@@ -6280,7 +6311,7 @@ impl NativeQwen3TextEncoder {
         self.encode_with_image(
             token_ids,
             attention_mask,
-            None,
+            &[],
             select_layers,
             runtime_context,
         )
@@ -6291,7 +6322,7 @@ impl NativeQwen3TextEncoder {
         &self,
         token_ids: &[u32],
         attention_mask: Option<&[bool]>,
-        image: Option<&qwen_vl_vision::VisionTokens>,
+        images: &[qwen_vl_vision::VisionTokens],
         select_layers: &[usize],
         runtime_context: &mut DiffusionGenerationRuntimeContext,
     ) -> DiffusionResult<Vec<CpuTensor>> {
@@ -6312,8 +6343,8 @@ impl NativeQwen3TextEncoder {
             hidden.data[pos * self.hidden..(pos + 1) * self.hidden]
                 .copy_from_slice(&self.embed_tokens.read_bf16_row(token as usize)?);
         }
-        let (cos, sin) = match image {
-            None => {
+        let (cos, sin) = match images {
+            [] => {
                 let (mut cos, mut sin) = rope_1d_cos_sin(seq, self.head_dim, self.rope_theta);
                 if let (Some(pad), Some(mask)) =
                     (self.pad_position.filter(|&p| p < seq), attention_mask)
@@ -6329,22 +6360,30 @@ impl NativeQwen3TextEncoder {
                 }
                 (cos, sin)
             }
-            Some(image) => {
+            images => {
+                // Each picture fills the next run of image pads, in order.
                 const IMAGE_PAD: u32 = 151_655;
-                let start = token_ids
-                    .iter()
-                    .position(|&token| token == IMAGE_PAD)
-                    .unwrap_or(seq);
-                if start + image.rows * image.cols > seq {
-                    return Err(DiffusionError::InvalidRequest(
-                        "the prompt has no room for its image".to_string(),
-                    ));
+                let mut spans = Vec::with_capacity(images.len());
+                let mut from = 0;
+                for image in images {
+                    let start = token_ids[from..]
+                        .iter()
+                        .position(|&token| token == IMAGE_PAD)
+                        .map_or(seq, |offset| from + offset);
+                    let len = image.rows * image.cols;
+                    if start + len > seq {
+                        return Err(DiffusionError::InvalidRequest(
+                            "the prompt has no room for its images".to_string(),
+                        ));
+                    }
+                    let at = start * self.hidden;
+                    hidden.data[at..at + image.embeddings.data.len()]
+                        .copy_from_slice(&image.embeddings.data);
+                    spans.push((start, image.rows, image.cols));
+                    from = start + len;
                 }
-                let at = start * self.hidden;
-                hidden.data[at..at + image.embeddings.data.len()]
-                    .copy_from_slice(&image.embeddings.data);
                 mrope_cos_sin(
-                    &mrope_positions(seq, start, image.rows, image.cols),
+                    &mrope_positions(seq, &spans),
                     self.head_dim,
                     self.rope_theta,
                 )
@@ -6547,20 +6586,20 @@ impl Krea2TextConditioner {
         drop_prefix: usize,
         runtime_context: &mut DiffusionGenerationRuntimeContext,
     ) -> DiffusionResult<CpuTensor> {
-        self.conditioning_with_image(token_ids, drop_prefix, None, runtime_context)
+        self.conditioning_with_image(token_ids, drop_prefix, &[], runtime_context)
     }
 
     pub(crate) fn conditioning_with_image(
         &self,
         token_ids: &[u32],
         drop_prefix: usize,
-        image: Option<&qwen_vl_vision::VisionTokens>,
+        images: &[qwen_vl_vision::VisionTokens],
         runtime_context: &mut DiffusionGenerationRuntimeContext,
     ) -> DiffusionResult<CpuTensor> {
         let raw_layers = self.encoder.encode_with_image(
             token_ids,
             None,
-            image,
+            images,
             &self.select_layers,
             runtime_context,
         )?;

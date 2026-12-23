@@ -189,11 +189,12 @@ impl DiffusionPipeline {
         let cfg_is_identity = classifier_free_guidance_is_identity(request.cfg_scale);
         let mut prompt_conds = Vec::with_capacity(request.prompts.len());
         let mut negative_conds = Vec::with_capacity(request.prompts.len());
-        let image = runtime_context.prompt_image.take();
+        let images = std::mem::take(&mut runtime_context.prompt_images);
         let mut encode = |prompt: &str| {
-            match &image {
-                Some(image) => runtime.qwen_edit_conditioning(prompt, image, runtime_context),
-                None => runtime.krea2_conditioning_from_prompt(prompt, runtime_context),
+            if images.is_empty() {
+                runtime.krea2_conditioning_from_prompt(prompt, runtime_context)
+            } else {
+                runtime.qwen_edit_conditioning(prompt, &images, runtime_context)
             }?
             .ok_or_else(missing)
         };
