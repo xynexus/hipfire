@@ -2298,3 +2298,57 @@ extern "C" __global__ void diffusion_ltx_divide(float* x, int total, int by) {
     x[i] /= by;
 }
 "#;
+
+/// Weightless channel<->space shortcuts of the residual Wan VAE blocks
+/// (`DupUp3D`, `AvgDown3D`), one frame, added in place into `output`.
+/// `ft`/`fs` are the temporal/spatial factors, `f = ft*fs*fs`. One frame keeps
+/// only temporal phase `ft-1`: the last for `DupUp` (first chunk), the real
+/// frame after `AvgDown`'s front zero padding.
+pub(crate) const DIFFUSION_WAN_SHUFFLE_HIP_SRC: &str = r#"
+#include <hip/hip_runtime.h>
+
+// output[B, out_c, H*fs, W*fs] += skip[B, in_c, H, W][(o*f + phase)/repeats]
+extern "C" __global__ void diffusion_wan_dup_up_add_f32(
+    const float* skip, float* output, int total, int out_c, int in_c,
+    int out_h, int out_w, int ft, int fs, int repeats
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int x = idx % out_w;
+    int t = idx / out_w;
+    int y = t % out_h;
+    t /= out_h;
+    int o = t % out_c;
+    int b = t / out_c;
+    int in_h = out_h / fs, in_w = out_w / fs;
+    int j = o * ft * fs * fs + (ft - 1) * fs * fs + (y % fs) * fs + (x % fs);
+    int c = j / repeats;
+    output[idx] += skip[((b * in_c + c) * in_h + y / fs) * in_w + x / fs];
+}
+
+// output[B, out_c, H, W] += mean over j in [o*group, (o+1)*group) of the
+// space-to-channel view of skip[B, in_c, H*fs, W*fs] (zero for the pad phase).
+extern "C" __global__ void diffusion_wan_avg_down_add_f32(
+    const float* skip, float* output, int total, int out_c, int in_c,
+    int out_h, int out_w, int ft, int fs, int group
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int x = idx % out_w;
+    int t = idx / out_w;
+    int y = t % out_h;
+    t /= out_h;
+    int o = t % out_c;
+    int b = t / out_c;
+    int in_h = out_h * fs, in_w = out_w * fs, ss = fs * fs, f = ft * ss;
+    float sum = 0.0f;
+    for (int k = 0; k < group; ++k) {
+        int j = o * group + k;
+        int c = j / f, r = j % f;
+        if (r / ss != ft - 1) continue;
+        int s = r % ss;
+        sum += skip[((b * in_c + c) * in_h + y * fs + s / fs) * in_w + x * fs + s % fs];
+    }
+    output[idx] += sum / (float)group;
+}
+"#;
