@@ -6,3 +6,4 @@ license.workspace = true
 description = "Stable hashing primitives for Hipfire model and evidence contracts"
 
 [dependencies]
+sha2 = "0.10"

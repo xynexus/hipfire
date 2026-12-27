@@ -25,6 +25,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use hipfire_hash::sha256_file;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -672,20 +673,6 @@ fn file_name_string(path: &Path) -> io::Result<String> {
                 format!("input path has no file name: {}", path.display()),
             )
         })
-}
-
-fn sha256_file(path: &Path) -> io::Result<String> {
-    let mut file = File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0u8; 1024 * 1024];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(format!("{:x}", hasher.finalize()))
 }
 
 fn planned_hfqm_offsets(metadata_len: usize, entries: &[HfqStreamEntry]) -> io::Result<Vec<usize>> {

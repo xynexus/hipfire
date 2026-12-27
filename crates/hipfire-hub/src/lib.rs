@@ -266,17 +266,11 @@ pub fn preflight(files: &[RepoFile], dest: &Path, already_have: u64) -> Result<u
 
 /// Hash a file that is already on disk.
 pub async fn sha256_file(path: &Path) -> Result<String> {
-    let mut f = tokio::fs::File::open(path).await?;
-    let mut h = Sha256::new();
-    let mut buf = vec![0u8; 8 << 20];
-    loop {
-        let n = tokio::io::AsyncReadExt::read(&mut f, &mut buf).await?;
-        if n == 0 {
-            break;
-        }
-        h.update(&buf[..n]);
-    }
-    Ok(hex(&h.finalize()))
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || hipfire_hash::sha256_file(&path))
+        .await
+        .map_err(|e| Error::Fatal(format!("hash task: {e}")))?
+        .map_err(Error::from)
 }
 
 /// Git blob hash of a file already on disk: `sha1("blob <len>\0" + content)`.

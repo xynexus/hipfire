@@ -4,13 +4,29 @@
 
 //! Stable hashing primitives shared by model identity and evidence contracts.
 
+use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
-use std::process::Command;
 
+/// Lowercase hex SHA-256 of a file, streamed in 1 MiB reads.
+pub fn sha256_file(path: &Path) -> std::io::Result<String> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// SHA-256 hex of a file, or the FNV fallback when it cannot be read.
 pub fn file_hash(path: &Path) -> Option<String> {
-    command_digest("sha256sum", path).or_else(|| Some(stable_hash_file_fallback(path)))
+    Some(sha256_file(path).unwrap_or_else(|_| stable_hash_file_fallback(path)))
 }
 
 pub fn stable_hash_file_fallback(path: &Path) -> String {
@@ -42,17 +58,6 @@ pub fn stable_score(input: &str) -> f64 {
     (state.finish() as f64) / (u64::MAX as f64)
 }
 
-fn command_digest(tool: &str, path: &Path) -> Option<String> {
-    let out = Command::new(tool).arg(path).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    String::from_utf8_lossy(&out.stdout)
-        .split_whitespace()
-        .next()
-        .map(str::to_string)
-}
-
 struct Fnv64(u64);
 
 impl Fnv64 {
@@ -81,6 +86,16 @@ mod tests {
         assert_eq!(stable_hash_bytes(b"abc"), "fnv64:e71fa2190541574b");
         assert_eq!(stable_hash_bytes(b"abc"), stable_hash_bytes(b"abc"));
         assert_ne!(stable_hash_bytes(b"abc"), stable_hash_bytes(b"abcd"));
+    }
+
+    #[test]
+    fn sha256_file_matches_the_known_digest() {
+        let path = std::env::temp_dir().join(format!("hipfire-hash-test-{}", std::process::id()));
+        std::fs::write(&path, b"abc").unwrap();
+        let want = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert_eq!(sha256_file(&path).unwrap(), want);
+        assert_eq!(file_hash(&path).as_deref(), Some(want));
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

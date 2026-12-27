@@ -6,6 +6,7 @@ license.workspace = true
 description = "Offline HFQ compose/decompose and sidecar packaging tooling"
 
 [dependencies]
+hipfire-hash = { path = "../hipfire-hash" }
 hipfire-runtime = { path = "../hipfire-runtime", default-features = false, features = ["deltanet"] }
 hipfire-quant-format = { path = "../hipfire-quant-format" }
 serde.workspace = true

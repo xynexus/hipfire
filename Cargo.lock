@@ -2289,11 +2289,15 @@ dependencies = [
 [[package]]
 name = "hipfire-hash"
 version = "0.3.0"
+dependencies = [
+ "sha2",
+]
 
 [[package]]
 name = "hipfire-hfq-tooling"
 version = "0.3.0"
 dependencies = [
+ "hipfire-hash",
  "hipfire-quant-format",
  "hipfire-runtime",
  "serde",
@@ -2318,6 +2322,7 @@ dependencies = [
  "base64",
  "blake3",
  "futures-util",
+ "hipfire-hash",
  "libc",
  "reqwest",
  "serde",

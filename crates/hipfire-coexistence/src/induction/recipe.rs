@@ -26,23 +26,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 /// `sha256:`-prefixed streaming file digest — the twin of
 /// `two_pass_quantize._sha256_file`.
 pub fn sha256_file(path: &Path) -> std::io::Result<String> {
-    use std::io::Read;
-    let mut file = std::fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 1024 * 1024];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(64);
-    for byte in digest {
-        hex.push_str(&format!("{byte:02x}"));
-    }
-    Ok(format!("sha256:{hex}"))
+    Ok(format!("sha256:{}", hipfire_hash::sha256_file(path)?))
 }
 
 /// Every field that enters the recipe. Paths are pre-`python_resolve`d here so
