@@ -81,8 +81,7 @@ impl Gemma3Config {
     /// every `sliding_window_pattern`-th layer global: HF's
     /// `is_sliding = (layer_idx + 1) % sliding_window_pattern != 0`.
     pub fn is_global_layer(&self, layer_idx: usize) -> bool {
-        self.sliding_window_pattern > 0
-            && (layer_idx + 1).is_multiple_of(self.sliding_window_pattern)
+        is_global_layer(self.sliding_window_pattern, layer_idx)
     }
 
     /// Per-layer RoPE base, selecting the global vs local theta.
@@ -93,6 +92,12 @@ impl Gemma3Config {
             self.rope_local_base_freq
         }
     }
+}
+
+/// Gemma-3's global/local interleave, shared with EmbeddingGemma: every
+/// `sliding_window_pattern`-th layer is global (0 disables global layers).
+pub fn is_global_layer(sliding_window_pattern: usize, layer_idx: usize) -> bool {
+    sliding_window_pattern > 0 && (layer_idx + 1).is_multiple_of(sliding_window_pattern)
 }
 
 /// Parse a [`Gemma3Config`] from an HFQ file's embedded metadata.

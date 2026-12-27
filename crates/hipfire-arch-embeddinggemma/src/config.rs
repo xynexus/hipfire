@@ -110,8 +110,7 @@ impl EmbeddingGemmaConfig {
     /// Per-layer RoPE base (global θ on every `sliding_window_pattern`-th layer,
     /// local θ otherwise). Matches gemma3's interleave.
     pub fn is_global_layer(&self, layer_idx: usize) -> bool {
-        self.sliding_window_pattern > 0
-            && (layer_idx + 1).is_multiple_of(self.sliding_window_pattern)
+        hipfire_arch_gemma3::config::is_global_layer(self.sliding_window_pattern, layer_idx)
     }
 
     pub fn rope_base_for_layer(&self, layer_idx: usize) -> f32 {
