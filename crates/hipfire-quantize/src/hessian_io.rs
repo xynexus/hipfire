@@ -39,7 +39,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::Path;
 
-const HFQM_MAGIC: &[u8; 4] = b"HFQM";
+use crate::hfq_out::HFQ_MAGIC as HFQM_MAGIC;
 const HFQM_VERSION_SUPPORTED: u32 = 2;
 const HEADER_SIZE: usize = 32;
 /// HFQM `quant_type` byte for dense F32 tensors.

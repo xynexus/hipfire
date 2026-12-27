@@ -188,21 +188,12 @@ fn quantize_q8f16(f32_data: &[f32]) -> Vec<u8> {
 
 // ─── HFQ container ────────────────────────────────────────────────────────
 
-const HFQ_MAGIC: &[u8; 4] = b"HFQM";
+use crate::hfq_out::HFQ_MAGIC;
+use hipfire_quant_format::QuantType;
 const HFQ_VERSION: u32 = 1;
 /// arch_id assignment: 0=llama, 1=qwen3/qwen2, 5=qwen3.5 dense,
 /// 6=qwen3.5 MoE, 20=DFlash drafter, **21=Qwen3.5 MTP head** (this).
 const ARCH_ID_QWEN35_MTP_HEAD: u32 = 21;
-
-#[repr(u8)]
-#[derive(Clone, Copy, Debug)]
-#[allow(dead_code)]
-enum QuantType {
-    F16 = 1,
-    F32 = 2,
-    Q8F16 = 3,
-    MQ4G256 = 13,
-}
 
 struct HfqTensor {
     name: String,

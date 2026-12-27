@@ -183,18 +183,9 @@ fn quantize_q8f16(f32_data: &[f32]) -> Vec<u8> {
 
 // ─── HFQ File Format (mirrors dflash_convert) ──────────────────────────────
 
-const HFQ_MAGIC: &[u8; 4] = b"HFQM";
+use crate::hfq_out::HFQ_MAGIC;
+use hipfire_quant_format::QuantType;
 const HFQ_VERSION: u32 = 1;
-
-#[repr(u8)]
-#[derive(Clone, Copy)]
-#[allow(dead_code)]
-enum QuantType {
-    F16 = 1,
-    F32 = 2,
-    /// Group-32 int8 + F16 scale. Runtime `sidecar_weight` → `DType::Q8_0`.
-    Q8F16 = 3,
-}
 
 struct HfqTensor {
     name: String,

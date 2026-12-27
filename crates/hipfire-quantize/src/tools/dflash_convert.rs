@@ -717,7 +717,7 @@ fn dequant_oq8_plain(data: &[u8], n: usize) -> Vec<f32> {
 
 // ─── HFQ File Format ──────────────────────────────────────────────────────
 
-const HFQ_MAGIC: &[u8; 4] = b"HFQM";
+use crate::hfq_out::HFQ_MAGIC;
 const HFQ_VERSION: u32 = 1;
 const ARCH_ID_DFLASH_DRAFT: u32 = 20;
 

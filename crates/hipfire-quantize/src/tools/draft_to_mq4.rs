@@ -16,7 +16,7 @@ use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 
-const HFQ_MAGIC: &[u8; 4] = b"HFQM";
+use crate::hfq_out::HFQ_MAGIC;
 /// Output version. This tool writes the v1 index shape (12-byte per-entry tail,
 /// payloads back to back), which is still read by everything; it accepts a v1 or
 /// v2 INPUT (see `read_hfq`).
