@@ -9,9 +9,10 @@
 //! splice the 256 image embeddings at the `image_token_index` placeholders →
 //! the **gemma3 text decoder** (`hipfire-arch-gemma3`, the E1 forward, reused).
 //!
-//! V1 (this): config only. SigLIP is a standard ViT — LayerNorm (+bias),
-//! bidirectional attention, gelu-tanh MLP, **learned** position embeddings (no
-//! RoPE) — so its forward reuses the qwen35-vl vision kernels.
+//! Modules: `config`, `image` (preprocessing), `vision` and `forward` (the SigLIP
+//! encoder), `projector`, `loader` and `arch`. SigLIP is a standard ViT — LayerNorm
+//! (+bias), bidirectional attention, gelu-tanh MLP, **learned** position embeddings
+//! (no RoPE) — so its forward reuses the qwen35-vl vision kernels.
 
 #![allow(clippy::doc_lazy_continuation)]
 

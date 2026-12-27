@@ -9,10 +9,11 @@
 //! `NVIDIA-Nemotron-3-Nano-4B` (dense, no MoE) — see
 //! `docs/plans/2026-06-24-nemotron-h-mamba2.md`.
 //!
-//! N0 (this module): the config + block taxonomy only — pure, GPU-free, parsed
-//! from the HF `config.json`. The Mamba-2 SSD kernel, conv1d xBC variant, ReLU²
-//! MLP, the per-block forward, weight loader, and serving impls land in later
-//! loop iterations (N1+).
+//! The config and block taxonomy (`block`) are pure and GPU-free, parsed from the
+//! HF `config.json`. The Mamba-2 SSD mixer (`ssd`), attention (`attn`), MLP and
+//! MoE blocks, the weight loader (`loader`, `weight`), the full decode forward
+//! (`model`, with a host-side CPU oracle) and calibration build on it; `arch`
+//! registers the family.
 
 #![allow(
     clippy::large_enum_variant,

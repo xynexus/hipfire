@@ -6,8 +6,11 @@
 //!
 //! The offline half — identity, quant policy, fixtures — lives in the sibling
 //! `hipfire-arch-qwen4exp-spec`, which the quantizer links without the GPU stack.
-//! This crate is the serving half. Config parsing is in place; weights and the
-//! forward pass are not yet.
+//! This crate is the serving half: weight loading (`weights`), the GPU forward
+//! (`trunk_gpu`, `attn_gpu`, `gdn`, `moe_gpu`, `prefill_gpu`), MTP drafting
+//! (`mtp`, `mtp_gpu`), n-gram drafting (`ngram*`), vision (`vision_gpu`) and the
+//! `ServingBackend` implementation in `serving`. The `*_cpu`/plain modules are the
+//! host references the GPU paths are checked against.
 //!
 //! See `docs/plans/2026-08-29-qwen4exp-flash-next-scope.md` for the architecture
 //! and the staged plan, and `third_party/transformers-qwen4_exp/` for the reference.
