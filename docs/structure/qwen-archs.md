@@ -74,41 +74,42 @@ lib.rs says the crate owns the qwen35-specific pieces: speculative.rs and pflash
 
 ## crates/hipfire-arch-qwen35-vl
 
-*size: ~1.9k (src ~1.5k, tests ~0.4k); confidence: medium*
+*size: ~1.9k (src ~1.5k, tests ~0.4k); verified against the code*
 
-Qwen3.5-VL vision-language architecture: a SigLIP-2 style ViT tower and spatial merger producing visual tokens spliced into the prompt between vision_start/vision_end markers, plus PNG/JPEG decode and smart-resize/patch extraction. Gated behind deltanet, becoming a no-op stub otherwise.
+Qwen3.5-VL vision-language architecture: a SigLIP-2 style ViT tower and spatial merger producing visual tokens spliced into the prompt between vision_start/vision_end markers, plus PNG/JPEG decode and smart-resize/patch extraction. Gated behind the `deltanet` feature (default on), compiling to an empty crate otherwise. It holds only the vision side; the text decoder is `hipfire-arch-qwen35`, composed by the caller.
 
 **Key modules**
 
-- `src/qwen35_vl.rs (1.0k lines)`: Vision config (vision_config_from_hfq), weights, GPU vision_forward, rope table builders for the vision grid.
-- `src/image.rs (352)`: Image preprocessing: decode (png/jpeg via the image crate), smart-resize, patch extraction, from-bytes entry.
-- `src/arch.rs`: Qwen35Vl Architecture impl for config_from_hfq -> load_weights -> new_state bring-up triple.
+- `src/qwen35_vl.rs (1.0k lines)`: `VisionConfig`/`vision_config_from_hfq`, `VisionWeights`/`load_vision_weights`, `fast_pos_embed_interpolate`, `compute_vision_rope_cos_sin` (vision-grid rope), and GPU `vision_forward(gpu, weights, config, patches, grid_h, grid_w) -> Vec<f32>`.
+- `src/image.rs (352)`: `smart_resize`, `load_and_preprocess` (path), `load_and_preprocess_from_bytes`, `extract_patches` (png/jpeg via the image crate).
+- `src/arch.rs`: `Qwen35Vl` `Architecture` impl (Config = VisionConfig, Weights = VisionWeights, State = (); arch_id() returns 5) for the config_from_hfq -> load_weights -> new_state triple.
 - `tests/channel_order.rs, tests/image_from_bytes.rs`: Channel-order and image decoding tests.
 
 **Usage and entry points**
 
-Public: hipfire_arch_qwen35_vl::Qwen35Vl, modules arch, image, qwen35_vl. Used by hipfire-serving-core (generate_vl.rs, tiny_harness.rs calls qwen35_vl::vision_config_from_hfq and VisionWeights) and hipfire-daemon (vl request path). Forward is called directly, not through the trait (per lib.rs).
+Public: `hipfire_arch_qwen35_vl::Qwen35Vl`, modules `arch`, `image`, `qwen35_vl`. hipfire-serving-core is the real consumer: `load.rs` loads the tower through `<Qwen35Vl as Architecture>` when vision tensors (`model.visual.patch_embed.proj.weight`) are present, `model.rs` holds `vision_config`/`vision_weights`, `generate_vl.rs` calls `image::extract_patches` and `qwen35_vl::vision_forward`, `tiny_harness.rs` builds synthetic towers. hipfire-daemon lists the crate in Cargo.toml but has no source reference to it; it reaches vision through serving-core. Runtime examples (infer, infer_vl, fixture_golden) use it as a dev-dependency. `vision_forward` is called directly, not through the trait.
 
 **Depends on:** `hipfire-runtime`, `hipfire-rdna`, `hip-bridge`
 
-**Used by:** `hipfire-arch-dots-ocr`, `hipfire-daemon`, `hipfire-runtime (Cargo edge)`, `hipfire-serving-core`
+**Used by:** `hipfire-serving-core`, `hipfire-daemon (Cargo edge only)`, `hipfire-runtime (dev-dependency, examples)`. `hipfire-arch-dots-ocr` and `hipfire-arch-gemma3-vl` only mention it in comments (they mirror its code); neither depends on it.
 
 **Design intent**
 
-Per lib.rs, the image helpers live here (not in runtime) so the runtime stays arch-agnostic; the vl crate deliberately keeps its own arch impl and gating mirrors hipfire-arch-qwen35 (PR 8/9). Feature gating preserves --no-default-features builds.
+Per lib.rs, the image helpers live here (not in runtime) so the runtime stays arch-agnostic; the crate has its own `Architecture` impl so vision bring-up can be tested without the text decoder, and gating mirrors hipfire-arch-qwen35 (PR 8/9). The `deltanet` feature keeps --no-default-features builds working.
 
 **Possible duplication**
 
-- Rope table construction for the vision grid; also in hipfire-arch-qwen35-vl/src/qwen35_vl.rs rope_table_* vs hipfire-diffusion/src/qwen21.rs rope_tables and hipfire-diffusion/src/flux3.rs rope_table (different models, similar concept) (Inferred similarity only; not compared line by line.)
+- Rope table construction for the vision grid; also in hipfire-arch-qwen35-vl/src/qwen35_vl.rs rope_table_* vs hipfire-diffusion/src/qwen21.rs rope_tables and hipfire-diffusion/src/flux3.rs rope_table (different models, similar concept) (checked: different models with different grids and theta handling; not real duplication.)
 
 **Legacy or possibly dead**
 
-- lib.rs doc says the crate 'wraps the Qwen3.5 text decoder (in hipfire-arch-qwen35)', but its Cargo.toml does NOT depend on hipfire-arch-qwen35 (only hipfire-runtime, hip-bridge, hipfire-rdna); the doc is stale or describes a runtime-level composition.
+- lib.rs doc says the crate 'wraps the Qwen3.5 text decoder (in hipfire-arch-qwen35)', but Cargo.toml has no dependency on hipfire-arch-qwen35 (only hipfire-runtime, hip-bridge, hipfire-rdna). The composition happens in hipfire-serving-core (load.rs uses both `Qwen35` and `Qwen35Vl`), so the lib.rs wording is misleading.
+- lib.rs and arch.rs docs name `daemon.rs` and `infer_vl.rs` call sites; `infer_vl.rs` exists only as a hipfire-runtime example, and the live call sites are in hipfire-serving-core (generate_vl.rs, load.rs).
 
 **Documentation gaps**
 
-- Cargo.toml/lib.rs mismatch on whether text decoding is wrapped via hipfire-arch-qwen35.
-- No public API docs on the vision_forward signature were read.
+- Cargo.toml/lib.rs mismatch on whether text decoding is wrapped via hipfire-arch-qwen35 (see above).
+- `vision_forward` has no doc on its output layout and prints progress with `eprintln!` on every call.
 
 ## crates/hipfire-arch-qwen35-spec
 
@@ -143,52 +144,53 @@ Separate offline spec crate so the quantizer and CPU-only tooling avoid the GPU 
 
 ## crates/hipfire-arch-qwen4exp
 
-*size: ~25k (src ~20k, examples ~2.6k); confidence: medium*
+*size: ~25k (src ~20k, examples ~2.6k); verified against the code*
 
 Serving architecture for Qwen3.8-Flash-Next (model_type qwen4_exp, arch id 26): hybrid Gated DeltaNet plus sparse attention indexer (QSA), 4-wide hyper-connection residual, PLE, hashed n-gram embedding table, MoE with shared expert, embedded MTP head, DFlash drafter hooks, LoRA, and a vision tower. The offline half lives in the -spec sibling.
 
 **Key modules**
 
-- `src/serving.rs (2.9k)`: Qwen4ExpBackend implementing ServingBackend, SimpleAr, SessionServingBackend and ServingFactory (Qwen4ExpServingFactory); continuous batching and MTP stats.
+- `src/serving.rs (2.9k)`: `Qwen4ExpBackend` implementing `ServingBackend`, `SimpleAr`, `SessionServingBackend` and `BatchServingBackend` (continuous batching); `Qwen4ExpServingFactory` registered with `register_serving_factory!`; `MtpStats`, `BatchedScorer`, `mtp_sidecar`.
 - `src/prefill_gpu.rs (3.4k), trunk_gpu.rs (1.6k), moe_gpu.rs (1.6k), attn_gpu.rs (1.0k), hc_gpu.rs, ple_gpu.rs, mtp_gpu.rs, vision_gpu.rs`: GPU forward path for prefill, trunk, MoE, attention, hyper-connections, PLE, MTP and vision.
 - `src/gdn.rs, gdn_cpu.rs`: GatedDeltaNet decode step (drives hipfire-rdna kernels directly) and its CPU reference.
 - `src/attn.rs, qsa.rs, rope.rs`: Attention, QSA sparse-block indexer (pool_block, score_block, select), RoPE/mRoPE tables.
 - `src/hc.rs, ple.rs, moe.rs, ngram.rs, ngram_store.rs, ngram_rows.rs`: CPU reference modules for hyper-connections, per-layer embeddings, MoE routing, n-gram hashing and sharded storage.
 - `src/weights.rs, config.rs, arch.rs, trunk.rs`: Weight plan/expectations, config parsing, Architecture impl (arch_id 26), trunk orchestration.
-- `src/mtp.rs, dflash.rs, lora.rs, vision.rs`: CPU MTP head (shape-inferred, explicitly unverified against reference), DFlash target side, LoRA import, vision tower.
-- `examples/ (9 files)`: Parity harnesses (gpu vs cpu for gdn, moe, hc, ple, qsa, indexer, trunk, mtp, vision), serve_fixture, serve_real, calibrate_qwen4exp, perplexity_qwen4exp, greedy_qwen4exp, spec_decode_mtp, mtp_serve_fixture.
+- `src/mtp.rs, dflash.rs, lora.rs, vision.rs`: CPU MTP head (shape-inferred, explicitly unverified against reference), DFlash drafter state/forward hookup (`DraftState`, built on hipfire_runtime::dflash), LoRA import, CPU vision tower reference.
+- `examples/ (23 files)`: parity harnesses (`parity_*_gpu_vs_cpu` for gdn, moe, hc, ple, indexer, qsa_attn, trunk, mtp, vision, plus `parity_qsa_kvarn`), `serve_fixture`, `serve_real`, `calibrate_qwen4exp`, `perplexity_qwen4exp`, `greedy_qwen4exp`, `routing_trace_qwen4exp`, `spec_decode_mtp`, `mtp_serve_fixture`, `mtp_probe`, `pager_probe`, `load_hfq_decode`, `manifest_real`, `parse_metadata`.
+- `tests/`: `real_config.rs`, `real_weights.rs`, `reference_oracle.rs` (with `tests/oracle/` and config/shape JSON fixtures).
 
 **Usage and entry points**
 
-Public API re-exports from lib.rs: config types, gdn_decode_step, GdnState/GdnWeights, gated_rmsnorm_sigmoid, grouped_rmsnorm, MoeLayer, NgramHasher, NgramStore, QsaParams, qsa_select, weights::plan. Serving: Qwen4ExpServingFactory, Qwen4ExpBackend, BatchedScorer (kld_eval::ChunkScoredForward), mtp_sidecar. Registered via hipfire-archs and hipfire-arch-specs; daemon and serving-core reach it through batch_executor.rs and load.rs. Examples are the main runnable entry points.
+Public API re-exports from lib.rs: config types, gdn_decode_step, GdnState/GdnWeights, gated_rmsnorm_sigmoid, grouped_rmsnorm, MoeLayer, NgramHasher, NgramStore, QsaParams, qsa_select, weights::plan. Serving: Qwen4ExpServingFactory, Qwen4ExpBackend, BatchedScorer (kld_eval::ChunkScoredForward), mtp_sidecar. The serving factory registers itself via `hipfire_runtime::register_serving_factory!`; hipfire-archs only links the crate (`use hipfire_arch_qwen4exp as _;`) so the registration is not dropped. hipfire-serving-core's `batch_executor.rs` drives it through `ServingBackend::batch_backend` (arch 26) and it has no Cargo or source reference to this crate, nor does the daemon. hipfire-arch-specs registers only the `-spec` crate. Examples and tests here are the runnable entry points.
 
-**Depends on:** `hipfire-kvquant`, `hipfire-arch-api`, `hipfire-arch-qwen4exp-spec`, `hipfire-runtime`, `hipfire-rdna (deltanet feature)`, `hipfire-state`, `hipfire-quant-format`, `hipfire-steer`, `hipfire-lora-hfq`, `hipfire-primitives`, `hipfire-model (dev)`
+**Depends on:** `hipfire-kvquant`, `hipfire-arch-api`, `hipfire-arch-qwen4exp-spec`, `hipfire-runtime`, `hipfire-rdna (deltanet feature)`, `hipfire-state`, `hipfire-quant-format`, `hipfire-steer`, `hipfire-lora-hfq`, `hipfire-primitives`, `hipfire-model (regular dependency, used by examples)`
 
-**Used by:** `hipfire-arch-qwen4exp-spec (Cargo edge reversed for spec)`, `hipfire-archs`, `hipfire-arch-specs`, `hipfire-rdna (dev/example edge and kernels.rs)`, `hipfire-train (dev example fn_gdn_blockap)`
+**Used by:** `hipfire-archs` (link edge), `hipfire-rdna (dev-dependency; examples/parity_qwen4exp_kernels.rs uses the CPU modules as oracle)`. The `-spec` crate, hipfire-arch-specs and hipfire-train depend only on `hipfire-arch-qwen4exp-spec`, not on this crate.
 
 **Design intent**
 
-lib.rs says config parsing, weights and forward were first 'not yet' and are now present. The Cargo comment says the GDN layer drives hipfire-rdna kernels directly rather than threading a flag through qwen35's driver (8 gated_norm_f32 call sites on shipping hot paths), so Qwen4Exp deliberately duplicates the qwen35 GDN plumbing. Spec/serving split follows the arch-api pattern; hipfire-runtime does not depend on this crate.
+lib.rs says config parsing, weights and forward were first 'not yet' and are now present. The Cargo comment says the GDN layer drives hipfire-rdna kernels directly rather than threading a flag through qwen35's driver (8 gated_norm_f32 call sites on shipping hot paths), so Qwen4Exp deliberately duplicates the qwen35 GDN plumbing. Spec/serving split follows the arch-api pattern; hipfire-runtime does not depend on this crate (stated in Cargo.toml).
 
 **Possible duplication**
 
-- GatedDeltaNet decode and gated RMSNorm; also in hipfire-arch-qwen4exp/src/gdn.rs and hc.rs gated_rmsnorm_sigmoid vs hipfire-rdna/src/dispatch/gated.rs gated_norm_f32 and gdn_decode_prep_f32 in dispatch/fused.rs; qwen35 uses the same rdna kernels (Cargo.toml says the duplication is deliberate for GDN plumbing, but the CPU gated norm is a separate reimplementation.)
-- RoPE inv_freq/cos_sin; also in hipfire-arch-qwen4exp/src/rope.rs vs hipfire-arch-qwen35/src/qwen35/loading.rs rope_cs_halfsplit_bf16 (Not diffed for semantic equivalence.)
-- Top-k selection; also in hipfire-arch-qwen4exp/src/qsa.rs topk_by_threshold vs hipfire-runtime/src/calibration.rs topk_logits / ddtree.rs topk_from_logits (Different selection rule (threshold).)
-- MTP head; also in hipfire-arch-qwen4exp/src/mtp.rs and mtp_gpu.rs vs hipfire-arch-qwen35/src/mtp_head.rs (Separate implementations for different architectures.)
-- Prime / n-gram hash layout; also in hipfire-arch-qwen4exp-spec/src/lib.rs nth_prime_after and ngram_head_layout vs hipfire-arch-qwen4exp/src/ngram.rs NgramHasher (Spec-side layout and serving-side hashing are split across both crates by design.)
+- GatedDeltaNet decode and gated RMSNorm; also in hipfire-arch-qwen4exp/src/gdn.rs and hc.rs gated_rmsnorm_sigmoid vs hipfire-rdna/src/dispatch/gated.rs gated_norm_f32 and gdn_decode_prep_f32 in dispatch/fused.rs; qwen35 uses the same rdna kernels (checked: both call the same rdna kernels; Cargo.toml says duplicating the GDN driver is deliberate, and the CPU gated norm in hc.rs is a reference oracle for the rdna kernel, used by hipfire-rdna/examples/parity_qwen4exp_kernels.rs.)
+- RoPE inv_freq/cos_sin; also in hipfire-arch-qwen4exp/src/rope.rs vs hipfire-arch-qwen35/src/qwen35/loading.rs rope_cs_halfsplit_bf16 (checked: same purpose, different output dtype and layout; not shared code.)
+- Top-k selection; also in hipfire-arch-qwen4exp/src/qsa.rs topk_by_threshold vs hipfire-runtime/src/calibration.rs topk_logits / ddtree.rs topk_from_logits (checked: threshold-based selection, a different rule; its CPU oracle role is referenced in hipfire-rdna/src/dispatch/deepseek4.rs.)
+- MTP head; also in hipfire-arch-qwen4exp/src/mtp.rs and mtp_gpu.rs vs hipfire-arch-qwen35/src/mtp_head.rs (checked: different architectures; the qwen4exp head is CPU plus mtp_gpu.rs and shape-inferred, the qwen35 one is separate.)
+- Prime / n-gram hash layout; also in hipfire-arch-qwen4exp-spec/src/lib.rs nth_prime_after and ngram_head_layout vs hipfire-arch-qwen4exp/src/ngram.rs NgramHasher (checked: not duplication; the spec crate owns layout and primes, the serving crate re-exports them and does the hashing.)
 
 **Legacy or possibly dead**
 
-- lib.rs doc still says the crate is 'Config parsing is in place; weights and the forward pass are not yet' which conflicts with the existence of trunk_gpu, prefill_gpu and serving.rs; the doc is stale.
+- lib.rs doc still says the crate is 'Config parsing is in place; weights and the forward pass are not yet' which conflicts with the existence of trunk_gpu, prefill_gpu and serving.rs; the doc is stale (confirmed lib.rs line 8-9).
 - mtp.rs is explicitly unverified (shape-inferred); upstream drops mtp.* weights on load.
-- The lib.rs doc points to docs/plans/2026-08-29-qwen4exp-flash-next-scope.md for the staged plan; the plan's current status was not checked.
+- The lib.rs doc points to docs/plans/2026-08-29-qwen4exp-flash-next-scope.md for the staged plan; that plan file exists in docs/plans/.
 
 **Documentation gaps**
 
 - lib.rs crate doc is out of date (says weights and forward pass are not yet implemented).
-- Cargo.toml comments and lib.rs disagree on what is implemented; no doc describes the current vs planned split for serving.rs.
-- No nested AGENTS.md in this crate was checked.
+- No doc describes the current vs planned split for serving.rs.
+- No nested AGENTS.md exists in this crate.
 
 ## crates/hipfire-arch-qwen4exp-spec
 
@@ -229,4 +231,4 @@ Doc comment says semantics were read from the vendored reference at third_party/
 - Tensor-name classification helpers with identical names in both spec crates: hipfire-arch-qwen35-spec/src/manifest.rs and hipfire-arch-qwen4exp-spec/src/manifest.rs (layer_classes, normalize_prefix).
 - GDN and gated RMSNorm: qwen4exp deliberately calls hipfire-rdna kernels (gated_norm_f32, gdn_decode_prep_f32) directly; qwen4exp hc.rs also carries a CPU gated_rmsnorm_sigmoid reimplementation.
 - Two MTP heads for different families: hipfire-arch-qwen35/src/mtp_head.rs and hipfire-arch-qwen4exp/src/mtp.rs (qwen4exp version is explicitly shape-inferred and unverified against reference).
-- Stale in-code docs: qwen4exp lib.rs 'weights and forward not yet'; qwen35-vl lib.rs claims dependence on hipfire-arch-qwen35 that is absent in Cargo.toml; qwen35-vl arch.rs references daemon.rs/infer_vl.rs names that may no longer exist.
+- Stale in-code docs: qwen4exp lib.rs 'weights and forward not yet'; qwen35-vl lib.rs claims dependence on hipfire-arch-qwen35 that is absent in Cargo.toml; qwen35-vl docs reference daemon.rs/infer_vl.rs, and infer_vl exists only as a hipfire-runtime example (verified).

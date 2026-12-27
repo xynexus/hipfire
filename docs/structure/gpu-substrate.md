@@ -102,19 +102,20 @@ Stated in lib.rs: modeled after rustane's ane-bridge, with dlopen so the binary 
 
 ## crates/hsa-bridge
 
-*confidence: medium*
+*verified against the code*
 
 Thin FFI to libhsa-runtime64 (ROCr). It submits AQL dispatch packets directly to a user-mode queue to bypass HIP's launch overhead. The Phase 2 scope is a single kernel dispatch from a .hsaco, compared against HIP latency.
 
 **Key modules**
 
-- `crates/hsa-bridge/src/lib.rs`: HsaRuntime, HsaAgent, HsaQueue, HsaSignal, HsaMemoryPool, HsaExecutable, HsaKernel, and packet publish helpers.
-- `crates/hsa-bridge/src/ffi.rs`: dlopen symbols and HsaKernelDispatchPacket.
-- `crates/hsa-bridge/examples/`: hsa_vs_hip_launch, hip_graph_gemv_poc, hip_graph_extra_poc: latency experiments.
+- `crates/hsa-bridge/src/lib.rs` (893 lines): HsaRuntime (`load`, `find_gpu_agent`, `find_cpu_agent`), HsaAgent (`create_queue`, `find_kernarg_pool`, `find_fine_grained_pool`, `find_coarse_grained_pool`), HsaQueue (write-index and doorbell access), HsaSignal, HsaMemoryPool (`allocate`, `free`, `allow_access`), HsaExecutable (`from_code_object`, `freeze`, `kernel`), HsaKernel, and the free functions `dispatch_packet_header` and `publish_dispatch_packet`.
+- `crates/hsa-bridge/src/ffi.rs`: dlopen symbol table (HsaLib) and HsaKernelDispatchPacket.
+- `crates/hsa-bridge/src/error.rs`: HsaError, HsaResult, HsaStatus.
+- `crates/hsa-bridge/examples/`: hsa_vs_hip_launch, hip_graph_gemv_poc, hip_graph_extra_poc: latency experiments (GPU probes, run with `cargo run --example`).
 
 **Usage and entry points**
 
-Library and examples only. No production dependent outside its examples; hip-bridge is a dev-dependency.
+Library and examples only. No crate in the workspace depends on it (grep of every Cargo.toml: only the workspace member list and its own manifest mention it); hip-bridge is a dev-dependency used by the examples for the HIP side of the comparison. Runtime dependencies are libloading and thiserror.
 
 **Depends on:** `hip-bridge (dev-dependency only)`
 
@@ -122,15 +123,15 @@ Library and examples only. No production dependent outside its examples; hip-bri
 
 **Design intent**
 
-Doc comment says Phase 2 is a POC with a full loader and multi-queue support to come. The aim is lower launch latency than HIP. Its status as a production path is not clear from the code.
+The crate doc says the aim is to bypass HIP's roughly 10 us launch overhead on gfx1100 by writing AQL packets straight to a user-mode queue, and that a full kernel loader and multi-queue support would come later. Nothing in the workspace has taken that step, so it remains a measurement POC.
 
 **Possible duplication**
 
-- Kernel loading and dispatch overlaps hip-bridge; also in crates/hip-bridge/src/ffi.rs and kernarg.rs (Two independent launch paths.)
+- Kernel loading and dispatch overlaps hip-bridge; also in crates/hip-bridge/src/ffi.rs and kernarg.rs (Two independent launch paths: HSA code-object loading and AQL packets versus HIP module load and launch. Different layers, so not copied code, but only the HIP path is used in production.) (checked)
 
 **Legacy or possibly dead**
 
-- Phase 2 POC. The crate has no production caller in crates/ outside examples, so it may be dead or experimental. Confirm before relying on it.
+- Phase 2 POC. No crate depends on it, so it is experimental and effectively unused by the product. Do not rely on it for production dispatch.
 
 ## crates/hipfire-gpu-types
 
@@ -187,18 +188,18 @@ Typed evidence boundary so that a module's output can be attributed to a backend
 
 ## crates/hipfire-cpu
 
-*confidence: medium*
+*verified against the code*
 
-Deterministic CPU reference (oracle) backends and module evidence contracts. Used to check GPU output for parity. It holds dense FFN and projection module contracts, bf16 rounding helpers, and a tensor_ops module.
+Deterministic CPU reference (oracle) backends and module evidence contracts. It holds dense FFN and attention-Wo projection module contracts with backend selection, bf16 rounding wrappers, and a tensor_ops module of plain f32 CPU tensor ops. The tensor ops (CpuTensor, linear, layer_norm, conv2d_nchw, group_norm_nchw, gelu, silu, softmax) are also the production CPU fallback for hipfire-diffusion, not only a test oracle.
 
 **Key modules**
 
-- `crates/hipfire-cpu/src/lib.rs`: About 1.5k lines total with the tensor_ops module. Holds DiffStats, DenseFfn* and Projection* contracts, backend decision and selection functions, and JSON serializers.
-- `crates/hipfire-cpu/src/tensor_ops.rs`: CPU tensor operations, f32/bf16 conversion (f32_to_bf16_bits_rne, bf16_bits_to_f32, round_f32_to_bf16), decode_w_down_shadow.
+- `crates/hipfire-cpu/src/lib.rs`: 897 lines (about 240 are tests). Holds DiffStats and `diff_stats`, DenseFfn* and Projection* contract/invocation/output structs, the ModuleInvocation and ModuleOutput enums, BackendSelection, `dense_ffn_backend_decision`/`dense_ffn_backend_selection`, `swiglu_down_bf16_cpu`, and the `*_json` evidence serializers.
+- `crates/hipfire-cpu/src/tensor_ops.rs`: CPU tensor operations (CpuTensor, CpuError, linear, layer_norm, conv2d_nchw, group_norm_nchw, clip_causal_self_attention, cpu_reference_gemm). Note that f32_to_bf16_bits_rne, bf16_bits_to_f32, round_f32_to_bf16 and decode_w_down_shadow are in lib.rs (lines ~556-570), not tensor_ops.rs; the three bf16 functions just forward to hipfire_primitives::conv.
 
 **Usage and entry points**
 
-Library. Dependents: hipfire-arch-qwen35, hipfire-diffusion, hipfire-npu, hipfire-rocm, hipfire-runtime (CPU oracle path). Parity examples in hipfire-rdna (for example parity_calib_guided) use it.
+Library, no binaries or config keys. Callers: hipfire-arch-qwen35 (ffn_bf16.rs re-exports the dense FFN contract items), hipfire-diffusion (re-exports `tensor_ops::*` at its crate root and uses CpuTensor and gelu), hipfire-npu (BackendSelection, DenseFfnBackend, ModuleInvocation), hipfire-rocm (contract types, DiffStats). hipfire-runtime lists it as a dependency but only its example test_hfq6_gemm.rs uses it (`cpu_reference_gemm`). The earlier claim about hipfire-rdna parity examples is not supported: hipfire-rdna does not depend on this crate.
 
 **Depends on:** `hipfire-primitives`
 
@@ -206,12 +207,12 @@ Library. Dependents: hipfire-arch-qwen35, hipfire-diffusion, hipfire-npu, hipfir
 
 **Design intent**
 
-Oracle role: deterministic CPU math to compare GPU kernels against, with evidence JSON. The bf16 helpers are shared with GPU conversion work.
+Oracle role: deterministic CPU math to compare GPU kernels against, with evidence JSON recording which backend was selected and why (fallback reason). It also hosts the shared CPU reference ops so diffusion does not carry its own copy.
 
 **Possible duplication**
 
-- bf16 conversion helpers; also in crates/hipfire-cpu/src/tensor_ops.rs (f32_to_bf16_bits_rne, round_f32_to_bf16) versus any kernel or quant-side bf16 conversion in crates/hipfire-rdna and crates/hipfire-quantize (not verified in detail) (Likely reimplementation risk. Verify with grep before concluding.)
-- diff_stats_json; also in crates/hipfire-rocm/src/lib.rs:166 (See hipfire-rocm entry.)
+- bf16 conversion helpers; hipfire-cpu lib.rs lines ~556-566 only forward to hipfire_primitives::conv (checked), so there is no copy here.
+- diff_stats_json; also in crates/hipfire-rocm/src/lib.rs:166 (Same body in both; hipfire-rocm imports DiffStats from hipfire-cpu but keeps its own copy of the JSON function, so it could import it instead.) (checked)
 
 ## crates/hipfire-detect
 
@@ -273,39 +274,40 @@ Stated: HIP-independent so the TUI can show memory without a HIP context, portab
 
 ## kernels/
 
-*confidence: medium*
+*verified against the code*
 
-HIP kernel sources (.hip, about 725 files in kernels/src) and precompiled code objects (kernels/compiled/<arch>/*.hsaco with .hash files, 5 arch dirs: gfx1010, gfx1030, gfx1100, gfx1151, gfx1200). Kernel changes are high-risk because layout or launch-shape edits can silently change model behavior.
+HIP kernel sources: 725 .hip files at the top of kernels/src plus 171 more in per-arch subdirs (gfx1030, gfx11, gfx1100, gfx1103, gfx1151, gfx12, gfx1201, gfx906, gfx942) and pflash/, 896 in total. kernels/compiled/<arch>/*.hsaco is NOT tracked in git (it is gitignored); it is a local build cache produced by scripts/compile-kernels.sh (arch dirs vary by checkout) and by the runtime JIT. Kernel changes are high-risk because layout or launch-shape edits can silently change model behavior.
 
 **Key modules**
 
-- `kernels/src/gemm* (about 189 files)`: GEMM kernels across quant formats and arch variants (wmma, hfq, qkv, gate).
-- `kernels/src/gemv* (about 121 files)`: GEMV kernels, the largest family by count.
+- `kernels/src/gemm* (189 top-level files)`: GEMM kernels across quant formats and arch variants (wmma, hfq, qkv, gate).
+- `kernels/src/gemv* (121 top-level files)`: GEMV kernels, the largest family by count.
 - `kernels/src/attention* (about 59 files)`: Attention: flash, KV-quant (q8_0, asym2/3/4, fwht), causal, SWA, DFlash WMMA variants.
-- `kernels/src/fused* (45), kv* (33), deepseek4* (19), hc* (17), rope* (15), gated* (13), moe* (12), embedding* (12), conv1d* (9), qsa* (8), mamba2* (8), indexer* (8), triattn* (6), compressor* (6), wo* (5), kvarn* (4), quantize* (4), qtip* (3), pflash* (3)`: Family-prefixed kernels mirroring the hipfire-rdna dispatch modules.
-- `kernels/src/bench_*.hip (about 7)`: Benchmark kernels, not production.
+- `kernels/src/fused* (45), kv* (33), deepseek4* (19), hc* (17), rope* (15), gated* (13), moe* (12), embedding* (12), conv1d* (9), qsa* (8), mamba2* (8), indexer* (8), triattn* (6), compressor* (6), wo* (5), kvarn* (4), quantize* (4), qtip* (3), pflash* (3)`: Family-prefixed kernels, loosely mirrored by the hipfire-rdna dispatch/ modules (counts are top-level files only).
+- `kernels/src/gfx*/`: per-arch overrides chosen by compile-kernels.sh and the *_for_arch selectors in hipfire-rdna (gfx12 and gfx1151 are the largest).
+- `kernels/src/bench_*.hip (7)`: Benchmark kernels, not production.
 
 **Usage and entry points**
 
-Loaded by hipfire-rdna (kernels.rs registry and KernelCompiler JIT). kernels/compiled/<arch>/ holds prebuilt hsaco plus hash for caching. AGENTS.md says to check docs/kernels/kernel-audit.md for the inventory and dead-source findings.
+Sources are embedded into hipfire-rdna with `include_str!("../../../kernels/src/...")` consts in crates/hipfire-rdna/src/kernels.rs, and compiled by crates/hipfire-rdna/src/compiler.rs, which tries kernels/compiled/<arch>/ first and falls back to hipcc. scripts/compile-kernels.sh precompiles with `hipcc --genco` and resolves per-arch variants (chip dir, then family dir, then root, with `name.<arch>.hip` tags). crates/hipfire-rdna/src/kernel_arity.rs scans kernels/src in tests to check parameter counts. AGENTS.md says to check docs/kernels/kernel-audit.md for the inventory and dead-source findings.
 
-**Depends on:** `docs/kernels/kernel-audit.md`
+**Depends on:** `none (docs/kernels/kernel-audit.md is the reference inventory, not a dependency)`
 
-**Used by:** `hipfire-rdna (via kernels.rs and the JIT compiler)`
+**Used by:** `hipfire-rdna (kernels.rs include_str consts, compiler.rs), scripts/compile-kernels.sh`
 
 **Design intent**
 
-Per AGENTS.md: keep kernels HIP-direct, consider RDNA2, RDNA3 and RDNA4 for each optimization, and guard arch-specific paths explicitly. The naming convention is family_variant with arch suffixes (.gfx12.hip). Inferred from the layout: one family-per-prefix file layout mapped to dispatch modules.
+Per AGENTS.md: keep kernels HIP-direct, consider RDNA2, RDNA3 and RDNA4 for each optimization, and guard arch-specific paths explicitly. The naming convention is family_variant with arch suffixes (.gfx12.hip). 
 
 **Possible duplication**
 
-- Kernel variants per format and tile shape; also in kernels/src/attention_flash_asym2/3/4_tile.hip and the *_batched.hip variants; attention_dflash_wmma*.hip has about 13 variants (m32, m64_n128, n64, bf16, f16kv, v2, v3, causal) (Many near-duplicate kernel files. Inferred from names, not diffed.)
+- Kernel variants per format and tile shape; also in kernels/src/attention_flash_asym2/3/4_tile.hip and the *_batched.hip variants; attention_dflash_wmma*.hip has about 13 variants (m32, m64_n128, n64, bf16, f16kv, v2, v3, causal) (Many near-duplicate kernel files. Inferred from names, not diffed.) (checked: counts and file names exist)
 - Arch-suffixed twins; also in kernels/src/attention_dflash_wmma.gfx12.hip alongside attention_dflash_wmma.hip; attention_dflash_wmma_m32.gfx12.hip alongside attention_dflash_wmma_m32.hip (Parallel arch-specific copies.)
 
 **Legacy or possibly dead**
 
 - kernels/src/attention_dflash_wmma_m32_kstg_FAILED.hip is a failed experiment kept in tree.
-- Dead-source findings are listed in docs/kernels/kernel-audit.md (not read here).
+- Dead-source findings are listed in docs/kernels/kernel-audit.md (read: its 2026-08-30 audit counts 876 sources, 8 orphan sources loaded by nothing, and 33 arch selectors all reachable).
 - bench_* .hip kernels are benchmarks in the production source tree.
 
 ## Cross-cutting notes
@@ -315,5 +317,5 @@ Per AGENTS.md: keep kernels HIP-direct, consider RDNA2, RDNA3 and RDNA4 for each
 - Parallel error types HipError (hip-bridge) and HsaError (hsa-bridge).
 - Detection logic (n-gram, think-strip, EOS filter) exists in hipfire-detect and in hipfire-runtime (loop_guard, eos_filter); the crate docs state the mirroring is deliberate, but thresholds and logic could drift.
 - Kernel family duplication: many near-identical variants per format and tile shape in kernels/src (for example attention_flash_asym*_tile, attention_dflash_wmma_* at about 13 files), plus arch-suffixed twins (.gfx12.hip). The dispatch/ modules in hipfire-rdna map one-to-one onto these families.
-- Legacy or experimental material: hsa-bridge POC, attention_dflash_wmma_m32_kstg_FAILED.hip, bench_* kernels in the production source tree, and placeholder contracts in hipfire-rocm.
+- Legacy or experimental material: hsa-bridge POC (no dependents), attention_dflash_wmma_m32_kstg_FAILED.hip, bench_* kernels in the production source tree, and placeholder contracts in hipfire-rocm.
 - Repo-wide naming follows the canonical artifact shape from AGENTS.md (family, arch suffix, role), but kernel file names mix styles (.gfx12 suffix, _FAILED suffix, _v2/_v3 suffixes).

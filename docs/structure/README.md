@@ -4,10 +4,12 @@ This folder maps hipfire's code: what each crate is for, how it is used, why it 
 split the way it is, and where code looks duplicated. It is the starting point for
 fuller documentation of functionality and usage, not a code review.
 
-> **Status: first pass.** Automated read-only readers wrote the per-area pages from
-> `deploy/halo`. They skimmed large crates instead of reading every line, so
-> treat usage, intent and duplication claims as leads to verify. Each unit carries a
-> confidence rating. Claims checked by hand are marked "checked".
+> **Status: first pass, partly verified.** Automated read-only readers wrote the
+> per-area pages from `deploy/halo`. A second pass re-read every unit rated medium or
+> low confidence against the code and corrected it (105 claims re-checked: 40 were
+> wrong, 46 partly right). Those units now say "verified against the code"; the rest
+> keep the first pass's "high" rating, which has not been re-checked. Claims checked
+> by hand are marked "checked".
 
 ## How the code fits together
 
@@ -23,8 +25,8 @@ under `kernels/`. The layers, from the hardware up:
    `hipfire-dispatch` picks the kernel per family and arch.
 2. **Runtime** ([runtime.md](runtime.md)). `hipfire-runtime` is the shared,
    architecture-agnostic layer: model loading, the HFQ container, KV cache,
-   sampling, calibration and speculative-decode plumbing. Roughly 60 crates depend
-   on it directly or through an architecture crate.
+   sampling, calibration and speculative-decode plumbing. 38 other crates depend on
+   it directly.
 3. **Architectures** ([qwen-archs.md](qwen-archs.md), [other-archs.md](other-archs.md),
    [diffusion-media.md](diffusion-media.md)). Each model family has two crates:
    - a lean `hipfire-arch-<family>-spec` crate that holds identity, tensor manifest
@@ -76,8 +78,8 @@ under `kernels/`. The layers, from the hardware up:
 - **Format conversion stays offline.** Import, export and interop live in
   `hipfire-coexistence` and `hipfire-diffusion-coexist`, not in the daemon or server.
 - **Migrations in progress.** Several seams are half moved, and the old and new homes
-  both still hold code:
-  - generation logic from the daemon into `hipfire-serving-core`;
+  both still hold code. (The daemon-to-serving-core move is done: the daemon's
+  handlers delegate to serving-core and keep no copies.)
   - DFlash, DDTree and MTP from `hipfire-arch-qwen35` into the `hipfire-specdecode-*`
     crates, which are still stubs;
   - loop-guard and EOS helpers into `hipfire-generate`;

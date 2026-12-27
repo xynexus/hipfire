@@ -272,36 +272,37 @@ Schema is the only place a setting is declared, per the AGENTS config section. E
 
 ## crates/hipfire-generate
 
-*size: 3812; confidence: medium*
+*size: 3812; verified against the code*
 
-Typed generation request, event, and batch-plan contracts, plus shared sampler, EOS filter and loop guard. Converts OpenAI-style chat messages to prompt messages via hipfire-prompt.
+Typed generation request, event and batch-plan contracts (lib.rs, 2874 lines), plus the shared sampler policy, EOS filter and loop guard. `GenerateTextRequest::from_openai_chat_messages` converts OpenAI-style chat messages to prompt messages via hipfire-prompt. The crate is pure Rust: no GPU calls.
 
 **Key modules**
 
-- `crates/hipfire-generate/src/sampler.rs`: sampling configuration and selection
-- `crates/hipfire-generate/src/eos_filter.rs`: EOS filtering for emitted tokens
-- `crates/hipfire-generate/src/loop_guard.rs`: repetition/loop guard during generation
+- `crates/hipfire-generate/src/lib.rs`: `GenerationSamplingPolicy`, `GenerateTextRequest` (with `with_*` builders), `GenerationEvent` (`TokenEvent`, `ToolCallsEvent`, `DoneEvent`, `ErrorEvent`), OpenAI chat-completion JSON builders, `GenerateBatchPrefill*`/`GenerateBatchDecode*` envelopes with `validate_generate_batch_*`, prefix-hash preflight, and the qwen35 prefill/decode batch result and checkpoint types
+- `crates/hipfire-generate/src/sampler.rs`: `SamplerConfig` (policy values) and `collect_unclosed_attractor_blocks` (token-history guard); the GPU/CPU sampling execution is not here
+- `crates/hipfire-generate/src/eos_filter.rs`: `EosFilter`/`EosFilterConfig`; consumes decoded bytes and returns `FilterAction::{Emit, Hold, Stop}` (hold-back, `<think>` strip, end-of-turn suppression)
+- `crates/hipfire-generate/src/loop_guard.rs`: `LoopGuard` (`new`, `off`, `check`); counts 8-gram (`NGRAM_K`) repeats over a rolling token window and returns a stop reason
 
 **Usage and entry points**
 
-Library; re-exports request and event types used by hipfire-daemon, hipfire-daemon-protocol, hipfire-server and hipfire-eval.
+Library only. `hipfire-cli` uses `GenerateTextRequest`/`GenerationSamplingPolicy` in `commands/chat.rs` and `commands/bench.rs`; the daemon and daemon-protocol crates share the same request/event vocabulary.
 
-**Depends on:** `hipfire-model`, `hipfire-prompt`, `hipfire-state`
+**Depends on:** `hipfire-model`, `hipfire-prompt`, `hipfire-state` (plus serde, serde_json, twox-hash)
 
 **Used by:** `hipfire-cli`, `hipfire-daemon`, `hipfire-daemon-adapter`, `hipfire-daemon-protocol`, `hipfire-eval`, `hipfire-runtime`, `hipfire-server`, `hipfire-serving-core`, `hipfire-steer-harness`
 
 **Design intent**
 
-Gives daemon, server and eval one request/event vocabulary. Per-arch behavior is supplied via loop_guard_overrides and eos_filter_overrides on the arch trait.
+Gives daemon, server and eval one request/event vocabulary. Per-arch behavior comes from `loop_guard_overrides` and `eos_filter_overrides` on the arch trait in `crates/hipfire-runtime/src/arch.rs` (`LoopGuardOverrides`, `EosFilterOverrides`); the guard and filter here only take the resolved values.
 
 **Possible duplication**
 
-- Loop-guard logic appears in the generate crate and in the detect/coherence stack; also in crates/hipfire-generate/src/loop_guard.rs vs hipfire-detect ngram::LoopGuardMirror (referenced from crates/hipfire-coherence/src/lib.rs)
-- Sampling helpers repeat across crates; also in crates/hipfire-generate/src/sampler.rs vs crates/hipfire-runtime/src/sampler.rs (not compared in full)
+- Loop-guard predicate in two places: `crates/hipfire-generate/src/loop_guard.rs` vs `LoopGuardMirror` in `crates/hipfire-detect/src/ngram.rs`. The mirror is an observational detector (warns, never fails) for the coherence bank; it takes its constants from hipfire-detect's own `loop_guard_constants`, so the two can drift. (checked)
+- `crates/hipfire-generate/src/sampler.rs` (161 lines) vs `crates/hipfire-runtime/src/sampler.rs` (1267 lines). Not duplicates: the generate module holds policy values and history guards; the runtime one runs the GPU-dispatched sampling kernels, and its header says so. (checked)
 
 **Documentation gaps**
 
-- relationship of sampler.rs to runtime sampler not documented
+- the Cargo description mentions only request, event and batch-plan contracts; the sampler, EOS filter and loop guard are not mentioned
 
 ## crates/hipfire-prompt
 
@@ -369,72 +370,72 @@ Shared speculative-decode seam kept free of arch and GPU types. The lib.rs doc a
 
 ## crates/hipfire-specdecode-ngram
 
-*size: 2553; confidence: medium*
+*size: 2553; verified against the code*
 
-Drafter-free n-gram speculative decode: builds a draft spine from token statistics (hot RAM tier plus a fixed-size cold block store). Intended wiring: try n-gram first and fall back to the drafter on a miss.
+Drafter-free n-gram speculative decode: builds a draft spine from token statistics with no model, no sidecar weights and no GPU. Tiers, probed most specific first: `Tier::Hot` (session RAM), `User`, `Topic`, `Base`; the three non-hot tiers are mmap-backed fixed-size cold block stores. Intended wiring: try n-gram first and fall back to the drafter on a miss.
 
 **Key modules**
 
-- `crates/hipfire-specdecode-ngram/src/lib.rs (1709)`: NgramSpec::draft and the stats structures
+- `crates/hipfire-specdecode-ngram/src/lib.rs (1709)`: `NgramSpec` (`new`, `observe`, `draft`, `record_acceptance`, `attach_user`/`attach_topic`/`attach_base`, `merge`), `NgramConfig`, `NgramStats`, `SessionScope`/`ScopeLayout`, `fingerprint`
 - `crates/hipfire-specdecode-ngram/src/hot.rs (218)`: hot RAM tier
-- `crates/hipfire-specdecode-ngram/src/cold.rs (626)`: fixed-size cold block store
-- `crates/hipfire-specdecode-ngram/examples/`: examples
+- `crates/hipfire-specdecode-ngram/src/cold.rs (626)`: `ColdStore`, memory-mapped (memmap2) read-write or read-only; shared tables open read-only
+- `crates/hipfire-specdecode-ngram/examples/replay_real.rs`: replay example (needs the dev-dependencies hipfire-model and hipfire-runtime for a tokenizer)
 
 **Usage and entry points**
 
-Library: NgramSpec::draft, returning a spine for the pld_spine seam in spec_step_dflash, or None to fall through. Used by hipfire-arch-qwen35 and hipfire-serving-core.
+Library: `NgramSpec::draft` returns a spine (`Option<&[u32]>`) or `None` to fall through. The real consumer is `hipfire-serving-core` (`qwen35_batch_spec.rs`, `model.rs`, `generate.rs`), gated by `batch_ngram_spec_enabled()` and the `ngram_spec_*` config family (`ngram_store_root` etc. in `crates/hipfire-config/src/schema.rs`). `hipfire-arch-qwen35` uses it only in the `ngram_replay_sweep` example (dev-dependency, to gate on `acceptance_lower_bound`).
 
-**Depends on:** `hipfire-model`
+**Depends on:** `memmap2` only (hipfire-model and hipfire-runtime are dev-dependencies for the example)
 
-**Used by:** `hipfire-arch-qwen35`, `hipfire-serving-core`
+**Used by:** `hipfire-serving-core` (dependency); `hipfire-arch-qwen35` (dev-dependency only)
 
 **Design intent**
 
-No GPU and no sidecar weights; deliberately not generic over SpecDecodeTarget (the one strategy crate that is not).
+No GPU and no sidecar weights; deliberately not generic over `SpecDecodeTarget` (the one strategy crate that is not). Scope is keyed on the tokenizer, not the model. Shared writable tables would be a continuation oracle that leaks text, so shared tiers are read-only. Defaults (orders 2..8, `max_spine = 16`, chain floor 8) come from a replay sweep recorded in the crate docs.
 
 **Possible duplication**
 
-- Prompt-lookup-decoding style n-gram matcher; also in crates/hipfire-specdecode/src/ (n-gram/PLD matchers per the lib.rs doc, which implies a copy here)
+- Prompt-lookup-decoding matcher: `crates/hipfire-arch-qwen35/src/speculative.rs` has its own `PldMatcher` (`ngram_lens` {5,4,3}, `max_extract`, `min_extract`) feeding the `pld_spine` argument of `spec_step_dflash`. It is a single-session suffix matcher over one history; this crate is the tiered, persistent, statistics-based replacement. They do overlap in purpose. `hipfire-specdecode` only mentions n-gram/PLD matchers in its lib.rs doc and contains none. (checked)
 
 **Documentation gaps**
 
-- cold-store sizing and eviction not summarised here
+- cold-store sizing and eviction are covered in `cold.rs` but not summarised at crate level
 
 ## crates/hipfire-specdecode-dspark
 
-*size: 3108; confidence: medium*
+*size: 3108; verified against the code*
 
-DSpark speculative-decode strategy: the transparent spec seam (SpecTarget, Speculator, MtpDrafter) and the arch-agnostic DSpark drafter core (DsparkDrafter, block controller). Moved here from hipfire-runtime. Described in the Cargo description as a scaffold, but it contains real code (about 3100 LOC).
+DSpark speculative-decode strategy: the transparent spec seam (`SpecTarget`, `Speculator`, `MtpDrafter`, `MtpSpeculator`) and the arch-agnostic DSpark drafter core (`DsparkDrafter`, `DsparkBody`, `BlockController`). Moved here from hipfire-runtime. The Cargo description still calls it a scaffold, but it contains real code (about 3100 LOC).
 
 **Key modules**
 
-- `crates/hipfire-specdecode-dspark/src/spec.rs (1083)`: SpecTarget trait and Speculator/MtpDrafter interfaces
-- `crates/hipfire-specdecode-dspark/src/dspark_core.rs (1458)`: generic DsparkDrafter and DsparkBody
-- `crates/hipfire-specdecode-dspark/src/dspark_block_controller.rs (537)`: block-level draft controller
+- `crates/hipfire-specdecode-dspark/src/spec.rs (1083)`: `SpecTarget` trait (verifier GPU state, borrowed per window), `Speculator`, `MtpDrafter`, `MtpSpeculator<A>`, `accept_greedy_prefix`
+- `crates/hipfire-specdecode-dspark/src/dspark_core.rs (1458)`: `DsparkConfig`, `DsparkWeights`, `DsparkBody` trait, `DsparkDrafter` (implements `MtpDrafter`), `build_dspark_speculator`
+- `crates/hipfire-specdecode-dspark/src/dspark_block_controller.rs (537)`: `BlockController`, a cost-model draft-block controller; per its doc it is also driven by serving-core's DFlash decode loop
 
 **Usage and entry points**
 
-Library. An arch crate implements SpecTarget plus DsparkBody to get DSpark. Used by hipfire-arch-gemma3, hipfire-arch-llama and hipfire-serving-core.
+Library. An arch crate implements `SpecTarget` and a `DsparkBody` to get DSpark: `hipfire-arch-llama` has both (`spec_impl.rs`, `dspark_body.rs` with `Qwen3DsparkBody`); `hipfire-arch-gemma3` implements `SpecTarget` (`spec_impl.rs`). `hipfire-serving-core` drives it. A config key for the controller exists in `crates/hipfire-config/src/schema.rs`.
 
-**Depends on:** `hipfire-specdecode`, `hipfire-dispatch`
+**Depends on:** `hipfire-specdecode`, `hipfire-dispatch`, `hipfire-runtime`, `hip-bridge`, `hipfire-rdna`
 
 **Used by:** `hipfire-arch-gemma3`, `hipfire-arch-llama`, `hipfire-serving-core`
 
 **Design intent**
 
-Arch implements only the verifier and body traits, so drafter logic stays generic.
+Arch implements only the verifier and body traits, so drafter logic stays generic. The lib.rs doc states `spec::SpecTarget` is intentionally separate from `hipfire_specdecode`'s `SpecDecodeTarget`.
 
 **Possible duplication**
 
-- Second verifier trait alongside SpecDecodeTarget; also in crates/hipfire-specdecode-dspark/src/spec.rs:155 vs crates/hipfire-specdecode/src/target.rs:31
+- Two verifier traits: `crates/hipfire-specdecode-dspark/src/spec.rs:155` (`SpecTarget`, takes `&mut Gpu` and downcasts to a concrete slot) vs `crates/hipfire-specdecode/src/target.rs:31` (`SpecDecodeTarget`, a narrow arch-agnostic view with vocab, layers, KV geometry, lm_head). Different shapes and documented as intentionally separate, but the two seams do not share a boundary. (checked)
 
 **Legacy or possibly dead**
 
-- Cargo description says scaffold but the code is substantial: stale description
+- The Cargo description says scaffold but the code is substantial: stale description. The crate also depends on `hipfire-runtime`, which contradicts the lib.rs claim of avoiding the whole runtime.
 
 **Documentation gaps**
 
-- relationship to the dspark docs and the tools/npu dspark scripts not checked
+- no crate-level doc linking to the NPU drafter scripts `tools/npu/dspark_ref.py` and `tools/npu/dspark_heads_npu.py`
 
 ## crates/hipfire-specdecode-dflash
 
@@ -589,17 +590,17 @@ TUI is a view over the same config, daemon status and job state; the hipfire/ mo
 
 ## crates/hipfire-state
 
-*size: 2622; confidence: medium*
+*size: 2622; verified against the code*
 
-Sequence-state handles, descriptors and reservation helpers: SequenceStateHandle, SessionStateReservation, state-kind labels per family (qwen35 KV/DeltaNet, LFM2, MiniMax, Nemotron-H).
+Sequence-state handles, descriptors and reservation helpers: `SequenceStateHandle`, `SessionStateReservation`, `SequenceStatePageDescriptor`, allocator and LRU-eviction policy, worker memory/health JSON, and canonical state-kind labels per family (qwen35 KV/DeltaNet, LFM2, MiniMax, Nemotron-H). Accounting and wire contracts only; no GPU buffers.
 
 **Key modules**
 
-- `crates/hipfire-state/src/lib.rs (2622)`: handles, reservations, canonical state-kind labels
+- `crates/hipfire-state/src/lib.rs (2622)`: single file with handles, request types (`SequenceStateCheckpointRequest`, `...ForkRequest`, `...ReservationRequest`, `...ReleaseRequest`), `sequence_state_reservation_plan`, `SequenceStateAllocatorPolicy`, `select_lru_sequence_state_eviction_candidates`, `ModelWorkerRuntimeView` and `runtime_workers_health_json`, checkpoint validators
 
 **Usage and entry points**
 
-Library. canonical_generate_state_kind_hash_label, lfm2_state_kind_labels, minimax_state_kind_labels, nemotron_h_state_kind_labels.
+Library. State-kind helpers: `canonical_generate_state_kind_hash_label`, `qwen35_kv_deltanet_state_kind_labels`, `lfm2_state_kind_labels`, `minimax_state_kind_labels`, `nemotron_h_state_kind_labels`.
 
 **Depends on:** `hipfire-model`
 
@@ -607,15 +608,15 @@ Library. canonical_generate_state_kind_hash_label, lfm2_state_kind_labels, minim
 
 **Design intent**
 
-Describes sequence state (KV and recurrent) in one shared shape so the scheduler and daemon can reserve and hash it. Per-family labels are data, not logic.
+Describes sequence state (KV and recurrent) in one shared shape so the scheduler and daemon can reserve, hash, evict and report it. Per-family labels are data, not logic.
 
 **Possible duplication**
 
-- State shape also modelled in the mixer crate; also in crates/hipfire-mixer/src/lib.rs (per-layer token-mixer taxonomy and sequence-state shape)
+- hipfire-state vs `crates/hipfire-mixer/src/lib.rs`: not the same thing. State holds runtime accounting (handles, page descriptors, reservations, eviction); mixer holds a per-layer `MixerKind`/`MixerProfile` taxonomy with no buffer layouts. They are complementary, though neither refers to the other and the mixer never depends on state. (checked)
 
 **Documentation gaps**
 
-- relationship to hipfire-mixer not documented in state crate
+- the crate has no top-level doc comment explaining how it relates to hipfire-mixer
 
 ## crates/hipfire-lock
 
@@ -729,72 +730,77 @@ Policy and reporting only; the detectors live in hipfire-detect (not in this gro
 
 ## crates/hipfire-atlas
 
-*size: 1202; confidence: medium*
+*size: 1202; verified against the code*
 
-Kernel Atlas: typed measurement schema (AtlasRow) plus JSONL writer, parsing, rendering, suggest and profile-report helpers for the bench corpus. Three-layer design: collection (bench binaries emit rows via --emit-atlas), analysis (scripts/kernel_atlas.py), advisor (future).
+Kernel Atlas: typed measurement schema (`AtlasRow`, `ATLAS_SCHEMA`) plus JSONL read/write, legacy stdout parsers, ASCII fit rendering, suggestions, task bundles and an eval runner for the bench corpus. The lib doc describes three layers: collection (bench binaries emit rows via `--emit-atlas`), analysis, advisor (future). The CLI is labelled transitional in its own doc.
 
 **Key modules**
 
-- `crates/hipfire-atlas/src/schema.rs (158)`: AtlasRow schema
-- `crates/hipfire-atlas/src/cli.rs (279), parse.rs (282)`: CLI and parsing
-- `crates/hipfire-atlas/src/suggest.rs, profile_report.rs, render.rs, task.rs, eval.rs`: analysis helpers
-- `crates/hipfire-atlas/src/bin/hipfire-atlas.rs`: binary entry
+- `crates/hipfire-atlas/src/schema.rs (158)`: `AtlasRow`, `load_row`, `load_rows`, `truncate_jsonl`
+- `crates/hipfire-atlas/src/cli.rs (279)`: the `hipfire-atlas` command line as a module
+- `crates/hipfire-atlas/src/parse.rs (282)`: legacy stdout parsers (`bench_rows_from_output`, `dflash_row_from_output`)
+- `crates/hipfire-atlas/src/suggest.rs, profile_report.rs, render.rs, task.rs, eval.rs`: suggestions, rocprof report types (`AtlasProfileReport`, `AtlasRocprofKernel`), fit view, `TaskBundle`, task eval
+- `crates/hipfire-atlas/src/bin/hipfire-atlas.rs`: 8-line binary calling `hipfire_atlas::cli::main`
 
 **Usage and entry points**
 
-Binary hipfire-atlas; `hipfire atlas` passthrough from hipfire-cli. Library types used by hipfire-runtime for --emit-atlas.
+Binary `hipfire-atlas` with subcommands `read`, `count`, `head`, `parse-bench`, `parse-dflash`, `render-fit`, `suggest`, `task`, `task-pytorch`, `eval`. `hipfire atlas ...` is a passthrough in hipfire-cli that calls `hipfire_atlas::cli::main_with_args` in-process (`crates/hipfire-cli/src/commands/tools.rs`). `AtlasRow` is emitted by `crates/hipfire-runtime/examples/bench_qwen35_speed.rs`.
 
-**Used by:** `hipfire-cli`, `hipfire-runtime`
+**Depends on:** serde, serde_json, regex (no hipfire crates)
+
+**Used by:** `hipfire-cli`; `hipfire-runtime` (dev-dependency, for the bench example only)
 
 **Design intent**
 
-Collection in Rust (no stdout scraping); analysis stays outside the runtime. The AGENTS docs note scripts/kernel_atlas.py is referenced but may be on another branch.
+Collection in Rust (no stdout scraping); the CLI and lib docs say the project direction is Python-first for the Atlas analyzer, so the Rust CLI is a compatibility bridge and should not grow.
 
 **Possible duplication**
 
-- ChatML literal in the schema; also in crates/hipfire-atlas/src/schema.rs (matches im_start, likely just for prompt rendering in fixtures)
-- Analysis partly in Python and partly in Rust; also in scripts/kernel_atlas.py (referenced by the lib doc) vs crates/hipfire-atlas/src/suggest.rs
+- Analysis in Python and Rust: `scripts/adhoc/kernel_atlas.py` (3536 lines, pandas-style ranking) vs `crates/hipfire-atlas/src/suggest.rs` (96 lines) and `render.rs`. Overlapping purpose, very different depth. (checked)
 
 **Legacy or possibly dead**
 
-- lib.rs refers to a HIPa branch for kernel_atlas.py; not confirmed present
+- The lib and CLI docs point at `scripts/kernel_atlas.py` "on the HIPa branch", but the file in this tree is `scripts/adhoc/kernel_atlas.py`: stale path.
+- `parse.rs` is a documented migration bridge for captures from binaries not yet wired with `--emit-atlas`.
 
 **Documentation gaps**
 
-- docs/methodology/kernel-atlas-architecture.md referenced but not read
+- `docs/methodology/kernel-atlas-architecture.md`, referenced by the lib doc, does not exist in this tree
 
 ## crates/hipfire-mixer
 
-*size: 249; confidence: medium*
+*size: 249; verified against the code*
 
-Per-layer token-mixer taxonomy and sequence-state shape for the family seam (P2 of docs/plans/2026-06-23-seam-finish-and-mamba2.md). Replaces the monolithic KV-cache-shaped state with an honest per-mixer model.
+Per-layer token-mixer taxonomy for the family seam (P2 of `docs/plans/2026-06-23-seam-finish-and-mamba2.md`): `MixerKind` (with `uses_kv`, `is_recurrent`, `uses_short_conv`, `tag`) and `MixerProfile` (`new`, `uniform`, `needs_kv_cache`, `has_recurrent_state`, `is_hybrid`, `kv_layer_mask`, `kv_layer_indices`). It is a taxonomy keystone only; per-layer state buffers and layouts are deliberately not defined here yet.
 
 **Key modules**
 
-- `crates/hipfire-mixer/src/lib.rs (249)`: Mixer taxonomy and state-shape types
+- `crates/hipfire-mixer/src/lib.rs (249)`: `MixerKind`, `MixerProfile`
 
 **Usage and entry points**
 
-Library used by hipfire-arch-nemotron, hipfire-arch-zaya, hipfire-runtime and hipfire-serving-core.
+Library (serde only). Serving code asks `profile.needs_kv_cache()` instead of branching on `arch_id`; a pure-SSM model reports false.
+
+**Depends on:** serde only
 
 **Used by:** `hipfire-arch-nemotron`, `hipfire-arch-zaya`, `hipfire-runtime`, `hipfire-serving-core`
 
 **Design intent**
 
-Replaces KvCache plus parallel DeltaNet state with per-mixer shapes, per the seam plan doc.
+Replaces the monolithic KV-cache-shaped state with a per-layer mixer list, per the seam plan. Buffers migrate in later phases (P3-P5, P7) onto existing `KvCache`/`DeltaNetState` allocations.
 
 **Possible duplication**
 
-- Overlaps with the sequence-state shape in hipfire-state; also in crates/hipfire-state/src/lib.rs
-- Old KV and DeltaNet state still in runtime; also in crates/hipfire-runtime/src/kv (KvCache) and crates/hipfire-arch-qwen35 DeltaNetState, as the doc describes
+- Overlap with hipfire-state: none in code. Mixer classifies layers; state accounts for pages and reservations. (checked)
+- Old KV and DeltaNet state still live in `crates/hipfire-runtime/src/kv` (`KvCache`) and `hipfire-arch-qwen35` (`DeltaNetState`), as the lib doc says. (checked)
 
 **Legacy or possibly dead**
 
-- Transitional: the old KvCache/DeltaNetState shapes are still referenced by the lib doc
+- Transitional by design: the old `KvCache`/`DeltaNetState` shapes remain until the per-arch migration phases land.
 
 **Documentation gaps**
 
-- the seam plan doc was not read
+- none beyond the missing link to hipfire-state
 
 ## crates/hipfire-build-info
 
@@ -819,54 +825,57 @@ One version identity for all binaries.
 
 ## crates/redline
 
-*size: 2584; confidence: medium*
+*size: 2584; verified against the code*
 
-Direct-KMD GPU compute engine for AMD RDNA GPUs: bypasses the HIP runtime and talks to /dev/dri/renderD128 via libdrm_amdgpu (DRM and KFD ioctls, PM4 packets, AQL queues, HSACO loading). Research and proof-of-concept status per its docs.
+Direct-KMD GPU compute engine for AMD RDNA GPUs: bypasses the HIP runtime by dlopen-ing `libdrm_amdgpu.so` (DRM ioctls, PM4 packets) and driving user-mode AQL queues through `/dev/kfd`, with HSACO loading. Research and proof-of-concept status.
 
 **Key modules**
 
-- `crates/redline/src/kfd.rs (638), dispatch.rs (617), drm.rs (323), device.rs (288)`: KFD/DRM device, dispatch and queue layers
+- `crates/redline/src/kfd.rs (638), dispatch.rs (617), drm.rs (323), device.rs (288)`: KFD/AQL queue, dispatch, libdrm FFI and device layers
 - `crates/redline/src/pm4.rs (162), queue.rs (200), hsaco.rs (283)`: PM4 packets, queues, code-object loading
-- `crates/redline/examples/`: proof-of-concept binaries: poc_*, test_*_dispatch, bench_dispatch, chain_debug
+- `crates/redline/examples/`: 16 standalone binaries: `poc_*`, `test_aql_dispatch`, `test_chain_dispatch`, `test_dispatch_api`, `bench_dispatch`, `chain_debug`
 - `crates/redline/*.md`: BARRIER_RESEARCH.md, PHASE1_STATUS.md, PHASE2_RESULT.md, PHASE3_NONGEMV.md, RESEARCH_AQL.md
 
 **Usage and entry points**
 
-Library (no binary in Cargo). examples/ run standalone on hardware.
+Library (`device`, `dispatch`, `drm`, `hsaco`, `kfd`, `pm4`, `queue`; `RedlineError`) with no binary. Dependencies are libc and libloading only. The examples run standalone on hardware.
 
 **Design intent**
 
-Alternate, HIP-free dispatch path to measure whether bypassing HIP helps. Its phase docs record experiment results, as AGENTS asks.
+Alternate HIP-free dispatch path to measure whether bypassing HIP's per-launch overhead helps. PHASE2_RESULT.md records the experiment and recommends pivoting Phase 3 to hipGraph capture/replay; docs/architectural-review-2026-07-03.md says its docs recommend abandonment and asks for an explicit archive-or-delete decision.
 
 **Possible duplication**
 
-- Dispatch and queue logic overlaps with hipfire-hip-bridge and hipfire-rocm (HIP-based dispatch); also in crates/hip-bridge, crates/hipfire-rocm (not read in detail)
+- Dispatch and queue logic vs `crates/hip-bridge` (dlopen of the HIP/HSA runtime) and `crates/hsa-bridge` (the HSA wrapper built in Phase 2). They are alternate launch paths for the same job. `crates/hipfire-rocm` is not a dispatch path (backend contracts and evidence adapters). (checked)
 
 **Legacy or possibly dead**
 
-- Phase docs suggest research status; not in the default dependency graph (no workspace crate depends on it)
+- No workspace crate depends on redline (it is only a workspace member); `hipfire-rdna` merely mentions it in a comment and doc. Phase docs mark it as research; the lib.rs architecture diagram lists `memory.rs` and `sync.rs`, which do not exist, so that diagram is stale.
 
 **Documentation gaps**
 
-- phase docs not read; status inferred from filenames
+- lib.rs diagram and the "What we replace" table name modules that were never created (`Memory`, `Sync`)
 
 ## scripts/
 
-*size: n/a (112 entries); confidence: medium*
+*size: n/a (111 top-level entries); verified against the code*
 
-112 entries of reusable shell and Python workflows: benches, quant and calibration runners, mi300x and NPU helpers, Hessian and oracle tools, governance and hook installers. Deliberately outside the formal test gate directory per AGENTS.
+Reusable shell and Python workflows: benches, quant and calibration runners, LDS GEMM probes, MI300X helpers, oracles and reference captures (flux2, qwen, paroquant), RoughQuant sweeps, install and update helpers. Deliberately outside the formal test gate directory; `scripts/README.md` says pass/fail entrypoints belong in `tests/`.
 
 **Key modules**
 
+- `scripts/AGENTS.md` and `scripts/README.md`: rules (GPU scripts must take the gpu lock unless they drive a daemon path; Python only for experiments/oracles)
 - `scripts/lib/kld_daemon.sh`: shared KLD daemon helper
 - `scripts/governance/apply_spdx_headers.py`: SPDX header maintenance
-- `scripts/hipfire-memguard.sh, install-hooks.sh, install.ps1, force-update.ps1, compile-kernels.sh/.ps1`: install, update and kernel build helpers
-- `scripts/flux2_*.py, krea2-parity/, lds_*.sh, awq_*.sh, mq3-mq2-sweep.sh, hneurons_*.sh, mi300x_*.sh`: experiment and bench families by theme
-- `scripts/depreciated/`: one deprecated Python script
+- `scripts/adhoc/` (97 entries): one-off probes, captures, sweeps, and `kernel_atlas.py`; `scripts/experiments/`, `scripts/dflash2/`, `scripts/krea2-parity/`: further subdirectories
+- `scripts/hipfire-memguard.sh, install-hooks.sh, install.ps1, force-update.ps1, compile-kernels.sh/.ps1, write-kernel-hashes.sh, serve-restart.sh`: install, update and kernel build helpers
+- `scripts/pkill-safe.sh`, `scripts/probe_commits.sh`: referenced from the root AGENTS.md
+- `scripts/flux2_*.py/.sh, lds_*.sh/.hip, awq_*.sh, roughquant_*, hneurons_*, mi300x_*.sh`: experiment and bench families by theme
+- `scripts/depreciated/`: one deprecated Python script (`collect_hessian.py`)
 
 **Usage and entry points**
 
-Run directly; referenced from tests/ gates and AGENTS docs (e.g. scripts/probe_commits.sh, scripts/pkill-safe.sh).
+Run directly; referenced from the root AGENTS.md and skills (`scripts/pkill-safe.sh`, `scripts/probe_commits.sh`, `scripts/compile-kernels.sh`).
 
 **Design intent**
 
@@ -874,18 +883,18 @@ Experiments and benches live here so tests/ holds only enforcement wrappers.
 
 **Possible duplication**
 
-- Multiple lds_* gate and matrix runners; also in scripts/lds_gemm_780m_test_jig.sh, scripts/lds_direct_ab_780m_test_jig.sh, scripts/lds_gemm_standalone_matrix.sh
-- Many one-off awq_* sweep wrappers; also in scripts/awq_alpha_sweep.sh, scripts/awq_f1_vs_f2.sh, scripts/awq_f2_alpha_sweep_wait.sh
-- Several flux2_* oracle and sensitivity scripts; also in scripts/flux2_*.py and scripts/flux2_*.sh
+- Many `lds_*` runners and summary/compare scripts around the same LDS GEMM probe (`lds_gemm_780m_test_jig.sh`, `lds_direct_ab_780m_test_jig.sh`, `lds_gemm_standalone_matrix.sh`). Each targets a different probe (`.hip` files), so they are parallel rather than identical. (checked)
+- Several `awq_*` sweep wrappers (`awq_alpha_sweep.sh`, `awq_f1_vs_f2.sh`, `awq_f2_alpha_sweep_wait.sh`) are one-off variants of the same sweep. (checked)
+- Several `flux2_*` oracle and sensitivity scripts for different pipeline stages (dit, vae, text, perstep); different targets, not copies. (checked)
 
 **Legacy or possibly dead**
 
-- scripts/depreciated/ (sic) holds collect_hessian.py; tests/depreciated/test_collect_hessian.py mirrors it
-- scripts/__pycache__ and tools/npu/__pycache__ are artifacts
+- `scripts/depreciated/collect_hessian.py` (sic); its test `test_collect_hessian.py` lives in `tests/depreciated/`
+- `scripts/hf_reference.py` hard-codes a user-specific model path and is a one-off
 
 **Documentation gaps**
 
-- no per-directory index; AGENTS.md at repo root says scripts/ owns reusable shell workflows
+- no per-script index; `scripts/README.md` gives the policy only
 
 ## tests/
 
@@ -928,21 +937,23 @@ Tests stay thin: they wrap binaries and compare against baselines, and do not se
 
 ## tools/
 
-*size: n/a (about 80 entries); confidence: medium*
+*size: n/a (4 top-level entries, 73 under tools/npu); verified against the code*
 
-Standalone Python and NPU tooling: oracles (qwen35 forward/layer0 oracles, oq_compact_group_sweep), and tools/npu/ (about 74 entries) which holds the AIE/IRON build scripts, bf16 .cc kernels for XDNA NPU, reference implementations (dflash_ref.py, dspark_ref.py) and an aiecost subdirectory.
+Standalone Python and NPU tooling. Top level: `oq_compact_group_sweep.py` (a numpy port of the OqPlusCompact quantizer for group-size sweeps), `qwen35_layer0_oracle.py` and `qwen35_full_forward_oracle.py` (independent numpy Qwen3.5 forwards), and `tools/npu/` for XDNA NPU kernels.
 
 **Key modules**
 
-- `tools/npu/build_*.py`: MLIR-AIE build scripts for each NPU kernel (qwen35, qwen3, dflash, dspark)
+- `tools/npu/build_*.py`: MLIR-AIE build scripts per NPU kernel (qwen35, qwen3, dflash; there is no build script for dspark)
 - `tools/npu/*.cc`: bf16 AIE kernels (rmsnorm, rope, softmax, attention, silu_mul, etc.)
-- `tools/npu/dflash_ref.py, dspark_ref.py, dflash_int8_sim.py`: reference and simulation oracles
-- `tools/npu/aiecost/`: AIE cost model subdirectory
+- `tools/npu/dflash_ref.py, dspark_ref.py, dflash_int8_sim.py, dspark_heads_npu.py`: reference, simulation and NPU-head scripts
+- `tools/npu/test_*.py`: NPU kernel tests
+- `tools/npu/aiecost/`: a Python package (`python -m`) for the AIE2/AIE2P latency cost model (docs/npu/aie2-cost-model-plan.md)
+- `tools/npu/triton_xdna/`: Triton-XDNA experiments
 - `tools/npu/npuenv.sh`: environment setup for the NPU toolchain
 
 **Usage and entry points**
 
-Run as Python or shell tools; NPU builds driven by the npu-kernel-build skill per the skill list.
+Run as Python or shell tools; the npu-kernel-build skill (`.claude/skills/npu-kernel-build/SKILL.md`) drives the NPU builds. `hipfire-arch-qwen35/build.rs`, `hipfire-xdna` examples and `hipfire-runtime/examples/dflash_ref_dump.rs` refer to these paths.
 
 **Design intent**
 
@@ -950,28 +961,28 @@ Holds the Python-allowed experiment and oracle tier (AGENTS allows Python for or
 
 **Possible duplication**
 
-- Qwen-family NPU build scripts repeat the same pattern; also in tools/npu/build_qwen35_rope.py vs tools/npu/build_qwen3_dflash_rope.py vs tools/npu/build_qwen3_headnorm_rope.py
-- Parallel .cc kernels for the same ops; also in tools/npu/rope_rotate_bf16.cc vs tools/npu/dflash_rope_bf16.cc vs tools/npu/qwen3_headnorm_rope_bf16.cc
-- Two oracle locations; also in tools/qwen35_layer0_oracle.py and tools/qwen35_full_forward_oracle.py vs top-level scripts/ oracles (scripts/hf_reference.py, scripts/dump_hf_hidden_states.py)
+- Qwen-family NPU build scripts repeat the same pattern (`build_qwen35_rope.py` 201 lines, `build_qwen3_dflash_rope.py` 130, `build_qwen3_headnorm_rope.py` 241), with large textual differences, so they are per-kernel variants, not copies. (checked)
+- Parallel .cc kernels for related ops: `rope_rotate_bf16.cc`, `dflash_rope_bf16.cc`, `qwen3_headnorm_rope_bf16.cc`; each fuses a different op set. (checked)
+- Oracles in two places: `tools/qwen35_*_oracle.py` (numpy, from safetensors, checked against the runtime) vs `scripts/hf_reference.py` and `scripts/dump_hf_hidden_states.py` (torch/HF reference dumps). Different methods, complementary rather than duplicate. (checked)
 
 **Legacy or possibly dead**
 
-- tools/npu/__pycache__ artifacts
+- No `__pycache__` directories are present in this tree.
 
 **Documentation gaps**
 
-- tools/npu/README.md not checked
+- there is no `tools/npu/README.md`; docs live under docs/npu/
 
 ## Cross-cutting notes
 
 - Scaffold crates with no dependents: hipfire-specdecode-dflash, -ddtree and -mtp are 10 to 11 line doc stubs. The real DFlash, DDTree and MTP implementations are still in hipfire-arch-qwen35/src/speculative.rs and mtp_spec.rs, so the extraction is incomplete.
 - Lock logic: checked. `hipfire-cli/src/commands/lock.rs` uses `hipfire-lock` throughout; the only local flock call is a non-blocking probe in `clear_stale_holder` that clears a dead holder line. Minor, not a second lock primitive.
-- ChatML framing is supposed to converge on hipfire-prompt, but the <|im_start|> literal still appears in hipfire-runtime, hipfire-arch-qwen35 (pflash.rs, speculative.rs), hipfire-detect and hipfire-atlas.
+- ChatML framing is supposed to converge on hipfire-prompt, but the <|im_start|> literal still appears in hipfire-runtime, hipfire-arch-qwen35 (pflash.rs, speculative.rs), and hipfire-detect (hipfire-atlas does not: the apparent match was `trim_start`).
 - Env reads: about 315 files call std::env::var directly, though hipfire-env is documented as the single declaration point and config resolution as the layer.
 - HFQM magic (b"HFQM") is redefined in hipfire-quantize (hessian_io.rs, tools/dspark_convert.rs) outside the hipfire-model owner.
 - Hashing helpers appear in hipfire-evidence (stable_hash_bytes), hipfire-hash (stable_hash_file_fallback), hipfire-runtime calibration/contracts.rs (stable_hash) and hipfire-detect (prompt_md5), plus MD5 copies in examples.
-- Two state-shape models coexist: hipfire-state (SequenceStateHandle, state-kind labels) and hipfire-mixer (per-layer mixer taxonomy), with the old KvCache and DeltaNetState still referenced per hipfire-mixer's doc.
-- Loop guard exists in hipfire-generate/src/loop_guard.rs and in hipfire-detect (LoopGuardMirror, consumed by hipfire-coherence).
-- Dead or stale paths: tests/orphaned/ (about 25 scripts not wired to gates), tests/depreciated/ and scripts/depreciated/ (collect_hessian), redline (no workspace dependents, phase research docs), and near-duplicate script names such as tests/orphaned/test-kernelsQA.sh beside test-kernels.sh.
+- hipfire-state (handles, reservations, eviction, state-kind labels) and hipfire-mixer (per-layer mixer taxonomy) are complementary, not duplicate (checked); the old KvCache and DeltaNetState are still referenced per hipfire-mixer's doc.
+- Loop guard exists in hipfire-generate/src/loop_guard.rs and in hipfire-detect (LoopGuardMirror, consumed by hipfire-coherence); the mirror is observational and keeps its own constants (checked).
+- Dead or stale paths: tests/orphaned/ (about 25 scripts not wired to gates), tests/depreciated/ and scripts/depreciated/ (collect_hessian), redline (no workspace dependents, phase research docs; its own docs recommend pivoting away), and near-duplicate script names such as tests/orphaned/test-kernelsQA.sh beside test-kernels.sh.
 - Passthrough subcommands in hipfire-cli (Atlas, Steer, HneuronsProbe, Hfq) forward to other binaries, so CLI coverage is partly indirect.
 - Verifiable-only-by-inference: the 'dependents' lists were built from Cargo.toml grep and are complete for direct path deps only. Code-level duplication claims are from targeted grep, not full reads.

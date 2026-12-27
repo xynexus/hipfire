@@ -30,9 +30,9 @@ Entry points for documentation: CLI (hipfire-cli commands/diffusion.rs, inspect.
 
 ## crates/hipfire-diffusion
 
-*confidence: medium*
+*verified against the code*
 
-Native diffusion runtime: HFQ diffusion metadata and inspection, batched request/plan types, the DiffusionPipeline (text encode, denoise loop, VAE decode, PNG/base64 output), per-family denoisers (transformer.rs for Flux/Krea-style MMDiT, unet.rs, flux3.rs, qwen21.rs, ltx.rs with audio and na_decoder), VAEs (vae.rs, wan_vae.rs), schedulers, GPU ops and HIP kernel strings, and quant encode/decode/calibration for oq4/oq8 diffusion tensors. Consumed by the server (sdapi, videos) and the CLI diffusion subcommands. Inference-side only; format conversion was split out to hipfire-diffusion-coexist.
+Native diffusion runtime: HFQ diffusion metadata and inspection, batched request/plan types, the DiffusionPipeline (text encode, denoise loop, VAE decode, PNG/base64 output), per-family denoisers (transformer.rs for Flux/Krea-style MMDiT, unet.rs, flux3.rs, qwen21.rs, ltx.rs with audio and na_decoder), VAEs (vae.rs, wan_vae.rs), schedulers, GPU ops and HIP kernel strings, and quant encode/decode/calibration for oq4/oq8 diffusion tensors. Consumed by hipfire-server (sdapi, videos), hipfire-cli (diffusion subcommands) and hipfire-eval (`executor_diffusion.rs`). Inference-side only; format conversion was split out to hipfire-diffusion-coexist.
 
 **Key modules**
 
@@ -44,34 +44,35 @@ Native diffusion runtime: HFQ diffusion metadata and inspection, batched request
 - `crates/hipfire-diffusion/src/ltx.rs`: LTX-2.3 video pipeline (Gemma 3 prompt encoder, joint video and audio transformer). ltx/audio.rs and ltx/na_decoder.rs are its submodules.
 - `crates/hipfire-diffusion/src/gpu_ops.rs`: HIP dispatch wrappers (5.9k lines) for diffusion boundary ops, with kernel sources in hip_kernels.rs (2.4k lines). ops_dispatch.rs routes between them.
 - `crates/hipfire-diffusion/src/quant_encode.rs`: oq4/oq8 encode for diffusion tensors, built on hipfire-quantize codecs. quant_decode.rs has a crate-local f32_to_f16_bits encoder.
-- `crates/hipfire-diffusion/src/superres.rs`: RRDBNet blocks for RealESRGAN pixel-space upscaling in the MrFlow staged pipeline.
+- `crates/hipfire-diffusion/src/superres.rs`: RRDBNet building blocks for RealESRGAN pixel-space upscaling in the MrFlow staged pipeline; the module header calls it scaffolding until the full net and MrFlow wiring land.
 - `crates/hipfire-diffusion/src/pipeline_plan.rs, pipeline_preflight.rs, pipeline_generate.rs`: Planning, preflight memory checks, and generation driver for the pipeline.
-- `crates/hipfire-diffusion/src/pause.rs`: Pause/resume control for in-flight generation.
+- `crates/hipfire-diffusion/src/pause.rs`: Pacing helper that decides how many pause offers to make between GPU-queue drains so a pause lands promptly (public module).
+- `crates/hipfire-diffusion/src/metadata.rs`, `denoise.rs`, `layers.rs`, `unet.rs`, `qwen21.rs`, `flux3.rs`, `tokenizer.rs`, `lazy_weight.rs`: metadata types re-exported at the root, denoise loop, shared layers, SDXL-style UNet, Qwen-Image 2.1, FLUX.3, tokenizers and lazily loaded weights.
 
 **Usage and entry points**
 
-Public API from lib.rs: DiffusionPipeline, DiffusionHipRuntimeOptions, DiffusionGenerationRuntimeOptions, LtxRuntime and VideoRequest (used by hipfire-server routes/videos.rs), DiffusionSuperResModel, inspect_hfq, is_diffusion_hfq, parse_diffusion_metadata, encode_rgb_batch_png_base64, AUDIO_RATE. Server: hipfire-server state.rs, routes/health.rs, routes/sdapi.rs, lib.rs. CLI: hipfire-cli commands/diffusion.rs (subcommands Import, Preflight, Smoke, Quantize, Calibrate, QuantDiff, CalibEval) and commands/inspect.rs. Env: HIPFIRE_DIFFUSION_CPU_REFERENCE selects the CPU oracle, per state.rs.
+Public API from lib.rs: DiffusionPipeline, DiffusionHipRuntimeOptions, DiffusionGenerationRuntimeOptions, LtxRuntime and VideoRequest (used by hipfire-server routes/videos.rs), DiffusionSuperResModel, inspect_hfq, is_diffusion_hfq, parse_diffusion_metadata, encode_rgb_batch_png_base64, AUDIO_RATE. Server: hipfire-server state.rs, routes/health.rs, routes/sdapi.rs, lib.rs. CLI: hipfire-cli commands/diffusion.rs (subcommands Import, Preflight, Smoke, Quantize, Calibrate, QuantDiff, CalibEval) and commands/inspect.rs. Also pub: `diffusion_arch_id_for_metadata`, `HFQ_ARCH_DIFFUSION`, `LazyWeight`, `edit_reference_size`, resize helpers and the `QT_DIFFUSION_*` tensor/section codes. Env: HIPFIRE_DIFFUSION_CPU_REFERENCE opts into the slow CPU oracle when no GPU runtime is used (hipfire-server state.rs, hipfire-cli commands/diffusion.rs).
 
 **Design intent**
 
-Cargo.toml description and lib.rs docs say the crate owns stable metadata and the batched runtime API, while Diffusers import is a separate concern. The split was made because AGENTS.md forbids format conversion in the serving binary. The crate still depends on hipfire-quantize (quant_encode, quant_calib) and hipfire-archs, so the runtime pulls in some offline code. Per-family denoisers are separate modules (flux3, qwen21, ltx, wan_vae) and the arch id is chosen from the denoiser class name (diffusion_arch_id_for_metadata). Legacy generic id HFQ_ARCH_DIFFUSION is kept for pre-A2 containers.
+The Cargo.toml description still says "metadata, import, and batched generation interfaces", which is stale: import now lives in hipfire-diffusion-coexist, which is only a dev-dependency here (for tests/import.rs; a dev-dep cycle, since coexist depends on this crate). The split was made because AGENTS.md forbids format conversion in the serving binary. The crate also depends on hipfire-quantize (quant_encode, quant_calib), hipfire-archs, hipfire-arch-api, hipfire-runtime, hipfire-model, hipfire-rdna, hip-bridge, hipfire-cpu and hipfire-primitives, so the runtime pulls in some offline code. Per-family denoisers are separate modules (flux3, qwen21, ltx, wan_vae) and the arch id is chosen by substring match on the metadata JSON (Flux2Transformer2DModel, Flux2KleinPipeline, SEFIInferencePipeline, Krea2Transformer2DModel, QwenImageTransformer2DModel) in diffusion_arch_id_for_metadata, falling back to the legacy id. Legacy generic id HFQ_ARCH_DIFFUSION is kept for pre-A2 containers.
 
 **Possible duplication**
 
-- f32 to f16 rounding encoder; also in crates/hipfire-primitives/src/conv.rs:58 f32_to_f16_bits; many examples under crates/hipfire-rdna/examples and crates/hipfire-runtime/examples redefine the same helpers (crates/hipfire-diffusion/src/quant_decode.rs keeps a crate-local rounding encoder on purpose (documented: primitives truncates).)
-- PNG encoding of RGB batches; also in crates/hipfire-server/src/routes/sdapi.rs (around lines 388, 6561, 6576, 6597); crates/hipfire-cli/src/commands/diffusion.rs:2551 (Besides crates/hipfire-diffusion/src/lib.rs:3307 encode_rgb_batch_png_base64, call sites build PngEncoder directly.)
-- Resize helpers; also in crates/hipfire-diffusion/src/tests/latent.rs (latent nearest-resize tests) (Implementations at crates/hipfire-diffusion/src/lib.rs:5147-5450 (smooth, nearest, cover, contain-fill for RGB and latents); tests live apart from the code.)
-- Scheduler config and step logic; also in crates/hipfire-diffusion/src/config.rs:292 SchedulerConfig and crates/hipfire-diffusion/src/scheduler.rs flow-match/Euler helpers (flow_match_euler_step, euler_step, ddim_step) (Config and step code are in different files; not necessarily duplicated.)
+- f32 to f16 rounding encoder; also in crates/hipfire-primitives/src/conv.rs:58 f32_to_f16_bits; many examples under crates/hipfire-rdna/examples and crates/hipfire-runtime/examples redefine the same helpers (crates/hipfire-diffusion/src/quant_decode.rs:19 keeps a crate-local rounding encoder on purpose (documented at line 15: primitives truncates).) (checked)
+- PNG encoding of RGB batches; also in crates/hipfire-server/src/routes/sdapi.rs (around lines 388, 6561, 6576, 6597); crates/hipfire-cli/src/commands/diffusion.rs:2551 (Besides crates/hipfire-diffusion/src/lib.rs:3307 encode_rgb_batch_png_base64, which builds a PngEncoder at 3334, sdapi.rs and the CLI build PngEncoder directly.) (checked)
+- Resize helpers; also in crates/hipfire-diffusion/src/tests/latent.rs (latent nearest-resize tests) (Implementations at crates/hipfire-diffusion/src/lib.rs:5173-5450 (nearest, cover, contain-fill for RGB; latents too); tests/latent.rs only tests them, so this is not duplication.) (checked)
+- Scheduler config and step logic; also in crates/hipfire-diffusion/src/config.rs:292 SchedulerConfig and crates/hipfire-diffusion/src/scheduler.rs flow-match/Euler helpers (flow_match_euler_step, euler_step, ddim_step) (Config and step code are in different files; not duplicated.) (checked)
 
 **Legacy or possibly dead**
 
-- HFQ_ARCH_DIFFUSION (0x30464944 'DIF0') generic id kept for pre-A2 containers; the code says so, and it is still routed.
-- Inline mod tests in lib.rs plus a large tests/ directory (about 15k lines) make lib.rs hard to navigate.
+- HFQ_ARCH_DIFFUSION (0x30464944 'DIF0') generic id kept for pre-A2 containers; the code says so, and it is the fallback of diffusion_arch_id_for_metadata and hipfire-archs treats it as a diffusion arch.
+- Inline mod tests in lib.rs plus a large tests/ directory (about 18k lines) make lib.rs hard to navigate.
 - Names flux3 and qwen21 are per-family modules with version-style names that are not obvious.
 
 ## crates/hipfire-diffusion-coexist
 
-*confidence: medium*
+*verified against the code*
 
 Offline, zero-GPU diffusion import and conversion. Converts Diffusers directories and single-file checkpoints (safetensors, PyTorch pickle, zip reader) into .hfq diffusion containers, plus RealESRGAN import. Kept out of the serving binary because it parses untrusted formats.
 
@@ -81,15 +82,15 @@ Offline, zero-GPU diffusion import and conversion. Converts Diffusers directorie
 
 **Usage and entry points**
 
-Library API used by hipfire-cli commands/diffusion.rs (DiffusersImportOptions, import_diffusers_to_hfq). Dev-dependency of hipfire-diffusion. Also reached through hipfire-coexistence per AGENTS.md (import/export belongs here).
+Library API used only by hipfire-cli commands/diffusion.rs (`hipfire diffusion import`: DiffusersImportOptions, import_diffusers_to_hfq; RealesrganImportOptions, import_realesrgan_to_hfq). It depends on hipfire-diffusion, hipfire-primitives and hipfire-runtime; hipfire-diffusion lists it only as a dev-dependency for tests/import.rs. hipfire-coexistence does not depend on it. Other pub items: ldm_vae_native_tensor_name, ldm_unet_native_tensor_name, parse_pytorch_state_dict, pytorch_tensor_is_contiguous, reorder_pytorch_storage_to_contiguous.
 
 **Design intent**
 
-Follows the AGENTS.md rule that format conversion belongs in hipfire-coexistence or a dedicated tooling crate, not in the daemon or server. Shared HFQ metadata types stay in hipfire-diffusion. Module doc says it mirrors the hipfire-gguf split.
+Follows the AGENTS.md rule that format conversion belongs in hipfire-coexistence or a dedicated tooling crate, not in the daemon or server; this is the dedicated tooling crate. Shared HFQ metadata types stay in hipfire-diffusion. Module doc says it mirrors the hipfire-gguf split.
 
 **Possible duplication**
 
-- LDM/BFL tensor-name mapping; also in crates/hipfire-diffusion/src/tests/import.rs (test helpers covering the same mapping) (Mapping logic (ldm_vae_native_tensor_name at line 1738, ldm_unet_native_tensor_name at 1835) lives only in coexist; the tests duplicate expectations.)
+- LDM/BFL tensor-name mapping; also in crates/hipfire-diffusion/src/tests/import.rs (test helpers covering the same mapping) (Mapping logic (ldm_vae_native_tensor_name at line 1738, ldm_unet_native_tensor_name at 1835) lives only in coexist; tests/import.rs calls it rather than reimplementing it, so no real duplication.) (checked)
 
 **Legacy or possibly dead**
 

@@ -94,45 +94,53 @@ Explicit split from hipfire-xdna: the crate doc says it 'intentionally does not 
 
 ## crates/hipfire-train
 
-*size: ~33.6k total (src ~16.5k; examples ~17k); confidence: medium*
+*size: ~33.6k total (src ~16.5k; examples ~17k); verified against the code*
 
-Training, quantization-aware calibration and autograd-style gradient work for hipfire models. Holds a GPU forward/backward stack (dense, linear-attention/DeltaNet, SSM, MoE blocks), loss and optimizer code, LoRA and checkpoint save/load, the DSpark and PFlash drafter trainers, rotation learning (SpinQuant-style R1/R2), OQ+/QTIP quant helpers, and HFQ weight loaders. Also ships a ratatui progress/ETA TUI for the trainer.
+Training and gradient work for hipfire models, built on its own un-fused fp32 forward with hand-written backward ops (it deliberately does not differentiate the fused inference kernels; see the header of `src/lib.rs` and the Cargo.toml description, "Phase 0 scaffold", though the crate has grown well past that). Holds dense, linear-attention (DeltaNet), SSM and MoE blocks, loss and AdamW code, LoRA and checkpoint save/load, the DSpark and PFlash/SSM drafter trainers, rotation learning (SpinQuant-style R1/R2), OQ+/QTIP quant simulation helpers, HFQ weight loaders, and the `hipfire-qat` binary.
 
 **Key modules**
 
-- `crates/hipfire-train/src/model.rs, block.rs, la_block.rs, ssm_block.rs, hybrid.rs`: Model and layer assembly: dense transformer block, linear-attention block, SSM block, hybrid stacking (model.rs ~1250 lines).
-- `crates/hipfire-train/src/ops/ (deltanet.rs, moe.rs, ...)`: Differentiable op kernels: DeltaNet scan (~760 lines), MoE routing and experts (~430 lines).
-- `crates/hipfire-train/src/loader.rs`: ~1400 lines. HFQ-to-f32 weight loaders for Llama, MoE, shared-expert, linear-attention layers, embed and lm_head (load_llama_fp32_hfq, load_dense_mlp_fp32, DequantHfq).
-- `crates/hipfire-train/src/dspark_drafter.rs, dspark_train.rs, dspark_loss.rs, drafter.rs, ssm_drafter.rs`: Drafter model definitions and training (DSpark ~1800 lines and ~1160 lines; SSM drafter; generic drafter).
+- `crates/hipfire-train/src/model.rs, block.rs, la_block.rs, ssm_block.rs, hybrid.rs`: Model and layer assembly: dense transformer block, linear-attention block, SSM block, hybrid stacking (model.rs ~1250 lines, `LlamaModel`).
+- `crates/hipfire-train/src/ops/`: One forward+backward op per file: attention, cross_entropy, deltanet (~760 lines), distill, gated_scan, linear, lora, moe (~430 lines), pflash_score, rmsnorm, rope, sigmoid, softmax, swiglu.
+- `crates/hipfire-train/src/optim.rs, train_loop.rs, checkpoint.rs, tensor.rs, config.rs`: `AdamW`, the drafter training loop (`TrainCfg`, `drafter_loop_init`, `drafter_loop_run_epochs`, `drafter_loop_finish`, `eval_ssm_drafter`), checkpoint IO, `TrainTensor`, and the minimal `LlamaConfig` parsed from HF `config.json`.
+- `crates/hipfire-train/src/loader.rs`: ~1400 lines. Loads weights as f32 through the `WeightSource` trait: `load_llama_fp32` (safetensors), `load_llama_fp32_hfq`, `load_dense_mlp_fp32`, `load_linear_attn_layer_fp32`, `load_moe_layer_fp32`, `load_target_f32`, `load_gemma3_target_f32`, `DequantHfq` (dequantizes an `HfqFile`).
+- `crates/hipfire-train/src/ssm_drafter.rs, drafter.rs, labels.rs`: The SSM/PFlash drafter and its label IO (`load_daemon_labels`, `save_ssm_drafter_weights`), shared with the daemon `train_drafter` op.
+- `crates/hipfire-train/src/dspark_drafter.rs, dspark_train.rs, dspark_loss.rs`: DSpark drafter model (~1800 lines), trainer (~1170) and loss. Used by examples only, not by the daemon.
 - `crates/hipfire-train/src/learn_rotation.rs, rotation.rs, a4_quant.rs`: Learned rotations (R1/R2) and 4-bit activation quant support.
-- `crates/hipfire-train/src/oqplus_quant.rs, qtip_quant.rs, hfq_patch.rs, latent_kv.rs, kv_noise.rs`: Quant helpers, HFQ patch writing (LoRA/weight patches), latent-KV and KV-noise experiments.
-- `crates/hipfire-train/src/bin/hipfire-qat.rs`: QAT driver binary (~1050 lines).
-- `crates/hipfire-train/examples/ (about 100 files)`: gradcheck_* (about 30 finite-difference checks per op/block), *_supra50m (recovery and overfit runs), verify_* (HFQ and MoE parity), pflash_* drafter probes, wa_matrix_sweep, w4a4 probes, export_*. These are the de facto test suite for the autograd.
+- `crates/hipfire-train/src/oqplus_quant.rs, qtip_quant.rs, latent_kv.rs, kv_noise.rs`: Quant and KV-compression simulation (forward-only STE perturbations) for recovery fine-tuning probes. `latent_kv` is used by `block.rs` and the `latent_kv_recovery` example.
+- `crates/hipfire-train/src/hfq_patch.rs`: Minimal `.hfq` reader (`parse_hfq`) and in-place BF16 norm patcher (`patch_norms_inplace`), used by the Path-A export and the recovery examples. It is not a LoRA writer.
+- `crates/hipfire-train/src/bin/hipfire-qat.rs`: Light QAT driver (~1050 lines): block-local RMSNorm recovery against the quantized artifact's own dequantized weights, qwen3.5 only.
+- `crates/hipfire-train/examples/` (82 files): 26 `gradcheck_*` finite-difference checks, `verify_*` HFQ/MoE/DeltaNet parity, `*_supra50m` recovery/overfit runs, `pflash_*` and `dspark_*` drafter tools, W4A4/rotation probes, `wa_matrix_sweep`, `export_*`. Together they are the main test surface for the autograd.
 
 **Usage and entry points**
 
-Binary: hipfire-qat (src/bin/hipfire-qat.rs). Library: pub mods listed in src/lib.rs, e.g. loader::load_llama_fp32_hfq, dspark_train, learn_rotation. Dependents: hipfire-daemon (daemon-side calibration/training), hipfire-eval (dev-dep). Examples are the main runnable surface. Config keys: the crate reads its own config.rs.
+- Binary `hipfire-qat` (`src/bin/hipfire-qat.rs`), run via the `hipfire qat` subcommand: `crates/hipfire-cli/src/commands/quantize.rs` (`run_qat`) finds the sibling binary (override `HIPFIRE_QAT_BIN`) and runs it under `hipfire lock run`; with `--detach` it submits a `qat` job instead. The CLI does not link this crate.
+- Daemon: `hipfire-daemon` depends on this crate; `crates/hipfire-daemon/src/handlers/train.rs` implements `pflash_labels`, `train_drafter` and `train_lora` (dispatched from `DaemonRequest::TrainDrafter` / `TrainLora` in `crates/hipfire-daemon/src/lib.rs`), which are micro-step-preemptible. They use `model::LlamaModel`, `optim::AdamW`, `ssm_drafter`, `train_loop`, `labels` and `loader`.
+- Library: pub mods listed in `src/lib.rs`; re-exports `LlamaConfig`, `load_llama_fp32`, `LlamaWeightsF32`, `TrainTensor`. Cargo feature `deltanet` enables the two kernel cross-check examples.
+- Dependents: only `hipfire-daemon` (Cargo.toml). `hipfire-eval` does not depend on it (only a comment mentions a future port of data loading), and `hipfire-quantize` only mentions `loader::uses_unit_offset_norm` in a comment.
 
 **Design intent**
 
-Training is inference-shaped GPU work, so per AGENTS.md it may live in the daemon, and the crate depends on hipfire-rdna, hipfire-runtime and hipfire-model rather than on hipfire-coexistence. The per-op gradcheck examples suggest correctness is validated op by op against finite differences. Loader code is split out so training can run on f32 weights while inference uses HFQ.
+Training is inference-shaped GPU work, so per AGENTS.md it may live in the daemon; the crate depends on hipfire-rdna, hipfire-runtime, hipfire-model, hipfire-kvquant and hipfire-primitives, not on hipfire-coexistence. A dedicated `gemm_f32_train` primitive in hipfire-rdna provides transposable GEMMs. Every op has a matching backward checked by a `gradcheck_*` example. Loaders produce f32 so training runs on un-fused fp32 while inference stays on HFQ.
 
 **Possible duplication**
 
-- f32 weight-loading and dequant (DequantHfq, load_*_fp32_hfq) that overlaps the inference-side HFQ loaders; also in Inference loaders in crates/hipfire-runtime and crates/hipfire-model (not diffed; inferred from the naming of HFQ loader functions)
-- Two drafter trainer families (drafter.rs/ssm_drafter.rs vs dspark_drafter.rs/dspark_train.rs) and matching pflash_drafter_* examples; also in crates/hipfire-train/examples/pflash_drafter_*.rs vs dspark_*.rs (overlap inferred from names)
-- LoRA weight handling; also in crates/hipfire-train/src/hfq_patch.rs vs crates/hipfire-lora-hfq and crates/hipfire-steer/src/lora.rs (inferred from names)
+- f32 weight loading and dequant (`DequantHfq`, `load_*_fp32_hfq`) versus inference-side HFQ loaders in hipfire-runtime and hipfire-model; it builds on `HfqFile` and `ModelSource` from those crates and widens to f32 for training, so it is a layer on top rather than a copy (not diffed in full)
+- Two drafter families: `ssm_drafter.rs`/`drafter.rs` (PFlash scoring drafter, wired to the daemon) versus `dspark_*` (DSpark, examples only); different models, shared label/loop ideas (checked)
+- `hfq_patch.rs` is a norm patcher plus HFQ parser, not LoRA handling, so it does not overlap `crates/hipfire-lora-hfq` or `crates/hipfire-steer/src/lora.rs` (checked); the earlier page claim and `docs/structure/duplication.md` line listing it as a LoRA adapter handler look wrong
+- `qtip_quant.rs` re-implements QTIP trellis encode against `crates/hipfire-quantize/src/qtip.rs` (its header says so), for simulation in recovery probes
 
 **Legacy or possibly dead**
 
 - Many one-off experiment examples (phase_joint_*, learned_r1_probe, learned_r2_w4a4_probe, w3_codec_compare, bake_oqplus_sim) may be superseded; not checked for use.
-- latent_kv.rs and kv_noise.rs look like experiment modules; their use in production was not verified.
-- hipfire-steer, ratatui TUI and crossterm are mentioned but the TUI wiring was not read.
+- `latent_kv.rs` and `kv_noise.rs` are research probes (their headers cite the latent-KV and kv-compression studies), wired only into `block.rs` and recovery examples.
+- `ratatui` and `crossterm` are declared in Cargo.toml ("progress/ETA TUI") but no source or example in the crate uses them; they look dead.
+- The Cargo.toml description ("Phase 0 scaffold", LoRA fine-tuning) is stale relative to the crate's scope.
 
 **Documentation gaps**
 
-- No crate-level //! doc in lib.rs; the purpose is only inferable from module names and the Cargo.toml comments.
-- No map of which examples are gradchecks vs experiments vs production tools.
+- No crate-level `//!` doc in lib.rs (only `//` comments pointing at `docs/plans/2026-06-17-hipfire-train-phase0.md`).
+- No map of which examples are gradchecks, experiments or production tools; `hipfire-qat` has a header comment but no `--help` text beyond the CLI wrapper.
 
 ## crates/hipfire-hneurons
 
