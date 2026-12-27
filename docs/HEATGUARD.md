@@ -60,13 +60,17 @@ CRITICAL, so hipfire unloaded the model it had just loaded and refused to reload
 it for about 25 s. Before a load that adds memory, and after the residency
 plan's evictions (so a model swap counts the memory it frees), `ensure_model_loaded`
 asks heatguard on `/run/heatguard/requests.sock` for what the plan says the load
-adds: the file size for a full load, the module budget for a paged one (heatguard
+adds: the file size for a full load, the module budget for a paged one, capped
+at the VRAM budget (so a paged model larger than RAM can load) (heatguard
 CONTRACT.md, "Reserving memory before a load").
 
 - **Granted:** heatguard ignores its PSI triggers while the reservation is held;
-  its MemAvailable floors still apply. hipfire holds it through the load and
-  60 s past it: PSI avg10 lags, and a MoE model's expert warm-up keeps faulting
-  for ~35 s after the load returns. heatguard caps a reservation at 120 s.
+  its MemAvailable floors still apply. hipfire holds it through the load, then
+  shrinks it to 1 byte (MemAvailable already counts the model, and the next load
+  must not pay for it twice) and holds that 60 s more: PSI avg10 lags, and a MoE model's expert warm-up keeps faulting
+  for ~35 s after the load returns. heatguard caps a reservation at 120 s from
+  its grant; the shrink restarts it. A resident model reloading with a larger
+  `max_seq` reserves 1 byte, just to mute the burst.
 - **Refused:** the request gets the same 503 (`memory_pressure`) as a LOW
   refusal, with heatguard's reason, and it counts in `loads_refused`.
 - **No socket or no answer within 2 s** (an older heatguard, or one that is

@@ -1097,7 +1097,7 @@ async fn apply_residency_evictions(
 }
 
 /// Reserve what `plan` says the load adds (the file for a full load, the module
-/// budget for a paged one) with heatguard, after the plan's evictions so the
+/// budget for a paged one, at most the VRAM budget) with heatguard, after the plan's evictions so the
 /// memory they free counts as free. Held until the caller's load returns, then
 /// for heatguard's PSI tail.
 async fn reserve_for_load(
@@ -1110,8 +1110,16 @@ async fn reserve_for_load(
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
     let usage = plan.resource_usage;
-    let bytes = usage.system_memory_bytes.saturating_add(usage.vram_bytes);
-    state.heatguard.reserve(model_arg, bytes).await
+    // A paged model never holds more than the VRAM budget, though an advisory
+    // budget plans it as Full (the whole file). A resident model reloading with a
+    // larger max_seq plans zero; a token byte still mutes its PSI burst.
+    let configured = state.config.lock().await.scheduler_vram_budget_bytes;
+    let budget = effective_vram_budget_bytes(state, configured).await;
+    let mut bytes = usage.system_memory_bytes.saturating_add(usage.vram_bytes);
+    if budget > 0 {
+        bytes = bytes.min(budget);
+    }
+    state.heatguard.reserve(model_arg, bytes.max(1)).await
 }
 
 async fn set_loaded_model_state(state: &SharedState, model_path: String, loaded: LoadedModelState) {

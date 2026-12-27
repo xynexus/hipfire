@@ -403,11 +403,31 @@ pub struct Reservation {
 }
 
 impl Drop for Reservation {
+    /// The load is done and MemAvailable already counts it, so first shrink the
+    /// reservation to a token size on the same connection: PSI stays muted for the
+    /// tail without charging the model twice against the next load. Then hold
+    /// the connection for the tail and close it.
     fn drop(&mut self) {
-        if let Some(stream) = self.stream.take() {
+        if let Some(mut stream) = self.stream.take() {
             let tail = self.tail;
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
                 rt.spawn(async move {
+                    use tokio::io::AsyncWriteExt;
+                    let resize = serde_json::json!({
+                        "op": "reserve",
+                        "bytes": 1,
+                        "ttl_s": tail.as_secs() + 10,
+                    });
+                    let exchange = async {
+                        stream.write_all(format!("{resize}\n").as_bytes()).await?;
+                        let mut line = String::new();
+                        tokio::io::BufReader::new(&mut stream)
+                            .read_line(&mut line)
+                            .await?;
+                        Ok::<_, std::io::Error>(line)
+                    };
+                    // Refused or unanswered: the full-size entry stays until its ttl.
+                    let _ = tokio::time::timeout(RESERVATION_REPLY, exchange).await;
                     tokio::time::sleep(tail).await;
                     drop(stream);
                 });
@@ -738,32 +758,41 @@ mod tests {
             Ok(None)
         ));
 
-        // A fake heatguard granting even sizes and refusing odd ones; it reports
-        // when the client closes.
+        // A fake heatguard with room for 100 bytes across every connection; a
+        // connection's new request replaces its old one. It reports closes.
         let listener = tokio::net::UnixListener::bind(dir.path().join("requests.sock")).unwrap();
         let (closed_tx, mut closed_rx) = tokio::sync::mpsc::unbounded_channel();
+        let held = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         tokio::spawn(async move {
-            loop {
+            for conn in 0u32.. {
                 let (mut s, _) = listener.accept().await.unwrap();
-                let tx = closed_tx.clone();
+                let (tx, held) = (closed_tx.clone(), held.clone());
                 tokio::spawn(async move {
                     let (r, mut w) = s.split();
                     let mut lines = tokio::io::BufReader::new(r).lines();
                     while let Ok(Some(line)) = lines.next_line().await {
                         let v: Value = serde_json::from_str(&line).unwrap();
-                        let reply = if v["bytes"].as_u64().unwrap() % 2 == 0 {
-                            r#"{"ok":true,"expires_in_s":120}"#
-                        } else {
-                            r#"{"ok":false,"reason":"below the floor"}"#
+                        let bytes = v["bytes"].as_u64().unwrap();
+                        let reply = {
+                            let mut h = held.lock().unwrap();
+                            let others: u64 =
+                                h.iter().filter(|(c, _)| **c != conn).map(|(_, b)| *b).sum();
+                            if others + bytes <= 100 {
+                                h.insert(conn, bytes);
+                                r#"{"ok":true,"expires_in_s":120}"#
+                            } else {
+                                r#"{"ok":false,"reason":"below the floor"}"#
+                            }
                         };
                         w.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
                     }
+                    held.lock().unwrap().remove(&conn);
                     let _ = tx.send(());
                 });
             }
         });
 
-        let err = reserve_in(dir.path(), "m", 3, TAIL).await.err().unwrap();
+        let err = reserve_in(dir.path(), "m", 101, TAIL).await.err().unwrap();
         assert!(
             err.starts_with("memory pressure") && err.contains("below the floor"),
             "{err}"
@@ -773,17 +802,27 @@ mod tests {
             "refused connection closed"
         );
 
-        let held = reserve_in(dir.path(), "m", 2, TAIL)
+        // Two back-to-back 60-byte loads: while the first is loading the second
+        // doesn't fit; once it is done its tail is charged a token byte, so the
+        // second does.
+        let first = reserve_in(dir.path(), "a", 60, TAIL)
             .await
             .unwrap()
             .expect("granted");
-        drop(held);
-        // Still held through the tail, then released by closing.
-        tokio::time::sleep(TAIL / 2).await;
+        assert!(reserve_in(dir.path(), "b", 60, TAIL).await.is_err());
+        assert!(closed_rx.recv().await.is_some());
+        drop(first);
+        tokio::time::sleep(TAIL / 4).await;
+        let second = reserve_in(dir.path(), "b", 60, TAIL)
+            .await
+            .unwrap()
+            .expect("granted after the first load");
+        // The first is still held through its tail, then released by closing.
         assert!(closed_rx.try_recv().is_err(), "released before the tail");
         tokio::time::timeout(Duration::from_secs(5), closed_rx.recv())
             .await
             .unwrap();
+        drop(second);
     }
 
     #[tokio::test]
