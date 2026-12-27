@@ -400,6 +400,7 @@ const RESERVATION_REPLY: Duration = Duration::from_secs(2);
 pub struct Reservation {
     stream: Option<tokio::net::UnixStream>,
     tail: Duration,
+    label: String,
 }
 
 impl Drop for Reservation {
@@ -409,7 +410,7 @@ impl Drop for Reservation {
     /// the connection for the tail and close it.
     fn drop(&mut self) {
         if let Some(mut stream) = self.stream.take() {
-            let tail = self.tail;
+            let (tail, label) = (self.tail, std::mem::take(&mut self.label));
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
                 rt.spawn(async move {
                     use tokio::io::AsyncWriteExt;
@@ -417,6 +418,7 @@ impl Drop for Reservation {
                         "op": "reserve",
                         "bytes": 1,
                         "ttl_s": tail.as_secs() + 10,
+                        "label": label,
                     });
                     let exchange = async {
                         stream.write_all(format!("{resize}\n").as_bytes()).await?;
@@ -479,6 +481,7 @@ pub async fn reserve_in(
         return Ok(Some(Reservation {
             stream: Some(stream),
             tail,
+            label: model.to_string(),
         }));
     }
     let reason = reply["reason"].as_str().unwrap_or("no reason given");

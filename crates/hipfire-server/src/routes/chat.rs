@@ -629,6 +629,11 @@ pub(crate) async fn ensure_model_loaded(
         .map_err(|e| e.to_string())?;
     params.residency_mode = Some(residency_plan.residency_mode.as_str().to_string());
     params.module_vram_budget_bytes = residency_plan.module_vram_budget_bytes;
+    // Before the engine lock: uncached, this asks the engine for its inventory.
+    let reserve_cap = {
+        let configured = state.config.lock().await.scheduler_vram_budget_bytes;
+        effective_vram_budget_bytes(state, configured).await
+    };
 
     // Fast path: the model is already loaded with sufficient max_seq. Return its
     // context without touching the engine mutex. The batch runner takes the
@@ -702,7 +707,8 @@ pub(crate) async fn ensure_model_loaded(
                     );
                 }
                 apply_residency_evictions(state, eng, &residency_plan).await?;
-                let _reservation = reserve_for_load(state, model_arg, &residency_plan).await?;
+                let _reservation =
+                    reserve_for_load(state, model_arg, &residency_plan, reserve_cap).await?;
                 let loaded = eng
                     .load_with_worker_key_id(
                         &model_file,
@@ -760,7 +766,7 @@ pub(crate) async fn ensure_model_loaded(
         .map_err(|e| e.to_string())?
         .with_serving_deadlines();
     apply_residency_evictions(state, &mut engine, &residency_plan).await?;
-    let _reservation = reserve_for_load(state, model_arg, &residency_plan).await?;
+    let _reservation = reserve_for_load(state, model_arg, &residency_plan, reserve_cap).await?;
     let loaded = engine
         .load_with_worker_key_id(
             &model_file,
@@ -1104,20 +1110,20 @@ async fn reserve_for_load(
     state: &SharedState,
     model_arg: &str,
     plan: &hipfire_scheduler::ModelResidencyPlan,
+    cap: u64,
 ) -> Result<Option<crate::heatguard::Reservation>, String> {
     if !plan.unload_worker_key_ids.is_empty() {
         // heatguard's MemAvailable is up to 0.5 s old; let it see the unload.
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
     let usage = plan.resource_usage;
-    // A paged model never holds more than the VRAM budget, though an advisory
-    // budget plans it as Full (the whole file). A resident model reloading with a
-    // larger max_seq plans zero; a token byte still mutes its PSI burst.
-    let configured = state.config.lock().await.scheduler_vram_budget_bytes;
-    let budget = effective_vram_budget_bytes(state, configured).await;
+    // An estimate, capped at the VRAM budget: an advisory budget plans a paged
+    // model as Full (the whole file, which may exceed RAM), and heatguard's
+    // floors catch whatever paging adds past it. A resident model reloading with
+    // a larger max_seq plans zero; a token byte still mutes its PSI burst.
     let mut bytes = usage.system_memory_bytes.saturating_add(usage.vram_bytes);
-    if budget > 0 {
-        bytes = bytes.min(budget);
+    if cap > 0 {
+        bytes = bytes.min(cap);
     }
     state.heatguard.reserve(model_arg, bytes.max(1)).await
 }
