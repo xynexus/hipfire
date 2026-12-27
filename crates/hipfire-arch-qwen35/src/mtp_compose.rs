@@ -1362,6 +1362,8 @@ pub fn spec_step_dflash_mtp_tree(
 
 /// Top-K argmax indices from a logits row, in descending log-prob order.
 /// Returns up to `k` indices; if `k > vocab` the result is truncated.
+// Not `calibration::topk_logits`: on exact ties this heap keeps the higher index,
+// so switching would change MTP drafts on tied logits.
 fn topk_indices(logits: &[f32], k: usize) -> Vec<u32> {
     let vocab = logits.len();
     let k = k.min(vocab);

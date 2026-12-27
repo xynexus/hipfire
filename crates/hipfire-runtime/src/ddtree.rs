@@ -623,6 +623,7 @@ pub fn linearize_tree_with_parents(
 /// Outputs: `(top_tokens [rows*k], top_log_probs [rows*k])`. Log-probs are
 /// computed once per row via log-sum-exp (numerically stable) and then
 /// subtracted from each top-K logit.
+// Per-row top-k with log-probs; `calibration::topk_logits` is single-row, raw logits.
 pub fn topk_from_logits(
     logits: &[f32],
     rows: usize,

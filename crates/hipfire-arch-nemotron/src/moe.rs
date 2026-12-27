@@ -50,13 +50,11 @@ fn matvec(w: &[f32], x: &[f32], out: usize, n_in: usize) -> Vec<f32> {
 }
 
 fn topk_indices(scores_for_choice: &[f32], k: usize) -> Vec<usize> {
-    let mut indexed = scores_for_choice
-        .iter()
-        .copied()
-        .enumerate()
-        .collect::<Vec<_>>();
-    indexed.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    indexed.into_iter().take(k).map(|(i, _)| i).collect()
+    // Same order as the old full sort: score descending, lower index on ties.
+    hipfire_runtime::calibration::topk_logits(scores_for_choice, k)
+        .into_iter()
+        .map(|(i, _)| i as usize)
+        .collect()
 }
 
 /// CPU reference for a routed ReLU2 MoE block.
