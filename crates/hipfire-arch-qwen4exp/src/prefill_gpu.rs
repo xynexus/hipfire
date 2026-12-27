@@ -1150,12 +1150,7 @@ fn qsa_rows(
     let l = pos0 + n;
     let nb_total = l / ratio;
     let words = nb_total.div_ceil(32).max(1);
-    // Bounded by the selection kernel's LDS (~48K tokens); longer falls back.
-    let batched = qsa_dense_enabled()
-        && gpu.arch_caps.has_wmma_w32()
-        && cfg.head_dim <= 256
-        && words <= 512
-        && nb_total <= 12_000;
+    let batched = qsa_dense_enabled() && gpu.arch_caps.has_wmma_w32() && cfg.head_dim <= 256;
     let dense = if batched { n } else { 0 };
     // `fused`: the query is final in `q_qn` and the gate is still in the bf16
     // `q_qg` row (only where every row takes the batched attention below).

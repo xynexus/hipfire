@@ -382,7 +382,7 @@ fi
 # Composed GPU-vs-CPU parities. Each name below is a SEQUENCE of kernels checked
 # against the CPU reference that `reference_oracle.rs` pins to upstream.
 for ex in parity_gdn_gpu_vs_cpu parity_hc_gpu_vs_cpu parity_ple_gpu_vs_cpu \
-          parity_indexer_gpu_vs_cpu parity_qsa_attn_gpu_vs_cpu \
+          parity_indexer_gpu_vs_cpu parity_qsa_attn_gpu_vs_cpu parity_qsa_select_long \
           parity_moe_gpu_vs_cpu parity_trunk_gpu_vs_cpu \
           parity_vision_gpu_vs_cpu; do
   if ! cargo build --quiet --release -p hipfire-arch-qwen4exp --example "$ex" 2>&1 | tail -5; then

@@ -4787,8 +4787,15 @@ impl Gpu {
         )
     }
 
+    /// Blocks whose scores fit the selection kernel's LDS (~48K tokens at ratio 4).
+    pub const QSA_SELECT_LDS_BLOCKS: usize = 12_000;
+    /// Per-launch cap on score scratch past [`Self::QSA_SELECT_LDS_BLOCKS`]: rows
+    /// go in groups small enough that `rows * n_heads * blocks` f32 fits.
+    const QSA_SELECT_SCORE_BYTES: usize = 256 << 20;
+
     /// Every prefill row's QSA block selection as a bitmask (see
-    /// `qsa_select_rows.hip`). `n_blocks_max` sizes the score LDS.
+    /// `qsa_select_rows.hip`). `n_blocks_max` sizes the score LDS; past
+    /// [`Self::QSA_SELECT_LDS_BLOCKS`] the scores and mask live in global memory.
     #[allow(clippy::too_many_arguments)]
     pub fn qsa_select_rows_mask(
         &mut self,
@@ -4805,7 +4812,30 @@ impl Gpu {
         n_blocks_max: usize,
     ) -> HipResult<()> {
         self.bind_thread()?;
-        assert!(words <= 512 && n_heads * head_dim <= 1024);
+        assert!(n_heads * head_dim <= 1024);
+        let nb = n_blocks_max.max(1);
+        let long = nb > Self::QSA_SELECT_LDS_BLOCKS;
+        let group = (Self::QSA_SELECT_SCORE_BYTES / (n_heads.max(1) * nb * 4)).max(1);
+        if long && group < rows {
+            let qw = n_heads * head_dim;
+            for r0 in (0..rows).step_by(group) {
+                let n = group.min(rows - r0);
+                self.qsa_select_rows_mask(
+                    &ix_q.sub_offset(r0 * qw, n * qw),
+                    block_keys,
+                    &mask.sub_offset(r0 * words, n * words),
+                    n,
+                    pos0 + r0,
+                    ratio,
+                    k_max,
+                    n_heads,
+                    head_dim,
+                    words,
+                    n_blocks_max,
+                )?;
+            }
+            return Ok(());
+        }
         self.ensure_kernel(
             "qsa_select_rows",
             kernels::QSA_SELECT_ROWS_SRC,
@@ -4813,7 +4843,6 @@ impl Gpu {
         )?;
         // A verify's few rows: score on every CU first (`qsa_score_rows`), the
         // select kernel then only top-k's. HIPFIRE_QSA_SCORE_ROWS=0 is the A/B.
-        let nb = n_blocks_max.max(1);
         let pre = if rows <= 8
             && head_dim <= 256
             && std::env::var("HIPFIRE_QSA_SCORE_ROWS").as_deref() != Ok("0")
@@ -4864,18 +4893,24 @@ impl Gpu {
             }
             p => p,
         };
+        let gsc = if long {
+            Some(self.alloc_tensor(&[rows * nb], DType::F32)?)
+        } else {
+            None
+        };
         let r = self.launch_kernargs(
             "qsa_select_rows_mask",
             [rows as u32, 1, 1],
             [256, 1, 1],
-            (nb * 4) as u32,
+            if long { 0 } else { (nb * 4) as u32 },
             &kernargs![ptr ix_q.buf.as_ptr(), ptr block_keys.buf.as_ptr(), ptr mask.buf.as_ptr(),
                        i32 pos0 as i32, i32 ratio as i32, i32 k_max as i32, i32 n_heads as i32,
                        i32 head_dim as i32, i32 words as i32,
                        ptr pre.as_ref().map_or(std::ptr::null_mut(), |t| t.buf.as_ptr()),
-                       i32 nb as i32, i32 pre_heads as i32],
+                       i32 nb as i32, i32 pre_heads as i32,
+                       ptr gsc.as_ref().map_or(std::ptr::null_mut(), |t| t.buf.as_ptr())],
         );
-        if let Some(t) = pre {
+        for t in [pre, gsc].into_iter().flatten() {
             self.free_tensor(t)?;
         }
         r

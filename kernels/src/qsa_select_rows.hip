@@ -15,7 +15,9 @@
 // The prefill used to run pool + score + top-k + select + a host sync for the
 // selected count once per row per layer.
 //
-// grid = [rows], block = 256, dynamic LDS = 4 * n_blocks_max bytes.
+// grid = [rows], block = 256, dynamic LDS = 4 * n_blocks_max bytes. A prefix too
+// long for that (`gsc` non-null) keeps the scores in gsc[rows][pre_stride] and
+// sets mask bits in global memory when words > 512; dynamic LDS is then 0.
 
 #include <hip/hip_runtime.h>
 
@@ -77,9 +79,10 @@ extern "C" __launch_bounds__(QSR_T) __global__ void qsa_select_rows_mask(
     int pos0, int ratio, int k_max, int n_heads, int head_dim, int words,
     const float* __restrict__ pre,         // [rows][pre_stride] qsa_score_rows, or null
     int pre_stride,
-    int pre_heads                          // > 0: pre is [rows][pre_heads][pre_stride] raw q.k
+    int pre_heads,                         // > 0: pre is [rows][pre_heads][pre_stride] raw q.k
+    float* __restrict__ gsc                // [rows][pre_stride] score scratch, or null (LDS)
 ) {
-    extern __shared__ float sc[];
+    extern __shared__ float lds_sc[];
     __shared__ float qs[4 * 256];
     __shared__ float red[QSR_T];
     __shared__ int ired[QSR_T];
@@ -91,13 +94,15 @@ extern "C" __launch_bounds__(QSR_T) __global__ void qsa_select_rows_mask(
     const int r = blockIdx.x;
     const int nb = (pos0 + r + 1) / ratio;
     unsigned int* m = mask + (long long)r * words;
+    float* sc = gsc ? gsc + (long long)r * pre_stride : lds_sc;
+    unsigned int* bw = words > 512 ? m : bits;
     const int k = k_max < nb ? k_max : nb;
-    for (int w = tid; w < words; w += QSR_T) bits[w] = 0u;
+    for (int w = tid; w < words; w += QSR_T) bw[w] = 0u;
     __syncthreads();
     if (k >= nb) {
-        for (int b = tid; b < nb; b += QSR_T) atomicOr(&bits[b >> 5], 1u << (b & 31));
+        for (int b = tid; b < nb; b += QSR_T) atomicOr(&bw[b >> 5], 1u << (b & 31));
         __syncthreads();
-        for (int w = tid; w < words; w += QSR_T) m[w] = bits[w];
+        if (bw == bits) for (int w = tid; w < words; w += QSR_T) m[w] = bits[w];
         return;
     }
     const int qw = n_heads * head_dim;
@@ -149,7 +154,7 @@ extern "C" __launch_bounds__(QSR_T) __global__ void qsa_select_rows_mask(
     const float t = s_hi;
     int c = 0;
     for (int i = tid; i < nb; i += QSR_T) {
-        if (sc[i] > t) { atomicOr(&bits[i >> 5], 1u << (i & 31)); c += 1; }
+        if (sc[i] > t) { atomicOr(&bw[i >> 5], 1u << (i & 31)); c += 1; }
     }
     ired[tid] = c; __syncthreads();
     for (int s = QSR_T / 2; s > 0; s >>= 1) { if (tid < s) ired[tid] += ired[tid + s]; __syncthreads(); }
@@ -165,10 +170,10 @@ extern "C" __launch_bounds__(QSR_T) __global__ void qsa_select_rows_mask(
         if (tid == 0) {
             int need = k - s_above;
             for (int i = 0; i < nb && need > 0; ++i) {
-                if (sc[i] == s_band) { bits[i >> 5] |= 1u << (i & 31); --need; }
+                if (sc[i] == s_band) { bw[i >> 5] |= 1u << (i & 31); --need; }
             }
         }
     }
     __syncthreads();
-    for (int w = tid; w < words; w += QSR_T) m[w] = bits[w];
+    if (bw == bits) for (int w = tid; w < words; w += QSR_T) m[w] = bits[w];
 }
