@@ -16,7 +16,7 @@ use hipfire_scheduler::{
     server_prefill_batch_enabled, SchedulerPolicyEnv, WorkloadClass, WorkloadResources,
     WorkloadSpec,
 };
-use image::{ImageEncoder, Rgba, RgbaImage};
+use image::{Rgba, RgbaImage};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -384,16 +384,7 @@ fn normalize_sdapi_base64_image_to_png(image: &str) -> Result<String, DiffusionE
             DiffusionError::InvalidRequest(format!("extras image is invalid: {error}"))
         })?
         .to_rgb8();
-    let mut png = Vec::new();
-    image::codecs::png::PngEncoder::new(&mut png)
-        .write_image(
-            decoded.as_raw(),
-            decoded.width(),
-            decoded.height(),
-            image::ColorType::Rgb8.into(),
-        )
-        .map_err(|error| DiffusionError::Io(format!("failed to encode extras PNG: {error}")))?;
-    Ok(base64::engine::general_purpose::STANDARD.encode(png))
+    hipfire_diffusion::rgb8_png_base64(decoded.as_raw(), decoded.width(), decoded.height())
 }
 
 async fn resolve_diffusion_hfq_for_request(
@@ -6550,38 +6541,24 @@ mod tests {
     }
 
     fn tiny_png_base64_with_dimensions(width: u32, height: u32) -> String {
-        use image::ImageEncoder;
-
         let mut pixels = Vec::with_capacity((width * height * 3) as usize);
         for idx in 0..(width * height) {
             let red = if idx % 2 == 0 { 255 } else { 64 };
             pixels.extend_from_slice(&[red, 0, 0]);
         }
-        let mut png = Vec::new();
-        image::codecs::png::PngEncoder::new(&mut png)
-            .write_image(&pixels, width, height, image::ColorType::Rgb8.into())
-            .unwrap();
-        base64::engine::general_purpose::STANDARD.encode(png)
+        hipfire_diffusion::rgb8_png_base64(&pixels, width, height).unwrap()
     }
 
     fn tiny_mask_png_base64(width: u32, height: u32) -> String {
-        use image::ImageEncoder;
-
         let mut pixels = Vec::with_capacity((width * height * 3) as usize);
         for idx in 0..(width * height) {
             let value = if idx % 2 == 0 { 255 } else { 0 };
             pixels.extend_from_slice(&[value, value, value]);
         }
-        let mut png = Vec::new();
-        image::codecs::png::PngEncoder::new(&mut png)
-            .write_image(&pixels, width, height, image::ColorType::Rgb8.into())
-            .unwrap();
-        base64::engine::general_purpose::STANDARD.encode(png)
+        hipfire_diffusion::rgb8_png_base64(&pixels, width, height).unwrap()
     }
 
     fn rect_mask_png_base64(width: u32, height: u32, x1: u32, y1: u32, x2: u32, y2: u32) -> String {
-        use image::ImageEncoder;
-
         let mut pixels = Vec::with_capacity((width * height * 3) as usize);
         for y in 0..height {
             for x in 0..width {
@@ -6593,11 +6570,7 @@ mod tests {
                 pixels.extend_from_slice(&[value, value, value]);
             }
         }
-        let mut png = Vec::new();
-        image::codecs::png::PngEncoder::new(&mut png)
-            .write_image(&pixels, width, height, image::ColorType::Rgb8.into())
-            .unwrap();
-        base64::engine::general_purpose::STANDARD.encode(png)
+        hipfire_diffusion::rgb8_png_base64(&pixels, width, height).unwrap()
     }
 
     #[test]

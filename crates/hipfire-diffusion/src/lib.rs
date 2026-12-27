@@ -3330,18 +3330,18 @@ pub fn encode_rgb_batch_png_base64(batch: &RgbImageBatch) -> DiffusionResult<Vec
     for idx in 0..batch.batch {
         let start = idx * bytes_per_image;
         let end = start + bytes_per_image;
-        let mut png = Vec::new();
-        PngEncoder::new(&mut png)
-            .write_image(
-                &batch.data[start..end],
-                width,
-                height,
-                ColorType::Rgb8.into(),
-            )
-            .map_err(|err| DiffusionError::Io(format!("PNG encode failed: {err}")))?;
-        encoded.push(base64::engine::general_purpose::STANDARD.encode(png));
+        encoded.push(rgb8_png_base64(&batch.data[start..end], width, height)?);
     }
     Ok(encoded)
+}
+
+/// Encode packed RGB8 pixels as a base64 PNG, the image form the APIs return.
+pub fn rgb8_png_base64(pixels: &[u8], width: u32, height: u32) -> Result<String, DiffusionError> {
+    let mut png = Vec::new();
+    PngEncoder::new(&mut png)
+        .write_image(pixels, width, height, ColorType::Rgb8.into())
+        .map_err(|err| DiffusionError::Io(format!("PNG encode failed: {err}")))?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(png))
 }
 
 fn nchw_to_bsc(input: &CpuTensor) -> DiffusionResult<CpuTensor> {

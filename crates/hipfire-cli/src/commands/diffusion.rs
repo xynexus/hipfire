@@ -2169,7 +2169,6 @@ fn validate_png_file(path: &Path, width: u32, height: u32) -> anyhow::Result<Png
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::ImageEncoder;
 
     fn txt2img_args() -> DiffusionTxt2ImgArgs {
         DiffusionTxt2ImgArgs {
@@ -2547,15 +2546,6 @@ mod tests {
 
     fn tiny_png_base64(width: u32, height: u32, value: u8) -> String {
         let bytes = (width as usize) * (height as usize) * 3;
-        let mut png = Vec::new();
-        image::codecs::png::PngEncoder::new(&mut png)
-            .write_image(
-                &vec![value; bytes],
-                width,
-                height,
-                image::ColorType::Rgb8.into(),
-            )
-            .unwrap();
-        base64::engine::general_purpose::STANDARD.encode(png)
+        hipfire_diffusion::rgb8_png_base64(&vec![value; bytes], width, height).unwrap()
     }
 }
