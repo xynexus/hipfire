@@ -1,0 +1,192 @@
+[
+ {
+  "case": "single_32k",
+  "gtt_before_mib": 62086,
+  "prompt_tokens": 32199,
+  "seconds": 12.1,
+  "answer": "mauve-velociraptor-7741",
+  "scores": [
+   {
+    "class": "correct"
+   }
+  ],
+  "gtt_after_mib": 64032
+ },
+ {
+  "case": "five_32k",
+  "gtt_before_mib": 64032,
+  "prompt_tokens": 32304,
+  "seconds": 12.5,
+  "answer": "Track 1: amber-lynx-3108\nTrack 2: cobalt-ibis-7942\nTrack 3: verdant-oryx-5519\nTrack 4: crimson-stork-2063\nTrack 5: onyx-marlin-8857",
+  "scores": [
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   }
+  ],
+  "gtt_after_mib": 65115
+ },
+ {
+  "case": "single_128k",
+  "gtt_before_mib": 65115,
+  "prompt_tokens": 115502,
+  "seconds": 50.6,
+  "answer": "mauve-velociraptor-7741",
+  "scores": [
+   {
+    "class": "correct"
+   }
+  ],
+  "gtt_after_mib": 68090
+ },
+ {
+  "case": "five_128k",
+  "gtt_before_mib": 68090,
+  "prompt_tokens": 115607,
+  "seconds": 55.0,
+  "answer": "Track 1: amber-lynx-3108\nTrack 2: cobalt-ibis-7942\nTrack 3: verdant-oryx-5519\nTrack 4: crimson-stork-2063\nTrack 5: onyx-marlin-8857",
+  "scores": [
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   }
+  ],
+  "gtt_after_mib": 73261
+ },
+ {
+  "case": "single_250k",
+  "gtt_before_mib": 61781,
+  "prompt_tokens": 219442,
+  "seconds": 114.2,
+  "answer": "mauve-velociraptor-7741",
+  "scores": [
+   {
+    "class": "correct"
+   }
+  ],
+  "gtt_after_mib": 71495
+ },
+ {
+  "case": "five_250k",
+  "gtt_before_mib": 71581,
+  "prompt_tokens": 219547,
+  "seconds": 116.1,
+  "answer": "**Track 1: amber-lynx-3108**\n**Track 2: cobalt-ibis-7942**\n**Track 3: verdant-oryx-5519**\n**Track 4: crimson-stork-2063**\n**Track 5: onyx-marlin-8857**",
+  "scores": [
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   }
+  ],
+  "gtt_after_mib": 78197
+ },
+ {
+  "case": "single_500k",
+  "gtt_before_mib": 66476,
+  "prompt_tokens": 440534,
+  "seconds": 368.0,
+  "answer": "mauve-velociraptor-7741",
+  "scores": [
+   {
+    "class": "correct"
+   }
+  ],
+  "gtt_after_mib": 85346
+ },
+ {
+  "case": "five_500k",
+  "gtt_before_mib": 85346,
+  "prompt_tokens": 440639,
+  "seconds": 372.9,
+  "answer": "Track 1: amber-lynx-3108\nTrack 2: cobalt-ibis-7942\nTrack 3: verdant-oryx-5519\nTrack 4: crimson-stork-2063\nTrack 5: onyx-marlin-8857",
+  "scores": [
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   }
+  ],
+  "gtt_after_mib": 98769
+ },
+ {
+  "case": "single_920k",
+  "gtt_before_mib": 65538,
+  "prompt_tokens": 779860,
+  "seconds": 1033.0,
+  "answer": "mauve-velociraptor-7741",
+  "scores": [
+   {
+    "class": "correct"
+   }
+  ],
+  "gtt_after_mib": 98892
+ },
+ {
+  "case": "five_920k",
+  "gtt_before_mib": 98892,
+  "prompt_tokens": 779965,
+  "seconds": 1004.7,
+  "answer": "Track 1: amber-lynx-3108\nTrack 2: cobalt-ibis-7942\nTrack 3: verdant-oryx-5519\nTrack 4: crimson-stork-2063\nTrack 5: onyx-marlin-8857",
+  "scores": [
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   }
+  ],
+  "gtt_after_mib": 77953
+ }
+]

@@ -1,0 +1,27 @@
+[
+ {
+  "case": "five_920k",
+  "gtt_before_mib": 65535,
+  "prompt_tokens": 779965,
+  "seconds": 1036.0,
+  "answer": "Track 1: amber-lynx-3108\nTrack 2: cobalt-ibis-7942\nTrack 3: verdant-oryx-5519\nTrack 4: crimson-stork-2063\nTrack 5: onyx-marlin-8857",
+  "scores": [
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   }
+  ],
+  "gtt_after_mib": 93170
+ }
+]

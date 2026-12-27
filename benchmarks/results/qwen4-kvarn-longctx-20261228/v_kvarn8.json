@@ -1,0 +1,202 @@
+[
+ {
+  "case": "five_128k_v0",
+  "gtt_before_mib": 66878,
+  "prompt_tokens": 115607,
+  "seconds": 50.7,
+  "answer": "Track 1: amber-lynx-3108\nTrack 2: cobalt-ibis-7942\nTrack 3: verdant-oryx-5519\nTrack 4: crimson-stork-2063\nTrack 5: onyx-marlin-8857",
+  "scores": [
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   }
+  ],
+  "gtt_after_mib": 72383
+ },
+ {
+  "case": "five_128k_v1",
+  "gtt_before_mib": 72383,
+  "prompt_tokens": 106100,
+  "seconds": 46.6,
+  "answer": "Track 1: cobalt-ibis-7942\nTrack 2: verdant-oryx-5519\nTrack 3: crimson-stork-2063\nTrack 4: onyx-marlin-8857\nTrack 5: amber-lynx-3108",
+  "scores": [
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   }
+  ],
+  "gtt_after_mib": 75507
+ },
+ {
+  "case": "five_128k_v2",
+  "gtt_before_mib": 75507,
+  "prompt_tokens": 131984,
+  "seconds": 60.0,
+  "answer": "Track 1: verdant-oryx-5519\nTrack 2: crimson-stork-2063\nTrack 3: onyx-marlin-8857\nTrack 4: amber-lynx-3108\nTrack 5: cobalt-ibis-7942",
+  "scores": [
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   }
+  ],
+  "gtt_after_mib": 80332
+ },
+ {
+  "case": "five_128k_v3",
+  "gtt_before_mib": 80332,
+  "prompt_tokens": 116285,
+  "seconds": 52.0,
+  "answer": "Track 1: crimson-stork-2063\nTrack 2: onyx-marlin-8857\nTrack 3: amber-lynx-3108\nTrack 4: cobalt-ibis-7942\nTrack 5: verdant-oryx-5519",
+  "scores": [
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   }
+  ],
+  "gtt_after_mib": 84338
+ },
+ {
+  "case": "five_128k_v4",
+  "gtt_before_mib": 84338,
+  "prompt_tokens": 121804,
+  "seconds": 55.0,
+  "answer": "Track 1: onyx-marlin-8857\nTrack 2: amber-lynx-3108\nTrack 3: cobalt-ibis-7942\nTrack 4: verdant-oryx-5519\nTrack 5: crimson-stork-2063",
+  "scores": [
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   }
+  ],
+  "gtt_after_mib": 88006
+ },
+ {
+  "case": "five_128k_v5",
+  "gtt_before_mib": 88006,
+  "prompt_tokens": 119381,
+  "seconds": 55.3,
+  "answer": "Track 1: amber-lynx-3108\nTrack 2: cobalt-ibis-7942\nTrack 3: verdant-oryx-5519\nTrack 4: crimson-stork-2063\nTrack 5: onyx-marlin-8857",
+  "scores": [
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   }
+  ],
+  "gtt_after_mib": 91489
+ },
+ {
+  "case": "five_128k_v6",
+  "gtt_before_mib": 91489,
+  "prompt_tokens": 120919,
+  "seconds": 55.3,
+  "answer": "Track 1: cobalt-ibis-7942\nTrack 2: verdant-oryx-5519\nTrack 3: crimson-stork-2063\nTrack 4: onyx-marlin-8857\nTrack 5: amber-lynx-3108",
+  "scores": [
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   }
+  ],
+  "gtt_after_mib": 95013
+ },
+ {
+  "case": "five_128k_v7",
+  "gtt_before_mib": 95013,
+  "prompt_tokens": 115620,
+  "seconds": 54.5,
+  "answer": "Track 1: verdant-oryx-5519\nTrack 2: crimson-stork-2063\nTrack 3: onyx-marlin-8857\nTrack 4: amber-lynx-3108\nTrack 5: cobalt-ibis-7942",
+  "scores": [
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   }
+  ],
+  "gtt_after_mib": 98322
+ }
+]

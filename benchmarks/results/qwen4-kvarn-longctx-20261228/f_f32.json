@@ -1,0 +1,78 @@
+[
+ {
+  "case": "single_32k",
+  "gtt_before_mib": 62816,
+  "prompt_tokens": 32199,
+  "seconds": 14.2,
+  "answer": "mauve-velociraptor-7741",
+  "scores": [
+   {
+    "class": "correct"
+   }
+  ],
+  "gtt_after_mib": 78374
+ },
+ {
+  "case": "five_32k",
+  "gtt_before_mib": 78374,
+  "prompt_tokens": 32304,
+  "seconds": 15.7,
+  "answer": "Track 1: amber-lynx-3108\nTrack 2: cobalt-ibis-7942\nTrack 3: verdant-oryx-5519\nTrack 4: crimson-stork-2063\nTrack 5: onyx-marlin-8857",
+  "scores": [
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   }
+  ],
+  "gtt_after_mib": 90841
+ },
+ {
+  "case": "single_128k",
+  "gtt_before_mib": 90841,
+  "prompt_tokens": 115502,
+  "seconds": 57.0,
+  "answer": "mauve-velociraptor-7741",
+  "scores": [
+   {
+    "class": "correct"
+   }
+  ],
+  "gtt_after_mib": 102270
+ },
+ {
+  "case": "five_128k",
+  "gtt_before_mib": 102270,
+  "prompt_tokens": 115607,
+  "seconds": 55.4,
+  "answer": "Track 1: amber-lynx-3108\nTrack 2: cobalt-ibis-7942\nTrack 3: verdant-oryx-5519\nTrack 4: crimson-stork-2063\nTrack 5: onyx-marlin-8857",
+  "scores": [
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   }
+  ],
+  "gtt_after_mib": 54960
+ }
+]

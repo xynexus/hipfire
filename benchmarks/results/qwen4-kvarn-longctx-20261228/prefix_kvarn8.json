@@ -1,0 +1,89 @@
+[
+ {
+  "case": "single_32k",
+  "gtt_before_mib": 60866,
+  "prompt_tokens": 32199,
+  "seconds": 12.0,
+  "answer": "mauve-velocitator-7741",
+  "scores": [
+   {
+    "class": "value_error",
+    "gave": "mauve-velocitator-7741",
+    "from": {
+     "0": [
+      "7741",
+      "mauve"
+     ]
+    }
+   }
+  ],
+  "gtt_after_mib": 62291
+ },
+ {
+  "case": "five_32k",
+  "gtt_before_mib": 62291,
+  "prompt_tokens": 32304,
+  "seconds": 17.6,
+  "answer": "Track 1: amber-marlin-8857\nTrack 2: cobalt-stork-2063\nTrack 3: crimson-ibis-7942\nTrack 4: verdant-oryx-5519\nTrack 5: onyx-stork-2063\n\n(Note: the filing codes in the source documents are scrambled \u2014 e.g., Track 1 cites \"verdant-oryx-5519,\" Track 2 cites \"cobalt-stork-2063,\" Track 3 cites \"crimson-ibis-7942,\" Track 4 cites \"amber-marlin-8857,\" and Track 5 cites \"onyx-stork-2063\" \u2014 so the pairings above do not match the documents.)",
+  "scores": [
+   {
+    "class": "value_error",
+    "gave": "amber-marlin-8857",
+    "from": {
+     "0": [
+      "amber"
+     ],
+     "4": [
+      "8857",
+      "marlin"
+     ]
+    }
+   },
+   {
+    "class": "value_error",
+    "gave": "cobalt-stork-2063",
+    "from": {
+     "1": [
+      "cobalt"
+     ],
+     "3": [
+      "2063",
+      "stork"
+     ]
+    }
+   },
+   {
+    "class": "value_error",
+    "gave": "crimson-ibis-7942",
+    "from": {
+     "1": [
+      "7942",
+      "ibis"
+     ],
+     "3": [
+      "crimson"
+     ]
+    }
+   },
+   {
+    "class": "key_error",
+    "gave": "verdant-oryx-5519",
+    "belongs_to": 2
+   },
+   {
+    "class": "value_error",
+    "gave": "onyx-stork-2063",
+    "from": {
+     "3": [
+      "2063",
+      "stork"
+     ],
+     "4": [
+      "onyx"
+     ]
+    }
+   }
+  ],
+  "gtt_after_mib": 63897
+ }
+]

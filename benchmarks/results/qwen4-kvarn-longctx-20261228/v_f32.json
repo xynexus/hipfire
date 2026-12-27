@@ -1,0 +1,183 @@
+[
+ {
+  "case": "five_128k_v0",
+  "gtt_before_mib": 64156,
+  "prompt_tokens": 115607,
+  "seconds": 56.8,
+  "answer": "Track 1: amber-lynx-3108\nTrack 2: cobalt-ibis-7942\nTrack 3: verdant-oryx-5519\nTrack 4: crimson-stork-2063\nTrack 5: onyx-marlin-8857",
+  "scores": [
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   }
+  ],
+  "gtt_after_mib": 80925
+ },
+ {
+  "case": "five_128k_v1",
+  "gtt_before_mib": 80925,
+  "prompt_tokens": 106100,
+  "seconds": 53.2,
+  "answer": "Track 1: cobalt-ibis-7942\nTrack 2: verdant-oryx-5519\nTrack 3: crimson-stork-2063\nTrack 4: onyx-marlin-8857\nTrack 5: amber-lynx-3108",
+  "scores": [
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   }
+  ],
+  "gtt_after_mib": 92253
+ },
+ {
+  "case": "five_128k_v2",
+  "gtt_before_mib": 92253,
+  "error": "HTTP 400: b'{\"error\":{\"message\":\"the prompt is 131984 tokens, which leaves no room to generate in this model\\'s 131072-token context\",\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}}'",
+  "gtt_after_mib": 92253
+ },
+ {
+  "case": "five_128k_v3",
+  "gtt_before_mib": 92253,
+  "prompt_tokens": 116285,
+  "seconds": 60.3,
+  "answer": "Track 1: crimson-stork-2063\nTrack 2: onyx-marlin-8857\nTrack 3: amber-lynx-3108\nTrack 4: cobalt-ibis-7942\nTrack 5: verdant-oryx-5519",
+  "scores": [
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   }
+  ],
+  "gtt_after_mib": 103582
+ },
+ {
+  "case": "five_128k_v4",
+  "gtt_before_mib": 103582,
+  "prompt_tokens": 121804,
+  "seconds": 59.5,
+  "answer": "Track 1: onyx-marlin-8857\nTrack 2: amber-lynx-3108\nTrack 3: cobalt-ibis-7942\nTrack 4: verdant-oryx-5519\nTrack 5: crimson-stork-2063",
+  "scores": [
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   }
+  ],
+  "gtt_after_mib": 56465
+ },
+ {
+  "case": "five_128k_v5",
+  "gtt_before_mib": 56465,
+  "prompt_tokens": 119381,
+  "seconds": 59.7,
+  "answer": "Track 1: amber-lynx-3108\nTrack 2: cobalt-ibis-7942\nTrack 3: verdant-oryx-5519\nTrack 4: crimson-stork-2063\nTrack 5: onyx-marlin-8857",
+  "scores": [
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   }
+  ],
+  "gtt_after_mib": 71250
+ },
+ {
+  "case": "five_128k_v6",
+  "gtt_before_mib": 71250,
+  "prompt_tokens": 120919,
+  "seconds": 60.6,
+  "answer": "Track 1: cobalt-ibis-7942\nTrack 2: verdant-oryx-5519\nTrack 3: crimson-stork-2063\nTrack 4: onyx-marlin-8857\nTrack 5: amber-lynx-3108",
+  "scores": [
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   }
+  ],
+  "gtt_after_mib": 81490
+ },
+ {
+  "case": "five_128k_v7",
+  "gtt_before_mib": 81490,
+  "prompt_tokens": 115620,
+  "seconds": 58.7,
+  "answer": "Track 1: verdant-oryx-5519\nTrack 2: crimson-stork-2063\nTrack 3: onyx-marlin-8857\nTrack 4: amber-lynx-3108\nTrack 5: cobalt-ibis-7942",
+  "scores": [
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   }
+  ],
+  "gtt_after_mib": 92466
+ }
+]
