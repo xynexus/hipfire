@@ -505,12 +505,14 @@ impl Heatguard {
         let dir = Path::new(RUN_DIR);
         let mut result = reserve_in(dir, model, bytes, RESERVATION_TAIL).await;
         if result.is_err() && bytes > 1 {
-            // ponytail: the estimate is the file size, about twice what a paged
-            // MoE model really holds (Qwen4-35B-A3B: 57 GiB file, ~27 GiB GTT), so
-            // a size refusal is not trusted: a token reservation still mutes the
-            // PSI burst, and it is refused only when memory really is short
-            // (LOW, or under heatguard's floor). Enforce sizes once they come from
-            // each model's measured footprint.
+            // ponytail: a size refusal is not enforced, so a load is refused only
+            // when memory really is short (LOW, or under heatguard's floor), as
+            // before reservations; the token reservation still mutes the PSI
+            // burst. The file-size estimate is close for a warmed Qwen4-35B-A3B
+            // (57 GiB file, 50.8 GiB GTT after expert warm-up; ~19 GiB just
+            // after the load returns), but the planner may keep or evict
+            // workers in ways the estimate can't see. Enforce sizes once they
+            // come from each model's measured footprint.
             result = reserve_in(dir, model, 1, RESERVATION_TAIL).await;
         }
         if result.is_err() {
