@@ -384,6 +384,107 @@ async fn shed_workers(state: SharedState) {
     }
 }
 
+/// How long a load reservation outlives the load: memory PSI avg10 is a 10 s
+/// average and still reads the load's burst for a while after it.
+const RESERVATION_TAIL: Duration = Duration::from_secs(20);
+/// heatguard answers a reservation from memory; anything slower is a wedged
+/// guard, and a load proceeds without one.
+const RESERVATION_REPLY: Duration = Duration::from_secs(2);
+
+/// A load reservation granted by heatguard (CONTRACT.md, requests.sock). While it
+/// is held, heatguard reads the load's PSI burst as expected, not as a host
+/// running short. Dropping it keeps the connection open for
+/// [`RESERVATION_TAIL`], then closes it, which releases the reservation.
+pub struct Reservation {
+    stream: Option<tokio::net::UnixStream>,
+    tail: Duration,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if let Some(stream) = self.stream.take() {
+            let tail = self.tail;
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(async move {
+                    tokio::time::sleep(tail).await;
+                    drop(stream);
+                });
+            }
+        }
+    }
+}
+
+/// Ask heatguard in `dir` for `bytes` before loading `model`. `Ok(None)`: no
+/// reservation was made and the load goes ahead as before (heatguard off,
+/// absent, older than requests.sock, or not answering). `Err`: heatguard
+/// refused, with a "memory pressure" reason for the 503.
+pub async fn reserve_in(
+    dir: &Path,
+    model: &str,
+    bytes: u64,
+    tail: Duration,
+) -> Result<Option<Reservation>, String> {
+    use tokio::io::AsyncWriteExt;
+    let Ok(mut stream) = tokio::net::UnixStream::connect(dir.join("requests.sock")).await else {
+        return Ok(None);
+    };
+    let request = serde_json::json!({
+        "op": "reserve",
+        "bytes": bytes,
+        "ttl_s": 120,
+        "label": model,
+    });
+    let exchange = async {
+        stream.write_all(format!("{request}\n").as_bytes()).await?;
+        let mut line = String::new();
+        tokio::io::BufReader::new(&mut stream)
+            .read_line(&mut line)
+            .await?;
+        Ok::<_, std::io::Error>(line)
+    };
+    let reply = match tokio::time::timeout(RESERVATION_REPLY, exchange).await {
+        Ok(Ok(line)) => line,
+        _ => {
+            tracing::warn!(
+                "heatguard: no answer to a load reservation for {model}; loading without one"
+            );
+            return Ok(None);
+        }
+    };
+    let reply: Value = serde_json::from_str(&reply).unwrap_or_default();
+    if reply["ok"] == true {
+        tracing::info!("heatguard: reserved {} MiB to load {model}", bytes >> 20);
+        return Ok(Some(Reservation {
+            stream: Some(stream),
+            tail,
+        }));
+    }
+    let reason = reply["reason"].as_str().unwrap_or("no reason given");
+    tracing::warn!(
+        "heatguard: refused a {} MiB reservation for {model}: {reason}",
+        bytes >> 20
+    );
+    Err(format!(
+        "memory pressure: heatguard refused to reserve {} MiB to load {model} ({reason}). Retry later.",
+        bytes >> 20
+    ))
+}
+
+impl Heatguard {
+    /// [`reserve_in`] on the host's heatguard, unless `heatguard = "off"`.
+    /// Refusals are counted with the other refused loads.
+    pub async fn reserve(&self, model: &str, bytes: u64) -> Result<Option<Reservation>, String> {
+        if !self.status.lock().unwrap().enabled {
+            return Ok(None);
+        }
+        let result = reserve_in(Path::new(RUN_DIR), model, bytes, RESERVATION_TAIL).await;
+        if result.is_err() {
+            self.status.lock().unwrap().loads_refused += 1;
+        }
+        result
+    }
+}
+
 /// A 503 for a request whose model is not resident while memory is LOW, for the
 /// streaming routes, which must refuse before they commit to a 200.
 pub(crate) async fn refuse_unloaded_model(
@@ -622,6 +723,65 @@ mod tests {
 
     fn source(hg: &Heatguard) -> &'static str {
         hg.status.lock().unwrap().source
+    }
+
+    #[tokio::test]
+    async fn reservations_grant_refuse_and_fail_open() {
+        const TAIL: Duration = Duration::from_millis(400);
+        use tokio::io::AsyncWriteExt;
+        let dir = tempfile::tempdir().unwrap();
+        // No requests.sock: an older heatguard, load as before.
+        assert!(matches!(
+            reserve_in(dir.path(), "m", 1, TAIL).await,
+            Ok(None)
+        ));
+
+        // A fake heatguard granting even sizes and refusing odd ones; it reports
+        // when the client closes.
+        let listener = tokio::net::UnixListener::bind(dir.path().join("requests.sock")).unwrap();
+        let (closed_tx, mut closed_rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let tx = closed_tx.clone();
+                tokio::spawn(async move {
+                    let (r, mut w) = s.split();
+                    let mut lines = tokio::io::BufReader::new(r).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let v: Value = serde_json::from_str(&line).unwrap();
+                        let reply = if v["bytes"].as_u64().unwrap() % 2 == 0 {
+                            r#"{"ok":true,"expires_in_s":120}"#
+                        } else {
+                            r#"{"ok":false,"reason":"below the floor"}"#
+                        };
+                        w.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+                    }
+                    let _ = tx.send(());
+                });
+            }
+        });
+
+        let err = reserve_in(dir.path(), "m", 3, TAIL).await.err().unwrap();
+        assert!(
+            err.starts_with("memory pressure") && err.contains("below the floor"),
+            "{err}"
+        );
+        assert!(
+            closed_rx.recv().await.is_some(),
+            "refused connection closed"
+        );
+
+        let held = reserve_in(dir.path(), "m", 2, TAIL)
+            .await
+            .unwrap()
+            .expect("granted");
+        drop(held);
+        // Still held through the tail, then released by closing.
+        tokio::time::sleep(TAIL / 2).await;
+        assert!(closed_rx.try_recv().is_err(), "released before the tail");
+        tokio::time::timeout(Duration::from_secs(5), closed_rx.recv())
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

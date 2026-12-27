@@ -52,6 +52,26 @@ embeddings return the 503 from `ensure_model_loaded`; the streaming chat and
 Responses routes check before committing to a `200`. A model that is already
 resident keeps serving.
 
+## Reserving before a load
+
+Loading a large model stalls tasks on reclaim for a few seconds, and memory
+PSI full passes 30 % with plenty of memory free: heatguard used to read that as
+CRITICAL, so hipfire unloaded the model it had just loaded and refused to reload
+it for about 25 s. Before a load that adds memory, `ensure_model_loaded` now
+asks heatguard on `/run/heatguard/requests.sock` for the model file's size
+(heatguard CONTRACT.md, "Reserving memory before a load").
+
+- **Granted:** heatguard ignores its PSI triggers while the reservation is held;
+  its MemAvailable floors still apply. hipfire holds it through the load and
+  20 s past it, because PSI avg10 lags.
+- **Refused:** the request gets the same 503 (`memory_pressure`) as a LOW
+  refusal, with heatguard's reason, and it counts in `loads_refused`.
+- **No socket or no answer within 2 s** (an older heatguard, or one that is
+  wedged): the load goes ahead as before.
+
+The file size stands in for what the load adds; KV and sidecars ride on
+heatguard's 20 GiB floor. Diffusion loads don't reserve yet.
+
 ## Thermal levels
 
 | level | held in the scheduler | also |

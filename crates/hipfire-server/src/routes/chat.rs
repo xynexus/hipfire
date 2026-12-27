@@ -615,13 +615,20 @@ pub(crate) async fn ensure_model_loaded(
         .await
         .get(&model_str)
         .is_some_and(|loaded| loaded.max_seq >= params.max_seq);
-    if !resident {
+    // Held until this function returns, then for heatguard's PSI tail.
+    let _reservation = if !resident {
         if let Some(why) = state.heatguard.load_refusal(model_arg) {
             return Err(why);
         }
         // A chat load needs the memory an idle image model is keeping.
         crate::routes::sdapi::release_warm_diffusion(state, None).await;
-    }
+        // ponytail: the file size stands in for what the load adds; KV and
+        // sidecars ride on heatguard's 20 GiB floor.
+        let bytes = std::fs::metadata(&model_path).map_or(0, |m| m.len());
+        state.heatguard.reserve(model_arg, bytes).await?
+    } else {
+        None
+    };
 
     let requested_worker_key_id = server_model_worker_key_id(&model_str);
     let residency_plan = plan_residency_for_load(state, &model_str, &requested_worker_key_id)
