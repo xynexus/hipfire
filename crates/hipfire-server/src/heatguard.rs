@@ -385,8 +385,10 @@ async fn shed_workers(state: SharedState) {
 }
 
 /// How long a load reservation outlives the load: memory PSI avg10 is a 10 s
-/// average and still reads the load's burst for a while after it.
-const RESERVATION_TAIL: Duration = Duration::from_secs(20);
+/// average, and a MoE model's expert warm-up keeps faulting for ~35 s after the
+/// load returns (Qwen4-35B-A3B on halo). heatguard caps a reservation at 120 s
+/// from its grant, so a load plus this tail past that is unprotected for the rest.
+const RESERVATION_TAIL: Duration = Duration::from_secs(60);
 /// heatguard answers a reservation from memory; anything slower is a wedged
 /// guard, and a load proceeds without one.
 const RESERVATION_REPLY: Duration = Duration::from_secs(2);
@@ -474,7 +476,7 @@ impl Heatguard {
     /// [`reserve_in`] on the host's heatguard, unless `heatguard = "off"`.
     /// Refusals are counted with the other refused loads.
     pub async fn reserve(&self, model: &str, bytes: u64) -> Result<Option<Reservation>, String> {
-        if !self.status.lock().unwrap().enabled {
+        if bytes == 0 || !self.status.lock().unwrap().enabled {
             return Ok(None);
         }
         let result = reserve_in(Path::new(RUN_DIR), model, bytes, RESERVATION_TAIL).await;

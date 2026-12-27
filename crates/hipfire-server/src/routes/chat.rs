@@ -615,20 +615,13 @@ pub(crate) async fn ensure_model_loaded(
         .await
         .get(&model_str)
         .is_some_and(|loaded| loaded.max_seq >= params.max_seq);
-    // Held until this function returns, then for heatguard's PSI tail.
-    let _reservation = if !resident {
+    if !resident {
         if let Some(why) = state.heatguard.load_refusal(model_arg) {
             return Err(why);
         }
         // A chat load needs the memory an idle image model is keeping.
         crate::routes::sdapi::release_warm_diffusion(state, None).await;
-        // ponytail: the file size stands in for what the load adds; KV and
-        // sidecars ride on heatguard's 20 GiB floor.
-        let bytes = std::fs::metadata(&model_path).map_or(0, |m| m.len());
-        state.heatguard.reserve(model_arg, bytes).await?
-    } else {
-        None
-    };
+    }
 
     let requested_worker_key_id = server_model_worker_key_id(&model_str);
     let residency_plan = plan_residency_for_load(state, &model_str, &requested_worker_key_id)
@@ -709,6 +702,7 @@ pub(crate) async fn ensure_model_loaded(
                     );
                 }
                 apply_residency_evictions(state, eng, &residency_plan).await?;
+                let _reservation = reserve_for_load(state, model_arg, &residency_plan).await?;
                 let loaded = eng
                     .load_with_worker_key_id(
                         &model_file,
@@ -766,6 +760,7 @@ pub(crate) async fn ensure_model_loaded(
         .map_err(|e| e.to_string())?
         .with_serving_deadlines();
     apply_residency_evictions(state, &mut engine, &residency_plan).await?;
+    let _reservation = reserve_for_load(state, model_arg, &residency_plan).await?;
     let loaded = engine
         .load_with_worker_key_id(
             &model_file,
@@ -1099,6 +1094,24 @@ async fn apply_residency_evictions(
             .retain(|_, loaded| loaded.worker_key_id.as_deref() != Some(worker_key_id.as_str()));
     }
     Ok(())
+}
+
+/// Reserve what `plan` says the load adds (the file for a full load, the module
+/// budget for a paged one) with heatguard, after the plan's evictions so the
+/// memory they free counts as free. Held until the caller's load returns, then
+/// for heatguard's PSI tail.
+async fn reserve_for_load(
+    state: &SharedState,
+    model_arg: &str,
+    plan: &hipfire_scheduler::ModelResidencyPlan,
+) -> Result<Option<crate::heatguard::Reservation>, String> {
+    if !plan.unload_worker_key_ids.is_empty() {
+        // heatguard's MemAvailable is up to 0.5 s old; let it see the unload.
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    let usage = plan.resource_usage;
+    let bytes = usage.system_memory_bytes.saturating_add(usage.vram_bytes);
+    state.heatguard.reserve(model_arg, bytes).await
 }
 
 async fn set_loaded_model_state(state: &SharedState, model_path: String, loaded: LoadedModelState) {
