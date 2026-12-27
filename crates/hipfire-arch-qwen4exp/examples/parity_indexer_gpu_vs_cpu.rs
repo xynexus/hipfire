@@ -36,7 +36,7 @@ fn main() {
         "text_config": {
             "vocab_size": 128, "hidden_size": 128, "intermediate_size": 64,
             "num_hidden_layers": 4, "num_attention_heads": 4, "num_key_value_heads": 2,
-            "head_dim": 64, "layer_types": ["linear_attention", "linear_attention",
+            "head_dim": 64, "partial_rotary_factor": 0.25, "layer_types": ["linear_attention", "linear_attention",
                 "linear_attention", "full_attention"],
             "linear_num_key_heads": 2, "linear_num_value_heads": 6,
             "linear_key_head_dim": 128, "linear_value_head_dim": 128,
@@ -86,7 +86,10 @@ fn main() {
         .unwrap();
     let g_qn = gpu.upload_f32(&qn, &[ihd]).unwrap();
     let g_kn = gpu.upload_f32(&kn, &[ihd]).unwrap();
-    let ifreq = inv_freq(ihd, cfg.rope_theta);
+    // The indexer shares the model's partial rotary embedding (HF reuses the
+    // trunk's cos/sin): rotary_dim dims rotate, the rest carry content.
+    let rd = cfg.rotary_dim();
+    let ifreq = inv_freq(rd, cfg.rope_theta);
 
     let dense_below = ix.budget + ix.compress_ratio - 1;
     let mut all_ok = true;
@@ -132,8 +135,8 @@ fn main() {
                     inh,
                     0,
                     ihd,
-                    ihd,
-                    ihd,
+                    rd,
+                    rd,
                     cfg.rope_theta,
                     1,
                     0,
@@ -204,8 +207,8 @@ fn main() {
                         1,
                         0,
                         ihd,
-                        ihd,
-                        ihd,
+                        rd,
+                        rd,
                         cfg.rope_theta,
                         n_blocks,
                         0,
