@@ -137,91 +137,12 @@ pub fn lfm2_prefix_hash_candidates_for_tokens(
     session: &GenerateBatchPrefillSession,
     full_tokens: &[u32],
 ) -> Result<Vec<PrefixHashPreflightCandidate>, String> {
-    let tokenizer = m
-        .tokenizer
-        .as_ref()
-        .ok_or_else(|| "tokenizer not loaded".to_string())?;
-    let full_hash = compute_lfm2_prefix_hash(m, session, full_tokens);
-    let mut candidates = Vec::new();
-    let boundary_tokens: Vec<(&str, Vec<u32>)> = [
-        ("message_end", "<|im_end|>"),
-        ("vision_end", "<|vision_end|>"),
-        ("tool_end", "<|tool_call_end|>"),
-        ("tool_response_end", "<|tool_response_end|>"),
-    ]
-    .into_iter()
-    .filter_map(|(boundary, marker)| {
-        let marker_tokens = tokenizer
-            .special_token_id(marker)
-            .map(|id| vec![id])
-            .unwrap_or_else(|| tokenizer.encode(marker));
-        if marker_tokens.is_empty() {
-            None
-        } else {
-            Some((boundary, marker_tokens))
-        }
-    })
-    .collect();
-    let mut boundary_index = 0usize;
-    let mut push_boundary_candidate = |candidates: &mut Vec<PrefixHashPreflightCandidate>,
-                                       prefix_len: usize,
-                                       boundary: &str| {
-        if prefix_len == 0 || prefix_len >= full_tokens.len() {
-            return;
-        }
-        let hash = compute_lfm2_prefix_hash(m, session, &full_tokens[..prefix_len]);
-        if !candidates
-            .iter()
-            .any(|candidate: &PrefixHashPreflightCandidate| {
-                candidate.hash.prefix_len == hash.prefix_len && candidate.hash.value == hash.value
-            })
-        {
-            candidates.push(PrefixHashPreflightCandidate {
-                hash,
-                boundary: boundary.to_string(),
-                boundary_index,
-                checkpoint_id: None,
-            });
-            boundary_index += 1;
-        }
-    };
-    for (idx, _) in full_tokens.iter().enumerate() {
-        let prefix_len = idx + 1;
-        if prefix_len >= full_tokens.len() {
-            continue;
-        }
-        let Some((boundary, _)) = boundary_tokens.iter().find(|(_, marker_tokens)| {
-            prefix_len >= marker_tokens.len()
-                && full_tokens[prefix_len - marker_tokens.len()..prefix_len] == marker_tokens[..]
-        }) else {
-            continue;
-        };
-        push_boundary_candidate(&mut candidates, prefix_len, boundary);
-    }
-
-    let assistant_start: Vec<u32> = [
-        tokenizer.encode("<|im_start|>"),
-        tokenizer.encode("assistant"),
-        tokenizer.encode("\n"),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    if !assistant_start.is_empty() && full_tokens.len() > assistant_start.len() {
-        for idx in 0..=full_tokens.len() - assistant_start.len() {
-            if full_tokens[idx..idx + assistant_start.len()] == assistant_start[..] {
-                push_boundary_candidate(&mut candidates, idx, "assistant_turn_start");
-            }
-        }
-    }
-    candidates.push(PrefixHashPreflightCandidate {
-        hash: full_hash,
-        boundary: "full".to_string(),
-        boundary_index: candidates.len(),
-        checkpoint_id: None,
-    });
-    candidates.sort_by_key(|candidate| candidate.hash.prefix_len);
-    Ok(candidates)
+    crate::qwen35_prefill::prefix_hash_candidates_for_tokens(
+        m,
+        session,
+        full_tokens,
+        Some(LFM2_PREFIX_HASH_KV_MODE),
+    )
 }
 
 pub fn lfm2_prefix_hash_candidates(
@@ -237,49 +158,13 @@ pub fn lfm2_semantic_boundary_checkpoints(
     session: &GenerateBatchPrefillSession,
     full_tokens: &[u32],
 ) -> Result<Vec<Qwen35SemanticBoundaryCheckpoint>, String> {
-    if !session.semantic_boundary_checkpoints {
-        return Ok(Vec::new());
-    }
-    if matches!(
-        std::env::var("HIPFIRE_PREFIX_BOUNDARY_CHECKPOINTS")
-            .ok()
-            .as_deref(),
-        Some("0" | "false" | "FALSE" | "off" | "OFF" | "no" | "NO")
-    ) {
-        return Ok(Vec::new());
-    }
-    let candidates = lfm2_prefix_hash_candidates_for_tokens(m, session, full_tokens)?;
-    if std::env::var_os("HIPFIRE_DEBUG_PREFIX_BOUNDARIES").is_some() {
-        tracing::debug!(
-            "lfm2 prefix boundary candidates session={} tokens={} candidates={}",
-            session.id,
-            full_tokens.len(),
-            candidates.len()
-        );
-        for candidate in &candidates {
-            tracing::debug!(
-                "lfm2 prefix boundary candidate session={} boundary={} index={} len={} hash={}",
-                session.id,
-                candidate.boundary,
-                candidate.boundary_index,
-                candidate.hash.prefix_len,
-                candidate.hash.value
-            );
-        }
-    }
-    Ok(candidates
-        .into_iter()
-        .filter(|candidate| candidate.boundary != "full")
-        .filter(|candidate| candidate.hash.prefix_len > 0)
-        .filter(|candidate| candidate.hash.prefix_len < full_tokens.len())
-        .map(|candidate| Qwen35SemanticBoundaryCheckpoint {
-            checkpoint_id: None,
-            prefix_len: candidate.hash.prefix_len,
-            hash: candidate.hash,
-            boundary: candidate.boundary,
-            boundary_index: candidate.boundary_index,
-        })
-        .collect())
+    crate::qwen35_prefill::semantic_boundary_checkpoints(
+        m,
+        session,
+        full_tokens,
+        Some(LFM2_PREFIX_HASH_KV_MODE),
+        "lfm2 ",
+    )
 }
 
 pub fn run_prefix_hash_preflight_lfm2(

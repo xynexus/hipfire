@@ -408,13 +408,24 @@ pub fn qwen35_prefix_hash_candidates_for_tokens(
     session: &GenerateBatchPrefillSession,
     full_tokens: &[u32],
 ) -> Result<Vec<PrefixHashPreflightCandidate>, String> {
+    prefix_hash_candidates_for_tokens(m, session, full_tokens, m.q35_kv_mode.as_deref())
+}
+
+/// Boundary prefix-hash candidates for a ChatML prompt, hashed under `kv_mode`.
+/// Shared by the qwen35 and lfm2 prefill paths, which differ only in that mode.
+pub(crate) fn prefix_hash_candidates_for_tokens(
+    m: &LoadedModel,
+    session: &GenerateBatchPrefillSession,
+    full_tokens: &[u32],
+    kv_mode: Option<&str>,
+) -> Result<Vec<PrefixHashPreflightCandidate>, String> {
     let tokenizer = m
         .tokenizer
         .as_ref()
         .ok_or_else(|| "tokenizer not loaded".to_string())?;
     let full_hash = compute_qwen35_prefix_hash(
         m.arch_id,
-        m.q35_kv_mode.as_deref(),
+        kv_mode,
         &session.state_handle.state_kinds,
         &session.assistant_prefix,
         session.max_think_tokens,
@@ -449,7 +460,7 @@ pub fn qwen35_prefix_hash_candidates_for_tokens(
         }
         let hash = compute_qwen35_prefix_hash(
             m.arch_id,
-            m.q35_kv_mode.as_deref(),
+            kv_mode,
             &session.state_handle.state_kinds,
             &session.assistant_prefix,
             session.max_think_tokens,
@@ -516,6 +527,18 @@ pub fn qwen35_semantic_boundary_checkpoints(
     session: &GenerateBatchPrefillSession,
     full_tokens: &[u32],
 ) -> Result<Vec<Qwen35SemanticBoundaryCheckpoint>, String> {
+    semantic_boundary_checkpoints(m, session, full_tokens, m.q35_kv_mode.as_deref(), "")
+}
+
+/// [`qwen35_semantic_boundary_checkpoints`] under an explicit `kv_mode`; `label`
+/// prefixes the debug log lines (`"lfm2 "` for the lfm2 path).
+pub(crate) fn semantic_boundary_checkpoints(
+    m: &LoadedModel,
+    session: &GenerateBatchPrefillSession,
+    full_tokens: &[u32],
+    kv_mode: Option<&str>,
+    label: &str,
+) -> Result<Vec<Qwen35SemanticBoundaryCheckpoint>, String> {
     if !session.semantic_boundary_checkpoints {
         return Ok(Vec::new());
     }
@@ -527,17 +550,17 @@ pub fn qwen35_semantic_boundary_checkpoints(
     ) {
         return Ok(Vec::new());
     }
-    let candidates = qwen35_prefix_hash_candidates_for_tokens(m, session, full_tokens)?;
+    let candidates = prefix_hash_candidates_for_tokens(m, session, full_tokens, kv_mode)?;
     if std::env::var_os("HIPFIRE_DEBUG_PREFIX_BOUNDARIES").is_some() {
         tracing::debug!(
-            "prefix boundary candidates session={} tokens={} candidates={}",
+            "{label}prefix boundary candidates session={} tokens={} candidates={}",
             session.id,
             full_tokens.len(),
             candidates.len()
         );
         for candidate in &candidates {
             tracing::debug!(
-                "prefix boundary candidate session={} boundary={} index={} len={} hash={}",
+                "{label}prefix boundary candidate session={} boundary={} index={} len={} hash={}",
                 session.id,
                 candidate.boundary,
                 candidate.boundary_index,
