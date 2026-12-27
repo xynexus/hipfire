@@ -14,6 +14,7 @@ Do not add one-off experiments here unless they are accepted as canonical. Those
 ## Canonical Pages
 
 - [OVERVIEW.md](./OVERVIEW.md) — one-page statement of the current documentation organization.
+- [structure/README.md](./structure/README.md) — map of every crate: purpose, usage, design intent and duplication (first pass).
 - [CHAT.md](./CHAT.md) — active `hipfire chat` keybinding and slash-command reference.
 - [API_ACCESS.md](./API_ACCESS.md) — API user bootstrap, scoped tokens, remote-bind rollout, limits, and privacy-safe usage.
 - [DEFERRED-JOBS.md](./DEFERRED-JOBS.md) — continuous durable queue for image generation, HTTP work, and training commands.
