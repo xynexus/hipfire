@@ -73,8 +73,15 @@ CONTRACT.md, "Reserving memory before a load").
   `max_seq` reserves 1 byte, just to mute the burst. That reload is therefore
   refused when heatguard would refuse any reservation (LOW, or under 20 GiB
   available), where before it went ahead.
-- **Refused:** the request gets the same 503 (`memory_pressure`) as a LOW
-  refusal, with heatguard's reason, and it counts in `loads_refused`.
+- **Refused for size:** hipfire asks again for 1 byte. The estimate is the
+  file size, about twice what a paged MoE model holds (Qwen4-35B-A3B: a 57 GiB
+  file, ~27 GiB of GTT), so on halo it refused an ordinary swap between two
+  patched 35B variants with 78 GiB free. The token reservation still mutes the
+  PSI burst. Sizes can be enforced once they come from each model's measured
+  footprint.
+- **Refused even at 1 byte** (LOW, or under heatguard's 20 GiB floor): the
+  request gets the same 503 (`memory_pressure`) as a LOW refusal, with
+  heatguard's reason, and it counts in `loads_refused`.
 - **No socket or no answer within 2 s** (an older heatguard, or one that is
   wedged): the load goes ahead as before.
 

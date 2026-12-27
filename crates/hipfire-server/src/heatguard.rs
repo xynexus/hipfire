@@ -502,7 +502,17 @@ impl Heatguard {
         if bytes == 0 || !self.status.lock().unwrap().enabled {
             return Ok(None);
         }
-        let result = reserve_in(Path::new(RUN_DIR), model, bytes, RESERVATION_TAIL).await;
+        let dir = Path::new(RUN_DIR);
+        let mut result = reserve_in(dir, model, bytes, RESERVATION_TAIL).await;
+        if result.is_err() && bytes > 1 {
+            // ponytail: the estimate is the file size, about twice what a paged
+            // MoE model really holds (Qwen4-35B-A3B: 57 GiB file, ~27 GiB GTT), so
+            // a size refusal is not trusted: a token reservation still mutes the
+            // PSI burst, and it is refused only when memory really is short
+            // (LOW, or under heatguard's floor). Enforce sizes once they come from
+            // each model's measured footprint.
+            result = reserve_in(dir, model, 1, RESERVATION_TAIL).await;
+        }
         if result.is_err() {
             self.status.lock().unwrap().loads_refused += 1;
         }
