@@ -38,6 +38,12 @@ Reader claims that were checked and turned out **wrong**:
 - DSpark in llama and gemma3 shares one trait with different targets; the drafter
   body exists only in llama.
 
+Branch `dedup/structure` fixes these: `sha256_file`, the Gemma global-layer rule
+behind `rope_base_for_layer`, PNG encoding, the prefix-boundary scan, the stale crate
+docs, Nemotron's top-k (the other four differ on purpose and now say so), and the
+quantizer tools' local `QuantType` and HFQM magic. The spec-decode stubs, ChatML
+literals and direct environment reads are left as they are.
+
 ## Leads, by theme
 
 ### Migration seams, where old and new homes both hold code
