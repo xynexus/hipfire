@@ -1,0 +1,316 @@
+[
+ {
+  "case": "single_32k",
+  "gtt_before_mib": 73943,
+  "prompt_tokens": 32188,
+  "seconds": 29.4,
+  "answer": "mauve-velociraptor-7741",
+  "scores": [
+   {
+    "class": "correct"
+   }
+  ],
+  "gtt_after_mib": 84775
+ },
+ {
+  "case": "five_32k",
+  "gtt_before_mib": 84775,
+  "prompt_tokens": 32293,
+  "seconds": 26.5,
+  "answer": "Track 1: amber-lynx-3108\nTrack 2: cobalt-ibis-7942\nTrack 3: verdant-oryx-5519\nTrack 4: crimson-stork-2063\nTrack 5: onyx-marlin-8857",
+  "scores": [
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   }
+  ],
+  "gtt_after_mib": 85996
+ },
+ {
+  "case": "single_128k",
+  "gtt_before_mib": 85996,
+  "prompt_tokens": 115491,
+  "seconds": 90.5,
+  "answer": "mauve-velociraptor-7741",
+  "scores": [
+   {
+    "class": "correct"
+   }
+  ],
+  "gtt_after_mib": 91191
+ },
+ {
+  "case": "five_128k",
+  "gtt_before_mib": 91191,
+  "prompt_tokens": 115596,
+  "seconds": 93.0,
+  "answer": "Track 1: amber-lynx-3108\nTrack 2: cobalt-ibis-7942\nTrack 3: verdant-oryx-5519\nTrack 4: crimson-stork-2063\nTrack 5: onyx-marlin-8857",
+  "scores": [
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   }
+  ],
+  "gtt_after_mib": 94680
+ },
+ {
+  "case": "single_250k",
+  "gtt_before_mib": 94680,
+  "prompt_tokens": 219431,
+  "seconds": 198.2,
+  "answer": "mauve-velociraptor-7741",
+  "scores": [
+   {
+    "class": "correct"
+   }
+  ],
+  "gtt_after_mib": 102796
+ },
+ {
+  "case": "five_250k",
+  "gtt_before_mib": 102796,
+  "prompt_tokens": 219536,
+  "seconds": 197.1,
+  "answer": "Track 1: amber-lynx-3108\nTrack 2: cobalt-ibis-7942\nTrack 3: verdant-oryx-5519\nTrack 4: crimson-stork-2063\nTrack 5: onyx-marlin-8857",
+  "scores": [
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   }
+  ],
+  "gtt_after_mib": 87542
+ },
+ {
+  "case": "five_128k_v0",
+  "gtt_before_mib": 87542,
+  "prompt_tokens": 115596,
+  "seconds": 95.0,
+  "answer": "Track 1: amber-lynx-3108\nTrack 2: cobalt-ibis-7942\nTrack 3: verdant-oryx-5519\nTrack 4: crimson-stork-2063\nTrack 5: onyx-marlin-8857",
+  "scores": [
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   }
+  ],
+  "gtt_after_mib": 90239
+ },
+ {
+  "case": "five_128k_v1",
+  "gtt_before_mib": 90239,
+  "prompt_tokens": 106089,
+  "seconds": 86.1,
+  "answer": "Track 1: cobalt-ibis-7942\nTrack 2: verdant-oryx-5519\nTrack 3: crimson-stork-2063\nTrack 4: onyx-marlin-8857\nTrack 5: amber-lynx-3108",
+  "scores": [
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   }
+  ],
+  "gtt_after_mib": 93545
+ },
+ {
+  "case": "five_128k_v2",
+  "gtt_before_mib": 93545,
+  "prompt_tokens": 131973,
+  "seconds": 112.7,
+  "answer": "Track 1: verdant-oryx-5519\nTrack 2: crimson-stork-2063\nTrack 3: onyx-marlin-8857\nTrack 4: amber-lynx-3108\nTrack 5: cobalt-ibis-7942",
+  "scores": [
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   }
+  ],
+  "gtt_after_mib": 97740
+ },
+ {
+  "case": "five_128k_v3",
+  "gtt_before_mib": 97740,
+  "prompt_tokens": 116274,
+  "seconds": 97.5,
+  "answer": "Track 1: crimson-stork-2063\nTrack 2: onyx-marlin-8857\nTrack 3: amber-lynx-3108\nTrack 4: cobalt-ibis-7942\nTrack 5: verdant-oryx-5519",
+  "scores": [
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   }
+  ],
+  "gtt_after_mib": 101162
+ },
+ {
+  "case": "five_128k_v4",
+  "gtt_before_mib": 101162,
+  "prompt_tokens": 121793,
+  "seconds": 97.9,
+  "answer": "Track 1: onyx-marlin-8857\nTrack 2: amber-lynx-3108\nTrack 3: cobalt-ibis-7942\nTrack 4: verdant-oryx-5519\nTrack 5: crimson-stork-2063",
+  "scores": [
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   }
+  ],
+  "gtt_after_mib": 88102
+ },
+ {
+  "case": "five_128k_v5",
+  "gtt_before_mib": 88102,
+  "prompt_tokens": 119370,
+  "seconds": 97.7,
+  "answer": "Track 1: amber-lynx-3108\nTrack 2: cobalt-ibis-7942\nTrack 3: verdant-oryx-5519\nTrack 4: crimson-stork-2063\nTrack 5: onyx-marlin-8857",
+  "scores": [
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   }
+  ],
+  "gtt_after_mib": 90652
+ },
+ {
+  "case": "five_128k_v6",
+  "gtt_before_mib": 90652,
+  "prompt_tokens": 120908,
+  "seconds": 98.9,
+  "answer": "Track 1: cobalt-ibis-7942\nTrack 2: verdant-oryx-5519\nTrack 3: crimson-stork-2063\nTrack 4: onyx-marlin-8857\nTrack 5: amber-lynx-3108",
+  "scores": [
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   }
+  ],
+  "gtt_after_mib": 94433
+ },
+ {
+  "case": "five_128k_v7",
+  "gtt_before_mib": 94433,
+  "prompt_tokens": 115609,
+  "seconds": 96.1,
+  "answer": "Track 1: verdant-oryx-5519\nTrack 2: crimson-stork-2063\nTrack 3: onyx-marlin-8857\nTrack 4: amber-lynx-3108\nTrack 5: cobalt-ibis-7942",
+  "scores": [
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   },
+   {
+    "class": "correct"
+   }
+  ],
+  "gtt_after_mib": 97880
+ }
+]

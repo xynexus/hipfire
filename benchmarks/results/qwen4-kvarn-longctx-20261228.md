@@ -120,3 +120,35 @@ prefill kernels and expert-cache state.
   - `value_error`: shares parts with some needle's value but is none of them;
   - `invented`;
   - `missing`.
+
+## Qwen3.8-Flash-Next-180B (2026-12-29)
+
+The same test on `Qwen3.8-Flash-Next-180B--oq4.5` (qwen4_exp, 48 layers with 12
+full-attention, MTP k=7), on the fixed build. Flash-Next declares 262,144 tokens
+of context, so it ran 32K, 128K and 250K (219K tokens) plus the eight 128K
+variants, at the default 262K limit. Its 4-bit artifact was built on 2026-12-15
+from the already-served base model, which predates the corpus window. Raw
+results: `qwen4-kvarn-longctx-20261228/flashnext/`.
+
+| mode | cases correct | needles correct |
+|---|---|---|
+| kvarn8 | 14/14 | 58/58 |
+| kvarn4 | 14/14 | 58/58 |
+| f32 | not run (see below) | |
+
+- **Time:** ~95 s per 128K case and ~197 s at 219K, about twice Qwen4's.
+- **Memory:**
+  - The routed experts are all resident (62.2 GiB expert cache); the 102 GB
+    n-gram table stays on disk.
+  - GTT just after load: 30.2 GB (kvarn8) vs 29.3 GB (kvarn4).
+  - Long requests took GTT to ~105 GB at peak; available memory never fell below
+    20 GB.
+  - heatguard went to LOW once on PSI with 59 GB available, during the first
+    cold paging.
+  - Only 0.2 GiB of the model file was in page cache mid-test, so the n-gram row
+    reads are not what fills memory.
+- **f32 does not fit beside Flash-Next.** At a 131K limit its first 32K request
+  took GTT from 70 to 107 GB, heatguard went to LOW, and the request failed. The
+  f32 path is unoptimised and was never meant for production. Since both KVarN
+  modes were perfect, no control was needed to separate model errors from KV
+  errors, so the stage was stopped.
