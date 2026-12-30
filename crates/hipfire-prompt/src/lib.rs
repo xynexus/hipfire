@@ -768,17 +768,20 @@ pub struct JinjaChatFrame<'a> {
 /// was on, because nothing put the key in the render context, while hipfire cut
 /// the thinking at the request's budget.
 ///
-/// Only the effort-sized budgets are named (`low` 256, `medium` 1024, `high` 4096),
-/// and only with values that template accepts -- it raises on anything else:
-/// `low` up to 256 tokens, `medium` up to 4096. Telling a model less than its budget
-/// is benign; more gets its thinking cut off, so a `high` budget is told `medium`.
+/// Only the effort-sized budgets are named: `low` up to 256 tokens, `medium` up to
+/// 1024, `high` up to 4096. The render step-down (`JinjaChatFrame::render_messages`)
+/// maps these onto each template's vocabulary: `high` is told `medium` where the
+/// template takes it (Qwen3.8 -- its own `high` overruns 4096 and gets cut off) and
+/// `high` where it does not (Qwen4: `xhigh|high|low|off`). The two bands must stay
+/// distinct: when both were `medium`, Qwen4 stepped a `high` request down to `low`.
 /// Thinking off (1), unbounded (0) and anything larger (a global `max_think_tokens`
 /// such as 32768) leave the key out, so the template keeps its own default.
 pub fn template_reasoning_effort(max_think_tokens: usize) -> Option<&'static str> {
     match max_think_tokens {
         0 | 1 => None,
         n if n <= 256 => Some("low"),
-        n if n <= 4096 => Some("medium"),
+        n if n <= 1024 => Some("medium"),
+        n if n <= 4096 => Some("high"),
         _ => None,
     }
 }
@@ -1405,10 +1408,11 @@ impl<'a> JinjaChatFrame<'a> {
         // Templates disagree on the effort vocabulary: Qwen3.8 takes `medium`, Qwen4
         // only `xhigh|high|low|off`, and both RAISE on anything else. A raise used to
         // drop the whole prompt to the Plain scaffold — the wrong framing for the
-        // model — over one kwarg. Step down instead (never tell it more than the
-        // budget), then leave the key out so the template uses its own default.
+        // model — over one kwarg. Step through the nearest values instead, then leave
+        // the key out so the template uses its own default.
         let efforts: &[Option<&str>] = match self.reasoning_effort {
             Some("medium") => &[Some("medium"), Some("low"), None],
+            Some("high") => &[Some("medium"), Some("high"), None],
             Some(effort) => &[Some(effort), None][..],
             None => &[None],
         };
@@ -1442,11 +1446,7 @@ mod reasoning_effort_tests {
         assert_eq!(template_reasoning_effort(64), Some("low"));
         assert_eq!(template_reasoning_effort(256), Some("low"));
         assert_eq!(template_reasoning_effort(1024), Some("medium"));
-        assert_eq!(
-            template_reasoning_effort(4096),
-            Some("medium"),
-            "never more than the budget"
-        );
+        assert_eq!(template_reasoning_effort(4096), Some("high"));
         assert_eq!(
             template_reasoning_effort(32768),
             None,
@@ -2669,6 +2669,22 @@ mod tests {
             "never more than the budget"
         );
         assert_eq!(render(Some("low")), "effort=low");
+        assert_eq!(
+            render(Some("high")),
+            "effort=high",
+            "a high budget stays high"
+        );
+        // A template that takes `medium` (Qwen3.8) is still told `medium` for a high
+        // budget: its own `high` overruns 4096 tokens.
+        let medium_ok = "effort={{ reasoning_effort | default('xhigh') }}";
+        let f38 = JinjaChatFrame {
+            template: medium_ok,
+            ..frame(Some("high"))
+        };
+        assert_eq!(
+            f38.render_messages(&messages, None, None).unwrap(),
+            "effort=medium"
+        );
         assert_eq!(
             render(Some("bogus")),
             "effort=high",

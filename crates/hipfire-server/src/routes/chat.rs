@@ -1388,8 +1388,10 @@ pub(crate) fn request_generation_controls(
     let enable_thinking = chat_template_kwargs
         .and_then(|v| v.get("enable_thinking"))
         .and_then(Value::as_bool);
+    // Qwen's model cards pass the level as `chat_template_kwargs.reasoning_effort`.
     let nested_effort = reasoning
         .and_then(|v| v.get("effort"))
+        .or_else(|| chat_template_kwargs.and_then(|v| v.get("reasoning_effort")))
         .and_then(Value::as_str);
     // The model's configured default applies only to a request that named no effort
     // and left thinking on: an explicit effort, or thinking turned off, wins.
@@ -5390,6 +5392,18 @@ mod tests {
         assert_eq!(controls.reasoning_effort.as_deref(), Some("xhigh"));
         assert_eq!(controls.thinking_mode.as_deref(), Some("max"));
         assert_eq!(controls.max_think_tokens, None);
+
+        // Qwen's model-card form.
+        let controls = request_generation_controls(
+            &cfg,
+            Some(&json!({"reasoning_effort": "low"})),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(controls.reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(controls.max_think_tokens, Some(256));
     }
 
     // A model's configured effort budgets a request that named none; an explicit
