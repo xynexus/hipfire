@@ -4283,8 +4283,8 @@ pub async fn get_sd_models(State(state): State<SharedState>) -> Json<Value> {
         .into_iter()
         .map(|(path, summary)| {
             seen_filenames.insert(path.to_string_lossy().into_owned());
-            match inspect_hfq_with_runtime_support(&path) {
-                Ok(inspection) => {
+            match inspect_hfq_cached(&path) {
+                Some(inspection) => {
                     let runtime_kind = inspection
                         .runtime_support
                         .runtime_kind
@@ -4295,7 +4295,7 @@ pub async fn get_sd_models(State(state): State<SharedState>) -> Json<Value> {
                         inspection.runtime_support.reason,
                     )
                 }
-                Err(_) => diffusion_hfq_model_json(
+                None => diffusion_hfq_model_json(
                     summary,
                     None,
                     Some("loaded diffusion pipeline could not be re-inspected".to_string()),
@@ -4540,10 +4540,38 @@ fn diffusion_backend_missing_response() -> Response {
         .into_response()
 }
 
+/// `inspect_hfq_with_runtime_support`, memoised by (path, mtime, size).
+///
+/// Discovery inspects every `.hfq` under the models dir, LLMs included, and the
+/// list endpoints run it on every request: ~5.7 s for 61 files on halo, which
+/// clients such as ComfyUI call several times per page load. A file's verdict
+/// only changes when the file does, so non-diffusion files (`None`) are cached
+/// too. Entries for deleted files linger; the map is tiny.
+fn inspect_hfq_cached(path: &Path) -> Option<DiffusionHfqInspection> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    type Entry = (Option<SystemTime>, u64, Option<DiffusionHfqInspection>);
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Entry>>> = OnceLock::new();
+    let meta = fs::metadata(path).ok()?;
+    let (mtime, size) = (meta.modified().ok(), meta.len());
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some((m, s, hit)) = cache.lock().unwrap().get(path) {
+        if *m == mtime && *s == size {
+            return hit.clone();
+        }
+    }
+    let inspection = inspect_hfq_with_runtime_support(path).ok();
+    cache
+        .lock()
+        .unwrap()
+        .insert(path.to_path_buf(), (mtime, size, inspection.clone()));
+    inspection
+}
+
 pub(crate) fn discover_diffusion_hfq_models(models_dir: &Path) -> Vec<DiffusionHfqInspection> {
     let mut models = list_local_models(models_dir)
         .into_iter()
-        .filter_map(|path| inspect_hfq_with_runtime_support(path).ok())
+        .filter_map(|path| inspect_hfq_cached(&path))
         .collect::<Vec<_>>();
     models.sort_by(|a, b| a.summary.model_name.cmp(&b.summary.model_name));
     models
