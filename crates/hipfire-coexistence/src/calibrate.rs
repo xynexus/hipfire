@@ -56,7 +56,7 @@ const ARTIFACT_ESTIMATE_FIXED_OVERHEAD_BYTES: u64 = 64 * 1024 * 1024;
 const ARTIFACT_ESTIMATE_MIN_SAFETY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 const CALIBRATE_USAGE: &str = "usage: hipfire-coexistence calibrate \
---model <safetensors-dir-or-cache-root> --corpus <text> --output <model.calib.hfq> \
+--model <safetensors-dir|cache-root|.hfa|.hfq> --corpus <text> --output <model.calib.hfq> \
 [--sequences N] [--context N] [--sequence-batch auto|N] [--time-tile auto|N] \
 [--max-rows N (default: 2048)] [--min-expert-activations N] [--expert-capture-target N] \
 [--expert-capture-tile-rows N] [--required-expert-fraction F] \

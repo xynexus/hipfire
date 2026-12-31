@@ -98,7 +98,7 @@ fn usage() {
     eprintln!(
         "usage: {invoked} <group> <op> [flags]\n\
          \n\
-         calibrate --model <safetensors-dir-or-cache-root> --corpus <text> \
+         calibrate --model <safetensors-dir|cache-root|.hfa|.hfq> --corpus <text> \
          --output <model.calib.hfq> [--sequences N] [--context N] \
          [--sequence-batch auto|N] [--time-tile auto|N] [--max-rows N] \
          [--min-expert-activations N] [--expert-capture-target N] \
