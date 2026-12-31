@@ -4012,13 +4012,13 @@ impl Gpu {
         let h_ptr = h.buf.as_ptr();
         let n_i = n as i32;
         let k_i = k as i32;
-        let tile = 16u32;
-        let grid_x = ((k as u32) + tile - 1) / tile;
-        let grid_y = ((k as u32) + tile - 1) / tile;
+        // 64×64 output tile per 256-thread block; tiles above the diagonal
+        // exit at once (the kernel mirrors the lower ones).
+        let tiles = (k as u32).div_ceil(64);
         self.launch_kernargs(
             "calib_hessian_outer_f32",
-            [grid_x, grid_y, 1],
-            [tile, tile, 1],
+            [tiles, tiles, 1],
+            [256, 1, 1],
             0,
             &kernargs![ptr x_ptr, ptr h_ptr, i32 n_i, i32 k_i],
         )

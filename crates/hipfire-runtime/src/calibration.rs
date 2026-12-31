@@ -33,6 +33,15 @@ pub mod stream;
 /// so this is the dominant calibration-throughput lever.
 const FLUSH_BATCH: usize = 256;
 
+/// Staging rows for a `k`-wide capture. Every flush is a read-modify-write of
+/// the whole `[K,K]` Hessian, which at large K costs more than the outer
+/// product itself: with 256 rows a K=21504 down_proj flush ran at ~1 TFLOP/s
+/// against ~3 at K=5376 (gfx1151, Gemma 4 31B). Scaling the rows with K keeps
+/// that traffic amortised; the buffer stays ~110 MB at K=21504.
+fn flush_rows(k: usize) -> usize {
+    FLUSH_BATCH * (k / 4096).clamp(1, 8)
+}
+
 /// Calibration-only HFQM quant_type for compact Hessians:
 /// exact F32 diagonal followed by BF16 lower strict triangle.
 const QUANT_TYPE_HESSIAN_BF16_TRIL_DIAG_F32: u8 = 130;
@@ -631,7 +640,7 @@ impl CalibCollector {
                     descriptor.output_names.clone(),
                     descriptor.policy,
                     k,
-                    FLUSH_BATCH,
+                    flush_rows(k),
                 )?,
             );
         }

@@ -19,7 +19,7 @@ fn main() {
     let mut any_fail = false;
 
     // Non-tile-aligned shapes to exercise the boundary guards (K%16≠0, N%16≠0).
-    for &(n, k) in &[(8usize, 16usize), (40, 100), (37, 257)] {
+    for &(n, k) in &[(8usize, 16usize), (40, 100), (37, 257), (300, 650)] {
         eprintln!("\n=== N={n} K={k} ===");
         // Two activation blocks — we accumulate both to test the += contract.
         let x1: Vec<f32> = (0..n * k)

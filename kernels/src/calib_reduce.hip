@@ -62,45 +62,111 @@ extern "C" __global__ void calib_sumsq_reduce_f32(
     acc[c] += s;
 }
 
-// H[i,j] += Σ_n x[n,i]·x[n,j].  Tiled GEMM of A=xᵀ (Aᵢₙ = x[n,i]) by B=x
-// (Bₙⱼ = x[n,j]) → C[i,j]. TILE×TILE block computes one output tile, streaming
-// the contraction dim N in TILE-row chunks through shared memory.
-#define CALIB_TILE 16
-extern "C" __global__ void calib_hessian_outer_f32(
+// H[i,j] += Σ_n x[n,i]·x[n,j]  (GPTQ Hessian, full symmetric K×K, row-major).
+//
+// Register-tiled SYRK: a 256-thread block owns one 64×64 output tile and each
+// thread a 4×4 sub-tile, streaming N through LDS 16 rows at a time. Only tiles
+// on or below the diagonal (bi >= bj) are computed — H is symmetric — and an
+// off-diagonal tile is written twice, the mirror transposed through LDS so both
+// stores stay coalesced. Replaced a 16×16 one-output-per-thread kernel that ran
+// ~1.3 TFLOP/s on gfx1151 and was 44% of a Gemma 4 31B calibration layer once
+// the projections were batched. Plain f32 FMA (no WMMA): the inputs are f32
+// activations and this keeps the accumulation exactly f32. Portable to every
+// RDNA (LDS 2×16×68 + 64×65 floats ≈ 25 KB).
+#define HT 64
+#define HK 16
+extern "C" __global__ __launch_bounds__(256) void calib_hessian_outer_f32(
     const float* __restrict__ x,
     float* __restrict__ H,
     int N, int K
 ) {
-    __shared__ float As[CALIB_TILE][CALIB_TILE]; // As[t][i] = x[n0+t, i_tile+i]
-    __shared__ float Bs[CALIB_TILE][CALIB_TILE]; // Bs[t][j] = x[n0+t, j_tile+j]
-
-    int i = blockIdx.y * CALIB_TILE + threadIdx.y; // output row (channel i)
-    int j = blockIdx.x * CALIB_TILE + threadIdx.x; // output col (channel j)
-
-    float acc = 0.0f;
-    for (int n0 = 0; n0 < N; n0 += CALIB_TILE) {
-        // Cooperative load of the [CALIB_TILE rows × CALIB_TILE cols] tiles.
-        int load_i = blockIdx.y * CALIB_TILE + threadIdx.x; // col index for As
-        int load_j = blockIdx.x * CALIB_TILE + threadIdx.x; // col index for Bs
-        int rA = n0 + threadIdx.y;
-        int rB = n0 + threadIdx.y;
-        As[threadIdx.y][threadIdx.x] =
-            (rA < N && load_i < K) ? x[(long long)rA * K + load_i] : 0.0f;
-        Bs[threadIdx.y][threadIdx.x] =
-            (rB < N && load_j < K) ? x[(long long)rB * K + load_j] : 0.0f;
-        __syncthreads();
-
+    const int bi = blockIdx.y, bj = blockIdx.x;
+    if (bj > bi) return;
+    // +4 pad keeps each row 16-byte aligned for the float4 LDS accesses.
+    __shared__ float As[HK][HT + 4]; // As[t][c] = x[n0+t, i0+c]
+    __shared__ float Bs[HK][HT + 4]; // Bs[t][c] = x[n0+t, j0+c]
+    __shared__ float Ts[HT][HT + 1]; // transpose stage for the mirror store
+    const int tid = threadIdx.x;
+    const int ty = tid >> 4, tx = tid & 15;
+    const int i0 = bi * HT, j0 = bj * HT;
+    const bool vec4 = (K & 3) == 0; // rows 16-byte aligned → float4 global loads
+    float acc[4][4];
+    #pragma unroll
+    for (int r = 0; r < 4; r++)
         #pragma unroll
-        for (int t = 0; t < CALIB_TILE; t++) {
-            // As[t][threadIdx.y] = x[n0+t, i] ; Bs[t][threadIdx.x] = x[n0+t, j]
-            acc += As[t][threadIdx.y] * Bs[t][threadIdx.x];
+        for (int c = 0; c < 4; c++) acc[r][c] = 0.0f;
+
+    for (int n0 = 0; n0 < N; n0 += HK) {
+        {
+            // 16 rows × 64 cols per operand = one float4 per thread each.
+            const int t = tid >> 4, c = (tid & 15) * 4;
+            const int n = n0 + t;
+            const float* row = x + (long long)n * K;
+            float4 va = make_float4(0.f, 0.f, 0.f, 0.f), vb = va;
+            if (n < N) {
+                if (vec4 && i0 + c + 3 < K) {
+                    va = *reinterpret_cast<const float4*>(row + i0 + c);
+                } else {
+                    va.x = i0 + c < K ? row[i0 + c] : 0.f;
+                    va.y = i0 + c + 1 < K ? row[i0 + c + 1] : 0.f;
+                    va.z = i0 + c + 2 < K ? row[i0 + c + 2] : 0.f;
+                    va.w = i0 + c + 3 < K ? row[i0 + c + 3] : 0.f;
+                }
+                if (vec4 && j0 + c + 3 < K) {
+                    vb = *reinterpret_cast<const float4*>(row + j0 + c);
+                } else {
+                    vb.x = j0 + c < K ? row[j0 + c] : 0.f;
+                    vb.y = j0 + c + 1 < K ? row[j0 + c + 1] : 0.f;
+                    vb.z = j0 + c + 2 < K ? row[j0 + c + 2] : 0.f;
+                    vb.w = j0 + c + 3 < K ? row[j0 + c + 3] : 0.f;
+                }
+            }
+            *reinterpret_cast<float4*>(&As[t][c]) = va;
+            *reinterpret_cast<float4*>(&Bs[t][c]) = vb;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int t = 0; t < HK; t++) {
+            const float4 a = *reinterpret_cast<const float4*>(&As[t][ty * 4]);
+            const float4 b = *reinterpret_cast<const float4*>(&Bs[t][tx * 4]);
+            const float av[4] = {a.x, a.y, a.z, a.w};
+            const float bv[4] = {b.x, b.y, b.z, b.w};
+            #pragma unroll
+            for (int r = 0; r < 4; r++)
+                #pragma unroll
+                for (int c = 0; c < 4; c++) acc[r][c] += av[r] * bv[c];
         }
         __syncthreads();
     }
-    if (i < K && j < K) {
-        H[(long long)i * K + j] += acc;
+
+    #pragma unroll
+    for (int r = 0; r < 4; r++) {
+        const int i = i0 + ty * 4 + r;
+        #pragma unroll
+        for (int c = 0; c < 4; c++) {
+            const int j = j0 + tx * 4 + c;
+            if (i < K && j < K) H[(long long)i * K + j] += acc[r][c];
+        }
+    }
+    if (bi == bj) return;
+    // Mirror: H[j, i] += acc. Stage the tile, then store it transposed so that
+    // consecutive threads still hit consecutive addresses.
+    #pragma unroll
+    for (int r = 0; r < 4; r++)
+        #pragma unroll
+        for (int c = 0; c < 4; c++) Ts[ty * 4 + r][tx * 4 + c] = acc[r][c];
+    __syncthreads();
+    for (int l = tid; l < HT * HT; l += 256) {
+        const int jr = l / HT, ic = l % HT; // output row j0+jr, column i0+ic
+        const int j = j0 + jr, i = i0 + ic;
+        if (i < K && j < K) H[(long long)j * K + i] += Ts[ic][jr];
     }
 }
+#undef HT
+#undef HK
+
+// Tile for the remaining one-output-per-thread kernels below.
+#define CALIB_TILE 16
 
 // acc[c] += Σ_n w[n]·x[n,c]².  Per-row-weighted column sum-of-squares = the
 // diagonal of the weighted Hessian (diag(H̄)). One thread per column.
