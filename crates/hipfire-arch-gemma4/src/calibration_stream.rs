@@ -3,7 +3,8 @@
 
 use crate::config::{AttentionKind, FfnPlan, Gemma4Config, KvProducer, RopePlan, ValueProjection};
 use crate::forward::{
-    calibration_forward_layer_from_hidden, Gemma4CalibrationCapture, Gemma4DenseState,
+    calibration_forward_layer_batch, calibration_forward_layer_from_hidden,
+    Gemma4CalibBatchScratch, Gemma4CalibrationCapture, Gemma4DenseState,
 };
 use crate::weights::{
     Gemma4CoreWeights, Gemma4DenseLayerWeights, Gemma4DenseWeights, Gemma4MoeExpertWeights,
@@ -700,9 +701,58 @@ pub struct Gemma4StreamedCalibrationLayer {
     capture_registry: Option<Arc<CaptureRegistry>>,
     collector: Option<Arc<CalibCollector>>,
     telemetry: Option<ExpertTelemetry>,
+    batch_scratch: Gemma4CalibBatchScratch,
+}
+
+/// A microbatch the batched layer forward can take: `(state, position)` per
+/// row, plus which states to reset first.
+struct BatchPlan {
+    rows: Vec<(usize, usize)>,
+    resets: Vec<(usize, bool)>,
 }
 
 impl Gemma4StreamedCalibrationLayer {
+    /// Validate a microbatch for the batched path. Rows must advance each
+    /// sequence contiguously, and a reset may only come on a sequence's first
+    /// row here (resets happen before any row runs). `None` = use the per-row
+    /// loop, which validates and reports row by row.
+    fn batch_plan(&self, batch: &LayerMicrobatch) -> Result<Option<BatchPlan>, CalibError> {
+        if self.telemetry.is_some() {
+            return Ok(None); // MoE layer: router telemetry is per-row
+        }
+        let mut next: Vec<Option<usize>> = vec![None; self.states.len()];
+        let mut plan = BatchPlan {
+            rows: Vec::with_capacity(batch.rows.len()),
+            resets: Vec::new(),
+        };
+        for row in &batch.rows {
+            let Some(local) = row.sample_index.checked_sub(batch.sequence_start) else {
+                return Ok(None);
+            };
+            let Some(state) = self.states.get(local) else {
+                return Ok(None);
+            };
+            let expected = match next[local] {
+                None => {
+                    plan.resets.push((local, row.reset_state));
+                    if row.reset_state {
+                        0
+                    } else {
+                        state.next_pos()
+                    }
+                }
+                Some(_) if row.reset_state => return Ok(None),
+                Some(pos) => pos,
+            };
+            if row.position != expected {
+                return Ok(None);
+            }
+            next[local] = Some(expected + 1);
+            plan.rows.push((local, row.position));
+        }
+        Ok(Some(plan))
+    }
+
     fn load(
         reader: &mut PlannedTensorReader<'_, '_, '_>,
         gpu: &mut Gpu,
@@ -748,6 +798,7 @@ impl Gemma4StreamedCalibrationLayer {
             capture_registry: None,
             collector: None,
             telemetry,
+            batch_scratch: Gemma4CalibBatchScratch::default(),
         })
     }
 
@@ -831,6 +882,34 @@ impl CalibrationLayer for Gemma4StreamedCalibrationLayer {
         let weights = self.weights.as_ref().ok_or_else(|| {
             CalibError::Runtime("Gemma 4 streamed weights were already freed".into())
         })?;
+        if let Some(plan) = self.batch_plan(batch)? {
+            for &(local, reset) in &plan.resets {
+                if reset {
+                    self.states[local].reset();
+                }
+            }
+            let mut calibration = Gemma4CalibrationCapture {
+                collector: collector.as_ref(),
+                registry: registry.as_ref(),
+                telemetry: self.telemetry.as_mut(),
+                logical_layer: self.logical_layer,
+            };
+            let output = calibration_forward_layer_batch(
+                gpu,
+                weights,
+                &self.config,
+                &mut self.states,
+                &plan.rows,
+                input_f32,
+                &mut self.batch_scratch,
+                &mut calibration,
+            )
+            .map_err(|error| CalibError::Runtime(error.to_string()))?;
+            if let Some(output) = output {
+                output_f32.copy_from_slice(&output);
+                return Ok(());
+            }
+        }
         for (row_index, row) in batch.rows.iter().enumerate() {
             let local = row
                 .sample_index
@@ -916,6 +995,7 @@ impl CalibrationLayer for Gemma4StreamedCalibrationLayer {
         }
         self.capture_registry = None;
         self.release_states(gpu);
+        self.batch_scratch.free_gpu(gpu);
         if let Some(weights) = self.weights.take() {
             weights.free_gpu(gpu);
         }

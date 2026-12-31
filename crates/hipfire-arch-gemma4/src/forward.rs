@@ -25,7 +25,7 @@ use hipfire_runtime::calibration::CalibCollector;
 use hipfire_runtime::kv::{KvCache, KvQuantMode};
 use hipfire_runtime::layered_kv::{KvStorageKind, LayeredAttentionScratch, LayeredKvArena};
 use hipfire_runtime::triattn::{EvictionResult, LayeredEvictionCtx};
-use hipfire_runtime::weights::{weight_gemv, EmbeddingFormat, WeightTensor};
+use hipfire_runtime::weights::{weight_gemm, weight_gemv, EmbeddingFormat, WeightTensor};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Default)]
@@ -465,7 +465,13 @@ fn cask_physical_layer(resident_layer: usize, calibration_layer: Option<usize>) 
     calibration_layer.unwrap_or(resident_layer)
 }
 
-fn attention_block(
+/// Everything in the attention block between the Q/K/V projections and the
+/// output projection: per-head norms, RoPE, KV write and the attention itself.
+/// Reads `scratch.q/k/v` and leaves the result in `scratch.attention`. Split out
+/// so the batched calibration layer can run the projections as one GEMM over
+/// the whole microbatch and only this part per row.
+#[allow(clippy::too_many_arguments)]
+fn attention_core(
     gpu: &mut Gpu,
     layer_idx: usize,
     layer: &Gemma4DenseLayerWeights,
@@ -483,48 +489,6 @@ fn attention_block(
         .attention
         .view(state.kv.plan(), layer_idx)
         .unwrap_or_else(|error| panic!("Gemma 4 attention scratch: {error}"));
-
-    gpu.rmsnorm_f32(&state.x, &layer.input_norm, &state.tmp, config.rms_norm_eps)?;
-    if let Some(calibration) = calibration {
-        calibration_capture(
-            gpu,
-            calibration,
-            ProjectionRole::QueryInput,
-            None,
-            &state.tmp,
-            config.hidden_size,
-        )?;
-    }
-    if let Some(capture) = capture.as_deref_mut() {
-        capture_operator(gpu, capture, layer_idx, "input_norm", &state.tmp)?;
-    }
-    weight_gemv(gpu, &layer.wq, &state.tmp, &scratch.q)?;
-    weight_gemv(gpu, &layer.wk, &state.tmp, &scratch.k)?;
-    if let Some(capture) = capture.as_deref_mut() {
-        capture_operator(gpu, capture, layer_idx, "q_proj", &scratch.q)?;
-        capture_operator(gpu, capture, layer_idx, "k_proj", &scratch.k)?;
-    }
-    match (&layer.wv, plan.value_projection) {
-        (Some(wv), ValueProjection::Separate) => {
-            weight_gemv(gpu, wv, &state.tmp, &scratch.v)?;
-        }
-        (None, ValueProjection::FromPreNormKey) => {
-            gpu.copy_d2d(
-                &scratch.k,
-                &scratch.v,
-                kv_width * std::mem::size_of::<f32>(),
-            )?;
-        }
-        _ => {
-            return Err(HipError::new(
-                0,
-                "Gemma 4 value projection does not match lowered layer plan",
-            ));
-        }
-    }
-    if let Some(capture) = capture.as_deref_mut() {
-        capture_operator(gpu, capture, layer_idx, "v_proj", &scratch.v)?;
-    }
 
     gpu.rmsnorm_batched(
         &scratch.q,
@@ -639,6 +603,49 @@ fn attention_block(
             gpu.hip
                 .memcpy_htod(&state.swa_nvalid.buf, &n_valid_i32.to_ne_bytes())?;
             let head_window = geometry.head_dim * window;
+            let write_ring = |gpu: &mut Gpu| -> HipResult<()> {
+                // One launch per K/V for all heads: with n_kv_heads = 1 the kernel
+                // writes `cache[d * window + slot]`, and the per-head planes
+                // `[head][head_dim][window]` are contiguous, so a width of
+                // kv_heads × head_dim covers every head.
+                for (src, ring) in [(&scratch.k, &cache.k), (&scratch.v, &cache.v)] {
+                    gpu.swa_ring_write_batched_f32(
+                        &src.sub_offset(0, kv_width),
+                        &ring.sub_offset(0, geometry.kv_heads * head_window),
+                        1,
+                        kv_width as i32,
+                        window as i32,
+                        position as i32,
+                        1,
+                    )?;
+                }
+                Ok(())
+            };
+            // Attention is order-free over keys (RoPE is already applied), so a
+            // layer that owns its ring writes this token first and attends over
+            // the ring in place: before the window fills, slots 0..=pos ARE
+            // positions 0..=pos; once full, every slot is visible. Staging
+            // copied the whole window per KV head per token — ~32 MB/token on
+            // Gemma 4 31B, the largest per-row cost in batched calibration.
+            // Shared layers must not write the producer's ring, and a
+            // diagnostic capture wants the time-ordered window, so both keep
+            // the staging path.
+            if !is_shared && capture.is_none() {
+                write_ring(gpu)?;
+                return gpu.attention_swa_gqa_batched(
+                    &scratch.q,
+                    cache.k,
+                    cache.v,
+                    &state.swa_nvalid,
+                    &scratch.attention,
+                    geometry.q_heads,
+                    geometry.kv_heads,
+                    geometry.head_dim,
+                    window,
+                    1,
+                    1.0 / (geometry.head_dim as f32).sqrt(),
+                );
+            }
             for kv_head in 0..geometry.kv_heads {
                 gpu.swa_visibility_stage_batched(
                     &cache.k.sub_offset(kv_head * head_window, head_window),
@@ -704,30 +711,7 @@ fn attention_block(
             // producer already wrote this position; staging above re-injected the
             // producer's saved K/V, so the read is correct without a write.
             if !is_shared {
-                for kv_head in 0..geometry.kv_heads {
-                    gpu.swa_ring_write_batched_f32(
-                        &scratch
-                            .k
-                            .sub_offset(kv_head * geometry.head_dim, geometry.head_dim),
-                        &cache.k.sub_offset(kv_head * head_window, head_window),
-                        1,
-                        geometry.head_dim as i32,
-                        window as i32,
-                        position as i32,
-                        1,
-                    )?;
-                    gpu.swa_ring_write_batched_f32(
-                        &scratch
-                            .v
-                            .sub_offset(kv_head * geometry.head_dim, geometry.head_dim),
-                        &cache.v.sub_offset(kv_head * head_window, head_window),
-                        1,
-                        geometry.head_dim as i32,
-                        window as i32,
-                        position as i32,
-                        1,
-                    )?;
-                }
+                write_ring(gpu)?;
             }
         }
         KvStorageKind::Full if cache.quant_kvarn => {
@@ -852,6 +836,80 @@ fn attention_block(
             )?;
         }
     }
+    Ok(())
+}
+
+fn attention_block(
+    gpu: &mut Gpu,
+    layer_idx: usize,
+    layer: &Gemma4DenseLayerWeights,
+    config: &Gemma4Config,
+    state: &Gemma4DenseState,
+    position: usize,
+    mut capture: Option<&mut Gemma4ForwardCapture>,
+    calibration: Option<&Gemma4CalibrationCapture<'_>>,
+) -> HipResult<()> {
+    let plan = &config.layers[layer_idx];
+    let geometry = plan.attention;
+    let q_width = geometry.q_heads * geometry.head_dim;
+    let kv_width = geometry.kv_heads * geometry.head_dim;
+    let scratch = state
+        .attention
+        .view(state.kv.plan(), layer_idx)
+        .unwrap_or_else(|error| panic!("Gemma 4 attention scratch: {error}"));
+
+    gpu.rmsnorm_f32(&state.x, &layer.input_norm, &state.tmp, config.rms_norm_eps)?;
+    if let Some(calibration) = calibration {
+        calibration_capture(
+            gpu,
+            calibration,
+            ProjectionRole::QueryInput,
+            None,
+            &state.tmp,
+            config.hidden_size,
+        )?;
+    }
+    if let Some(capture) = capture.as_deref_mut() {
+        capture_operator(gpu, capture, layer_idx, "input_norm", &state.tmp)?;
+    }
+    weight_gemv(gpu, &layer.wq, &state.tmp, &scratch.q)?;
+    weight_gemv(gpu, &layer.wk, &state.tmp, &scratch.k)?;
+    if let Some(capture) = capture.as_deref_mut() {
+        capture_operator(gpu, capture, layer_idx, "q_proj", &scratch.q)?;
+        capture_operator(gpu, capture, layer_idx, "k_proj", &scratch.k)?;
+    }
+    match (&layer.wv, plan.value_projection) {
+        (Some(wv), ValueProjection::Separate) => {
+            weight_gemv(gpu, wv, &state.tmp, &scratch.v)?;
+        }
+        (None, ValueProjection::FromPreNormKey) => {
+            gpu.copy_d2d(
+                &scratch.k,
+                &scratch.v,
+                kv_width * std::mem::size_of::<f32>(),
+            )?;
+        }
+        _ => {
+            return Err(HipError::new(
+                0,
+                "Gemma 4 value projection does not match lowered layer plan",
+            ));
+        }
+    }
+    if let Some(capture) = capture.as_deref_mut() {
+        capture_operator(gpu, capture, layer_idx, "v_proj", &scratch.v)?;
+    }
+
+    attention_core(
+        gpu,
+        layer_idx,
+        layer,
+        config,
+        state,
+        position,
+        capture.as_deref_mut(),
+        calibration,
+    )?;
     if let Some(capture) = capture.as_deref_mut() {
         capture_operator(gpu, capture, layer_idx, "attention_raw", &scratch.attention)?;
     }
@@ -1522,6 +1580,223 @@ pub fn calibration_forward_layer_from_hidden(
         None,
         Some(calibration),
     )
+}
+
+/// Microbatch scratch for [`calibration_forward_layer_batch`], `[rows × width]`
+/// per activation. Grown on demand and reused across microbatches: allocating
+/// these per call would land the GEMMs on freshly-mapped GTT pages.
+#[derive(Default)]
+pub struct Gemma4CalibBatchScratch {
+    rows: usize,
+    bufs: Vec<GpuTensor>, // x, t, q, k, v, attn, o, gate, up, ffn
+}
+
+impl Gemma4CalibBatchScratch {
+    fn ensure(&mut self, gpu: &mut Gpu, rows: usize, widths: [usize; 10]) -> HipResult<()> {
+        let fits = rows <= self.rows
+            && self
+                .bufs
+                .iter()
+                .zip(widths)
+                .all(|(b, w)| b.numel() >= self.rows * w);
+        if fits && !self.bufs.is_empty() {
+            return Ok(());
+        }
+        self.free_gpu(gpu);
+        for w in widths {
+            self.bufs.push(gpu.alloc_tensor(&[rows * w], DType::F32)?);
+        }
+        self.rows = rows;
+        Ok(())
+    }
+
+    pub fn free_gpu(&mut self, gpu: &mut Gpu) {
+        for b in self.bufs.drain(..) {
+            let _ = gpu.free_tensor(b);
+        }
+        self.rows = 0;
+    }
+}
+
+fn calibration_capture_rows(
+    gpu: &mut Gpu,
+    calibration: &Gemma4CalibrationCapture<'_>,
+    role: ProjectionRole,
+    input: &GpuTensor,
+    rows: usize,
+    width: usize,
+) -> HipResult<()> {
+    calibration
+        .collector
+        .capture_by_id(
+            gpu,
+            calibration.registry,
+            CaptureId::new(calibration.logical_layer, role, None),
+            &input.sub_offset(0, rows * width),
+            rows,
+            width,
+        )
+        .map_err(|error| HipError::new(0, &error.to_string()))
+}
+
+/// Calibration forward of one dense layer over a whole microbatch.
+///
+/// The per-row path runs every projection as a GEMV, so each token re-reads
+/// the layer's weights: a 31B layer at 262K calibration rows took ~28 min,
+/// 80% of it in `gemv_bf16_xf32`. Here the norms and projections run once over
+/// all `rows` as `[rows × K]` GEMMs; only [`attention_core`] — which reads and
+/// appends each sequence's KV — still runs row by row, in row order, so a row
+/// sees the KV of the earlier rows of its own sequence exactly as before.
+///
+/// `rows[i] = (state index, position)`; the caller has already reset states and
+/// checked positions. Dense layers only: `None` for MoE or PLE layers, which
+/// keep the per-row path.
+#[allow(clippy::too_many_arguments)]
+pub fn calibration_forward_layer_batch(
+    gpu: &mut Gpu,
+    weights: &Gemma4DenseWeights,
+    config: &Gemma4Config,
+    states: &mut [Gemma4DenseState],
+    rows: &[(usize, usize)],
+    input: &[f32],
+    scratch: &mut Gemma4CalibBatchScratch,
+    calibration: &mut Gemma4CalibrationCapture<'_>,
+) -> HipResult<Option<Vec<f32>>> {
+    let layer = &weights.layers[0];
+    if layer.moe.is_some() || layer.ple.is_some() {
+        return Ok(None);
+    }
+    let n = rows.len();
+    let hidden = config.hidden_size;
+    let geometry = config.layers[0].attention;
+    let q_width = geometry.q_heads * geometry.head_dim;
+    let kv_width = geometry.kv_heads * geometry.head_dim;
+    let ffn_width = layer.w_down.k;
+    let eps = config.rms_norm_eps;
+    if input.len() != n * hidden {
+        return Err(HipError::new(0, "Gemma 4 batched layer: input geometry"));
+    }
+    scratch.ensure(
+        gpu,
+        n,
+        [
+            hidden, hidden, q_width, kv_width, kv_width, q_width, hidden, ffn_width, ffn_width,
+            ffn_width,
+        ],
+    )?;
+    let b = &scratch.bufs;
+    let view = |i: usize, w: usize| {
+        let mut t = b[i].sub_offset(0, n * w);
+        t.shape = vec![n, w];
+        t
+    };
+    let (x, t, q, k, v, attn, o) = (
+        view(0, hidden),
+        view(1, hidden),
+        view(2, q_width),
+        view(3, kv_width),
+        view(4, kv_width),
+        view(5, q_width),
+        view(6, hidden),
+    );
+    let (gate, up, ffn) = (view(7, ffn_width), view(8, ffn_width), view(9, ffn_width));
+    let f32s = std::mem::size_of::<f32>();
+
+    let bytes = unsafe {
+        std::slice::from_raw_parts(input.as_ptr().cast::<u8>(), std::mem::size_of_val(input))
+    };
+    gpu.hip.memcpy_htod(&x.buf, bytes)?;
+
+    // ── attention: batched norm + Q/K/V, per-row core, batched O ──
+    gpu.rmsnorm_batched(&x, &layer.input_norm, &t, n, hidden, eps)?;
+    calibration_capture_rows(gpu, calibration, ProjectionRole::QueryInput, &t, n, hidden)?;
+    weight_gemm(gpu, &layer.wq, &t, &q, n)?;
+    weight_gemm(gpu, &layer.wk, &t, &k, n)?;
+    match (&layer.wv, config.layers[0].value_projection) {
+        (Some(wv), ValueProjection::Separate) => weight_gemm(gpu, wv, &t, &v, n)?,
+        (None, ValueProjection::FromPreNormKey) => gpu.copy_d2d(&k, &v, n * kv_width * f32s)?,
+        _ => {
+            return Err(HipError::new(
+                0,
+                "Gemma 4 value projection does not match lowered layer plan",
+            ))
+        }
+    }
+    for (r, &(si, position)) in rows.iter().enumerate() {
+        let state = &mut states[si];
+        let rs = state
+            .attention
+            .view(state.kv.plan(), 0)
+            .unwrap_or_else(|error| panic!("Gemma 4 attention scratch: {error}"));
+        gpu.copy_d2d(&q.sub_offset(r * q_width, q_width), &rs.q, q_width * f32s)?;
+        gpu.copy_d2d(
+            &k.sub_offset(r * kv_width, kv_width),
+            &rs.k,
+            kv_width * f32s,
+        )?;
+        gpu.copy_d2d(
+            &v.sub_offset(r * kv_width, kv_width),
+            &rs.v,
+            kv_width * f32s,
+        )?;
+        attention_core(
+            gpu,
+            0,
+            layer,
+            config,
+            state,
+            position,
+            None,
+            Some(calibration),
+        )?;
+        gpu.copy_d2d(
+            &rs.attention,
+            &attn.sub_offset(r * q_width, q_width),
+            q_width * f32s,
+        )?;
+        state
+            .kv
+            .advance(position)
+            .map_err(|error| HipError::new(0, &error))?;
+    }
+    calibration_capture_rows(
+        gpu,
+        calibration,
+        ProjectionRole::AttentionOutputInput,
+        &attn,
+        n,
+        q_width,
+    )?;
+    weight_gemm(gpu, &layer.wo, &attn, &o, n)?;
+    gpu.rmsnorm_batched(&o, &layer.post_attn_norm, &t, n, hidden, eps)?;
+    gpu.add_f32(&x, &t, &x)?;
+
+    // ── dense MLP ──
+    gpu.rmsnorm_batched(&x, &layer.pre_ffn_norm, &t, n, hidden, eps)?;
+    calibration_capture_rows(
+        gpu,
+        calibration,
+        ProjectionRole::DenseMlpInput,
+        &t,
+        n,
+        hidden,
+    )?;
+    weight_gemm(gpu, &layer.w_gate, &t, &gate, n)?;
+    weight_gemm(gpu, &layer.w_up, &t, &up, n)?;
+    gpu.gelu_mul_f32(&gate, &up, &ffn)?;
+    calibration_capture_rows(
+        gpu,
+        calibration,
+        ProjectionRole::DownInput,
+        &ffn,
+        n,
+        ffn_width,
+    )?;
+    weight_gemm(gpu, &layer.w_down, &ffn, &o, n)?;
+    gpu.rmsnorm_batched(&o, &layer.post_ffn_norm, &t, n, hidden, eps)?;
+    gpu.add_f32(&x, &t, &x)?;
+    gpu.scale_f32(&x, layer.layer_scalar)?;
+    Ok(Some(gpu.download_f32(&x)?))
 }
 
 #[allow(clippy::too_many_arguments)]
