@@ -8129,8 +8129,11 @@ INPUT SOURCES (--input):
     <file.gguf>   a single GGUF file
     <file.hfq>    an existing .hfq (e.g. a bf16 .hfq) for requantization.
                   The .hfq-source path supports --format
-                  bf16 / fp16 / q8f16 / hfq4 / hfq6 / mq4 / mq6 / mq3 / qtip3 /
-                  qtip4 / oq4 / oq4+ / mixed oq<BITS> / oq8 / oq8+.
+                  bf16 / fp16 / q8f16 / hfq4 / hfq6 / mq3 / mq4 / mq6 /
+                  qtip3 / qtip3+ / qtip4 / oq6 /
+                  oq2, oq3, oq4, oq8 (each also + and ++) /
+                  mixed oq<BITS>[+|++][g128], e.g. oq4.25++.
+                  Every ++ form needs --hessian.
                   Other formats (roughquant, lloyd-*, mfp4, …) require a HF/GGUF source.
 
 REQUIRED:
@@ -8164,6 +8167,9 @@ FORMAT (--format <FMT>):
 
 OPTIONS:
     --imatrix <PATH>           llama.cpp imatrix GGUF; enables importance-weighted Lloyd and AWQ
+    --hessian <PATH>           calibration package (.calib.hfq) from `hipfire-coexistence
+                               calibrate`; feeds AWQ statistics and the full-Hessian LDLQ
+                               that every ++ format requires
     --awq                      activation-aware weight pre-scaling (default alpha=0.55,
                                nemotron_h=0.1); requires --imatrix or --hessian
     --awq-alpha <F>            enable AWQ at an explicit alpha (overrides the per-arch default)
@@ -9608,7 +9614,8 @@ pub fn main() {
             let hfq_format = HfqInputFormat::from_flag(format).unwrap_or_else(|| {
                 eprintln!(
                     "HFQ input: --format '{format}' not recognized. \
-                     Supported: bf16, fp16, q8f16, hfq4, hfq6, mq4, mq6, mq3, qtip3."
+                     Supported: bf16, fp16, q8f16, hfq4, hfq6, mq3, mq4, mq6, qtip3[+], \
+                     qtip4, oq6, oq2/oq3/oq4/oq8[+|++], mixed oq<BITS>[+|++][g128]."
                 );
                 std::process::exit(2);
             });
