@@ -120,6 +120,21 @@ vision = "none"
 # Gemma 4 text forward is admitted at tiny-fixture level for dense, PLE, and
 # dense-MoE variants. Keep the family partial until full-model eval batteries,
 # batched prefill policy, and artifact admission are recorded.
+# Known limits (found bringing up gemma-4-31B-it on gfx1151, 2027-01):
+# - kv: KVarN covers full-context (global) layers only while they are uncapped.
+#   A CASK/TriAttention sidecar caps them below max_seq, and that combination
+#   loads only with kv_cache=f32 ("capped full-context KV currently requires
+#   F32 mode"). Sliding layers are always F32.
+# - dflash: z-lab publishes Gemma 4 drafters, but none run here. A sibling
+#   drafter is no longer auto-paired for a dflash=none arch; naming one
+#   explicitly is refused.
+# - KLD eval goes through the generic SimpleAr scorer: one teacher-forced decode
+#   step per token, no batched path. At bf16 31B that is ~0.25 s/token, so a
+#   24x2048 reference takes ~3.4 h.
+# - Streamed calibration refuses PLE (E2B/E4B) and KV-shared layers, and reads
+#   routed experts only in the HF stacked layout (`experts.gate_up_proj`). Older
+#   bf16 .hfq conversions store fused per-expert `experts.N.gate_up_proj` and
+#   are not readable by it; calibrate the 26B-A4B from its HF source or .hfa.
 [[arch]]
 ids = [24]
 label = "gemma4"

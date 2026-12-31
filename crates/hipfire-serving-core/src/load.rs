@@ -892,7 +892,15 @@ pub fn load_model(
     let embedded_dflash = manifest_has_role(compose_manifest.as_ref(), "dflash");
     let embedded_triattn = manifest_has_role(compose_manifest.as_ref(), "triattn");
     let dflash_off = dflash_mode.is_some_and(|mode| mode.eq_ignore_ascii_case("off"));
-    let dflash_sibling = if draft_path.is_none() && !embedded_dflash && !dflash_off {
+    // A sibling is only a guess, so it is only made where DFlash can run. An
+    // explicit or embedded draft still meets `require_arch_feature` below and is
+    // refused with the matrix reason; an auto-found one used to fail the whole
+    // load the same way (Gemma 4 ships drafters but has dflash=none).
+    let dflash_sibling = if draft_path.is_none()
+        && !embedded_dflash
+        && !dflash_off
+        && arch_features(hfq.arch_id).dflash.is_full()
+    {
         hipfire_model::discover_dflash_draft_for_model(Path::new(path))
     } else {
         None
