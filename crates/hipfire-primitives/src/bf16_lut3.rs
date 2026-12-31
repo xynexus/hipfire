@@ -259,9 +259,88 @@ pub fn decode(packed: &[u8], n: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Decode the run of whole blocks `[b0, b0 + nb)` of an `n`-element payload
+/// WITHOUT holding the payload: `read(offset, len)` fetches bytes of the packed
+/// stream (a ranged file read, typically). This is what lets a gather-shaped
+/// table — one embedding row per token — stay on disk: a row is a block run,
+/// and the planar layout puts each of its planes at a computed offset.
+///
+/// Reads the run's slice of every plane, plus one escape-table entry (or the
+/// header's escape length) to bound its escapes, assembles them into a
+/// stand-alone payload for exactly those blocks and hands that to [`decode`], so
+/// the bit-level decoding is the one already tested. Returns raw little-endian
+/// BF16, `None` on a short read or a run outside the payload.
+pub fn decode_block_run(
+    mut read: impl FnMut(usize, usize) -> Option<Vec<u8>>,
+    n: usize,
+    b0: usize,
+    nb: usize,
+) -> Option<Vec<u8>> {
+    let lay = Layout::for_elems(n);
+    let end_blk = b0.checked_add(nb)?;
+    if nb == 0 || end_blk > lay.n_blocks {
+        return None;
+    }
+    let u32_at = |b: &[u8], i: usize| -> usize {
+        u32::from_le_bytes(b[i..i + 4].try_into().unwrap()) as usize
+    };
+    let tab = read(lay.esc_tab + 4 * b0, 4 * nb)?;
+    let starts: Vec<usize> = (0..nb).map(|i| u32_at(&tab, 4 * i)).collect();
+    let esc_end = if end_blk == lay.n_blocks {
+        u32_at(&read(8, 4)?, 0)
+    } else {
+        u32_at(&read(lay.esc_tab + 4 * end_blk, 4)?, 0)
+    };
+    let esc0 = starts[0];
+    let esc_len = esc_end.checked_sub(esc0)?;
+    let elems = (n - b0 * BLOCK).min(nb * BLOCK);
+    let sub = Layout::for_elems(elems);
+    let mut mini = vec![0u8; sub.packed_len(esc_len)];
+    mini[..4].copy_from_slice(&(nb as u32).to_le_bytes());
+    mini[4..8].copy_from_slice(&(elems as u32).to_le_bytes());
+    mini[8..12].copy_from_slice(&(esc_len as u32).to_le_bytes());
+    for (i, &s) in starts.iter().enumerate() {
+        let rebased = s.checked_sub(esc0)? as u32;
+        mini[sub.esc_tab + 4 * i..sub.esc_tab + 4 * i + 4].copy_from_slice(&rebased.to_le_bytes());
+    }
+    for (dst, src, stride) in [
+        (sub.lut, lay.lut, LUT_STRIDE),
+        (sub.mant, lay.mant, BLOCK),
+        (sub.codes, lay.codes, CODE_STRIDE),
+    ] {
+        let bytes = read(src + stride * b0, stride * nb)?;
+        mini[dst..dst + stride * nb].copy_from_slice(&bytes);
+    }
+    if esc_len > 0 {
+        mini[sub.escapes..].copy_from_slice(&read(lay.escapes + esc0, esc_len)?);
+    }
+    decode(&mini, elems)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_run_decodes_each_row_from_ranged_reads() {
+        // Rows of 3 blocks over a tensor with a ragged tail block, values spread
+        // over many exponents so the escape plane is non-trivial.
+        let row = 3 * BLOCK;
+        let n = 5 * row + 100;
+        let mut seed = 0x1234_5678;
+        let bits: Vec<u16> = (0..n).map(|_| xorshift(&mut seed) as u16).collect();
+        let raw: Vec<u8> = bits.iter().flat_map(|b| b.to_le_bytes()).collect();
+        let packed = encode(&raw);
+        let read = |o: usize, l: usize| packed.get(o..o + l).map(|s| s.to_vec());
+        for r in 0..5 {
+            let got = decode_block_run(read, n, 3 * r, 3).expect("row decodes");
+            assert_eq!(got, raw[2 * r * row..2 * (r + 1) * row], "row {r}");
+        }
+        let tail = decode_block_run(read, n, 15, 1).expect("tail decodes");
+        assert_eq!(tail, raw[2 * 5 * row..], "ragged tail block");
+        assert!(decode_block_run(read, n, 15, 2).is_none(), "past the end");
+        assert!(decode_block_run(read, n, 0, 0).is_none(), "empty run");
+    }
 
     /// Deterministic xorshift — a fixed corpus beats a rand dependency in a
     /// zero-dependency leaf crate.

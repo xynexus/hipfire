@@ -1089,10 +1089,13 @@ impl TinyModel {
                     }
                 }
                 if let Some(ple) = &weights.ple {
-                    put(
-                        &ple.embed_per_layer,
-                        "model.language_model.embed_tokens_per_layer".to_string(),
-                    );
+                    // A gather table, never a GEMV input; absent when it stays on disk.
+                    if let Some(table) = ple.embed_per_layer.resident() {
+                        put(
+                            table,
+                            "model.language_model.embed_tokens_per_layer".to_string(),
+                        );
+                    }
                     put(
                         &ple.model_projection,
                         "model.language_model.per_layer_model_projection".to_string(),

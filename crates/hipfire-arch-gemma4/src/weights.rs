@@ -6,6 +6,8 @@
 
 use crate::config::{FfnPlan, Gemma4Config, ValueProjection};
 use hip_bridge::HipResult;
+use hipfire_primitives::bf16_lut3;
+use hipfire_quant_format::QuantType;
 use hipfire_rdna::{DType, Gpu, GpuTensor};
 use hipfire_runtime::hfq::HfqFile;
 use hipfire_runtime::transformer_loader::TransformerLoader;
@@ -92,14 +94,145 @@ pub struct Gemma4MoeLayerWeights {
 /// PLE model-level weights: the per-layer embedding table + its projection from the
 /// token embedding, computed once per token into `state.per_layer_inputs`.
 pub struct Gemma4PleWeights {
-    /// `[vocab, num_layers * ple_dim]` Q8 embedding table (row-lookup per token).
-    pub embed_per_layer: WeightTensor,
+    /// `[vocab, num_layers * ple_dim]` embedding table, one row per token.
+    pub embed_per_layer: PleTable,
     /// `[num_layers * ple_dim, hidden]` projection of the token embedding.
     pub model_projection: WeightTensor,
     /// `[ple_dim]` RMSNorm over each per-layer slice.
     pub projection_norm: GpuTensor,
     pub ple_dim: usize,
     pub num_layers: usize,
+}
+
+/// Where the PLE table's rows come from.
+///
+/// The table is gathered — a token reads one `num_layers * ple_dim` row — yet it
+/// is most of an E2B/E4B artifact (4.7 / 5.6 GB at BF16). So it stays on disk
+/// whenever its stored encoding has row structure, and only that row reaches
+/// the device, as for every other modern gather table.
+pub enum PleTable {
+    /// Whole table on device: the fallback for an encoding with no addressable
+    /// rows (Huffman-coded BF16, block quants not wired here).
+    Resident(WeightTensor),
+    OnDisk(PleDiskRows),
+}
+
+/// Per-token row reads from the artifact into a one-row device buffer.
+pub struct PleDiskRows {
+    hfq: HfqFile,
+    encoding: PleRowEncoding,
+    /// `[1, row_elems]` BF16 staging row, re-filled per token.
+    pub row: WeightTensor,
+}
+
+enum PleRowEncoding {
+    Bf16,
+    /// `total_elems` is the whole table's, so the codec can place each plane.
+    Lut3 {
+        total_elems: usize,
+    },
+}
+
+impl PleTable {
+    pub fn resident(&self) -> Option<&WeightTensor> {
+        match self {
+            Self::Resident(w) => Some(w),
+            Self::OnDisk(_) => None,
+        }
+    }
+
+    fn free_all(self, gpu: &mut Gpu) {
+        match self {
+            Self::Resident(w) => w.free_all(gpu),
+            Self::OnDisk(d) => d.row.free_all(gpu),
+        }
+    }
+}
+
+impl PleDiskRows {
+    /// The table's row for `token` as raw little-endian BF16.
+    pub fn read_row(&self, token: u32) -> Option<Vec<u8>> {
+        let elems = self.row.k;
+        let row = token as usize;
+        match self.encoding {
+            PleRowEncoding::Bf16 => {
+                self.hfq
+                    .stored_byte_range(PLE_TABLE, row * elems * 2, elems * 2)
+            }
+            PleRowEncoding::Lut3 { total_elems } => {
+                let blocks = elems / bf16_lut3::BLOCK;
+                bf16_lut3::decode_block_run(
+                    |offset, len| self.hfq.stored_byte_range(PLE_TABLE, offset, len),
+                    total_elems,
+                    row * blocks,
+                    blocks,
+                )
+            }
+        }
+    }
+}
+
+const PLE_TABLE: &str = "model.language_model.embed_tokens_per_layer.weight";
+
+/// Pick the on-disk row reader for the PLE table, or `None` to load it whole.
+/// A second, index-only handle carries the reads (the loader's borrow ends
+/// with the load); it is trusted only if it sees the same stored extent.
+fn ple_disk_rows(
+    hfq: &HfqFile,
+    gpu: &mut Gpu,
+    vocab: usize,
+    row_elems: usize,
+) -> HipResult<Option<PleDiskRows>> {
+    let Some((stored_qt, _)) = hfq.stored_encoding(PLE_TABLE) else {
+        return Ok(None);
+    };
+    let encoding = if stored_qt == QuantType::BF16 as u8 {
+        PleRowEncoding::Bf16
+    } else if stored_qt == QuantType::Bf16Lut3 as u8 && row_elems % bf16_lut3::BLOCK == 0 {
+        PleRowEncoding::Lut3 {
+            total_elems: vocab * row_elems,
+        }
+    } else {
+        // ponytail: Huffman BF16 and Q8/HFQ4 PLE tables load whole; a fixed-width
+        // block quant could stream the same way once someone ships one.
+        eprintln!(
+            "gemma4: PLE table stored as quant type {stored_qt}: no row reads, loading it resident"
+        );
+        return Ok(None);
+    };
+    let Ok(reader) = HfqFile::open_index_only(hfq.path()) else {
+        return Ok(None);
+    };
+    if reader.physical_extent(PLE_TABLE) != hfq.physical_extent(PLE_TABLE) {
+        return Ok(None);
+    }
+    let mut buf = gpu.zeros(&[row_elems], DType::BF16)?;
+    buf.dtype = DType::BF16;
+    let rows = PleDiskRows {
+        hfq: reader,
+        encoding,
+        row: WeightTensor {
+            buf,
+            gpu_dtype: DType::BF16,
+            m: 1,
+            k: row_elems,
+            row_stride: 0,
+            paro: None,
+            awq_scale: None,
+        },
+    };
+    // A wrong offset is still a finite embedding, so prove the reader against
+    // the real table once: row 0 and the last row must decode.
+    if rows.read_row(0).is_none() || rows.read_row(vocab as u32 - 1).is_none() {
+        rows.row.free_all(gpu);
+        return Ok(None);
+    }
+    eprintln!(
+        "gemma4: PLE table stays on disk ({:.2} GB at BF16); one {}-element row read per token",
+        (vocab * row_elems * 2) as f64 / 1e9,
+        row_elems
+    );
+    Ok(Some(rows))
 }
 
 pub struct Gemma4DenseWeights {
@@ -399,32 +532,39 @@ pub fn load_dense_weights(
     let ple = if config.hidden_size_per_layer_input != 0 {
         let ple_dim = config.hidden_size_per_layer_input;
         let num_layers = config.layers.len();
-        let (embed_per_layer, embed_per_layer_format) = loader.load_embedding(
-            gpu,
-            "model.language_model.embed_tokens_per_layer.weight",
-            config.vocab_size,
-            num_layers * ple_dim,
-        )?;
-        let embed_per_layer_dtype = match embed_per_layer_format {
-            EmbeddingFormat::F32 => DType::F32,
-            EmbeddingFormat::Q8_0 => DType::Q8_0,
-            EmbeddingFormat::Oq8G256 => DType::Oq8G256,
-            EmbeddingFormat::HFQ4G256 => DType::HFQ4G256,
-            EmbeddingFormat::HFQ4G128 => DType::HFQ4G128,
-            EmbeddingFormat::Q4K => DType::Q4K,
-            EmbeddingFormat::BF16 => DType::BF16,
-            EmbeddingFormat::F16 => DType::F16,
-        };
+        let embed_per_layer =
+            match ple_disk_rows(hfq, gpu, config.vocab_size, num_layers * ple_dim)? {
+                Some(rows) => PleTable::OnDisk(rows),
+                None => {
+                    let (buf, format) = loader.load_embedding(
+                        gpu,
+                        PLE_TABLE,
+                        config.vocab_size,
+                        num_layers * ple_dim,
+                    )?;
+                    let gpu_dtype = match format {
+                        EmbeddingFormat::F32 => DType::F32,
+                        EmbeddingFormat::Q8_0 => DType::Q8_0,
+                        EmbeddingFormat::Oq8G256 => DType::Oq8G256,
+                        EmbeddingFormat::HFQ4G256 => DType::HFQ4G256,
+                        EmbeddingFormat::HFQ4G128 => DType::HFQ4G128,
+                        EmbeddingFormat::Q4K => DType::Q4K,
+                        EmbeddingFormat::BF16 => DType::BF16,
+                        EmbeddingFormat::F16 => DType::F16,
+                    };
+                    PleTable::Resident(WeightTensor {
+                        buf,
+                        gpu_dtype,
+                        m: config.vocab_size,
+                        k: num_layers * ple_dim,
+                        row_stride: 0,
+                        paro: None,
+                        awq_scale: None,
+                    })
+                }
+            };
         let p = Gemma4PleWeights {
-            embed_per_layer: WeightTensor {
-                buf: embed_per_layer,
-                gpu_dtype: embed_per_layer_dtype,
-                m: config.vocab_size,
-                k: num_layers * ple_dim,
-                row_stride: 0,
-                paro: None,
-                awq_scale: None,
-            },
+            embed_per_layer,
             model_projection: loader.load_weight(
                 gpu,
                 "model.language_model.per_layer_model_projection.weight",

@@ -1867,6 +1867,32 @@ impl HfqFile {
         }
     }
 
+    /// `len` bytes at `offset` into the tensor's payload AS STORED ON DISK: the
+    /// same ranged pread as [`Self::tensor_byte_range`], minus its refusal of
+    /// recoded tensors. For a `Bf16Lut3` tensor these are bytes of the planar
+    /// packed stream, which `bf16_lut3::decode_block_run` addresses block by
+    /// block — how a gather table stays on disk although it is compressed. A
+    /// Huffman tensor's bytes are returned too, but have no row structure.
+    /// `None` for an unknown name, a read past the stored extent, or a tensor
+    /// served from a safetensors source rather than this file.
+    #[cfg(unix)]
+    pub fn stored_byte_range(&self, name: &str, offset: usize, len: usize) -> Option<Vec<u8>> {
+        use std::os::unix::fs::FileExt;
+        let idx = self.resolve_idx(name)?;
+        if self.st_source.is_some() {
+            return None;
+        }
+        let (phys_off, phys_len) = self.physical_range(idx);
+        if offset.checked_add(len)? > phys_len {
+            return None;
+        }
+        let mut buf = vec![0u8; len];
+        self._file
+            .read_exact_at(&mut buf, (phys_off + offset) as u64)
+            .ok()?;
+        Some(buf)
+    }
+
     fn physical_range(&self, idx: usize) -> (usize, usize) {
         match self.bf16_packed[idx] {
             Some((_, off, len)) => (off, len),

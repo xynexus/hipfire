@@ -7,6 +7,8 @@ description = "Gemma 4 text architecture runtime (arch id 24)."
 
 [dependencies]
 hipfire-runtime = { path = "../hipfire-runtime" }
+hipfire-primitives = { path = "../hipfire-primitives" }
+hipfire-quant-format = { path = "../hipfire-quant-format" }
 hipfire-model = { path = "../hipfire-model" }
 hipfire-rdna = { path = "../hipfire-rdna" }
 hipfire-dispatch = { path = "../hipfire-dispatch" }

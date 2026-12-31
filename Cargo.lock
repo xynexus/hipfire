@@ -1628,6 +1628,8 @@ dependencies = [
  "hip-bridge",
  "hipfire-dispatch",
  "hipfire-model",
+ "hipfire-primitives",
+ "hipfire-quant-format",
  "hipfire-rdna",
  "hipfire-runtime",
  "serde_json",

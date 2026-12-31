@@ -1187,7 +1187,20 @@ fn ple_embed_precompute(
     let n = ple.num_layers * ple_dim;
     let pli = state.per_layer_inputs.as_ref().expect("PLE state buffers");
     let plmp = state.ple_plmp.as_ref().expect("PLE state buffers");
-    embed_lookup_weight(gpu, &ple.embed_per_layer, pli, token, n)?;
+    match &ple.embed_per_layer {
+        crate::weights::PleTable::Resident(table) => {
+            embed_lookup_weight(gpu, table, pli, token, n)?
+        }
+        crate::weights::PleTable::OnDisk(rows) => {
+            let row = rows.read_row(token).ok_or_else(|| {
+                HipError::new(0, &format!("Gemma 4 PLE row {token} is unreadable"))
+            })?;
+            // Synchronous: Gemma 4 never graph-captures, so the host row need
+            // only outlive this call.
+            gpu.memcpy_htod_auto(&rows.row.buf.buf, &row)?;
+            embed_lookup_weight(gpu, &rows.row, pli, 0, n)?;
+        }
+    }
     gpu.scale_f32(pli, (ple_dim as f32).sqrt())?;
     weight_gemv(gpu, &ple.model_projection, &state.x, plmp)?;
     gpu.scale_f32(plmp, (config.hidden_size as f32).powf(-0.5))?;
