@@ -237,20 +237,28 @@ gpu_held_by_local_daemon() {
     # a `lock run` for a whole offline job — so both must short-circuit. A
     # transient holder (a bench, an eval, another gate) still finishes, so
     # waiting on those stays correct and is deliberately left alone.
+    #   calibrate:     `<pid> hipfire-coexistence calibrate` (the standalone
+    #                  binary's FlockGuard self-lock, held for the whole run)
     case "$line" in
         "daemon "*) ;;
         *" mode=run"*) ;;
+        [0-9]*" hipfire-coexistence "*) ;;
         *) return 1 ;;
     esac
-    local host=${line##*host=}; host=${host%% *}
-    [ "$host" = "$(hostname)" ] || return 1
+    # The calibrate self-lock line carries no host; the lock dir is local.
+    case "$line" in
+        *host=*)
+            local host=${line##*host=}; host=${host%% *}
+            [ "$host" = "$(hostname)" ] || return 1 ;;
+    esac
     # `holder=` is the CLI's pid field, `pid=` the daemon's. Prefer `holder=`:
     # `lock run` writes BOTH in the acquire form, and `holder=` is the process
     # actually on the GPU.
     local pid
     case "$line" in
         *holder=*) pid=${line##*holder=} ;;
-        *)         pid=${line##*pid=} ;;
+        *pid=*)    pid=${line##*pid=} ;;
+        *)         pid=${line%% *} ;;
     esac
     pid=${pid%% *}
     case "$pid" in ''|*[!0-9]*) return 1 ;; esac
@@ -268,7 +276,8 @@ if gpu_held_by_local_daemon; then
     GPU_HOLDER_PID=$(cat "${HIPFIRE_RESOURCE_LOCK_DIR:-$HOME/.hipfire/locks}/hip-gpu-0.lock" 2>/dev/null)
     case "$GPU_HOLDER_PID" in
         *holder=*) GPU_HOLDER_PID=${GPU_HOLDER_PID##*holder=} ;;
-        *)         GPU_HOLDER_PID=${GPU_HOLDER_PID##*pid=} ;;
+        *pid=*)    GPU_HOLDER_PID=${GPU_HOLDER_PID##*pid=} ;;
+        *)         GPU_HOLDER_PID=${GPU_HOLDER_PID%% *} ;;
     esac
     GPU_HOLDER_PID=${GPU_HOLDER_PID%% *}
     echo "========================================================================"
