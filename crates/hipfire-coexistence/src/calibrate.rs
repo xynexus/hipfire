@@ -13,9 +13,15 @@
 // `resolve_adapter` reads. Adapter factories and architecture ownership stay in
 // the family crates rather than a generic table here.
 #[allow(unused_imports)]
+use hipfire_arch_cohere2 as _;
+#[allow(unused_imports)]
 use hipfire_arch_gemma3 as _;
 #[allow(unused_imports)]
+use hipfire_arch_gemma4 as _;
+#[allow(unused_imports)]
 use hipfire_arch_qwen35 as _;
+#[allow(unused_imports)]
+use hipfire_arch_zaya as _;
 
 use hipfire_model::ModelSource;
 use hipfire_rdna::Gpu;
@@ -719,6 +725,8 @@ mod tests {
             (5, "qwen3.5", "qwen3.5-stream-v2"),
             (6, "qwen3.5", "qwen3.5-stream-v2"),
             (12, "gemma3", "gemma3-stream-v1"),
+            (24, "gemma4", "gemma4-stream-v1"),
+            (25, "cohere2-moe", "cohere2-moe-stream-v1"),
         ] {
             let adapter = registered_calibration_adapter(arch_id)
                 .unwrap()
@@ -726,6 +734,9 @@ mod tests {
             assert_eq!(adapter.family(), family);
             assert_eq!(adapter.adapter_version(), version);
         }
+        // ZAYA (arch 16) is reached today through other modules; the edge above
+        // keeps it linked if those references move.
+        assert!(registered_calibration_adapter(16).unwrap().is_some());
         assert!(registered_calibration_adapter(u32::MAX).unwrap().is_none());
     }
 
