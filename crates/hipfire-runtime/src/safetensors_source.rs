@@ -482,6 +482,14 @@ impl ModelSource for SafetensorsSource {
         &self.dir
     }
 
+    /// An archive shard's path is synthetic (`<archive>#<shard>`) and its
+    /// payload may be recoded, so only a mapped shard's range is its tensor.
+    fn tensor_stored_verbatim(&self, name: &str) -> bool {
+        self.tensor_map.get(name).is_some_and(|&(file_idx, _)| {
+            !matches!(self.files[file_idx].backing, ShardBacking::Archive { .. })
+        })
+    }
+
     fn tensor_storage(&self, name: &str) -> Option<TensorStorageLocation> {
         let &(file_idx, tensor_idx) = self.tensor_map.get(name)?;
         let info = &self.tensors[tensor_idx];

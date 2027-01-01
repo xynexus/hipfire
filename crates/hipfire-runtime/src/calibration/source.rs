@@ -225,10 +225,14 @@ impl TensorLoadPlan {
     /// does not fit in the remaining lookahead budget is not staged because a
     /// partial range cannot satisfy a direct tensor view and would only consume
     /// host memory before the source mmap fallback runs.
+    /// `stageable` names the source tensors whose stored range is their logical
+    /// payload (`ModelSource::tensor_stored_verbatim`); the rest are read, and
+    /// decoded, by the source when the layer loads.
     pub fn prefetch_ranges_for(
         &self,
         owner: TensorOwner,
         byte_budget: u64,
+        stageable: impl Fn(&str) -> bool,
     ) -> Vec<TensorStorageLocation> {
         if byte_budget == 0 {
             return Vec::new();
@@ -236,7 +240,9 @@ impl TensorLoadPlan {
         let mut ranges = self
             .entries
             .iter()
-            .filter(|entry| entry.owner == owner && entry.alias_of.is_none())
+            .filter(|entry| {
+                entry.owner == owner && entry.alias_of.is_none() && stageable(&entry.source_name)
+            })
             .map(|entry| entry.storage.clone())
             .collect::<Vec<_>>();
         ranges.sort_by(|left, right| {
@@ -1344,13 +1350,17 @@ mod tests {
         )
         .unwrap();
 
-        let ranges = plan.prefetch_ranges_for(TensorOwner::Layer(1), 25);
+        let ranges = plan.prefetch_ranges_for(TensorOwner::Layer(1), 25, |_| true);
         assert_eq!(ranges.len(), 1);
         assert_eq!(ranges[0].byte_offset, 300);
         assert_eq!(ranges[0].byte_len, 10);
         assert_eq!(ranges.iter().map(|range| range.byte_len).sum::<u64>(), 10);
         assert!(plan
-            .prefetch_ranges_for(TensorOwner::Layer(1), 0)
+            .prefetch_ranges_for(TensorOwner::Layer(1), 0, |_| true)
+            .is_empty());
+        // A recoded tensor (stored bytes != logical bytes) is never staged raw.
+        assert!(plan
+            .prefetch_ranges_for(TensorOwner::Layer(1), 25, |_| false)
             .is_empty());
     }
 

@@ -600,6 +600,17 @@ pub trait ModelSource {
         })
     }
 
+    /// True when the bytes at `tensor_storage(name)` ARE the tensor's logical
+    /// payload, so a reader may copy that range raw (calibration's next-layer
+    /// prefetch does). False for a lossless recoding (a bf16 `.hfq` stores
+    /// BF16-LUT3/Huff bytes that `tensor()` expands) and for a range with no
+    /// real file behind it (an `.hfa` shard). Staging such a range raw hands
+    /// the compressed bytes plus whatever follows them to the caller as bf16;
+    /// the length even matches, because the logical size is the one recorded.
+    fn tensor_stored_verbatim(&self, _name: &str) -> bool {
+        true
+    }
+
     /// Path to tokenizer.json (if available in the model directory).
     /// HFQ embeds the tokenizer in metadata; safetensors models ship it
     /// as a separate file.

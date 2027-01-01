@@ -2200,9 +2200,11 @@ impl CalibrationSession {
                     layer_source_bytes,
                     host_memory_snapshot(),
                 );
-                let ranges = self
-                    .tensor_plan
-                    .prefetch_ranges_for(TensorOwner::Layer(next_layer), decision.bytes);
+                let ranges = self.tensor_plan.prefetch_ranges_for(
+                    TensorOwner::Layer(next_layer),
+                    decision.bytes,
+                    |name| source.tensor_stored_verbatim(name),
+                );
                 if !ranges.is_empty() {
                     match LayerPrefetch::spawn(ranges) {
                         Ok(prefetch) => self.pending_prefetch = Some((next_layer, prefetch)),

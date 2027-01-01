@@ -2233,6 +2233,13 @@ impl ModelSource for HfqFile {
         None
     }
 
+    fn tensor_stored_verbatim(&self, name: &str) -> bool {
+        self.st_source.is_none()
+            && self.resolve_idx(name).is_some_and(|idx| {
+                self.bf16_packed[idx].is_none() && !is_packed_bf16(self.tensors[idx].quant_type)
+            })
+    }
+
     fn tensor(&self, name: &str) -> Option<(&TensorInfo, std::borrow::Cow<'_, [u8]>)> {
         let idx = self.resolve_idx(name)?;
         // LOGICAL bytes, matching the logical `TensorInfo` from `ms_infos`.
