@@ -25,7 +25,7 @@
 
 //! hipfire-quantize: Quantize raw FP16/BF16/FP32 model weights to Q4_F16 format.
 //!
-//! Usage: hipfire-quantize --input <model_dir|.gguf|.hfq> --output <output.hfq> [--format <FMT>] [--chat-template-file template.jinja]
+//! Usage: hipfire-quantize --input <model_dir|.hfa|.gguf|.hfq> --output <output.hfq> [--format <FMT>] [--chat-template-file template.jinja]
 //!
 //! Reads weights from any of three sources and produces a `.hfq` (HipFire
 //! Quantized) file with RDNA-native quantized weights:
@@ -229,7 +229,10 @@ fn routed_expert_tensor_identity(name: &str) -> Option<(usize, usize, RoutedExpe
 
 fn quant_type_precision_name(quant_type: QuantType) -> Option<&'static str> {
     match quant_type {
-        QuantType::BF16 => Some("BF16"),
+        // Bf16Lut3/Bf16Huff are lossless recodings of bf16 (the exponent is
+        // entropy-coded, every value round-trips), so a preserved expert stored
+        // that way still satisfies "remain BF16".
+        QuantType::BF16 | QuantType::Bf16Lut3 | QuantType::Bf16Huff => Some("BF16"),
         QuantType::F16 => Some("F16"),
         _ => None,
     }
@@ -8122,10 +8125,12 @@ fn print_help() {
         r#"hipfire-quantize — quantize model weights to a HipFire .hfq artifact
 
 USAGE:
-    hipfire-quantize --input <model_dir|.gguf|.hfq> --output <out.hfq> [--format <FMT>] [OPTIONS]
+    hipfire-quantize --input <model_dir|.hfa|.gguf|.hfq> --output <out.hfq> [--format <FMT>] [OPTIONS]
 
 INPUT SOURCES (--input):
     <model_dir>   HuggingFace model directory (safetensors) or HF model ID (e.g. Qwen/Qwen3.5-4B)
+    <file.hfa>    a `hipfire download` archive of a HF snapshot, read in place
+                  (same pipeline and formats as a safetensors directory)
     <file.gguf>   a single GGUF file
     <file.hfq>    an existing .hfq (e.g. a bf16 .hfq) for requantization.
                   The .hfq-source path supports --format
@@ -8500,12 +8505,12 @@ pub fn main() {
     eprintln!("Rayon: {threads} worker threads ({cores} cores available, default 80% = {default_threads})");
 
     let input_dir = arg_value(&args, "--input").unwrap_or_else(|| {
-        eprintln!("Usage: hipfire-quantize --input <model_dir|.gguf|.hfq> --output <output.hfq> [--format <FMT>]");
+        eprintln!("Usage: hipfire-quantize --input <model_dir|.hfa|.gguf|.hfq> --output <output.hfq> [--format <FMT>]");
         std::process::exit(1);
     });
 
     let output_path = arg_value(&args, "--output")
-        .unwrap_or_else(|| { eprintln!("Usage: hipfire-quantize --input <model_dir|.gguf|.hfq> --output <output.hfq> [--format <FMT>]"); std::process::exit(1); });
+        .unwrap_or_else(|| { eprintln!("Usage: hipfire-quantize --input <model_dir|.hfa|.gguf|.hfq> --output <output.hfq> [--format <FMT>]"); std::process::exit(1); });
 
     let chat_template_override =
         arg_value(&args, "--chat-template-file").map(|p| read_chat_template_file(Path::new(p)));
@@ -18177,6 +18182,19 @@ mod tests {
         assert_eq!(evidence[0]["layer"], 3);
         assert_eq!(evidence[0]["expert"], 1);
         assert_eq!(evidence[0]["tensor_count"], 2);
+
+        // A lossless bf16 recoding is still bf16 (the 26B preserve list tripped this).
+        let recoded = vec![
+            test_hfq_tensor(
+                "model.language_model.layers.3.mlp.experts.1.gate_up_proj.weight",
+                QuantType::Bf16Lut3,
+            ),
+            test_hfq_tensor(
+                "model.language_model.layers.3.mlp.experts.1.down_proj.weight",
+                QuantType::Bf16Huff,
+            ),
+        ];
+        assert!(preserved_expert_evidence(&recoded, &preserve).is_ok());
 
         let mut low_bit = tensors;
         low_bit[1].quant_type = QuantType::MQ4G256;
