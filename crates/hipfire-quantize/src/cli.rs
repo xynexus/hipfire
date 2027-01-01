@@ -234,6 +234,11 @@ fn quant_type_precision_name(quant_type: QuantType) -> Option<&'static str> {
         // that way still satisfies "remain BF16".
         QuantType::BF16 | QuantType::Bf16Lut3 | QuantType::Bf16Huff => Some("BF16"),
         QuantType::F16 => Some("F16"),
+        // The undercovered-W8 policy (see `undercovered_experts_w8`) spends the
+        // extra bits as Oq8G256 under an Opus expert target so the artifact
+        // stays pageable; Opus-inadmissible roles (Gemma 4 down_proj K 704)
+        // still keep source precision.
+        QuantType::Oq8G256 => Some("W8"),
         _ => None,
     }
 }
@@ -261,7 +266,7 @@ fn preserved_expert_evidence(
             }
             let Some(dtype) = quant_type_precision_name(tensor.quant_type) else {
                 return Err(format!(
-                    "calibration requires layer {layer} expert {expert} to remain BF16/F16, but {} is {:?}",
+                    "calibration requires layer {layer} expert {expert} to remain BF16/F16/W8, but {} is {:?}",
                     tensor.name, tensor.quant_type
                 ));
             };
@@ -18195,6 +18200,19 @@ mod tests {
             ),
         ];
         assert!(preserved_expert_evidence(&recoded, &preserve).is_ok());
+
+        // Undercovered-W8 policy: gate_up at Oq8G256, down (Opus-inadmissible) at bf16.
+        let w8 = vec![
+            test_hfq_tensor(
+                "model.language_model.layers.3.mlp.experts.1.gate_up_proj.weight",
+                QuantType::Oq8G256,
+            ),
+            test_hfq_tensor(
+                "model.language_model.layers.3.mlp.experts.1.down_proj.weight",
+                QuantType::Bf16Huff,
+            ),
+        ];
+        assert!(preserved_expert_evidence(&w8, &preserve).is_ok());
 
         let mut low_bit = tensors;
         low_bit[1].quant_type = QuantType::MQ4G256;
