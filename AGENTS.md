@@ -239,9 +239,13 @@ Quant tokens use this shape:
 - A first `+` means clip-search, SmoothQuant, AWQ, or a comparable
   activation-aware clipping/scaling pass.
 - A second `+` means Hessian/LDLQ error feedback.
+- A third `+` means full quantization-aware training (QAT): the weights were
+  trained through the quantizer after the `++` solve, e.g. `oq4.25+++`. A
+  QAT checkpoint published upstream (e.g. Google's `-QAT` releases) is a
+  different thing: keep it as a tag in the human-readable name.
 - Mixed-precision formats include a decimal place in the bitwidth, for example
   `mq4.5+` or `oq4.25++`.
-- Examples: `mq4`, `mq4+`, `mq4++`, `mq4l`, `oq4`, `oq4+`, `oq4++`.
+- Examples: `mq4`, `mq4+`, `mq4++`, `mq4l`, `oq4`, `oq4+`, `oq4++`, `oq4.25+++`.
 
 Notes:
 - `family` and `version` may optionally include a dash. eg. Qwen3.5, Llama-3

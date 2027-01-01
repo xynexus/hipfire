@@ -96,12 +96,17 @@ Quant tokens describe weight encoding only:
 - A first `+` means clip-search, SmoothQuant, AWQ, or a comparable
   activation-aware clipping/scaling pass.
 - A second `+` means Hessian/LDLQ error feedback.
+- A third `+` means full quantization-aware training (QAT) on top of the `++`
+  solve, for example `oq4.25+++`. An upstream QAT checkpoint keeps its `-QAT`
+  tag in the human-readable name instead.
 - Mixed precision includes a decimal place in the bitwidth, for example
   `mq4.5+` or `oq4.25++`.
 
-Do not use `+` for bundled runtime features or sidecars. Encode each feature as
-its own dot group before the quant token, for example `Qwen3.5-9B--mtp.vl.oq4.hfq`
-or `Gemma-4-8B--dflash.triattn.oq4++.gfx1151.hfq`.
+Features are dot groups before the quant token, never a quant suffix. An
+EMBEDDED feature takes a `+` prefix (`Qwen3.5-9B--+mtp.+vl.oq4.hfq`,
+`Gemma-4-8B--+dflash.+triattn.oq4++.gfx1151.hfq`); without the prefix the name
+is a sidecar that IS that role (`Gemma-4-8B--dflash.oq4+.hfq`). The prefix `+`
+and the quant-suffix `+` never collide.
 
 ## Public Quant Names
 
