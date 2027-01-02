@@ -12117,9 +12117,13 @@ pub fn main() {
                         }
                         let q = quantize_mq4g256(&f32_slice, &signs1, &signs2);
                         (q, QuantType::MQ4G256, 256u32)
-                    } else {
+                    } else if inner_k % 128 == 0 {
                         let q = quantize_hfq4g128(&f32_slice);
                         (q, QuantType::HFQ4G128, 128u32)
+                    } else {
+                        // Same rule as the 2D path: HFQ4G128 on K % 128 != 0
+                        // emits garbage (Gemma 4 26B-A4B down_proj K 704 did).
+                        (quantize_q8f16(&f32_slice), QuantType::Q8F16, 32u32)
                     };
                     let mut produced = vec![HfqTensor {
                         name: expert_name.clone(),
